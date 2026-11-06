@@ -80,7 +80,7 @@ void Actions::loadOverrides(const nlohmann::json& j) {
 bool textFieldChord(const KeyChord& c) {
     // Plain and shifted keys type text or move the caret.
     if (!(c.mods & (ModCtrl | ModGui | ModAlt))) return true;
-    // Word movement and deletion with Alt (but not Alt+digit, which switches spaces).
+    // Word movement and deletion with Alt.
     if ((c.mods & ModAlt) && !(c.mods & (ModCtrl | ModGui))) {
         switch (c.key) {
             case SDL_SCANCODE_LEFT:

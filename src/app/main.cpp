@@ -274,8 +274,9 @@ void App::processEvent(const SDL_Event& e) {
         dropText_ = false;
         if (isModifierKey(e.key.scancode)) break;
         KeyChord c{e.key.scancode, modsFromSdl(e.key.mod)};
-        // Actions run before text input, so Option+1 switches spaces even in
-        // the script editor instead of typing a special character.
+        // Actions run before text input, so Cmd+1 switches spaces even in the
+        // script editor, and an action bound to an Option key does not also
+        // type the character that key makes.
         if (shell_->handleKey(c)) {
             dropText_ = (c.mods & (ModAlt | ModCtrl | ModGui)) != 0 || !shell_->ui().typing();
             break;

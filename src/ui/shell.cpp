@@ -856,7 +856,7 @@ void Shell::registerActions() {
         actions_.add({std::move(id), std::move(label), std::move(group), std::move(keys), std::move(fn), whileTyping});
     };
     for (int n = 1; n <= Workspace::kSpaces; ++n) {
-        add(fmt::format("space.{}", n), fmt::format("Switch to space {}", n), "Spaces", {{digitKey(n), ModAlt}},
+        add(fmt::format("space.{}", n), fmt::format("Switch to space {}", n), "Spaces", {{digitKey(n), ModGui}},
             [this, n] {
                 workspace_.switchTo(n - 1);
                 workspaceChanged();
@@ -865,7 +865,7 @@ void Shell::registerActions() {
     }
     for (int n = 1; n <= Workspace::kSpaces; ++n) {
         add(fmt::format("space.swap.{}", n), fmt::format("Swap with space {} and follow", n), "Spaces",
-            {{digitKey(n), ModAlt | ModShift}},
+            {{digitKey(n), ModGui | ModShift}},
             [this, n] {
                 workspace_.swapWith(n - 1);
                 workspaceChanged();
@@ -959,7 +959,8 @@ void Shell::registerActions() {
 
     add("timeline.zoom-in", "Zoom timeline in", "Timeline", {{SDL_SCANCODE_EQUALS, ModGui}}, [this] { routeToView("timeline", "zoom-in"); });
     add("timeline.zoom-out", "Zoom timeline out", "Timeline", {{SDL_SCANCODE_MINUS, ModGui}}, [this] { routeToView("timeline", "zoom-out"); });
-    add("timeline.zoom-fit", "Fit timeline", "Timeline", {{SDL_SCANCODE_0, ModGui}}, [this] { routeToView("timeline", "zoom-fit"); });
+    // Shift+Z, as in Final Cut Pro: Cmd+0 switches to space 10.
+    add("timeline.zoom-fit", "Fit timeline", "Timeline", {{SDL_SCANCODE_Z, ModShift}}, [this] { routeToView("timeline", "zoom-fit"); });
     add("script.apply", "Apply script", "Script", {{SDL_SCANCODE_RETURN, ModGui}}, [this] { routeToView("script", "apply"); }, true);
 
     add("app.palette", "Command palette", "App", {{SDL_SCANCODE_K, ModGui}}, [this] {

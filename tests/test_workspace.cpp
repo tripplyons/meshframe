@@ -128,17 +128,17 @@ TEST(Workspace, JsonRoundTripAndBadInput) {
     EXPECT_FLOAT_EQ(bad.space(1).dividers[0], 0.98f);
 }
 
-TEST(Shell, OptionKeysSwitchAndSwapSpaces) {
+TEST(Shell, CmdKeysSwitchAndSwapSpaces) {
     ShellHarness h;
     h.frame();
     Workspace& ws = h.shell->workspace();
-    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_3, ModAlt}));
+    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_3, ModGui}));
     EXPECT_EQ(ws.current(), 2);
-    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_0, ModAlt}));
-    EXPECT_EQ(ws.current(), 9) << "Option+0 is space 10";
-    h.shell->handleKey({SDL_SCANCODE_3, ModAlt});
-    // Option+Shift+1 on space 3: space 1 gets the code layout and the user follows it.
-    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_1, ModAlt | ModShift}));
+    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_0, ModGui}));
+    EXPECT_EQ(ws.current(), 9) << "Cmd+0 is space 10";
+    h.shell->handleKey({SDL_SCANCODE_3, ModGui});
+    // Cmd+Shift+1 on space 3: space 1 gets the code layout and the user follows it.
+    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_1, ModGui | ModShift}));
     EXPECT_EQ(ws.current(), 0);
     EXPECT_EQ(ws.space(0).layout, "code");
     EXPECT_EQ(ws.space(2).layout, "editor");
@@ -191,7 +191,7 @@ TEST(Shell, CommandsControlSpacesLayoutsPanesAndBindings) {
     auto actions = h.run({"ui.actions"})["result"];
     bool found = false;
     for (const auto& a : actions)
-        if (a["id"] == "space.swap.3") found = a["keys"] == json{"Alt+Shift+3"};
+        if (a["id"] == "space.swap.3") found = a["keys"] == json{"Shift+Cmd+3"};
     EXPECT_TRUE(found);
 }
 

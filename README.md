@@ -110,8 +110,8 @@ defaults.
 
 | Keys | Action |
 | --- | --- |
-| Option+1 … Option+0 | Switch to space 1–10 |
-| Option+Shift+1 … Option+Shift+0 | Swap the current space with that space and follow it |
+| Cmd+1 … Cmd+0 | Switch to space 1–10 |
+| Cmd+Shift+1 … Cmd+Shift+0 | Swap the current space with that space and follow it |
 | Space | Play or pause |
 | Left, Right | Previous or next frame |
 | Shift+Left, Shift+Right | Back or forward one second |
@@ -126,7 +126,8 @@ defaults.
 | Cmd+N, Cmd+O, Cmd+S, Cmd+Shift+S | New, open, save, save as |
 | Cmd+I | Import media |
 | Cmd+E | Show export |
-| Cmd+=, Cmd+-, Cmd+0 | Zoom the timeline in, out, or to fit |
+| Cmd+=, Cmd+- | Zoom the timeline in or out |
+| Shift+Z | Fit the timeline to the project |
 | Cmd+Enter | Apply the script |
 | Cmd+K | Command palette |
 | Cmd+, | Show settings |

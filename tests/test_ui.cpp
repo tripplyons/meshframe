@@ -71,12 +71,12 @@ TEST(UiActions, BindingsOverridesAndDispatch) {
     int undo = 0, play = 0, space = 0;
     a.add({"edit.undo", "Undo", "Edit", {{SDL_SCANCODE_Z, ModGui}}, [&] { ++undo; }});
     a.add({"transport.toggle", "Play or pause", "Transport", {{SDL_SCANCODE_SPACE, 0}}, [&] { ++play; }});
-    a.add({"space.2", "Switch to space 2", "Spaces", {{SDL_SCANCODE_2, ModAlt}}, [&] { ++space; }, true});
+    a.add({"space.2", "Switch to space 2", "Spaces", {{SDL_SCANCODE_2, ModGui}}, [&] { ++space; }, true});
 
-    // Typing in a field keeps Cmd+Z and Space for the field; Alt+2 still switches.
+    // Typing in a field keeps Cmd+Z and Space for the field; Cmd+2 still switches.
     EXPECT_FALSE(a.dispatch({SDL_SCANCODE_Z, ModGui}, true));
     EXPECT_FALSE(a.dispatch({SDL_SCANCODE_SPACE, 0}, true));
-    EXPECT_TRUE(a.dispatch({SDL_SCANCODE_2, ModAlt}, true));
+    EXPECT_TRUE(a.dispatch({SDL_SCANCODE_2, ModGui}, true));
     EXPECT_TRUE(a.dispatch({SDL_SCANCODE_Z, ModGui}, false));
     EXPECT_TRUE(a.dispatch({SDL_SCANCODE_SPACE, 0}, false));
     EXPECT_EQ(undo, 1);
