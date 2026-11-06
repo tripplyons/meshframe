@@ -31,11 +31,12 @@ public:
     }
 
     void draw(ViewEnv& env, const Rect& body) override {
+        env.ui.painter.fill(body, env.ui.col(Slot::Panel));  // Blender's properties region
         Context& ui = env.ui;
         ListLayout list(ui, body, "##settings", contentH_);
         float top = list.next(0).y;
         labelW_ = std::min(ui.dp(170), body.w * 0.4f);
-        rowH_ = ui.rowHeight() + 2;
+        rowH_ = ui.rowHeight();
         drawInterface(env, list);
         drawColors(env, list);
         drawBindings(env, list);
@@ -138,10 +139,10 @@ private:
             Color& c = theme[slot];
             Rect r = row;
             Rect label = cutLeft(r, labelW_);
-            ui.painter.textIn(label.inset(ui.dp(8), 0), slotName(slot), ui.col(Slot::TextDim), Align::Right, FontRole::Mono);
-            colorSwatch(ui, cutLeft(r, r.h * 1.6f).inset(0, ui.dp(2)), c);
+            ui.painter.textIn(label.inset(ui.dp(8), 0), slotName(slot), ui.col(Slot::Text), Align::Right, FontRole::Mono);
+            colorSwatch(ui, cutLeft(r, r.h * 1.6f).inset(0, ui.dp(1)), c);
             std::string hex = formatColor(c);
-            if (textField(ui, cutLeft(r, std::min(r.w, ui.painter.measure("#00000000", FontRole::Mono) + ui.dp(20))).inset(0, ui.dp(2)), "##hex",
+            if (textField(ui, cutLeft(r, std::min(r.w, ui.painter.measure("#00000000", FontRole::Mono) + ui.dp(20))), "##hex",
                           hex, FontRole::Mono).committed) {
                 if (auto parsed = parseColor(hex)) {
                     c = *parsed;
@@ -154,13 +155,13 @@ private:
             const char* ids[] = {"##r", "##g", "##b"};
             for (int k = 0; k < 3; ++k) {
                 double v = std::round(*channels[k] * 255);
-                DragResult res = numberField(ui, cutLeft(r, channelW).inset(0, ui.dp(2)), ids[k], v, NumberStyle{1, 0, 255, 0, ""});
+                DragResult res = numberField(ui, cutLeft(r, channelW), ids[k], v, NumberStyle{1, 0, 255, 0, ""});
                 if ((res.changed || res.committed) && float(v / 255) != *channels[k]) {
                     *channels[k] = float(v / 255);
                     shell.settingsChanged();
                 }
             }
-            bool reset = button(ui, cutLeft(r, resetW).inset(0, ui.dp(2)), "\u00d7##reset", false, c != defaultColor(slot));
+            bool reset = button(ui, cutLeft(r, resetW), "\u00d7##reset", false, c != defaultColor(slot));
             ui.tooltip("Reset to the theme color");
             if (reset) {
                 c = defaultColor(slot);

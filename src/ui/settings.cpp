@@ -35,8 +35,8 @@ Settings Settings::fromJson(const nlohmann::json& j) {
         };
         s.uiFont = str("ui");
         s.monoFont = str("mono");
-        s.uiSize = num("uiSize", 13, 8, 32);
-        s.monoSize = num("monoSize", 13, 8, 32);
+        s.uiSize = num("uiSize", 11, 8, 32);
+        s.monoSize = num("monoSize", 12, 8, 32);
         s.uiScale = num("scale", 1, 0.5f, 3);
     }
     if (j.contains("workspace")) s.workspace = j["workspace"];

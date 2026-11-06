@@ -17,9 +17,11 @@ inline float areaRadius(const Context& ui) { return ui.dp(5); }
 Color shade(const Color& c, float v);
 Color withAlpha(const Color& c, float a);
 
-// The box of a widget: the inner color with a slight top-to-bottom shade, an
-// outline, and Blender's emboss line under it. Returns the drawn rect.
+// The box of a widget: the flat inner color, an outline, and Blender's faint
+// emboss line under it. Returns the drawn rect.
 Rect widgetBox(Context& ui, const Rect& r, const Color& inner, uint8_t corners = CornersAll, bool emboss = true);
+// Blender's hover highlight of a color: HSL saturation x1.15, lightness x1.2.
+Color hoverColor(const Color& c);
 // The inner color of a widget in a state.
 Color widgetInner(const Color& base, bool hovered, bool held);
 

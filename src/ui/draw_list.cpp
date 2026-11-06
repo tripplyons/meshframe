@@ -53,7 +53,7 @@ void DrawList::insert(size_t at, const Shape& s) {
 
 // ---- coverage ----------------------------------------------------------------------
 //
-// Everything below mirrors the fragment shader in gpu_renderer.cpp.
+// Everything below mirrors the fragment shader in presenter.cpp.
 
 namespace {
 

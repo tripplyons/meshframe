@@ -140,11 +140,11 @@ void propertyRow(ViewEnv& env, const Rect& rowIn, Id target, const PropSpec& spe
     if (selected) ui.painter.roundFill(labelBox, widgetRadius(ui), ui.col(Slot::Selection));
     else if (lh.hovered) ui.painter.roundFill(labelBox, widgetRadius(ui), withAlpha(ui.col(Slot::Text), 0.06f));
     // Labels sit right-aligned against their fields, as in Blender's property split.
-    ui.painter.textIn(label.inset(ui.dp(8), 0), name, error.empty() ? ui.col(Slot::TextDim) : ui.col(Slot::Error), Align::Right);
+    ui.painter.textIn(label.inset(ui.dp(8), 0), name, error.empty() ? ui.col(Slot::Text) : ui.col(Slot::Error), Align::Right);
     if (lh.clicked) s.selection.prop = name;
     Rect key = cutRight(row, ui.dp(22));
     Rect mode = cutLeft(row, ui.dp(26));
-    Rect editor = row.inset(0, ui.dp(2));
+    Rect editor = row;
     editor.w -= ui.dp(4);
 
     if (readOnly) {
@@ -252,20 +252,12 @@ void propertyRow(ViewEnv& env, const Rect& rowIn, Id target, const PropSpec& spe
 
 Rect labeled(Context& ui, Rect row, std::string_view label, float labelWidth) {
     Rect l = cutLeft(row, labelWidth);
-    ui.painter.textIn(l.inset(ui.dp(8), 0), label, ui.col(Slot::TextDim), Align::Right);
-    Rect editor = row.inset(0, ui.dp(2));
+    ui.painter.textIn(l.inset(ui.dp(8), 0), label, ui.col(Slot::Text), Align::Right);
+    Rect editor = row;
     editor.w = std::max(0.0f, editor.w - ui.dp(4));
     return editor;
 }
 
-Rect sectionHeader(Context& ui, Rect& area, std::string_view title) {
-    Rect r = cutTop(area, ui.rowHeight());
-    ui.painter.roundFill(r.inset(ui.dp(4), ui.dp(1)), widgetRadius(ui), ui.col(Slot::PanelHeader));
-    Rect t = r.inset(ui.dp(12), 0);
-    float w = ui.painter.measure(title);
-    ui.painter.textIn(cutLeft(t, w), title, ui.col(Slot::Text));
-    return t;
-}
 
 bool startPanel(ViewEnv& env, const Rect& area, std::string_view title) {
     constexpr size_t kRecentRows = 5;

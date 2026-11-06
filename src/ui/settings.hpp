@@ -16,8 +16,8 @@ struct Settings {
     nlohmann::json bindings = nlohmann::json::object();  // Actions::overridesJson
     std::string uiFont;    // empty: the bundled Inter
     std::string monoFont;  // empty: the bundled JetBrains Mono
-    float uiSize = 13;
-    float monoSize = 13;
+    float uiSize = 11;  // Blender's UI text size
+    float monoSize = 12;
     float uiScale = 1;     // multiplies the display scale
     nlohmann::json workspace;  // spaces, layouts, and pane views
     std::vector<std::string> recent;  // project files, most recent first

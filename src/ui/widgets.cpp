@@ -29,21 +29,20 @@ std::string formatNumber(double v, int decimals) {
     return s;
 }
 
-void drawChevronDown(Context& ui, Vec c, float size, const Color& col) { disclosure(ui, c, size, true, col); }
-
 bool button(Context& ui, const Rect& r, std::string_view label, bool selected, bool enabled, uint8_t corners) {
     WidgetId id = ui.id(label);
     Hit h;
     if (enabled) h = ui.interact(id, r);
     else ui.markItem(id, r);
-    Color base = selected ? ui.col(Slot::Accent) : ui.col(Slot::Widget);
+    // Blender's regular button: gray, blue while pressed or selected.
+    Color base = selected || h.held ? ui.col(Slot::Accent) : ui.col(Slot::Widget);
     if (!enabled) base = withAlpha(base, 0.5f);
     // Joined edges keep no gap, so the row reads as one control.
     Rect box = r;
     if (!(corners & CornersLeft)) box.x -= ui.dp(1), box.w += ui.dp(1);
     if (!(corners & CornersRight)) box.w += ui.dp(1);
-    Rect b = widgetBox(ui, box, widgetInner(base, h.hovered, h.held), corners);
-    Color text = !enabled ? ui.col(Slot::TextFaint) : selected ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
+    Rect b = widgetBox(ui, box, h.hovered && !h.held ? hoverColor(base) : base, corners);
+    Color text = !enabled ? ui.col(Slot::TextFaint) : selected || h.held ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
     ui.painter.textIn(b.inset(ui.dp(4), 0), displayLabel(label), text, Align::Center);
     return h.clicked;
 }
@@ -55,7 +54,7 @@ bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value) {
     Rect b{r.x + ui.dp(4), r.y + std::floor((r.h - box) / 2), box, box};
     Color inner = widgetInner(value ? ui.col(Slot::Accent) : ui.col(Slot::Widget), h.hovered, h.held);
     ui.painter.roundFill({b.x, b.y + ui.dp(1), b.w, b.h}, ui.dp(3), ui.col(Slot::Emboss));
-    ui.painter.box(b, {shade(inner, 0.02f), shade(inner, -0.015f), ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)), ui.dp(3)});
+    ui.painter.box(b, {inner, inner, ui.col(Slot::Border), std::max(1.0f, ui.dp(1)), ui.dp(3)});
     if (value) checkMark(ui, b.inset(ui.dp(1)), {1, 1, 1, 1});
     Rect t = r;
     cutLeft(t, box + ui.dp(10));
@@ -248,10 +247,10 @@ bool dropdown(Context& ui, const Rect& r, std::string_view label, int& index, st
     WidgetId id = ui.id(label);
     Hit h = ui.interact(id, r);
     bool open = ui.popupOpen(id);
-    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Field), h.hovered || open, h.held));
+    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Dropdown), h.hovered || open, h.held));
     Rect t = b.inset(ui.dp(7), 0);
     Rect arrow = cutRight(t, ui.dp(10));
-    drawChevronDown(ui, {arrow.x + arrow.w / 2, arrow.y + arrow.h / 2}, ui.dp(3.5f), ui.col(Slot::TextDim));
+    disclosure(ui, {arrow.x + arrow.w / 2, arrow.y + arrow.h / 2}, ui.dp(3.5f), true, ui.col(Slot::Text));
     std::string_view current = index >= 0 && size_t(index) < options.size() ? std::string_view(options[index]) : std::string_view();
     ui.painter.textIn(t, current, ui.col(Slot::Text));
     if (h.clicked) {
@@ -278,6 +277,15 @@ bool dropdown(Context& ui, const Rect& r, std::string_view label, int& index, st
 
 // ---- panels -----------------------------------------------------------------------
 
+namespace {
+
+void panelBox(Context& ui, const Rect& r) {
+    Color c = ui.col(Slot::PanelBody);
+    ui.painter.box(r, {c, c, ui.col(Slot::PanelOutline), std::max(1.0f, ui.dp(1)), popupRadius(ui) - ui.dp(1)});
+}
+
+}  // namespace
+
 Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool* open) {
     WidgetId id = ui.id(label);
     Hit h = ui.interact(id, r);
@@ -285,13 +293,13 @@ Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool* open)
     Panel p;
     p.open = *open;
     p.header = r.inset(ui.dp(4), ui.dp(1));
+    // Blender's panels: header and body share one color inside one outline.
+    // An open panel's box goes in at the mark when endPanel knows its height.
     p.mark = ui.painter.mark();
-    float radius = widgetRadius(ui);
-    Color head = h.hovered ? shade(ui.col(Slot::PanelHeader), 0.03f) : ui.col(Slot::PanelHeader);
-    ui.painter.roundFill(p.header, radius, head, p.open ? CornersTop : CornersAll);
-    Rect t = p.header.inset(ui.dp(8), 0);
-    Rect icon = cutLeft(t, ui.dp(14));
-    disclosure(ui, {icon.x + icon.w / 2 - ui.dp(2), icon.y + icon.h / 2}, ui.dp(3.5f), p.open, ui.col(Slot::TextDim));
+    if (!p.open) panelBox(ui, p.header);
+    Rect t = p.header.inset(ui.dp(6), 0);
+    Rect icon = cutLeft(t, ui.dp(16));
+    disclosure(ui, {icon.x + icon.w / 2, icon.y + icon.h / 2}, ui.dp(3.5f), p.open, ui.col(Slot::Text));
     ui.painter.textIn(t, displayLabel(label), ui.col(Slot::Text));
     return p;
 }
@@ -307,10 +315,10 @@ Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaul
 
 void endPanel(Context& ui, const Panel& p, float bottom) {
     if (!p.open) return;
-    Rect body{p.header.x, p.header.b(), p.header.w, bottom - p.header.b() + ui.dp(4)};
-    if (body.h <= 0) return;
+    Rect box = p.header;
+    box.h = std::max(box.h, bottom + ui.dp(4) - box.y);
     Color c = ui.col(Slot::PanelBody);
-    ui.painter.boxAt(p.mark, body, {c, c, {0, 0, 0, 0}, 0, widgetRadius(ui), CornersBottom});
+    ui.painter.boxAt(p.mark, box, {c, c, ui.col(Slot::PanelOutline), std::max(1.0f, ui.dp(1)), popupRadius(ui) - ui.dp(1)});
 }
 
 // ---- text editing ---------------------------------------------------------------
@@ -445,9 +453,9 @@ FieldResult editLine(Context& ui, WidgetId id, const Rect& r, const Hit& h, Font
     if (cx - ts.scroll < 0) ts.scroll = cx;
     if (stops.back() - ts.scroll < inner.w) ts.scroll = std::max(0.0f, stops.back() - inner.w + ui.dp(2));
 
-    // An editing field is darker, with an accent outline, as in Blender.
-    Color field = shade(ui.col(Slot::Field), -0.02f);
-    ui.painter.box(box, {field, field, ui.col(Slot::Accent), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
+    // An editing field takes Blender's active field color.
+    Color field = ui.col(Slot::FieldActive);
+    ui.painter.box(box, {field, field, ui.col(Slot::Border), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
     ui.painter.pushClip(inner);
     float lh = ui.painter.lineHeight(role);
     float ty = r.y + std::floor((r.h - lh) / 2);
@@ -590,14 +598,25 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
         }
     }
     if (h.released) {
-        if (state == 1 && h.clicked) startEditing(ui, id, formatNumber(value, std::max(st.decimals, 0)), true);
+        // A click on a step arrow steps the value, as in Blender. A click elsewhere types one.
+        float edge = ui.dp(15);
+        int dir = r.w - 2 * ui.dp(1) <= ui.dp(60) ? 0 : ui.mouse().x < r.x + edge ? -1 : ui.mouse().x > r.r() - edge ? 1 : 0;
+        if (state == 1 && h.clicked && dir != 0) {
+            double v = value + dir * (st.snap > 0 ? st.snap : st.step * 10);
+            if (st.decimals >= 0) v = std::round(v * std::pow(10.0, st.decimals)) / std::pow(10.0, st.decimals);
+            if (clamp(v) != value) {
+                value = clamp(v);
+                res.committed = res.changed = true;
+            }
+        } else if (state == 1 && h.clicked) startEditing(ui, id, formatNumber(value, std::max(st.decimals, 0)), true);
         else if (state == 2) res.ended = true;
         state = 0;
     }
-    ui.tooltip("Drag to change: Shift for fine steps, Ctrl to snap, Esc to cancel. Click to type a value or an expression such as 2*pi.");
+    ui.tooltip("Drag to change: Shift for fine steps, Ctrl to snap, Esc to cancel. Click the arrows to step. Click elsewhere to type a value or an expression such as 2*pi.");
 
     bool active = state == 2;
-    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Widget), h.hovered, active));
+    // While scrubbing, the field takes Blender's dark active color.
+    Rect b = widgetBox(ui, r, active ? ui.col(Slot::FieldActive) : widgetInner(ui.col(Slot::Widget), h.hovered, false));
     // Blender's step arrows show on hover, in fields wide enough for them.
     bool arrows = b.w > ui.dp(60);
     if ((h.hovered || active) && arrows) {
@@ -634,7 +653,7 @@ DragResult slider(Context& ui, const Rect& r, std::string_view label, double& va
     if (fw > 0) {
         ui.painter.pushClip({b.x, b.y, fw, b.h});
         Color a = widgetInner(ui.col(Slot::Accent), h.hovered, h.held);
-        ui.painter.box(b, {shade(a, 0.02f), shade(a, -0.015f), ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)), widgetRadius(ui)});
+        ui.painter.box(b, {a, a, ui.col(Slot::Border), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
         ui.painter.popClip();
     }
     ui.painter.textIn(b.inset(ui.dp(7), 0), formatNumber(value, decimals), ui.col(Slot::Text), Align::Center);
@@ -700,10 +719,11 @@ void endScroll(Context& ui) {
     float off = ui.scroll(f.id);
     float thumbH = std::max(ui.dp(20), f.view.h * f.view.h / f.content);
     float y = f.view.y + (f.view.h - thumbH) * (off / maxOff);
-    // A thin rounded bar that widens under the pointer, as in Blender.
-    float w = f.active ? ui.dp(6) : ui.dp(4);
-    Rect bar{f.view.r() - w - ui.dp(3), y + ui.dp(2), w, thumbH - ui.dp(4)};
-    ui.painter.roundFill(bar, w / 2, withAlpha(ui.col(Slot::Text), f.active ? 0.45f : 0.25f));
+    // Blender's scrollbar: a round-ended bar in the widget color, lighter under the pointer.
+    float w = ui.dp(6);
+    Rect bar{f.view.r() - w - ui.dp(2), y + ui.dp(2), w, thumbH - ui.dp(4)};
+    Color c = ui.col(Slot::Widget);
+    ui.painter.roundFill(bar, w / 2, f.active ? hoverColor(c) : c);
 }
 
 void scrollTo(Context& ui, std::string_view label, float y, float h, float viewHeight) {

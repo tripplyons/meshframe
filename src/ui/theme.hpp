@@ -22,18 +22,19 @@ namespace mf::ui {
     X(TextFaint, "text-faint", "#737373")                       \
     X(Widget, "widget", "#545454")                              \
     X(Field, "field", "#1d1d1d")                                \
-    X(Hover, "hover", "#3b3b3b")                                \
-    X(Pressed, "pressed", "#656565")                            \
+    X(FieldActive, "field-active", "#222222")                   \
+    X(Dropdown, "dropdown", "#282828")                          \
     X(Selection, "selection", "#334d80")                        \
     X(Accent, "accent", "#4772b3")                              \
     X(Caret, "caret", "#71a8ff")                                \
     X(TextSelection, "text-selection", "#3d5b8f")               \
     X(PanelHeader, "panel-header", "#3d3d3d")                   \
-    X(PanelBody, "panel-body", "#383838")                       \
+    X(PanelBody, "panel-body", "#3d3d3d")                       \
+    X(PanelOutline, "panel-outline", "#494949")                 \
     X(Menu, "menu", "#181818")                                  \
-    X(MenuHover, "menu-hover", "#4772b3")                       \
+    X(MenuHover, "menu-hover", "#4772b3b3")                     \
     X(Shadow, "shadow", "#00000080")                            \
-    X(Emboss, "emboss", "#ffffff0d")                            \
+    X(Emboss, "emboss", "#ffffff05")                            \
     X(Ruler, "ruler", "#2b2b2b")                                \
     X(Grid, "grid", "#2a2a2a")                                  \
     X(Playhead, "playhead", "#4772b3")                          \

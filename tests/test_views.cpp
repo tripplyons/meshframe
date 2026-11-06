@@ -168,7 +168,7 @@ TEST(Views, SettingsRebindsByCaptureAndPersists) {
         // Rows: two panels the filter empties, the key bindings panel header,
         // the hint, the group, then Undo. Panel rows are inset by 4 px.
         Rect body = singleBody(h);
-        float row = h.shell->ui().rowHeight(), rowH = row + 2;
+        float row = h.shell->ui().rowHeight(), rowH = row;
         float head = row + 4, empty = head + 8;
         float y = body.y + 2 * empty + head + rowH + row + rowH / 2;
         float chordX = body.x + 4 + std::min(170.0f, body.w * 0.4f) + 6;
@@ -213,7 +213,7 @@ TEST(Views, SettingsColorEditsApplyLiveAndPersist) {
         ShellHarness h({}, path);
         openSettings(h, "panel");
         Rect body = singleBody(h);
-        float row = h.shell->ui().rowHeight(), rowH = row + 2;
+        float row = h.shell->ui().rowHeight(), rowH = row;
         // The panel color row follows the emptied Interface panel and the Colors panel header.
         float head = row + 4, empty = head + 8;
         float y = body.y + empty + head + rowH / 2;

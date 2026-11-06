@@ -23,7 +23,8 @@ void Context::beginFrame(const Input& in, Rect screen, float scale, double now) 
     screen_ = screen;
     scale_ = scale;
     now_ = now;
-    rowHeight_ = std::round(painter.lineHeight() + dp(8));
+    // Blender's widget unit: 20 px, or taller for large fonts.
+    rowHeight_ = std::max(dp(20), std::round(painter.lineHeight() + dp(4)));
     idStack_.clear();
     hot_ = hotNext_;
     hotNext_ = 0;
@@ -112,8 +113,10 @@ void Context::drawTooltip() {
     if (r.b() > screen_.b() - margin) r.y = in_.mouse.y - r.h - dp(6);
     r.x = std::clamp(r.x, screen_.x + margin, std::max(screen_.x + margin, screen_.r() - margin - r.w));
     r.y = std::max(r.y, screen_.y + margin);
-    painter.fill(r, col(Slot::Panel));
-    painter.outline(r, col(Slot::Border));
+    // Blender's tooltip: the menu color, rounded, over a soft shadow.
+    painter.shadow({r.x, r.y + dp(2), r.w, r.h}, dp(5), dp(6), col(Slot::Shadow));
+    Color bg = col(Slot::Menu);
+    painter.box(r, {bg, bg, col(Slot::PanelOutline), std::max(1.0f, dp(0.5f)), dp(5)});
     painter.textIn(r.inset(dp(8), 0), tipShown_, col(Slot::Text));
 }
 

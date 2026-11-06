@@ -78,11 +78,33 @@ Views: preview, timeline, media, inspector, video effects, audio effects,
 transition curves, script, reactive graph, audio meters, scopes, console,
 history, export, and settings.
 
-The UI is dark and grayscale by default. You can change every color, the
-fonts, the scale, and every key binding in the settings view (Cmd+,). Settings
-are saved to `settings.json` in the SDL preference directory
-(`~/Library/Application Support/meshframe/meshframe/` on macOS) or to the path
-in `MESHFRAME_SETTINGS`.
+The UI follows Blender's default dark theme and widget metrics. It uses the
+bundled Inter and JetBrains Mono fonts, both under the SIL Open Font License
+(see `assets/fonts/`). The editor draws the UI with the SDL3 GPU API. When no
+GPU device is available, it draws with a CPU raster instead. Set
+`MESHFRAME_UI_RENDERER=cpu` to use the CPU raster on any machine.
+
+The fields work like Blender's:
+
+- Drag a number field to change its value. The cursor hides while you drag
+  and does not stop at the window edge. Hold Shift for steps 10 times finer.
+  Hold Ctrl to snap to multiples of 10 steps. Press Escape to restore the
+  value from before the drag.
+- Click the arrow at either end of a number field to step the value down or
+  up. Click elsewhere in the field to type a value. Fields accept math, such
+  as `2*pi` or `1920/2`, and ignore the field's unit, such as `px`.
+- Type while a menu is open to filter its items. An item matches when the
+  text is part of its name or when each typed word starts a word of the name
+  in order, so `sa as` finds "Save as".
+- Click a panel header in the inspector, effects, and settings views to
+  collapse or expand the panel.
+
+You can change every color, the fonts, the scale, and every key binding in
+the settings view (Cmd+,). Settings are saved to `settings.json` in the SDL
+preference directory (`~/Library/Application Support/meshframe/meshframe/` on
+macOS) or to the path in `MESHFRAME_SETTINGS`. A settings file from an older
+version keeps its saved font sizes. Click "Reset interface" to use the new
+defaults.
 
 ### Default keys
 

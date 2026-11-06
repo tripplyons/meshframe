@@ -15,11 +15,12 @@ namespace {
 class InspectorView : public View {
 public:
     void draw(ViewEnv& env, const Rect& body) override {
+        env.ui.painter.fill(body, env.ui.col(Slot::Panel));  // Blender's properties region
         Context& ui = env.ui;
         Session& s = env.session;
         labelW_ = std::min(ui.dp(110), body.w * 0.4f);
         inset_ = ui.dp(4);
-        rowH_ = ui.rowHeight() + 2;
+        rowH_ = ui.rowHeight();
         ListLayout list(ui, body, "##inspector", contentH_);
         float top = list.next(0).y;
         const Project& p = s.evaluator().project();

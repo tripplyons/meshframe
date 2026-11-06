@@ -15,6 +15,7 @@ public:
     ExportView() : chosen_(std::make_shared<std::string>()) {}
 
     void draw(ViewEnv& env, const Rect& body) override {
+        env.ui.painter.fill(body, env.ui.col(Slot::Panel));  // Blender's properties region
         Context& ui = env.ui;
         Session& s = env.session;
         ExportJob& job = s.exportJob();
@@ -23,7 +24,7 @@ public:
         if (path_.empty()) path_ = defaultPath(s);
 
         float labelW = std::min(ui.dp(90), body.w * 0.35f);
-        float rowH = ui.rowHeight() + 2;
+        float rowH = ui.rowHeight();
         ListLayout list(ui, body, "##export", rowH * 9 + ui.rowHeight() * 4);
         bool busy = job.running();
 

@@ -342,6 +342,24 @@ TEST(UiWidgets, NumberFieldScrubModifiersCancelAndMath) {
     h.frame(draw);
     EXPECT_TRUE(last.committed);
     EXPECT_NEAR(v, 2 * M_PI + 1, 1e-9);
+
+    // A click on a step arrow steps by ten drag steps without typing.
+    v = 0;
+    auto click = [&](float x) {
+        h.move(x, 10);
+        h.frame(draw);
+        h.press();
+        h.frame(draw);
+        h.release();
+        h.frame(draw);
+    };
+    click(195);
+    EXPECT_DOUBLE_EQ(v, 10.0);
+    EXPECT_TRUE(last.committed);
+    click(5);
+    click(5);
+    EXPECT_DOUBLE_EQ(v, -10.0);
+    EXPECT_FALSE(h.ui->hasFocus(h.ui->id("x"))) << "an arrow click does not start typing";
 }
 
 TEST(UiExpr, EvaluatesMathAndRejectsTheRest) {

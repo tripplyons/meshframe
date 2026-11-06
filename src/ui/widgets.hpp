@@ -82,9 +82,6 @@ bool menuItem(Context& ui, std::string_view label, std::string_view shortcut = {
 void menuSeparator(Context& ui);
 void endMenu(Context& ui);
 
-// Small glyph-free icons.
-void drawChevronDown(Context& ui, Vec center, float size, const Color& c);
-
 // True when every word of query starts a word of label, in order, or when
 // label contains query. Case-insensitive.
 bool menuMatches(std::string_view label, std::string_view query);
