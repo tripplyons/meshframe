@@ -1,38 +1,29 @@
 #include "ui/painter.hpp"
 
+#include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace mf::ui {
 
-Texture::~Texture() {
-    if (tex_) SDL_DestroyTexture(tex_);
+namespace {
+
+constexpr int kAtlasSize = 2048;
+
+void put(float* dst, const Color& c) {
+    dst[0] = c.r;
+    dst[1] = c.g;
+    dst[2] = c.b;
+    dst[3] = c.a;
 }
 
-void Texture::update(SDL_Renderer* r, const Image& img) {
-    if (img.empty()) return;
-    if (!tex_ || w_ != img.w || h_ != img.h) {
-        if (tex_) SDL_DestroyTexture(tex_);
-        tex_ = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STREAMING, img.w, img.h);
-        if (!tex_) return;
-        SDL_SetTextureBlendMode(tex_, SDL_BLENDMODE_BLEND_PREMULTIPLIED);
-        SDL_SetTextureScaleMode(tex_, SDL_SCALEMODE_LINEAR);
-        w_ = img.w;
-        h_ = img.h;
-    }
-    SDL_UpdateTexture(tex_, nullptr, img.px.data(), img.w * 4);
-}
+}  // namespace
 
-Painter::Painter(SDL_Renderer* r) : r_(r) {
-    atlas_ = SDL_CreateTexture(r_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, atlasSize_, atlasSize_);
-    SDL_SetTextureBlendMode(atlas_, SDL_BLENDMODE_BLEND);
-    SDL_SetTextureScaleMode(atlas_, SDL_SCALEMODE_NEAREST);
+Painter::Painter() {
+    atlas_.size = kAtlasSize;
+    atlas_.alpha.assign(size_t(kAtlasSize) * kAtlasSize, 0);
+    list_.atlas = &atlas_;
     setFont(FontRole::Ui, Font::sans(), 13);
     setFont(FontRole::Mono, Font::mono(), 13);
-}
-
-Painter::~Painter() {
-    if (atlas_) SDL_DestroyTexture(atlas_);
 }
 
 void Painter::setFont(FontRole role, std::shared_ptr<Font> font, float px) {
@@ -45,23 +36,43 @@ void Painter::setFont(FontRole role, std::shared_ptr<Font> font, float px) {
 }
 
 void Painter::begin(int width, int height) {
-    width_ = width;
-    height_ = height;
+    list_.reset(width, height);
     clips_.clear();
-    SDL_SetRenderClipRect(r_, nullptr);
-    SDL_SetRenderDrawBlendMode(r_, SDL_BLENDMODE_BLEND);
     if (atlasFull_) {
         glyphs_.clear();
+        std::fill(atlas_.alpha.begin(), atlas_.alpha.end(), 0);
+        ++atlas_.version;
         shelfX_ = shelfY_ = shelfH_ = 0;
         atlasFull_ = false;
     }
 }
 
+Image Painter::rasterize() const {
+    Image out;
+    mf::ui::rasterize(list_, out);
+    return out;
+}
+
+Shape Painter::shape(ShapeKind kind, float x0, float y0, float x1, float y1, const Color& c) const {
+    Shape s{};
+    s.x0 = x0;
+    s.y0 = y0;
+    s.x1 = x1;
+    s.y1 = y1;
+    put(s.fill0, c);
+    put(s.fill1, c);
+    s.kind = float(uint32_t(kind));
+    Rect cr = clip();
+    s.cx0 = std::floor(cr.x);
+    s.cy0 = std::floor(cr.y);
+    s.cx1 = std::ceil(cr.r());
+    s.cy1 = std::ceil(cr.b());
+    return s;
+}
+
 void Painter::fill(const Rect& r, const Color& c) {
-    if (r.empty()) return;
-    SDL_SetRenderDrawColorFloat(r_, c.r, c.g, c.b, c.a);
-    SDL_FRect fr{r.x, r.y, r.w, r.h};
-    SDL_RenderFillRect(r_, &fr);
+    if (r.empty() || c.a <= 0) return;
+    list_.add(shape(ShapeKind::Box, r.x, r.y, r.r(), r.b(), c));
 }
 
 void Painter::hline(float x0, float x1, float y, const Color& c) { fill({x0, y, x1 - x0, 1}, c); }
@@ -76,49 +87,84 @@ void Painter::outline(const Rect& r, const Color& c) {
 }
 
 void Painter::line(Vec a, Vec b, const Color& c, float width) {
-    float dx = b.x - a.x, dy = b.y - a.y;
-    float len = std::sqrt(dx * dx + dy * dy);
-    if (len < 1e-4f) return;
-    float nx = -dy / len * width * 0.5f, ny = dx / len * width * 0.5f;
-    SDL_FColor fc = toF(c);
-    SDL_Vertex v[4] = {{{a.x + nx, a.y + ny}, fc, {}}, {{b.x + nx, b.y + ny}, fc, {}},
-                       {{b.x - nx, b.y - ny}, fc, {}}, {{a.x - nx, a.y - ny}, fc, {}}};
-    int idx[6] = {0, 1, 2, 0, 2, 3};
-    SDL_RenderGeometry(r_, nullptr, v, 4, idx, 6);
+    if (c.a <= 0) return;
+    float m = width * 0.5f + 1;
+    Shape s = shape(ShapeKind::Line, std::min(a.x, b.x) - m, std::min(a.y, b.y) - m, std::max(a.x, b.x) + m,
+                    std::max(a.y, b.y) + m, c);
+    s.u0 = a.x;
+    s.v0 = a.y;
+    s.u1 = b.x;
+    s.v1 = b.y;
+    s.width = width;
+    list_.add(s);
 }
 
 void Painter::polyline(std::span<const Vec> pts, const Color& c, float width) {
-    if (pts.size() < 2) return;
-    verts_.clear();
-    indices_.clear();
-    SDL_FColor fc = toF(c);
+    if (c.a <= 0) return;
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         Vec a = pts[i], b = pts[i + 1];
-        float dx = b.x - a.x, dy = b.y - a.y;
-        float len = std::sqrt(dx * dx + dy * dy);
-        if (len < 1e-4f) continue;
-        float nx = -dy / len * width * 0.5f, ny = dx / len * width * 0.5f;
-        int base = int(verts_.size());
-        verts_.push_back({{a.x + nx, a.y + ny}, fc, {}});
-        verts_.push_back({{b.x + nx, b.y + ny}, fc, {}});
-        verts_.push_back({{b.x - nx, b.y - ny}, fc, {}});
-        verts_.push_back({{a.x - nx, a.y - ny}, fc, {}});
-        for (int k : {0, 1, 2, 0, 2, 3}) indices_.push_back(base + k);
+        float m = width * 0.5f + 1;
+        Shape s = shape(ShapeKind::Line, std::min(a.x, b.x) - m, std::min(a.y, b.y) - m, std::max(a.x, b.x) + m,
+                        std::max(a.y, b.y) + m, c);
+        s.u0 = a.x;
+        s.v0 = a.y;
+        s.u1 = b.x;
+        s.v1 = b.y;
+        s.width = width;
+        s.round = 1;
+        list_.add(s);
     }
-    if (!verts_.empty()) SDL_RenderGeometry(r_, nullptr, verts_.data(), int(verts_.size()), indices_.data(), int(indices_.size()));
 }
 
 void Painter::diamond(Vec c, float rad, const Color& col) {
-    SDL_FColor fc = toF(col);
-    SDL_Vertex v[4] = {{{c.x, c.y - rad}, fc, {}}, {{c.x + rad, c.y}, fc, {}}, {{c.x, c.y + rad}, fc, {}}, {{c.x - rad, c.y}, fc, {}}};
-    int idx[6] = {0, 1, 2, 0, 2, 3};
-    SDL_RenderGeometry(r_, nullptr, v, 4, idx, 6);
+    if (col.a <= 0) return;
+    list_.add(shape(ShapeKind::Diamond, c.x - rad, c.y - rad, c.x + rad, c.y + rad, col));
 }
 
 void Painter::triangle(Vec a, Vec b, Vec c, const Color& col) {
-    SDL_FColor fc = toF(col);
-    SDL_Vertex v[3] = {{{a.x, a.y}, fc, {}}, {{b.x, b.y}, fc, {}}, {{c.x, c.y}, fc, {}}};
-    SDL_RenderGeometry(r_, nullptr, v, 3, nullptr, 0);
+    if (col.a <= 0) return;
+    Shape s = shape(ShapeKind::Triangle, std::min({a.x, b.x, c.x}), std::min({a.y, b.y, c.y}), std::max({a.x, b.x, c.x}),
+                    std::max({a.y, b.y, c.y}), col);
+    s.u0 = a.x;
+    s.v0 = a.y;
+    s.u1 = b.x;
+    s.v1 = b.y;
+    s.p2x = c.x;
+    s.p2y = c.y;
+    list_.add(s);
+}
+
+void Painter::circle(Vec c, float rad, const Color& col) { roundFill({c.x - rad, c.y - rad, 2 * rad, 2 * rad}, rad, col); }
+
+void Painter::box(const Rect& r, const BoxStyle& st) {
+    if (r.empty()) return;
+    Shape s = shape(ShapeKind::Box, r.x, r.y, r.r(), r.b(), st.top);
+    put(s.fill1, st.bottom);
+    put(s.stroke, st.stroke);
+    s.strokeWidth = st.stroke.a > 0 ? st.strokeWidth : 0;
+    s.rTL = st.corners & CornerTL ? st.radius : 0;
+    s.rTR = st.corners & CornerTR ? st.radius : 0;
+    s.rBR = st.corners & CornerBR ? st.radius : 0;
+    s.rBL = st.corners & CornerBL ? st.radius : 0;
+    list_.add(s);
+}
+
+void Painter::roundFill(const Rect& r, float radius, const Color& c, uint8_t corners) {
+    if (c.a <= 0) return;
+    box(r, {c, c, {0, 0, 0, 0}, 0, radius, corners});
+}
+
+void Painter::roundOutline(const Rect& r, float radius, const Color& c, float width, uint8_t corners) {
+    if (c.a <= 0) return;
+    box(r, {{0, 0, 0, 0}, {0, 0, 0, 0}, c, width, radius, corners});
+}
+
+void Painter::shadow(const Rect& r, float radius, float soft, const Color& c) {
+    if (r.empty() || c.a <= 0) return;
+    Shape s = shape(ShapeKind::Shadow, r.x, r.y, r.r(), r.b(), c);
+    s.rTL = s.rTR = s.rBR = s.rBL = radius;
+    s.soft = soft;
+    list_.add(s);
 }
 
 const Painter::AtlasGlyph* Painter::glyph(FontRole role, uint32_t cp) {
@@ -130,23 +176,20 @@ const Painter::AtlasGlyph* Painter::glyph(FontRole role, uint32_t cp) {
     const Glyph& g = slot.font->glyph(cp, slot.px);
     AtlasGlyph a{0, 0, 0, 0, g.w, g.h, g.left, g.top, g.advance};
     if (g.w > 0 && g.h > 0) {
-        if (shelfX_ + g.w + 1 > atlasSize_) {
+        const int size = atlas_.size;
+        if (shelfX_ + g.w + 1 > size) {
             shelfX_ = 0;
             shelfY_ += shelfH_ + 1;
             shelfH_ = 0;
         }
-        if (shelfY_ + g.h + 1 > atlasSize_ || g.w + 1 > atlasSize_) {
+        if (shelfY_ + g.h + 1 > size || g.w + 1 > size) {
             atlasFull_ = true;
             return nullptr;
         }
-        std::vector<uint8_t> rgba(size_t(g.w) * g.h * 4);
-        for (int i = 0; i < g.w * g.h; ++i) {
-            rgba[i * 4 + 0] = rgba[i * 4 + 1] = rgba[i * 4 + 2] = 255;
-            rgba[i * 4 + 3] = g.alpha[i];
-        }
-        SDL_Rect dst{shelfX_, shelfY_, g.w, g.h};
-        SDL_UpdateTexture(atlas_, &dst, rgba.data(), g.w * 4);
-        float s = 1.0f / atlasSize_;
+        for (int y = 0; y < g.h; ++y)
+            std::copy_n(&g.alpha[size_t(y) * g.w], g.w, &atlas_.alpha[size_t(shelfY_ + y) * size + shelfX_]);
+        ++atlas_.version;
+        float s = 1.0f / size;
         a.u0 = shelfX_ * s;
         a.v0 = shelfY_ * s;
         a.u1 = (shelfX_ + g.w) * s;
@@ -161,27 +204,26 @@ float Painter::text(float x, float y, std::string_view s, const Color& c, FontRo
     const auto& slot = fonts_[int(role)];
     float baseline = std::round(y + slot.metrics.ascent);
     float pen = std::round(x);
-    verts_.clear();
-    indices_.clear();
-    SDL_FColor fc = toF(c);
+    Rect cr = clip();
     for (size_t i = 0; i < s.size();) {
         uint32_t cp = nextCodepoint(s, i);
         if (cp == '\t') cp = ' ';
         const AtlasGlyph* g = glyph(role, cp);
         if (!g) continue;
-        if (g->w > 0) {
+        if (g->w > 0 && c.a > 0) {
             float x0 = std::round(pen) + g->left, y0 = baseline - g->top;
             float x1 = x0 + g->w, y1 = y0 + g->h;
-            int base = int(verts_.size());
-            verts_.push_back({{x0, y0}, fc, {g->u0, g->v0}});
-            verts_.push_back({{x1, y0}, fc, {g->u1, g->v0}});
-            verts_.push_back({{x1, y1}, fc, {g->u1, g->v1}});
-            verts_.push_back({{x0, y1}, fc, {g->u0, g->v1}});
-            for (int k : {0, 1, 2, 0, 2, 3}) indices_.push_back(base + k);
+            if (x1 > cr.x && x0 < cr.r() && y1 > cr.y && y0 < cr.b()) {
+                Shape sh = shape(ShapeKind::Glyph, x0, y0, x1, y1, c);
+                sh.u0 = g->u0;
+                sh.v0 = g->v0;
+                sh.u1 = g->u1;
+                sh.v1 = g->v1;
+                list_.add(sh);
+            }
         }
         pen += g->advance;
     }
-    if (!verts_.empty()) SDL_RenderGeometry(r_, atlas_, verts_.data(), int(verts_.size()), indices_.data(), int(indices_.size()));
     return pen - std::round(x);
 }
 
@@ -239,31 +281,17 @@ void Painter::textIn(const Rect& r, std::string_view s, const Color& c, Align al
 }
 
 void Painter::image(const Texture& t, const Rect& dst) {
-    if (!t.get()) return;
-    SDL_FRect d{dst.x, dst.y, dst.w, dst.h};
-    SDL_RenderTexture(r_, t.get(), nullptr, &d);
+    if (!t.valid() || dst.empty()) return;
+    Shape s = shape(ShapeKind::Image, dst.x, dst.y, dst.r(), dst.b(), {1, 1, 1, 1});
+    s.u0 = s.v0 = 0;
+    s.u1 = s.v1 = 1;
+    list_.add(s, &t);
 }
 
-void Painter::pushClip(const Rect& r) {
-    clips_.push_back(clip().intersect(r));
-    applyClip();
-}
+void Painter::pushClip(const Rect& r) { clips_.push_back(clip().intersect(r)); }
 
 void Painter::popClip() {
     if (!clips_.empty()) clips_.pop_back();
-    applyClip();
-}
-
-void Painter::applyClip() {
-    if (clips_.empty()) {
-        SDL_SetRenderClipRect(r_, nullptr);
-        return;
-    }
-    const Rect& c = clips_.back();
-    int x0 = int(std::floor(c.x)), y0 = int(std::floor(c.y));
-    int x1 = int(std::ceil(c.r())), y1 = int(std::ceil(c.b()));
-    SDL_Rect r{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
-    SDL_SetRenderClipRect(r_, &r);
 }
 
 }  // namespace mf::ui

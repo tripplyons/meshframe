@@ -1,6 +1,7 @@
 #include "audio/audio_sink.hpp"
 #include "session/commands.hpp"
 #include "session/server.hpp"
+#include "ui/presenter.hpp"
 #include "ui/shell.hpp"
 
 #include <SDL3/SDL.h>
@@ -61,7 +62,7 @@ private:
     void takeDialogResults();
 
     SDL_Window* window_ = nullptr;
-    SDL_Renderer* renderer_ = nullptr;
+    std::unique_ptr<Presenter> presenter_;
     std::unique_ptr<Session> session_;
     std::unique_ptr<Commands> commands_;
     std::unique_ptr<CommandServer> server_;
@@ -100,24 +101,35 @@ int App::run(int argc, char** argv) {
     }
     g_wakeEvent = SDL_RegisterEvents(1);
     window_ = SDL_CreateWindow("meshframe", 1440, 900, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
-    renderer_ = window_ ? SDL_CreateRenderer(window_, nullptr) : nullptr;
-    if (!renderer_) {
+    if (!window_) {
         fmt::print(stderr, "meshframe: cannot create a window: {}\n", SDL_GetError());
         return 1;
     }
-    SDL_SetRenderVSync(renderer_, 1);
+    // MESHFRAME_UI_RENDERER=cpu draws with the CPU raster even when a GPU is available.
+    std::string gpuErr;
+    const char* forced = SDL_getenv("MESHFRAME_UI_RENDERER");
+    if (!forced || std::string_view(forced) != "cpu") presenter_ = createGpuPresenter(window_, &gpuErr);
+    if (!presenter_) {
+        std::string cpuErr;
+        presenter_ = createCpuPresenter(window_, &cpuErr);
+        if (!presenter_) {
+            fmt::print(stderr, "meshframe: cannot draw to the window: {}\n", cpuErr);
+            return 1;
+        }
+    }
     SDL_StartTextInput(window_);
 
     std::string err;
     auto sink = openSdlAudio(48000, &err);
     session_ = std::make_unique<Session>(std::move(sink));
     if (!err.empty()) session_->log(LogLine::Level::Warn, "No audio output: " + err);
+    if (!gpuErr.empty()) session_->log(LogLine::Level::Warn, "Drawing the UI on the CPU: " + gpuErr);
     if (!projectPath.empty() && !session_->open(projectPath, &err)) session_->log(LogLine::Level::Error, err);
 
     std::string settingsErr;
     Settings settings = Settings::load(settingsPath, &settingsErr);
     if (!settingsErr.empty()) session_->log(LogLine::Level::Warn, settingsErr);
-    painter_ = std::make_unique<Painter>(renderer_);
+    painter_ = std::make_unique<Painter>();
     shell_ = std::make_unique<Shell>(*session_, *painter_, std::move(settings), settingsPath);
     commands_ = std::make_unique<Commands>(*session_);
     shell_->registerCommands(*commands_);
@@ -179,7 +191,7 @@ int App::run(int argc, char** argv) {
         float scale = SDL_GetWindowDisplayScale(window_);
         shell_->frame(in_, {0, 0, float(w), float(h)}, scale > 0 ? scale : 1, double(SDL_GetTicksNS()) / 1e9);
         shell_->afterDraw();
-        SDL_RenderPresent(renderer_);
+        presenter_->present(painter_->drawList());
         updateCursor(shell_->ui().cursor());
         updateTitle();
     }
@@ -190,7 +202,7 @@ int App::run(int argc, char** argv) {
     painter_.reset();
     session_.reset();
     for (auto& [c, cur] : cursors_) SDL_DestroyCursor(cur);
-    SDL_DestroyRenderer(renderer_);
+    presenter_.reset();
     SDL_DestroyWindow(window_);
     SDL_Quit();
     return 0;

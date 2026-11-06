@@ -36,13 +36,13 @@ public:
         int rh = std::max(1, std::min(int(frame.h), ps.height / div));
         double t = s.time();
         if (!frame.empty() && (t != renderedTime_ || s.revision() != renderedRevision_ || rw != renderedW_ || rh != renderedH_)) {
-            if (auto img = s.renderFrame(t, rw, rh)) texture_.update(ui.painter.renderer(), *img);
+            if (auto img = s.renderFrame(t, rw, rh)) texture_.update(*img);
             renderedTime_ = t;
             renderedRevision_ = s.revision();
             renderedW_ = rw;
             renderedH_ = rh;
         }
-        if (texture_.get() && !frame.empty()) ui.painter.image(texture_, frame);
+        if (texture_.valid() && !frame.empty()) ui.painter.image(texture_, frame);
 
         // Clicking the frame toggles playback.
         Hit fh = ui.interact(ui.id("frame"), area);

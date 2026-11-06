@@ -829,22 +829,12 @@ void Shell::afterDraw() {
     if (screenshots_.empty()) return;
     auto shots = std::move(screenshots_);
     screenshots_.clear();
-    SDL_Surface* raw = SDL_RenderReadPixels(painter_.renderer(), nullptr);
-    SDL_Surface* rgba = raw ? SDL_ConvertSurface(raw, SDL_PIXELFORMAT_RGBA32) : nullptr;
-    if (raw) SDL_DestroySurface(raw);
-    Image img;
-    if (rgba) {
-        img.resize(rgba->w, rgba->h);
-        for (int y = 0; y < rgba->h; ++y) {
-            const uint8_t* src = static_cast<const uint8_t*>(rgba->pixels) + size_t(y) * rgba->pitch;
-            uint8_t* dst = img.row(y);
-            std::copy(src, src + size_t(rgba->w) * 4, dst);
-            for (int x = 0; x < rgba->w; ++x) dst[x * 4 + 3] = 255;
-        }
-        SDL_DestroySurface(rgba);
-    }
+    // The CPU raster draws the same frame as the GPU, so a screenshot works
+    // the same headless and in a window.
+    Image img = painter_.rasterize();
+    for (size_t i = 3; i < img.px.size(); i += 4) img.px[i] = 255;
     for (auto& s : shots) {
-        if (img.w == 0) s.reply({{"error", std::string("cannot read the window: ") + SDL_GetError()}});
+        if (img.w == 0) s.reply({{"error", "the window has no pixels"}});
         else if (!savePng(img, s.path.c_str())) s.reply({{"error", "cannot write " + s.path}});
         else s.reply({{"path", s.path}, {"width", img.w}, {"height", img.h}});
     }

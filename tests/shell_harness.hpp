@@ -7,36 +7,32 @@
 #include <SDL3/SDL.h>
 
 #include <memory>
+#include <optional>
 
-// A shell on a software renderer with synthetic input.
+// A shell drawn with the CPU raster, with synthetic input.
 struct ShellHarness {
     int w, h;
-    SDL_Surface* surface;
-    SDL_Renderer* renderer;
     std::unique_ptr<mf::ui::Painter> painter;
     mf::Session session;
     std::unique_ptr<mf::ui::Shell> shell;
     mf::Commands commands{session};
     mf::ui::Input in;
     double now = 0;
+    mutable std::optional<mf::Image> rendered;
 
     explicit ShellHarness(mf::ui::Settings settings = {}, std::string path = {}, int width = 900, int height = 600) : w(width), h(height) {
-        surface = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
-        renderer = SDL_CreateSoftwareRenderer(surface);
-        painter = std::make_unique<mf::ui::Painter>(renderer);
+        painter = std::make_unique<mf::ui::Painter>();
         shell = std::make_unique<mf::ui::Shell>(session, *painter, std::move(settings), std::move(path));
         shell->registerCommands(commands);
     }
     ~ShellHarness() {
         shell.reset();
         painter.reset();
-        SDL_DestroyRenderer(renderer);
-        SDL_DestroySurface(surface);
     }
     void frame() {
         shell->frame(in, {0, 0, float(w), float(h)}, 1, now);
         shell->afterDraw();
-        SDL_RenderPresent(renderer);
+        rendered.reset();
         for (int i = 0; i < 3; ++i) in.pressed[i] = in.released[i] = false;
         in.keys.clear();
         in.text.clear();
@@ -59,9 +55,10 @@ struct ShellHarness {
         float row = shell->ui().rowHeight();
         return {0, 0, float(w), float(h) - row - 1};
     }
+    // Rasterizes the last frame on first use.
     SDL_Color pixel(int x, int y) const {
-        SDL_Color c{};
-        SDL_ReadSurfacePixel(surface, x, y, &c.r, &c.g, &c.b, &c.a);
-        return c;
+        if (!rendered) rendered = painter->rasterize();
+        const uint8_t* p = &rendered->px[(size_t(y) * rendered->w + x) * 4];
+        return {p[0], p[1], p[2], p[3]};
     }
 };

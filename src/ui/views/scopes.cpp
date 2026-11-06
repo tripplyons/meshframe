@@ -57,7 +57,7 @@ private:
 
         auto scopes = analyzeFrameScopes(*img, env.ui.col(Slot::Waveform));
         histogram_ = scopes.histogram;
-        waveTexture_.update(env.ui.painter.renderer(), scopes.waveform);
+        waveTexture_.update(scopes.waveform);
     }
 
     void drawWaveform(Context& ui, Rect r) {
@@ -69,7 +69,7 @@ private:
             ui.painter.textIn({labels.x, y - ui.rowHeight() / 2, labels.w - ui.dp(4), ui.rowHeight()}, std::to_string(pct),
                               ui.col(Slot::TextFaint), Align::Right);
         }
-        if (waveTexture_.get()) ui.painter.image(waveTexture_, r);
+        if (waveTexture_.valid()) ui.painter.image(waveTexture_, r);
         ui.painter.outline(r, ui.col(Slot::Border));
     }
 
