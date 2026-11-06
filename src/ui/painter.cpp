@@ -168,6 +168,23 @@ void Painter::roundOutline(const Rect& r, float radius, const Color& c, float wi
     box(r, {{0, 0, 0, 0}, {0, 0, 0, 0}, c, width, radius, corners});
 }
 
+void Painter::cornerMask(const Rect& r, float radius, const Color& c, uint8_t corners) {
+    radius = std::min({radius, r.w / 2, r.h / 2});
+    if (r.empty() || radius <= 0 || c.a <= 0) return;
+    float k = std::ceil(radius);
+    struct {
+        uint8_t bit;
+        float x, y;
+    } cs[4] = {{CornerTL, r.x, r.y}, {CornerTR, r.r() - k, r.y}, {CornerBR, r.r() - k, r.b() - k}, {CornerBL, r.x, r.b() - k}};
+    for (const auto& q : cs) {
+        if (!(corners & q.bit)) continue;
+        Shape s = shape(ShapeKind::Corner, q.x, q.y, q.x + k, q.y + k, c);
+        s.rTL = s.rTR = s.rBR = s.rBL = radius;
+        s.u0 = r.x, s.v0 = r.y, s.u1 = r.r(), s.v1 = r.b();
+        list_.add(s);
+    }
+}
+
 void Painter::shadow(const Rect& r, float radius, float soft, const Color& c) {
     if (r.empty() || c.a <= 0) return;
     Shape s = shape(ShapeKind::Shadow, r.x, r.y, r.r(), r.b(), c);

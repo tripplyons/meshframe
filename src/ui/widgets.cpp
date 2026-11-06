@@ -31,14 +31,18 @@ std::string formatNumber(double v, int decimals) {
 
 void drawChevronDown(Context& ui, Vec c, float size, const Color& col) { disclosure(ui, c, size, true, col); }
 
-bool button(Context& ui, const Rect& r, std::string_view label, bool selected, bool enabled) {
+bool button(Context& ui, const Rect& r, std::string_view label, bool selected, bool enabled, uint8_t corners) {
     WidgetId id = ui.id(label);
     Hit h;
     if (enabled) h = ui.interact(id, r);
     else ui.markItem(id, r);
     Color base = selected ? ui.col(Slot::Accent) : ui.col(Slot::Widget);
     if (!enabled) base = withAlpha(base, 0.5f);
-    Rect b = widgetBox(ui, r, widgetInner(base, h.hovered, h.held));
+    // Joined edges keep no gap, so the row reads as one control.
+    Rect box = r;
+    if (!(corners & CornersLeft)) box.x -= ui.dp(1), box.w += ui.dp(1);
+    if (!(corners & CornersRight)) box.w += ui.dp(1);
+    Rect b = widgetBox(ui, box, widgetInner(base, h.hovered, h.held), corners);
     Color text = !enabled ? ui.col(Slot::TextFaint) : selected ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
     ui.painter.textIn(b.inset(ui.dp(4), 0), displayLabel(label), text, Align::Center);
     return h.clicked;
@@ -274,14 +278,12 @@ bool dropdown(Context& ui, const Rect& r, std::string_view label, int& index, st
 
 // ---- panels -----------------------------------------------------------------------
 
-Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaultOpen) {
+Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool* open) {
     WidgetId id = ui.id(label);
-    double& state = ui.number(id ^ 0x2545f491);
-    if (state == 0) state = defaultOpen ? 1 : -1;
     Hit h = ui.interact(id, r);
-    if (h.clicked) state = -state;
+    if (h.clicked) *open = !*open;
     Panel p;
-    p.open = state > 0;
+    p.open = *open;
     p.header = r.inset(ui.dp(4), ui.dp(1));
     p.mark = ui.painter.mark();
     float radius = widgetRadius(ui);
@@ -291,7 +293,15 @@ Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaul
     Rect icon = cutLeft(t, ui.dp(14));
     disclosure(ui, {icon.x + icon.w / 2 - ui.dp(2), icon.y + icon.h / 2}, ui.dp(3.5f), p.open, ui.col(Slot::TextDim));
     ui.painter.textIn(t, displayLabel(label), ui.col(Slot::Text));
-    ui.tooltip(p.open ? "Click to collapse" : "Click to expand");
+    return p;
+}
+
+Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaultOpen) {
+    double& state = ui.number(ui.id(label) ^ 0x2545f491);
+    if (state == 0) state = defaultOpen ? 1 : -1;
+    bool open = state > 0;
+    Panel p = beginPanel(ui, r, label, &open);
+    state = open ? 1 : -1;
     return p;
 }
 
@@ -588,8 +598,9 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
 
     bool active = state == 2;
     Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Widget), h.hovered, active));
-    // Blender's step arrows show on hover.
-    if ((h.hovered || active) && b.w > ui.dp(60)) {
+    // Blender's step arrows show on hover, in fields wide enough for them.
+    bool arrows = b.w > ui.dp(60);
+    if ((h.hovered || active) && arrows) {
         Color a = ui.col(Slot::TextDim);
         float s = ui.dp(3.5f), cy = b.y + b.h / 2;
         float lx = b.x + ui.dp(8), rx = b.r() - ui.dp(8);
@@ -598,7 +609,7 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
     }
     std::string text = formatNumber(value, st.decimals);
     if (!st.unit.empty()) text += fmt::format(" {}", st.unit);
-    ui.painter.textIn(b.inset(ui.dp(14), 0), text, ui.col(Slot::Text), Align::Center);
+    ui.painter.textIn(b.inset(arrows ? ui.dp(14) : ui.dp(3), 0), text, ui.col(Slot::Text), Align::Center);
     return res;
 }
 

@@ -4,6 +4,7 @@
 #include "model/path_edit.hpp"
 #include "render/image.hpp"
 #include "ui/fonts.hpp"
+#include "ui/style.hpp"
 #include "ui/widgets.hpp"
 
 #include <fmt/format.h>
@@ -246,8 +247,7 @@ void Shell::drawDialog() {
     float w = std::min(screen_.w - ui_.dp(32), ui_.dp(480));
     float h = pad * 2 + row * (d.detail.empty() ? 2 : 3) + ui_.dp(12);
     Rect box{std::round(screen_.x + (screen_.w - w) / 2), std::round(screen_.y + (screen_.h - h) / 3), w, h};
-    painter_.fill(box, ui_.col(Slot::Background));
-    painter_.outline(box, ui_.col(Slot::Border));
+    popupBox(ui_, box);
     Rect in = box.inset(pad);
     painter_.textIn(cutTop(in, row), d.text, ui_.col(Slot::Text));
     if (!d.detail.empty()) painter_.textIn(cutTop(in, row), d.detail, ui_.col(Slot::TextDim));
@@ -326,8 +326,7 @@ void Shell::drawPalette() {
     float w = std::min(screen_.w - ui_.dp(32), ui_.dp(520));
     Rect box{std::round(screen_.x + (screen_.w - w) / 2), std::round(screen_.y + screen_.h * 0.12f), w,
              row * float(shown + 1) + ui_.dp(9)};
-    painter_.fill(box, ui_.col(Slot::Panel));
-    painter_.outline(box, ui_.col(Slot::Border));
+    popupBox(ui_, box);
     ui_.beginModal();
     if (ui_.input().pressed[0] && !box.contains(ui_.mouse())) {
         ui_.endModal();
@@ -356,8 +355,8 @@ void Shell::drawPalette() {
         Rect r = cutTop(in, row);
         const Action* a = actions_.find(p.matches[size_t(i)]);
         Hit h = ui_.interact(ui_.id(a->id), r);
-        if (i == p.selected) painter_.fill(r, ui_.col(Slot::Selection));
-        else if (h.hovered) painter_.fill(r, ui_.col(Slot::Hover));
+        if (i == p.selected) painter_.roundFill(r.inset(ui_.dp(1), ui_.dp(1)), widgetRadius(ui_), ui_.col(Slot::MenuHover));
+        else if (h.hovered) painter_.roundFill(r.inset(ui_.dp(1), ui_.dp(1)), widgetRadius(ui_), withAlpha(ui_.col(Slot::Text), 0.08f));
         Rect t = r.inset(ui_.dp(8), 0);
         std::string keys = shortcutText(a->id);
         if (!keys.empty()) painter_.textIn(cutRight(t, painter_.measure(keys)), keys, ui_.col(Slot::TextDim), Align::Right);
@@ -532,7 +531,7 @@ void Shell::frame(const Input& in, Rect screen, float displayScale, double now) 
     painter_.fill(screen, ui_.col(Slot::Background));
     Rect area = screen;
     Rect status = cutBottom(area, ui_.rowHeight());
-    painter_.fill(cutBottom(area, 1), ui_.col(Slot::Border));
+    painter_.fill(cutBottom(area, 1), ui_.col(Slot::Background));
     ui_.setModal(dialog_ || palette_);
     drawPanes(area);
     drawStatus(status);
@@ -583,9 +582,13 @@ void Shell::drawPanes(const Rect& area) {
         ui_.pushId(uint64_t(reinterpret_cast<uintptr_t>(view)));
         ViewEnv env{ui_, session_, *this, i == focusedPane_};
 
-        Rect header = cutTop(r, ui_.rowHeight());
-        painter_.fill(cutTop(r, 1), ui_.col(Slot::Border));
+        // Blender's areas: a header over the editor's body, with rounded
+        // corners against the gaps between areas.
+        Rect whole = r;
+        Rect header = cutTop(r, ui_.rowHeight() + 1);
         painter_.fill(header, ui_.col(Slot::Panel));
+        painter_.fill(r, ui_.col(Slot::Editor));
+        header = header.inset(ui_.dp(2), 0);
         int index = 0;
         for (size_t k = 0; k < viewTypes().size(); ++k)
             if (viewTypes()[k].id == s.panes[i].view) index = int(k);
@@ -597,7 +600,9 @@ void Shell::drawPanes(const Rect& area) {
             workspaceChanged();
             view = paneView(i);
         }
-        if (i == focusedPane_) painter_.fill({selector.x, selector.b() - ui_.dp(2), selector.w, ui_.dp(2)}, ui_.col(Slot::Accent));
+        if (i == focusedPane_)
+            painter_.roundFill({selector.x + ui_.dp(6), selector.b() - ui_.dp(2), selector.w - ui_.dp(12), ui_.dp(2)}, ui_.dp(1),
+                               ui_.col(Slot::Accent));
         painter_.pushClip(header);
         view->header(env, header);
         painter_.popClip();
@@ -605,13 +610,14 @@ void Shell::drawPanes(const Rect& area) {
         painter_.pushClip(r);
         view->draw(env, r);
         painter_.popClip();
+        painter_.cornerMask(whole, areaRadius(ui_), ui_.col(Slot::Background));
         ui_.popId();
     }
 
     // Dividers come last so their grab zones win over pane content near the edge.
     const LayoutPreset* preset = findLayout(s.layout);
     for (const Divider& d : lr.dividers) {
-        painter_.fill(d.rect, ui_.col(Slot::Border));
+        painter_.fill(d.rect, ui_.col(Slot::Background));
         float grab = ui_.dp(3);
         Rect zone = d.vertical ? Rect{d.rect.x - grab, d.rect.y, d.rect.w + 2 * grab, d.rect.h}
                                : Rect{d.rect.x, d.rect.y - grab, d.rect.w, d.rect.h + 2 * grab};
@@ -633,18 +639,20 @@ void Shell::drawPanes(const Rect& area) {
 
 void Shell::drawStatus(const Rect& bar) {
     painter_.fill(bar, ui_.col(Slot::Panel));
-    Rect r = bar;
+    Rect r = bar.inset(ui_.dp(2), 0);
     float cell = ui_.dp(24);
     for (int i = 0; i < Workspace::kSpaces; ++i) {
         Rect b = cutLeft(r, cell);
-        bool clicked = button(ui_, b, fmt::format("{}##space", i + 1), i == workspace_.current());
+        // The space buttons join into one row, as Blender aligns button groups.
+        uint8_t corners = i == 0 ? CornersLeft : i == Workspace::kSpaces - 1 ? CornersRight : 0;
+        bool clicked = button(ui_, b, fmt::format("{}##space", i + 1), i == workspace_.current(), true, corners);
         ui_.tooltip(withShortcut(fmt::format("Space {}", i + 1), fmt::format("space.{}", i + 1)));
         if (clicked) {
             workspace_.switchTo(i);
             workspaceChanged();
         }
     }
-    painter_.fill(cutLeft(r, 1), ui_.col(Slot::Border));
+    cutLeft(r, ui_.dp(6));
     static const std::vector<std::string> layouts = layoutLabels();
     int layout = 0;
     for (size_t k = 0; k < layoutPresets().size(); ++k)
@@ -655,13 +663,12 @@ void Shell::drawStatus(const Rect& bar) {
         workspace_.setLayout(workspace_.current(), layoutPresets()[layout].name);
         workspaceChanged();
     }
-    painter_.fill(cutLeft(r, 1), ui_.col(Slot::Border));
+    cutLeft(r, ui_.dp(4));
     WidgetId menu = ui_.id("##file-menu");
     Rect fileButton = cutLeft(r, std::min(r.w, ui_.dp(56)));
     if (button(ui_, fileButton, "Menu##file")) ui_.openPopup(menu, {fileButton.x, fileButton.y});
     drawFileMenu(menu);
     drawRecentMenu(ui_.id("##recent-menu"));
-    painter_.fill(cutLeft(r, 1), ui_.col(Slot::Border));
 
     // Right side: transport time, the project name, then the export button,
     // which shows progress while an export runs.

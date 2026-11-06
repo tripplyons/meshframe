@@ -423,9 +423,8 @@ bool CodeEditor::draw(Context& ui, const Rect& r, std::string_view label, std::s
     scrollY_ = std::round(scrollY_);
     scrollX_ = std::round(scrollX_);
 
-    p.fill(r, ui.col(Slot::Field));
-    p.fill(gutter, ui.col(Slot::Background));
-    p.vline(gutter.r() - 1, gutter.y, gutter.b(), ui.col(Slot::Border));
+    p.fill(r, ui.col(Slot::Editor));
+    p.fill(gutter, ui.col(Slot::Panel));
 
     int first = std::max(0, int(scrollY_ / lh));
     int last = std::min(int(lines_.size()) - 1, int((scrollY_ + area.h) / lh) + 1);

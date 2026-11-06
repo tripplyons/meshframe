@@ -84,6 +84,9 @@ public:
     void roundFill(const Rect& r, float radius, const Color& c, uint8_t corners = CornersAll);
     // A stroke only, inside r.
     void roundOutline(const Rect& r, float radius, const Color& c, float width = 1, uint8_t corners = CornersAll);
+    // Fills the corners of r that lie outside its rounding, so content drawn
+    // before shows with rounded corners over a background of color c.
+    void cornerMask(const Rect& r, float radius, const Color& c, uint8_t corners = CornersAll);
     // A soft shadow around r that fades out over `soft` pixels.
     void shadow(const Rect& r, float radius, float soft, const Color& c);
 

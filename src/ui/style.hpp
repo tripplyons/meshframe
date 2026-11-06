@@ -10,6 +10,8 @@ namespace mf::ui {
 // Corner radius of buttons and fields, and of popups.
 inline float widgetRadius(const Context& ui) { return ui.dp(4); }
 inline float popupRadius(const Context& ui) { return ui.dp(5); }
+// Corner radius of the panes between the workspace gaps.
+inline float areaRadius(const Context& ui) { return ui.dp(5); }
 
 // Adds v to each channel, clamped; a negative v darkens.
 Color shade(const Color& c, float v);
@@ -23,6 +25,8 @@ Color widgetInner(const Color& base, bool hovered, bool held);
 
 // A popup's background: shadow, rounded fill, and outline.
 void popupBox(Context& ui, const Rect& r);
+// A rounded color swatch with an outline.
+void colorSwatch(Context& ui, const Rect& r, const Color& c);
 // A check mark centered in r.
 void checkMark(Context& ui, const Rect& r, const Color& c);
 // A right-pointing chevron, or a down-pointing one when open.

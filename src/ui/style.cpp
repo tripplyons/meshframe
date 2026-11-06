@@ -32,6 +32,13 @@ void popupBox(Context& ui, const Rect& r) {
     ui.painter.box(r, {ui.col(Slot::Menu), ui.col(Slot::Menu), shade(ui.col(Slot::Menu), 0.09f), std::max(1.0f, ui.dp(1) * 0.5f), radius});
 }
 
+void colorSwatch(Context& ui, const Rect& r, const Color& c) {
+    Rect b = r.inset(ui.dp(1));
+    float radius = widgetRadius(ui);
+    ui.painter.roundFill(b, radius, {c.r, c.g, c.b, 1});
+    ui.painter.roundOutline(b, radius, ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)));
+}
+
 void checkMark(Context& ui, const Rect& r, const Color& c) {
     float s = std::min(r.w, r.h);
     float x = r.x + (r.w - s) / 2, y = r.y + (r.h - s) / 2;

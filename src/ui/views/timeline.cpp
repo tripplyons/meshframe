@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -57,9 +58,9 @@ public:
 
         Rect area = body;
         Rect rulerRow = cutTop(area, ui.rowHeight());
-        ui.painter.fill(cutTop(area, 1), ui.col(Slot::Border));
+        ui.painter.fill(cutTop(area, 1), ui.col(Slot::Background));
         Rect headers = cutLeft(area, std::min(area.w, ui.dp(120)));
-        ui.painter.fill(cutLeft(area, 1), ui.col(Slot::Border));
+        ui.painter.fill(cutLeft(area, 1), ui.col(Slot::Background));
         lanes_ = area;
         Rect rulerCorner = cutLeft(rulerRow, headers.w + 1);
         ruler_ = rulerRow;
@@ -69,7 +70,7 @@ public:
         ui.painter.textIn(rulerCorner.inset(ui.dp(8), 0), formatTimecode(s.time(), p.settings.fps), ui.col(Slot::TextDim),
                           Align::Left, FontRole::Mono);
         ui.painter.fill(headers, ui.col(Slot::Panel));
-        ui.painter.fill(lanes_, ui.col(Slot::Background));
+        ui.painter.fill(lanes_, ui.col(Slot::Editor));
 
         // Scrolling and zoom over the lanes and ruler.
         float contentH = float(p.tracks.size()) * laneH_;
@@ -185,8 +186,9 @@ private:
             ui.painter.hline(row.x, row.r(), row.b() - 1, ui.col(Slot::Border));
             row.h -= 1;
             Hit h = ui.interact(ui.id("header"), row, true);
-            if (s.selection.track == t.id) ui.painter.fill(row, ui.col(Slot::Selection));
-            else if (h.hovered) ui.painter.fill(row, ui.col(Slot::Hover));
+            Rect lit = row.inset(ui.dp(2), ui.dp(1));
+            if (s.selection.track == t.id) ui.painter.roundFill(lit, widgetRadius(ui), ui.col(Slot::Selection));
+            else if (h.hovered) ui.painter.roundFill(lit, widgetRadius(ui), withAlpha(ui.col(Slot::Text), 0.06f));
             if (h.pressed) s.selection.track = t.id;
             if (h.rightClicked) {
                 menuTrack_ = t.id;
@@ -292,8 +294,7 @@ private:
         r.x = std::max(lanes_.x, std::min(r.x, lanes_.r() - r.w));
         r.y = std::max(ui.screen().y, r.y);
         ui.overlay(r, [&ui, r, text, limit] {
-            ui.painter.fill(r, ui.col(Slot::Panel));
-            ui.painter.outline(r, ui.col(Slot::Border));
+            popupBox(ui, r);
             Rect t = r.inset(ui.dp(8), 0);
             ui.painter.textIn(cutTop(t, ui.rowHeight()), text, ui.col(Slot::Text), Align::Left, FontRole::Mono);
             if (!limit.empty()) ui.painter.textIn(cutTop(t, ui.rowHeight()), limit, ui.col(Slot::Error));
@@ -309,7 +310,11 @@ private:
         bool selected = s.selection.hasClip(c.id);
         Color fill = ui.col(clipSlot(c, tk));
         if (dim) fill.a *= 0.45f;
-        ui.painter.fill(r, fill);
+        // A strip as in Blender's sequencer: rounded, lightly shaded, with a
+        // dark edge and a pixel of space before the next strip.
+        Rect strip{r.x, r.y + ui.dp(1), std::max(1.0f, r.w - 1), r.h - ui.dp(2)};
+        float radius = std::min(ui.dp(4), strip.w / 2);
+        ui.painter.box(strip, {shade(fill, 0.03f), shade(fill, -0.03f), Color::gray(0, 0.45f * fill.a), 1, radius});
 
         if (c.kind == ClipKind::Media && tk == TrackKind::Audio)
             if (const MediaSource* m = p.findMedia(c.media)) drawWaveform(env, c, *m, r);
@@ -317,7 +322,7 @@ private:
         label.h = ui.rowHeight();
         std::string name = c.scriptOwned() ? c.name + " (script)" : c.name;
         if (label.w > ui.dp(12)) ui.painter.textIn(label, name, ui.col(Slot::ClipLabel));
-        if (selected) ui.painter.outline(r, ui.col(Slot::ClipSelected));
+        if (selected) ui.painter.roundOutline(strip, radius, ui.col(Slot::ClipSelected), std::max(1.0f, ui.dp(1.5f)));
 
         ui.pushId(c.id);
         Hit h = ui.interact(ui.id("clip"), r, true);
@@ -374,9 +379,9 @@ private:
             bool selected = s.selection.transition == tr.id;
             Color c = ui.col(Slot::Transition);
             c.a = selected ? 0.9f : 0.55f;
-            ui.painter.fill(r, c);
-            ui.painter.line({r.x, r.b()}, {r.r(), r.y}, ui.col(Slot::Background));
-            if (selected) ui.painter.outline(r, ui.col(Slot::ClipSelected));
+            ui.painter.roundFill(r, ui.dp(2), c);
+            ui.painter.line({r.x, r.b()}, {r.r(), r.y}, Color::gray(0, 0.5f));
+            if (selected) ui.painter.roundOutline(r, ui.dp(2), ui.col(Slot::ClipSelected));
             ui.pushId(tr.id);
             Hit h = ui.interact(ui.id("transition"), r, true);
             if (h.pressed || h.rightClicked) {
@@ -437,9 +442,20 @@ private:
         Context& ui = env.ui;
         float x = std::round(playheadX(env));
         if (x < lanes_.x || x >= lanes_.r()) return;
-        ui.painter.vline(x, ruler_.y, lanes_.b(), ui.col(Slot::Playhead));
-        float r = ui.dp(5);
-        ui.painter.triangle({x - r, ruler_.y}, {x + r + 1, ruler_.y}, {x, ruler_.y + r}, ui.col(Slot::Playhead));
+        Color c = ui.col(Slot::Playhead);
+        ui.painter.fill({x - std::floor(ui.dp(1) / 2), ruler_.y, std::max(1.0f, ui.dp(1)), lanes_.b() - ruler_.y}, c);
+        // The current time in a rounded box on the ruler, as Blender shows the frame.
+        const Project& p = env.session.project();
+        // Seconds and the frame within the second, as Blender's "0:01+12".
+        double fps = std::max(1.0, p.settings.fps), now = env.session.time();
+        int sec = int(std::floor(now + 1e-9));
+        std::string t = fmt::format("{}:{:02}+{:02}", sec / 60, sec % 60, int(std::floor((now - sec) * fps + 1e-6)));
+        float w = ui.painter.measure(t) + ui.dp(10);
+        Rect tag{std::round(x - w / 2), ruler_.y + ui.dp(2), w, ruler_.h - ui.dp(4)};
+        ui.painter.pushClip({lanes_.x, ruler_.y, lanes_.w, ruler_.h});
+        ui.painter.roundFill(tag, widgetRadius(ui), c);
+        ui.painter.textIn(tag, t, {1, 1, 1, 1}, Align::Center);
+        ui.painter.popClip();
     }
 
     // ---- clip dragging ----

@@ -1,5 +1,7 @@
 #include "ui/views/common.hpp"
 
+#include "ui/style.hpp"
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -77,8 +79,12 @@ std::string luaLiteral(const Value& v) {
 }
 
 void keyDiamond(Context& ui, Vec c, float r, bool filled, bool hovered) {
-    ui.painter.diamond(c, r, hovered ? ui.col(Slot::Text) : ui.col(Slot::Keyframe));
-    if (!filled) ui.painter.diamond(c, r - ui.dp(1.5f), ui.col(Slot::Panel));
+    Color col = hovered ? ui.col(Slot::Text) : filled ? ui.col(Slot::KeyframeSelected) : ui.col(Slot::Keyframe);
+    if (filled) return ui.painter.diamond(c, r, col);
+    // A hollow diamond, so it shows on any background.
+    float k = r - ui.dp(0.75f);
+    Vec pts[5] = {{c.x, c.y - k}, {c.x + k, c.y}, {c.x, c.y + k}, {c.x - k, c.y}, {c.x, c.y - k}};
+    ui.painter.polyline(pts, col, std::max(1.0f, ui.dp(1.5f)));
 }
 
 }  // namespace
@@ -130,9 +136,11 @@ void propertyRow(ViewEnv& env, const Rect& rowIn, Id target, const PropSpec& spe
     Hit lh = ui.interact(ui.id("label"), label);
     if (!error.empty()) ui.tooltip(error);
     else if (canKey) ui.tooltip("Click to edit this property in the curves view");
-    if (selected) ui.painter.fill(label, ui.col(Slot::Selection));
-    else if (lh.hovered) ui.painter.fill(label, ui.col(Slot::Hover));
-    ui.painter.textIn(label.inset(ui.dp(8), 0), name, error.empty() ? ui.col(Slot::TextDim) : ui.col(Slot::Error));
+    Rect labelBox = label.inset(ui.dp(2), ui.dp(2));
+    if (selected) ui.painter.roundFill(labelBox, widgetRadius(ui), ui.col(Slot::Selection));
+    else if (lh.hovered) ui.painter.roundFill(labelBox, widgetRadius(ui), withAlpha(ui.col(Slot::Text), 0.06f));
+    // Labels sit right-aligned against their fields, as in Blender's property split.
+    ui.painter.textIn(label.inset(ui.dp(8), 0), name, error.empty() ? ui.col(Slot::TextDim) : ui.col(Slot::Error), Align::Right);
     if (lh.clicked) s.selection.prop = name;
     Rect key = cutRight(row, ui.dp(22));
     Rect mode = cutLeft(row, ui.dp(26));
@@ -195,10 +203,8 @@ void propertyRow(ViewEnv& env, const Rect& rowIn, Id target, const PropSpec& spe
         });
     } else if (spec.type == ValueType::Color) {
         Color c = asColor(current);
-        Rect swatch = cutLeft(editor, editor.h);
-        ui.painter.fill(swatch, c);
-        ui.painter.outline(swatch, ui.col(Slot::Border));
-        cutLeft(editor, ui.dp(4));
+        colorSwatch(ui, cutLeft(editor, editor.h * 1.6f), c);
+        cutLeft(editor, ui.dp(2));
         std::string hex = formatColor(c);
         if (textField(ui, editor, "##color", hex, FontRole::Mono).committed) {
             if (auto parsed = parseColor(hex))
@@ -246,7 +252,7 @@ void propertyRow(ViewEnv& env, const Rect& rowIn, Id target, const PropSpec& spe
 
 Rect labeled(Context& ui, Rect row, std::string_view label, float labelWidth) {
     Rect l = cutLeft(row, labelWidth);
-    ui.painter.textIn(l.inset(ui.dp(8), 0), label, ui.col(Slot::TextDim));
+    ui.painter.textIn(l.inset(ui.dp(8), 0), label, ui.col(Slot::TextDim), Align::Right);
     Rect editor = row.inset(0, ui.dp(2));
     editor.w = std::max(0.0f, editor.w - ui.dp(4));
     return editor;
@@ -254,8 +260,8 @@ Rect labeled(Context& ui, Rect row, std::string_view label, float labelWidth) {
 
 Rect sectionHeader(Context& ui, Rect& area, std::string_view title) {
     Rect r = cutTop(area, ui.rowHeight());
-    ui.painter.fill(r, ui.col(Slot::Panel));
-    Rect t = r.inset(ui.dp(8), 0);
+    ui.painter.roundFill(r.inset(ui.dp(4), ui.dp(1)), widgetRadius(ui), ui.col(Slot::PanelHeader));
+    Rect t = r.inset(ui.dp(12), 0);
     float w = ui.painter.measure(title);
     ui.painter.textIn(cutLeft(t, w), title, ui.col(Slot::Text));
     return t;
@@ -273,8 +279,8 @@ bool startPanel(ViewEnv& env, const Rect& area, std::string_view title) {
     if (w < ui.dp(160) || h > area.h) return false;
     Rect box{std::round(area.x + (area.w - w) / 2), std::round(area.y + (area.h - h) / 2), w, h};
     ui.interact(ui.id("##start"), box);  // the panel covers what is behind it
-    ui.painter.fill(box, ui.col(Slot::Panel));
-    ui.painter.outline(box, ui.col(Slot::Border));
+    ui.painter.box(box, {ui.col(Slot::PanelBody), ui.col(Slot::PanelBody), shade(ui.col(Slot::PanelBody), 0.05f),
+                         std::max(1.0f, ui.dp(0.5f)), popupRadius(ui)});
     Rect in = box.inset(pad);
     ui.painter.textIn(cutTop(in, row), title, ui.col(Slot::TextDim));
     cutTop(in, ui.dp(8));
@@ -295,7 +301,7 @@ bool startPanel(ViewEnv& env, const Rect& area, std::string_view title) {
         std::filesystem::path fp(path);
         Rect r = cutTop(in, row);
         Hit hit = ui.interact(ui.id("##recent-" + path), r);
-        if (hit.hovered) ui.painter.fill(r, ui.col(Slot::Hover));
+        if (hit.hovered) ui.painter.roundFill(r, widgetRadius(ui), withAlpha(ui.col(Slot::Text), 0.08f));
         Rect t = r.inset(ui.dp(6), 0);
         std::string name = fp.filename().string();
         ui.painter.textIn(cutLeft(t, std::min(t.w, ui.painter.measure(name) + ui.dp(12))), name, ui.col(Slot::Text));

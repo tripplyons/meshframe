@@ -13,7 +13,9 @@ namespace mf::ui {
 // The part of a label before "##", which only disambiguates ids.
 std::string_view displayLabel(std::string_view label);
 
-bool button(Context& ui, const Rect& r, std::string_view label, bool selected = false, bool enabled = true);
+// `corners` picks the rounded corners, so buttons in a row can join.
+bool button(Context& ui, const Rect& r, std::string_view label, bool selected = false, bool enabled = true,
+            uint8_t corners = CornersAll);
 // A checkbox with a label. Returns true when toggled.
 bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value);
 // Returns true when the choice changed.
@@ -59,7 +61,7 @@ void endScroll(Context& ui);
 void scrollTo(Context& ui, std::string_view label, float y, float h, float viewHeight);
 
 // A collapsible panel, as in Blender's properties editor. beginPanel draws the
-// header row in r; when it returns true, draw the body below it, then call
+// header row in r; when the panel is open, draw the body below it, then call
 // endPanel with the body's bottom edge so the body gets its background.
 struct Panel {
     bool open = false;
@@ -67,6 +69,9 @@ struct Panel {
     size_t mark = 0;
 };
 Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaultOpen = true);
+// The same, with the open state kept by the caller, so one state can serve
+// panels under different ids.
+Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool* open);
 void endPanel(Context& ui, const Panel& p, float bottom);
 
 // Popup menus. Open with ui.openPopup(id, position). Typing in an open menu

@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -58,11 +59,9 @@ public:
         }
         Rect info = body;
         Rect title = cutTop(info, ui.rowHeight());
-        ui.painter.fill(title, ui.col(Slot::Panel));
-        ui.painter.textIn(title.inset(ui.dp(8), 0), t.title, ui.col(Slot::TextDim));
-        ui.painter.fill(cutTop(info, 1), ui.col(Slot::Border));
+        ui.painter.textIn(title.inset(ui.dp(10), 0), t.title, ui.col(Slot::TextDim));
         if (t.chain.empty()) {
-            paragraph(ui, info.inset(ui.pad()), t.editable ? "No effects. Use Add." : "No effects.", Slot::TextFaint);
+            paragraph(ui, info.inset(ui.dp(10), ui.dp(4)), t.editable ? "No effects. Use Add." : "No effects.", Slot::TextFaint);
             return;
         }
 
@@ -74,12 +73,15 @@ public:
             const Effect& e = t.chain[i];
             const EffectSpec* spec = audio_ ? findAudioEffect(e.type) : findVideoEffect(e.type);
             ui.pushId(e.id);
-            Rect head = list.next(ui.rowHeight());
+            // Each effect is a collapsible panel: its header holds the on
+            // switch, the name, and the chain buttons.
+            Rect head = list.next(ui.rowHeight() + ui.dp(2));
+            Panel panel = beginPanel(ui, head, "##panel");
             bool selected = s.selection.effect == e.id;
-            ui.painter.fill(head, ui.col(selected ? Slot::Selection : Slot::Panel));
-            Hit h = ui.interact(ui.id("head"), head, true);
-            if (h.pressed) s.selection.effect = e.id;
-            Rect r = head;
+            if (selected) ui.painter.roundOutline(panel.header, widgetRadius(ui), ui.col(Slot::Accent), std::max(1.0f, ui.dp(1)),
+                                                  panel.open ? CornersTop : CornersAll);
+            Rect r = panel.header;
+            cutLeft(r, ui.dp(22));
             Id id = e.id;
             if (t.editable) {
                 bool enabled = e.enabled;
@@ -87,29 +89,39 @@ public:
                 ui.tooltip(e.enabled ? "Turn this effect off" : "Turn this effect on");
                 if (toggled)
                     env.shell.edit(enabled ? "Enable effect" : "Disable effect", [&](Project& p) { edit::setEffectEnabled(p, id, enabled); });
-                float b = ui.dp(26);
-                bool remove = button(ui, cutRight(r, b), "x##remove");
+                float b = ui.dp(24);
+                Rect btn = r.inset(0, ui.dp(1));
+                bool remove = button(ui, cutRight(btn, b), "x##remove");
                 ui.tooltip("Remove this effect");
                 if (remove) {
                     env.shell.edit("Remove effect", [&](Project& p) { edit::removeEffect(p, id); });
                     s.pruneSelection();
                 }
+                cutRight(btn, ui.dp(4));
                 bool last = i + 1 == t.chain.size();
-                bool down = button(ui, cutRight(r, b), "v##down", false, !last);
+                bool down = button(ui, cutRight(btn, b), "v##down", false, !last, CornersRight);
                 ui.tooltip(last ? "Already last in the chain" : "Move later in the chain");
                 if (down) env.shell.edit("Move effect", [&](Project& p) { edit::moveEffect(p, id, 1); });
-                bool up = button(ui, cutRight(r, b), "^##up", false, i > 0);
+                bool up = button(ui, cutRight(btn, b), "^##up", false, i > 0, CornersLeft);
                 ui.tooltip(i == 0 ? "Already first in the chain" : "Move earlier in the chain");
                 if (up) env.shell.edit("Move effect", [&](Project& p) { edit::moveEffect(p, id, -1); });
+                r.w = btn.r() - r.x;
             }
+            // The name selects the effect; the rest of the header folds the panel.
+            Hit h = ui.interact(ui.id("head"), r, true);
+            if (h.pressed) s.selection.effect = e.id;
             std::string label = spec ? spec->label : e.type;
-            ui.painter.textIn(r.inset(ui.dp(8), 0), e.enabled ? label : label + " (off)", ui.col(e.enabled ? Slot::Text : Slot::TextDim));
-            if (spec)
+            ui.painter.textIn(r.inset(ui.dp(6), 0), e.enabled ? label : label + " (off)", ui.col(e.enabled ? Slot::Text : Slot::TextDim));
+            list.next(ui.dp(2));
+            if (panel.open && spec) {
                 for (const PropSpec& ps : spec->props) {
-                    Rect row = list.next(rowH);
+                    Rect row = list.next(rowH).inset(ui.dp(4), 0);
                     if (list.visible(row)) propertyRow(env, row, e.id, ps, labelW, !t.editable);
                 }
-            list.next(1);
+                endPanel(ui, panel, list.next(0).y);
+                list.next(ui.dp(4));
+            }
+            list.next(ui.dp(4));
             ui.popId();
         }
         contentH_ = list.next(0).y - top;

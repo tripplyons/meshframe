@@ -19,6 +19,7 @@ enum class ShapeKind : uint32_t {
     Diamond = 4,   // rect's inscribed diamond
     Glyph = 5,     // alpha from the glyph atlas at uv, tinted by fill0
     Image = 6,     // premultiplied texture at uv, times fill0's alpha
+    Corner = 7,    // fill0 inside rect but outside the rounded box at uv (x0, y0, x1, y1)
 };
 
 // One instance: 32 floats, laid out as eight float4 vertex attributes.

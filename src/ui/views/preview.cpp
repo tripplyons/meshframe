@@ -22,7 +22,7 @@ public:
         Session& s = env.session;
         Rect area = body;
         Rect bar = cutBottom(area, ui.rowHeight());
-        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Border));
+        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Background));
         ui.painter.fill(area, ui.col(Slot::PreviewBackground));
 
         const ProjectSettings& ps = s.project().settings;

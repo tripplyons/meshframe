@@ -64,7 +64,7 @@ public:
         Rect area = body;
         if (!errorText.empty()) {
             Rect bar = cutBottom(area, ui.rowHeight());
-            ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Border));
+            ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Background));
             ui.painter.fill(bar, ui.col(Slot::ErrorBackground));
             ui.painter.textIn(bar.inset(ui.dp(8), 0), errorText, ui.col(Slot::Error), Align::Left, FontRole::Mono);
             Hit h = ui.interact(ui.id("error"), bar);

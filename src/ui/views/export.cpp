@@ -74,11 +74,13 @@ public:
             if (cancel) job.cancel();
             Rect bar = actions.inset(0, ui.dp(4));
             bar.w -= ui.dp(8);
-            ui.painter.fill(bar, ui.col(Slot::Field));
+            float radius = ui.dp(4);
+            ui.painter.box(bar, {ui.col(Slot::Field), ui.col(Slot::Field), ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)), radius});
             Rect done = bar;
             done.w = std::round(bar.w * float(job.progress()));
-            ui.painter.fill(done, ui.col(Slot::Accent));
-            ui.painter.outline(bar, ui.col(Slot::Border));
+            ui.painter.pushClip(done);
+            ui.painter.roundFill(bar, radius, ui.col(Slot::Accent));
+            ui.painter.popClip();
             ui.painter.textIn(bar, fmt::format("{:.0f}%", job.progress() * 100), ui.col(Slot::Text), Align::Center);
         } else {
             bool ready = end_ > start_ && !path_.empty();

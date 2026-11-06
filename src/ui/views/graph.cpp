@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -40,7 +41,6 @@ public:
             layoutRevision_ = s.revision();
         }
         view_ = body;
-        ui.painter.fill(body, ui.col(Slot::Background));
 
         float nodeW = ui.dp(170) * zoom_, nodeH = ui.rowHeight() * 2 * zoom_;
         float colW = nodeW + ui.dp(60) * zoom_, rowH = nodeH + ui.dp(10) * zoom_;
@@ -113,8 +113,19 @@ public:
             bool hi = related(i);
             Color fill = ui.col(n.error.empty() ? Slot::GraphNode : Slot::ErrorBackground);
             if (!match) fill.a *= 0.4f;
-            ui.painter.fill(r, fill);
-            ui.painter.outline(r, ui.col(!n.error.empty() ? Slot::Error : hi ? Slot::GraphActive : Slot::Border));
+            // A node as in Blender's node editor: a shadow, a rounded body with
+            // a lighter header, and sockets where edges meet it.
+            float radius = std::max(1.0f, ui.dp(5) * zoom_);
+            if (match) ui.painter.shadow({r.x, r.y + ui.dp(2), r.w, r.h}, radius, ui.dp(6), ui.col(Slot::Shadow));
+            Color stroke = !n.error.empty() ? ui.col(Slot::Error) : hi ? ui.col(Slot::GraphActive) : shade(fill, -0.1f);
+            ui.painter.box(r, {fill, fill, stroke, hi || !n.error.empty() ? std::max(1.0f, ui.dp(1.5f)) : 1, radius});
+            Rect head{r.x, r.y, r.w, std::round(r.h / 2)};
+            ui.painter.box(head.inset(1, 1), {shade(fill, 0.07f), shade(fill, 0.05f), {0, 0, 0, 0}, 0, std::max(0.0f, radius - 1), CornersTop});
+            float sock = std::max(2.0f, ui.dp(3.5f) * zoom_);
+            Color sc = ui.col(Slot::GraphEdge);
+            if (!match) sc.a *= 0.4f;
+            if (!n.deps.empty()) ui.painter.circle({r.x, r.y + r.h / 2}, sock, sc);
+            if (!n.dependents.empty()) ui.painter.circle({r.r(), r.y + r.h / 2}, sock, sc);
             Color tc = ui.col(match ? Slot::Text : Slot::TextFaint);
             std::string label = n.label.empty() ? n.key : n.label;
             if (zoom_ >= 0.7f) {

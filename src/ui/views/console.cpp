@@ -24,7 +24,7 @@ public:
         Session& s = env.session;
         Rect area = body;
         Rect input = cutBottom(area, ui.rowHeight());
-        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Border));
+        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Background));
 
         const auto& lines = s.logLines();
         uint64_t count = s.logCount();
@@ -52,7 +52,7 @@ public:
             }
         }
 
-        ui.painter.fill(input, ui.col(Slot::Field));
+        ui.painter.fill(input, ui.col(Slot::Panel));
         Rect prompt = cutLeft(input, ui.dp(20));
         ui.painter.textIn(prompt, ">", ui.col(Slot::TextDim), Align::Center, FontRole::Mono);
         FieldResult f = textField(ui, input, "##input", input_, FontRole::Mono, "Lua expression, or :command args");

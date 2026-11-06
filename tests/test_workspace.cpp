@@ -195,9 +195,9 @@ TEST(Shell, CommandsControlSpacesLayoutsPanesAndBindings) {
     EXPECT_TRUE(found);
 }
 
-TEST(Shell, ScreenshotHasSingleBordersAndNoGaps) {
+TEST(Shell, ScreenshotHasOnePixelGapsAndRoundedPanes) {
     Settings s;
-    s.theme[Slot::Border] = *parseColor("#ff00ff");
+    s.theme[Slot::Background] = *parseColor("#ff00ff");
     ShellHarness h(s);
     h.run({"ui.layout", "editor"});
     h.frame();
@@ -212,36 +212,30 @@ TEST(Shell, ScreenshotHasSingleBordersAndNoGaps) {
     EXPECT_EQ(reply["result"]["width"], h.w);
     EXPECT_TRUE(std::filesystem::exists(path));
 
-    auto isBorder = [&](int x, int y) {
+    auto isGap = [&](int x, int y) {
         SDL_Color c = h.pixel(x, y);
         return c.r == 255 && c.g == 0 && c.b == 255;
     };
-    // No two border lines touch: a 2x2 block of border pixels means a double border.
-    int doubled = 0;
-    for (int y = 0; y + 1 < h.h; ++y)
-        for (int x = 0; x + 1 < h.w; ++x)
-            doubled += isBorder(x, y) && isBorder(x + 1, y) && isBorder(x, y + 1) && isBorder(x + 1, y + 1);
-    EXPECT_EQ(doubled, 0);
-    // No frame along the window edges: an edge pixel is a border only where a
-    // line runs into the edge, so its inward neighbor is a border too.
-    for (int x = 0; x < h.w; ++x) EXPECT_TRUE(!isBorder(x, 0) || isBorder(x, 1)) << x;
-    for (int y = 0; y < h.h; ++y) {
-        EXPECT_TRUE(!isBorder(0, y) || isBorder(1, y)) << y;
-        EXPECT_TRUE(!isBorder(h.w - 1, y) || isBorder(h.w - 2, y)) << y;
-    }
-
-    // Each divider is drawn, and the pixels beside it belong to the panes.
+    // Each divider is a one-pixel gap, and the pixels beside it belong to the panes.
     LayoutRects lr = Workspace::compute(h.shell->workspace().active(), h.paneArea(), h.shell->ui().rowHeight() * 2 + 1);
     ASSERT_EQ(lr.dividers.size(), 3u);
     for (const auto& d : lr.dividers) {
         int mx = int(d.rect.x + d.rect.w / 2), my = int(d.rect.y + d.rect.h / 2);
-        EXPECT_TRUE(isBorder(mx, my));
-        if (d.vertical) EXPECT_FALSE(isBorder(mx - 1, my) || isBorder(mx + 1, my));
-        else EXPECT_FALSE(isBorder(mx, my - 1) || isBorder(mx, my + 1));
+        EXPECT_TRUE(isGap(mx, my));
+        if (d.vertical) EXPECT_FALSE(isGap(mx - 1, my) || isGap(mx + 1, my));
+        else EXPECT_FALSE(isGap(mx, my - 1) || isGap(mx, my + 1));
     }
-    // The status bar border runs the full width, one pixel high.
+    // Pane corners are rounded: the corner pixel shows the gap, the middle of an edge does not.
+    for (const Rect& r : lr.panes) {
+        EXPECT_TRUE(isGap(int(r.x), int(r.y)));
+        EXPECT_TRUE(isGap(int(r.r()) - 1, int(r.b()) - 1));
+        EXPECT_FALSE(isGap(int(r.x + r.w / 2), int(r.y)));
+        EXPECT_FALSE(isGap(int(r.x), int(r.y + r.h / 2)));
+    }
+    // A one-pixel gap separates the panes from the status bar across the full width.
     int statusTop = int(h.paneArea().b());
-    for (int x = 0; x < h.w; x += 7) EXPECT_TRUE(isBorder(x, statusTop)) << x;
+    for (int x = 0; x < h.w; x += 7) EXPECT_TRUE(isGap(x, statusTop)) << x;
+    for (int x = 20; x < h.w - 20; x += 7) EXPECT_FALSE(isGap(x, statusTop + 1)) << x;
 }
 
 TEST(Shell, DividerDragAndPaneViewSelector) {

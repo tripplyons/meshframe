@@ -147,6 +147,7 @@ fragment float4 fs_main(VOut in [[stage_in]],
     float2 uv = mix(in.uv.xy, in.uv.zw, f);
     if (kind == 5) return premul(in.fill0, atlas.sample(atlasSampler, uv).r);
     if (kind == 6) return image.sample(imageSampler, uv) * in.fill0.a;
+    if (kind == 7) return premul(in.fill0, 1.0 - coverage(sdRoundBox(p, in.uv, in.radii)));
     return float4(0.0);
 }
 )msl";

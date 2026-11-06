@@ -68,9 +68,9 @@ float cross(V2 a, V2 b) { return a.x * b.y - a.y * b.x; }
 float clamp01(float v) { return std::clamp(v, 0.0f, 1.0f); }
 
 // Signed distance to a rounded rect; y grows downward.
-float sdRoundBox(V2 p, const Shape& s) {
-    V2 c{(s.x0 + s.x1) * 0.5f, (s.y0 + s.y1) * 0.5f};
-    V2 b{(s.x1 - s.x0) * 0.5f, (s.y1 - s.y0) * 0.5f};
+float sdRoundBox(V2 p, const Shape& s, float x0, float y0, float x1, float y1) {
+    V2 c{(x0 + x1) * 0.5f, (y0 + y1) * 0.5f};
+    V2 b{(x1 - x0) * 0.5f, (y1 - y0) * 0.5f};
     V2 q = p - c;
     float r = q.x > 0 ? (q.y > 0 ? s.rBR : s.rTR) : (q.y > 0 ? s.rBL : s.rTL);
     r = std::min(r, std::min(b.x, b.y));
@@ -78,6 +78,7 @@ float sdRoundBox(V2 p, const Shape& s) {
     V2 m{std::max(a.x, 0.0f), std::max(a.y, 0.0f)};
     return len(m) + std::min(std::max(a.x, a.y), 0.0f) - r;
 }
+float sdRoundBox(V2 p, const Shape& s) { return sdRoundBox(p, s, s.x0, s.y0, s.x1, s.y1); }
 
 float sdSegment(V2 p, V2 a, V2 b, float hw, bool round) {
     V2 ab = b - a;
@@ -184,6 +185,9 @@ Px shade(const Shape& s, V2 p, const Atlas* atlas, const Texture* image) {
         float k = s.fill0[3];
         return {c.r * k, c.g * k, c.b * k, c.a * k};
     }
+    case ShapeKind::Corner:
+        if (p.x < s.x0 || p.y < s.y0 || p.x >= s.x1 || p.y >= s.y1) return {};
+        return premul(s.fill0, 1 - coverage(sdRoundBox(p, s, s.u0, s.v0, s.u1, s.v1)));
     }
     return {};
 }

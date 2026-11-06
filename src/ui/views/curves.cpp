@@ -195,7 +195,7 @@ private:
 
     void drawGrid(ViewEnv& env, const CurveModel& m) {
         Context& ui = env.ui;
-        ui.painter.fill(plot_, ui.col(Slot::Field));
+        ui.painter.fill(plot_, ui.col(Slot::Editor));
         for (int i = 0; i <= 4; ++i) {
             double v = v0_ + (v1_ - v0_) * i / 4;
             float y = std::round(yOf(v));
@@ -207,7 +207,6 @@ private:
             float x = std::round(xOf(tr0_ + (tr1_ - tr0_) * i / 4));
             ui.painter.vline(x, plot_.y, plot_.b(), ui.col(Slot::Grid));
         }
-        ui.painter.outline(plot_, ui.col(Slot::Border));
         std::string axis = m.unitRange ? "progress 0 to 1" : fmt::format("{} s", formatNumber(tr1_ - tr0_, 2));
         ui.painter.textIn({plot_.x + ui.dp(4), plot_.b() - ui.rowHeight(), plot_.w - ui.dp(8), ui.rowHeight()}, axis,
                           ui.col(Slot::TextFaint), Align::Right);
@@ -284,8 +283,9 @@ private:
             ui.pushId(uint64_t(i));
             Hit h = ui.interact(ui.id("key"), kr, true);
             bool sel = i == selectedKey_;
-            ui.painter.diamond(c, r + (sel ? 1 : 0), sel || h.hovered ? ui.col(Slot::Text) : ui.col(Slot::Keyframe));
-            if (!sel) ui.painter.diamond(c, r - ui.dp(2), ui.col(Slot::Field));
+            // Blender's keyframe: a filled diamond, orange when selected.
+            ui.painter.diamond(c, r + ui.dp(1), Color::gray(0, 0.6f));
+            ui.painter.diamond(c, r, sel ? ui.col(Slot::KeyframeSelected) : h.hovered ? ui.col(Slot::Text) : ui.col(Slot::Keyframe));
             if (h.pressed) {
                 selectedKey_ = i;
                 beginDrag(env, m, "Move keyframe");

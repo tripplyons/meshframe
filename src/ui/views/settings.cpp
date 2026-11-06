@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -42,20 +43,30 @@ public:
     }
 
 private:
-    // A section title with an optional action button on the right. Returns true on click.
+    // Starts a collapsible panel with an optional action button on the right
+    // of its header. Returns true when the button was clicked.
     bool section(Context& ui, ListLayout& list, std::string_view title, std::string_view action, bool enabled) {
-        Rect r = list.next(ui.rowHeight());
-        ui.painter.fill(list.next(1), ui.col(Slot::Border));
-        ui.painter.fill(r, ui.col(Slot::Panel));
+        Rect r = list.next(ui.rowHeight() + ui.dp(2));
+        panel_ = beginPanel(ui, r, title);
         bool clicked = false;
         if (!action.empty()) {
-            Rect b = r;
+            Rect b = panel_.header.inset(ui.dp(2), 0);
             clicked = button(ui, cutRight(b, std::min(b.w, ui.dp(110))), action, false, enabled);
-            r = b;
         }
-        ui.painter.textIn(r.inset(ui.dp(8), 0), title, ui.col(Slot::Text));
+        list.next(ui.dp(2));
         return clicked;
     }
+
+    void endSection(Context& ui, ListLayout& list) {
+        if (panel_.open) {
+            endPanel(ui, panel_, list.next(0).y);
+            list.next(ui.dp(4));
+        }
+        list.next(ui.dp(4));
+    }
+
+    // A row inside the open panel.
+    Rect row(Context& ui, ListLayout& list, float h) { return list.next(h).inset(ui.dp(4), 0); }
 
     void drawInterface(ViewEnv& env, ListLayout& list) {
         Context& ui = env.ui;
@@ -72,9 +83,10 @@ private:
             st.monoFont = defaults.monoFont;
             shell.settingsChanged();
         }
+        if (!panel_.open) return endSection(ui, list);
         auto number = [&](const char* label, float& v, const NumberStyle& style) {
             if (!contains(label, filter_)) return;
-            Rect row = list.next(rowH_);
+            Rect row = this->row(ui, list, rowH_);
             if (!list.visible(row)) return;
             double d = v;
             DragResult res = numberField(ui, labeled(ui, row, label, labelW_), fmt::format("##{}", label), d, style);
@@ -88,7 +100,7 @@ private:
         number("Scale", st.uiScale, NumberStyle{0.05, 0.5, 3, 2, "x"});
         auto file = [&](const char* label, std::string& path, const char* placeholder) {
             if (!contains(label, filter_)) return;
-            Rect row = list.next(rowH_);
+            Rect row = this->row(ui, list, rowH_);
             if (!list.visible(row)) return;
             std::string text = path;
             if (textField(ui, labeled(ui, row, label, labelW_), fmt::format("##{}", label), text, FontRole::Mono, placeholder).committed &&
@@ -100,11 +112,12 @@ private:
         file("Interface font file", st.uiFont, "Inter (built in)");
         file("Code font file", st.monoFont, "JetBrains Mono (built in)");
         if (contains("Settings file", filter_)) {
-            Rect row = list.next(rowH_);
+            Rect row = this->row(ui, list, rowH_);
             std::string path = shell.settingsPath().empty() ? "Not saved" : shell.settingsPath();
             ui.painter.textIn(labeled(ui, row, "Settings file", labelW_).inset(ui.dp(4), 0), path, ui.col(Slot::TextDim), Align::Left,
                               FontRole::Mono);
         }
+        endSection(ui, list);
     }
 
     void drawColors(ViewEnv& env, ListLayout& list) {
@@ -115,21 +128,21 @@ private:
             theme = Theme{};
             shell.settingsChanged();
         }
+        if (!panel_.open) return endSection(ui, list);
         for (int i = 0; i < kSlotCount; ++i) {
             Slot slot = Slot(i);
             if (!contains(slotName(slot), filter_)) continue;
-            Rect row = list.next(rowH_);
+            Rect row = this->row(ui, list, rowH_);
             if (!list.visible(row)) continue;
             ui.pushId(uint64_t(i));
             Color& c = theme[slot];
             Rect r = row;
             Rect label = cutLeft(r, labelW_);
-            ui.painter.textIn(label.inset(ui.dp(8), 0), slotName(slot), ui.col(Slot::TextDim), Align::Left, FontRole::Mono);
-            Rect swatch = cutLeft(r, r.h).inset(ui.dp(3), ui.dp(3));
-            ui.painter.fill(swatch, c);
-            ui.painter.outline(swatch, ui.col(Slot::Border));
+            ui.painter.textIn(label.inset(ui.dp(8), 0), slotName(slot), ui.col(Slot::TextDim), Align::Right, FontRole::Mono);
+            colorSwatch(ui, cutLeft(r, r.h * 1.6f).inset(0, ui.dp(2)), c);
             std::string hex = formatColor(c);
-            if (textField(ui, cutLeft(r, std::min(r.w, ui.dp(84))), "##hex", hex, FontRole::Mono).committed) {
+            if (textField(ui, cutLeft(r, std::min(r.w, ui.painter.measure("#00000000", FontRole::Mono) + ui.dp(20))).inset(0, ui.dp(2)), "##hex",
+                          hex, FontRole::Mono).committed) {
                 if (auto parsed = parseColor(hex)) {
                     c = *parsed;
                     shell.settingsChanged();
@@ -141,13 +154,13 @@ private:
             const char* ids[] = {"##r", "##g", "##b"};
             for (int k = 0; k < 3; ++k) {
                 double v = std::round(*channels[k] * 255);
-                DragResult res = numberField(ui, cutLeft(r, channelW), ids[k], v, NumberStyle{1, 0, 255, 0, ""});
+                DragResult res = numberField(ui, cutLeft(r, channelW).inset(0, ui.dp(2)), ids[k], v, NumberStyle{1, 0, 255, 0, ""});
                 if ((res.changed || res.committed) && float(v / 255) != *channels[k]) {
                     *channels[k] = float(v / 255);
                     shell.settingsChanged();
                 }
             }
-            bool reset = button(ui, cutLeft(r, resetW), "x##reset", false, c != defaultColor(slot));
+            bool reset = button(ui, cutLeft(r, resetW).inset(0, ui.dp(2)), "\u00d7##reset", false, c != defaultColor(slot));
             ui.tooltip("Reset to the theme color");
             if (reset) {
                 c = defaultColor(slot);
@@ -155,6 +168,7 @@ private:
             }
             ui.popId();
         }
+        endSection(ui, list);
     }
 
     void drawBindings(ViewEnv& env, ListLayout& list) {
@@ -169,7 +183,8 @@ private:
             shell.settings().bindings = actions.overridesJson();
             shell.settingsChanged();
         }
-        Rect hint = list.next(rowH_);
+        if (!panel_.open) return endSection(ui, list);
+        Rect hint = row(ui, list, rowH_);
         const auto& capture = shell.capture();
         ui.painter.textIn(hint.inset(ui.dp(8), 0),
                           capture ? "Press the new key, or Escape to cancel." : "Click a key to change it, or + to add one.",
@@ -188,16 +203,17 @@ private:
                     continue;
                 if (!headed) {
                     headed = true;
-                    Rect g = list.next(ui.rowHeight());
-                    ui.painter.textIn(g.inset(ui.dp(8), 0), group, ui.col(Slot::TextDim));
+                    Rect g = row(ui, list, ui.rowHeight());
+                    ui.painter.textIn(g.inset(ui.dp(8), 0), group, ui.col(Slot::TextFaint));
                 }
-                Rect row = list.next(rowH_);
+                Rect row = this->row(ui, list, rowH_);
                 if (!list.visible(row)) continue;
                 ui.pushId(a.id);
                 drawBinding(env, row, a, chords);
                 ui.popId();
             }
         }
+        endSection(ui, list);
     }
 
     void drawBinding(ViewEnv& env, Rect r, const Action& a, const std::vector<KeyChord>& chords) {
@@ -208,7 +224,8 @@ private:
         auto capturing = [&](int index) { return capture && capture->action == a.id && capture->index == index; };
 
         Rect label = cutLeft(r, labelW_);
-        ui.painter.textIn(label.inset(ui.dp(8), 0), a.label, ui.col(Slot::Text));
+        ui.painter.textIn(label.inset(ui.dp(8), 0), a.label, ui.col(Slot::Text), Align::Right);
+        r = r.inset(0, ui.dp(1));
         bool reset = button(ui, cutRight(r, std::min(r.w, ui.dp(56))), "Reset", false, chords != a.defaults);
         ui.tooltip(chords != a.defaults ? "Restore the default keys" : "These are the default keys");
         if (reset) {
@@ -226,7 +243,7 @@ private:
             bool change = button(ui, cutLeft(r, w), text + "##chord", capturing(int(i)));
             ui.tooltip("Click, then press a new key. Escape cancels.");
             if (change) shell.captureBinding(a.id, int(i));
-            bool remove = button(ui, cutLeft(r, ui.dp(22)), "x##remove");
+            bool remove = button(ui, cutLeft(r, ui.dp(22)), "\u00d7##remove");
             ui.tooltip("Remove this key");
             if (remove) {
                 std::vector<KeyChord> rest = chords;
@@ -248,6 +265,7 @@ private:
     }
 
     std::string filter_;
+    Panel panel_;
     float contentH_ = 0;
     float labelW_ = 0, rowH_ = 0;
 };

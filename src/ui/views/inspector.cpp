@@ -1,7 +1,10 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
 #include <fmt/format.h>
+
+#include <map>
 
 namespace mf::ui::views {
 
@@ -15,6 +18,7 @@ public:
         Context& ui = env.ui;
         Session& s = env.session;
         labelW_ = std::min(ui.dp(110), body.w * 0.4f);
+        inset_ = ui.dp(4);
         rowH_ = ui.rowHeight() + 2;
         ListLayout list(ui, body, "##inspector", contentH_);
         float top = list.next(0).y;
@@ -25,18 +29,41 @@ public:
         else if (s.selection.track && p.findTrack(s.selection.track)) track(env, list, *p.findTrack(s.selection.track));
         else if (s.selection.media && p.findMedia(s.selection.media)) media(env, list, *p.findMedia(s.selection.media));
         else project(env, list);
+        endSection(ui, list);
         contentH_ = list.next(0).y - top + ui.pad();
     }
 
 private:
-    Rect section(Context& ui, ListLayout& list, std::string_view title) {
-        Rect r = list.next(ui.rowHeight());
-        Rect area = r;
-        Rect rest = sectionHeader(ui, area, title);
-        return rest;
+    // Starts a collapsible panel; `key` names its open state, which panels of
+    // the same kind share across selections. Returns the header's free area.
+    Rect section(Context& ui, ListLayout& list, std::string_view title, std::string_view key = {}) {
+        endSection(ui, list);
+        Rect r = list.next(ui.rowHeight() + ui.dp(2));
+        bool& open = open_.try_emplace(std::string(key.empty() ? title : key), true).first->second;
+        panel_ = beginPanel(ui, r, fmt::format("{}##{}", title, key.empty() ? title : key), &open);
+        inPanel_ = true;
+        list.next(ui.dp(2));
+        return panel_.header.inset(ui.dp(8), 0);
     }
 
-    Rect field(Context& ui, ListLayout& list, std::string_view label) { return labeled(ui, list.next(rowH_), label, labelW_); }
+    void endSection(Context& ui, ListLayout& list) {
+        if (!inPanel_) return;
+        inPanel_ = false;
+        if (panel_.open) {
+            endPanel(ui, panel_, list.next(0).y);
+            list.next(ui.dp(4));
+        }
+        list.next(ui.dp(4));
+    }
+
+    // The next row of the open panel, or a rect outside the view when the panel is closed.
+    Rect row(ListLayout& list, float h) {
+        if (inPanel_ && !panel_.open) return {-1e5f, -1e5f, list.width(), h};
+        Rect r = list.next(h);
+        return inPanel_ ? r.inset(inset_, 0) : r;
+    }
+
+    Rect field(Context& ui, ListLayout& list, std::string_view label) { return labeled(ui, row(list, rowH_), label, labelW_); }
 
     void text(Context& ui, ListLayout& list, std::string_view label, std::string_view value) {
         Rect r = field(ui, list, label);
@@ -44,8 +71,9 @@ private:
     }
 
     void props(ViewEnv& env, ListLayout& list, Id target, std::span<const PropSpec> specs, bool readOnly) {
+        if (inPanel_ && !panel_.open) return;
         for (const PropSpec& spec : specs) {
-            Rect r = list.next(rowH_);
+            Rect r = row(list, rowH_);
             if (list.visible(r)) propertyRow(env, r, target, spec, labelW_, readOnly);
         }
     }
@@ -64,14 +92,14 @@ private:
         double fps = p.settings.fps;
         ui.pushId(id);
 
-        Rect head = section(ui, list, fmt::format("{} clip", clipKindName(c.kind)));
+        Rect head = section(ui, list, fmt::format("{} clip", clipKindName(c.kind)), "clip");
         if (size_t n = s.selection.clips.size(); n > 1) {
             ui.painter.textIn(head, fmt::format("{} clips selected", n), ui.col(Slot::TextDim), Align::Right);
-            Rect r = list.next(rowH_);
+            Rect r = row(list, rowH_);
             ui.painter.textIn(r.inset(ui.dp(8), 0), fmt::format("Edits here apply to \"{}\" only.", c.name), ui.col(Slot::TextDim));
         }
         if (ro) {
-            Rect r = list.next(rowH_);
+            Rect r = row(list, rowH_);
             ui.painter.textIn(r.inset(ui.dp(8), 0), "Defined by the project script. Edit it in the script view.", ui.col(Slot::TextDim));
         }
         if (ro) text(ui, list, "Name", c.name);
@@ -114,7 +142,7 @@ private:
 
         section(ui, list, "Effects");
         size_t count = tk == TrackKind::Video ? c.videoEffects.size() : c.audioEffects.size();
-        Rect r = list.next(rowH_).inset(ui.dp(4), ui.dp(2));
+        Rect r = row(list, rowH_).inset(ui.dp(4), ui.dp(2));
         ui.painter.textIn(cutLeft(r, r.w / 2).inset(ui.dp(4), 0), fmt::format("{} {} effects", count, tk == TrackKind::Video ? "video" : "audio"),
                           ui.col(Slot::TextDim));
         if (button(ui, r, "Edit effects")) shell.showView(tk == TrackKind::Video ? "video-effects" : "audio-effects");
@@ -159,7 +187,7 @@ private:
         bool audio = !owner || std::any_of(owner->audioEffects.begin(), owner->audioEffects.end(), [&](const Effect& x) { return x.id == id; });
         const EffectSpec* spec = audio ? findAudioEffect(e->type) : findVideoEffect(e->type);
         ui.pushId(id);
-        section(ui, list, fmt::format("{} effect", spec ? spec->label : e->type.c_str()));
+        section(ui, list, fmt::format("{} effect", spec ? spec->label : e->type.c_str()), "effect");
         text(ui, list, "On", owner ? owner->name : "Master audio");
         if (spec) {
             std::vector<PropSpec> specs = spec->props;
@@ -174,7 +202,7 @@ private:
         const Track t = trRef;
         Id id = t.id;
         ui.pushId(id);
-        section(ui, list, fmt::format("{} track", t.kind == TrackKind::Video ? "Video" : "Audio"));
+        section(ui, list, fmt::format("{} track", t.kind == TrackKind::Video ? "Video" : "Audio"), "track");
         std::string name = t.name;
         if (textField(ui, field(ui, list, "Name"), "##name", name).committed)
             shell.edit("Rename track", [&](Project& pr) { edit::setTrack(pr, id, {.name = name}); });
@@ -234,10 +262,8 @@ private:
                 [](ProjectSettings& n, double v) { n.sampleRate = int(v); });
         std::string bg = formatColor(ps.background);
         Rect r = field(ui, list, "Background");
-        Rect swatch = cutLeft(r, r.h);
-        ui.painter.fill(swatch, ps.background);
-        ui.painter.outline(swatch, ui.col(Slot::Border));
-        cutLeft(r, ui.dp(4));
+        colorSwatch(ui, cutLeft(r, r.h * 1.6f), ps.background);
+        cutLeft(r, ui.dp(2));
         if (textField(ui, r, "##background", bg, FontRole::Mono).committed) {
             if (auto c = parseColor(bg)) {
                 ProjectSettings next = s.project().settings;
@@ -248,11 +274,15 @@ private:
         const Project& p = s.evaluator().project();
         text(ui, list, "Duration", formatTimecode(p.duration(), ps.fps));
         text(ui, list, "Contents", fmt::format("{} tracks, {} clips, {} media", p.tracks.size(), p.clips.size(), p.media.size()));
+        endSection(ui, list);
         Rect hint = list.next(rowH_ * 2);
         paragraph(ui, hint.inset(ui.dp(8), ui.dp(4)), "Select a clip, transition, track, or media item\nto edit it here.", Slot::TextFaint);
     }
 
-    float labelW_ = 110, rowH_ = 24, contentH_ = 0;
+    float labelW_ = 110, rowH_ = 24, contentH_ = 0, inset_ = 4;
+    std::map<std::string, bool, std::less<>> open_;
+    Panel panel_;
+    bool inPanel_ = false;
 };
 
 }  // namespace
