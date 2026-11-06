@@ -14,8 +14,8 @@ namespace mf::ui {
 struct Settings {
     Theme theme;
     nlohmann::json bindings = nlohmann::json::object();  // Actions::overridesJson
-    std::string uiFont;    // empty: system sans
-    std::string monoFont;  // empty: system monospace
+    std::string uiFont;    // empty: the bundled Inter
+    std::string monoFont;  // empty: the bundled JetBrains Mono
     float uiSize = 13;
     float monoSize = 13;
     float uiScale = 1;     // multiplies the display scale

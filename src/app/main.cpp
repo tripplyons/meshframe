@@ -58,6 +58,7 @@ private:
     void buildInput();
     void processEvent(const SDL_Event& e);
     void updateCursor(Cursor c);
+    void updateRelativeMouse(bool on);
     void updateTitle();
     void takeDialogResults();
 
@@ -192,6 +193,7 @@ int App::run(int argc, char** argv) {
         shell_->frame(in_, {0, 0, float(w), float(h)}, scale > 0 ? scale : 1, double(SDL_GetTicksNS()) / 1e9);
         shell_->afterDraw();
         presenter_->present(painter_->drawList());
+        updateRelativeMouse(shell_->ui().wantsRelativeMouse());
         updateCursor(shell_->ui().cursor());
         updateTitle();
     }
@@ -216,6 +218,7 @@ void App::buildInput() {
     in_.keys.clear();
     in_.text.clear();
     in_.wheelX = in_.wheelY = 0;
+    in_.motion = {};
     in_.clicks = 0;
     bool moved = false, button = false;
     while (!pending_.empty()) {
@@ -235,9 +238,14 @@ void App::processEvent(const SDL_Event& e) {
     switch (e.type) {
     case SDL_EVENT_QUIT:
     case SDL_EVENT_WINDOW_CLOSE_REQUESTED: shell_->requestQuit(); break;
-    case SDL_EVENT_MOUSE_MOTION: in_.mouse = {e.motion.x * density_, e.motion.y * density_}; break;
+    case SDL_EVENT_MOUSE_MOTION:
+        // In relative mode the pointer stays where the drag began, and widgets
+        // read the summed motion instead.
+        if (in_.relative) in_.motion = {in_.motion.x + e.motion.xrel * density_, in_.motion.y + e.motion.yrel * density_};
+        else in_.mouse = {e.motion.x * density_, e.motion.y * density_};
+        break;
     case SDL_EVENT_MOUSE_BUTTON_DOWN: {
-        in_.mouse = {e.button.x * density_, e.button.y * density_};
+        if (!in_.relative) in_.mouse = {e.button.x * density_, e.button.y * density_};
         int b = buttonIndex(e.button.button);
         if (b < 0) break;
         in_.down[b] = in_.pressed[b] = true;
@@ -245,7 +253,7 @@ void App::processEvent(const SDL_Event& e) {
         break;
     }
     case SDL_EVENT_MOUSE_BUTTON_UP: {
-        in_.mouse = {e.button.x * density_, e.button.y * density_};
+        if (!in_.relative) in_.mouse = {e.button.x * density_, e.button.y * density_};
         int b = buttonIndex(e.button.button);
         if (b < 0) break;
         in_.down[b] = false;
@@ -290,6 +298,16 @@ void App::processEvent(const SDL_Event& e) {
     }
     default: break;
     }
+}
+
+// Hides the pointer and reports raw motion while a number field scrubs, so
+// the drag never stops at a screen edge. The pointer returns to where the drag began.
+void App::updateRelativeMouse(bool on) {
+    if (on == in_.relative) return;
+    if (!SDL_SetWindowRelativeMouseMode(window_, on)) return;
+    in_.relative = on;
+    in_.motion = {};
+    if (!on && in_.mouse.x >= 0) SDL_WarpMouseInWindow(window_, in_.mouse.x / density_, in_.mouse.y / density_);
 }
 
 void App::updateCursor(Cursor c) {

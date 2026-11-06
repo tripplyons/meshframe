@@ -80,6 +80,9 @@ struct DrawList {
 
     void reset(int w, int h);
     void add(const Shape& s, const Texture* image = nullptr);
+    // Inserts a shape without an image before shape `at`, so it draws under
+    // shapes added after that point.
+    void insert(size_t at, const Shape& s);
 };
 
 // Rasterizes a draw list on the CPU into a premultiplied RGBA8 image, with the

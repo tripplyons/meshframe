@@ -77,6 +77,10 @@ public:
 
     // A rounded box with a vertical gradient and an inner stroke.
     void box(const Rect& r, const BoxStyle& s);
+    // The position of the next shape, and a box inserted there later, so it
+    // draws under everything recorded since the mark.
+    size_t mark() const { return list_.shapes.size(); }
+    void boxAt(size_t mark, const Rect& r, const BoxStyle& s);
     void roundFill(const Rect& r, float radius, const Color& c, uint8_t corners = CornersAll);
     // A stroke only, inside r.
     void roundOutline(const Rect& r, float radius, const Color& c, float width = 1, uint8_t corners = CornersAll);
@@ -111,6 +115,7 @@ private:
     };
     const AtlasGlyph* glyph(FontRole role, uint32_t cp);
     Shape shape(ShapeKind kind, float x0, float y0, float x1, float y1, const Color& c) const;
+    Shape boxShape(const Rect& r, const BoxStyle& s) const;
 
     DrawList list_;
     Atlas atlas_;

@@ -10,55 +10,64 @@
 
 namespace mf::ui {
 
-// Every color the UI draws comes from one of these slots. Defaults are
-// grayscale; settings may set any color.
-#define MF_THEME_SLOTS(X)                                  \
-    X(Background, "background", 0.110f)                    \
-    X(Panel, "panel", 0.140f)                              \
-    X(Border, "border", 0.250f)                            \
-    X(Text, "text", 0.860f)                                \
-    X(TextDim, "text-dim", 0.580f)                         \
-    X(TextFaint, "text-faint", 0.400f)                     \
-    X(Field, "field", 0.075f)                              \
-    X(Hover, "hover", 0.190f)                              \
-    X(Pressed, "pressed", 0.240f)                          \
-    X(Selection, "selection", 0.300f)                      \
-    X(Accent, "accent", 0.920f)                            \
-    X(Caret, "caret", 0.950f)                              \
-    X(TextSelection, "text-selection", 0.320f)             \
-    X(Ruler, "ruler", 0.130f)                              \
-    X(Grid, "grid", 0.165f)                                \
-    X(Playhead, "playhead", 0.960f)                        \
-    X(Marker, "marker", 0.720f)                            \
-    X(ClipMedia, "clip-media", 0.300f)                     \
-    X(ClipAudio, "clip-audio", 0.240f)                     \
-    X(ClipText, "clip-text", 0.360f)                       \
-    X(ClipSolid, "clip-solid", 0.330f)                     \
-    X(ClipGenerator, "clip-generator", 0.270f)             \
-    X(ClipScript, "clip-script", 0.200f)                   \
-    X(ClipLabel, "clip-label", 0.900f)                     \
-    X(ClipSelected, "clip-selected", 0.950f)               \
-    X(Waveform, "waveform", 0.560f)                        \
-    X(Transition, "transition", 0.700f)                    \
-    X(Keyframe, "keyframe", 0.900f)                        \
-    X(Curve, "curve", 0.800f)                              \
-    X(Meter, "meter", 0.620f)                              \
-    X(MeterPeak, "meter-peak", 0.950f)                     \
-    X(Error, "error", 1.000f)                              \
-    X(ErrorBackground, "error-background", 0.270f)         \
-    X(Warning, "warning", 0.750f)                          \
-    X(CodeKeyword, "code-keyword", 0.960f)                 \
-    X(CodeString, "code-string", 0.680f)                   \
-    X(CodeNumber, "code-number", 0.780f)                   \
-    X(CodeComment, "code-comment", 0.450f)                 \
-    X(LineNumber, "line-number", 0.350f)                   \
-    X(PreviewBackground, "preview-background", 0.050f)     \
-    X(GraphNode, "graph-node", 0.180f)                     \
-    X(GraphEdge, "graph-edge", 0.420f)                     \
-    X(GraphActive, "graph-active", 0.900f)
+// Every color the UI draws comes from one of these slots. Defaults follow
+// Blender's default dark theme; settings may set any color.
+#define MF_THEME_SLOTS(X)                                       \
+    X(Background, "background", "#161616")                      \
+    X(Panel, "panel", "#303030")                                \
+    X(Editor, "editor", "#1d1d1d")                              \
+    X(Border, "border", "#3d3d3d")                              \
+    X(Text, "text", "#e6e6e6")                                  \
+    X(TextDim, "text-dim", "#a6a6a6")                           \
+    X(TextFaint, "text-faint", "#737373")                       \
+    X(Widget, "widget", "#545454")                              \
+    X(Field, "field", "#1d1d1d")                                \
+    X(Hover, "hover", "#3b3b3b")                                \
+    X(Pressed, "pressed", "#656565")                            \
+    X(Selection, "selection", "#334d80")                        \
+    X(Accent, "accent", "#4772b3")                              \
+    X(Caret, "caret", "#71a8ff")                                \
+    X(TextSelection, "text-selection", "#3d5b8f")               \
+    X(PanelHeader, "panel-header", "#3d3d3d")                   \
+    X(PanelBody, "panel-body", "#383838")                       \
+    X(Menu, "menu", "#181818")                                  \
+    X(MenuHover, "menu-hover", "#4772b3")                       \
+    X(Shadow, "shadow", "#00000080")                            \
+    X(Emboss, "emboss", "#ffffff0d")                            \
+    X(Ruler, "ruler", "#2b2b2b")                                \
+    X(Grid, "grid", "#2a2a2a")                                  \
+    X(Playhead, "playhead", "#4772b3")                          \
+    X(Marker, "marker", "#d0d0d0")                              \
+    X(ClipMedia, "clip-media", "#4f6d96")                       \
+    X(ClipAudio, "clip-audio", "#2e8f8f")                       \
+    X(ClipText, "clip-text", "#8a7f5a")                         \
+    X(ClipSolid, "clip-solid", "#7f6a52")                       \
+    X(ClipGenerator, "clip-generator", "#6d5881")               \
+    X(ClipScript, "clip-script", "#6b7a45")                     \
+    X(ClipLabel, "clip-label", "#f2f2f2")                       \
+    X(ClipSelected, "clip-selected", "#ff8c00")                 \
+    X(Waveform, "waveform", "#9fd9d9")                          \
+    X(Transition, "transition", "#6a5fae")                      \
+    X(Keyframe, "keyframe", "#e6e6e6")                          \
+    X(KeyframeSelected, "keyframe-selected", "#ffbe32")         \
+    X(Curve, "curve", "#cccccc")                                \
+    X(Meter, "meter", "#4fb04f")                                \
+    X(MeterPeak, "meter-peak", "#e65050")                       \
+    X(Error, "error", "#ff5a5a")                                \
+    X(ErrorBackground, "error-background", "#4a2323")           \
+    X(Warning, "warning", "#f0b44a")                            \
+    X(CodeKeyword, "code-keyword", "#f58b4c")                   \
+    X(CodeString, "code-string", "#f2d077")                     \
+    X(CodeNumber, "code-number", "#5fb7f0")                     \
+    X(CodeComment, "code-comment", "#8a8a8a")                   \
+    X(LineNumber, "line-number", "#6e6e6e")                     \
+    X(PreviewBackground, "preview-background", "#141414")       \
+    X(GraphNode, "graph-node", "#3a3a3a")                       \
+    X(GraphEdge, "graph-edge", "#a0a0a0")                       \
+    X(GraphActive, "graph-active", "#ffffff")
 
 enum class Slot : int {
-#define MF_SLOT_ENUM(id, name, gray) id,
+#define MF_SLOT_ENUM(id, name, hex) id,
     MF_THEME_SLOTS(MF_SLOT_ENUM)
 #undef MF_SLOT_ENUM
     Count

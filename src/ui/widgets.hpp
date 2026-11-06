@@ -32,6 +32,7 @@ struct DragResult {
     bool changed = false;    // the value changed this frame
     bool ended = false;      // the drag that changed the value ended
     bool committed = false;  // a typed value was entered
+    bool canceled = false;   // Escape restored the value from before the drag
 };
 struct NumberStyle {
     double step = 0.01;  // per pixel of drag
@@ -39,8 +40,11 @@ struct NumberStyle {
     double max = std::numeric_limits<double>::infinity();
     int decimals = 2;
     std::string_view unit;
+    double snap = 0;  // Ctrl-drag increment; 0 picks ten drag steps
 };
-// Drag horizontally to change; click to type a value.
+// Blender's number field. Drag sideways to scrub: the pointer hides and never
+// hits the screen edge, Shift moves a tenth as fast, Ctrl snaps, and Escape
+// restores the value. Click to type a number or an expression such as 2*pi.
 DragResult numberField(Context& ui, const Rect& r, std::string_view label, double& value, const NumberStyle& style = {});
 DragResult slider(Context& ui, const Rect& r, std::string_view label, double& value, double min, double max, int decimals = 2);
 
@@ -54,7 +58,20 @@ void endScroll(Context& ui);
 // Scrolls so that [y, y + h) in content coordinates is visible.
 void scrollTo(Context& ui, std::string_view label, float y, float h, float viewHeight);
 
-// Popup menus. Open with ui.openPopup(id, position).
+// A collapsible panel, as in Blender's properties editor. beginPanel draws the
+// header row in r; when it returns true, draw the body below it, then call
+// endPanel with the body's bottom edge so the body gets its background.
+struct Panel {
+    bool open = false;
+    Rect header;
+    size_t mark = 0;
+};
+Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaultOpen = true);
+void endPanel(Context& ui, const Panel& p, float bottom);
+
+// Popup menus. Open with ui.openPopup(id, position). Typing in an open menu
+// filters its items by word starts, so "ad cl" finds "Add clip"; the arrow
+// keys move the highlight and Enter picks it.
 bool beginMenu(Context& ui, WidgetId id, float width = 0);
 bool menuItem(Context& ui, std::string_view label, std::string_view shortcut = {}, bool enabled = true, bool checked = false);
 void menuSeparator(Context& ui);
@@ -62,6 +79,10 @@ void endMenu(Context& ui);
 
 // Small glyph-free icons.
 void drawChevronDown(Context& ui, Vec center, float size, const Color& c);
+
+// True when every word of query starts a word of label, in order, or when
+// label contains query. Case-insensitive.
+bool menuMatches(std::string_view label, std::string_view query);
 
 // Formats a number with a fixed count of decimals, trimming trailing zeros.
 std::string formatNumber(double v, int decimals);

@@ -8,11 +8,11 @@ namespace {
 
 struct SlotInfo {
     const char* name;
-    float gray;
+    const char* hex;
 };
 
 constexpr SlotInfo kSlots[] = {
-#define MF_SLOT_INFO(id, name, gray) {name, gray},
+#define MF_SLOT_INFO(id, name, hex) {name, hex},
     MF_THEME_SLOTS(MF_SLOT_INFO)
 #undef MF_SLOT_INFO
 };
@@ -27,8 +27,7 @@ std::optional<Slot> parseSlot(std::string_view name) {
     return std::nullopt;
 }
 
-// Quantized to 8 bits so defaults survive a hex round trip.
-Color defaultColor(Slot s) { return Color::gray(std::round(kSlots[int(s)].gray * 255.0f) / 255.0f); }
+Color defaultColor(Slot s) { return parseColor(kSlots[int(s)].hex).value_or(Color{1, 0, 1, 1}); }
 
 Theme::Theme() {
     for (int i = 0; i < kSlotCount; ++i) colors[i] = defaultColor(Slot(i));

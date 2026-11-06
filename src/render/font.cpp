@@ -72,6 +72,16 @@ std::shared_ptr<Font> Font::load(const std::string& path, std::string* err) {
     return f;
 }
 
+std::shared_ptr<Font> Font::fromMemory(const std::string& name, const uint8_t* data, size_t size) {
+    std::lock_guard lock(libraryMutex());
+    FT_Face face = nullptr;
+    if (FT_New_Memory_Face(library(), data, FT_Long(size), 0, &face) != 0) return nullptr;
+    std::shared_ptr<Font> f(new Font());
+    f->face_ = face;
+    f->path_ = name;
+    return f;
+}
+
 std::shared_ptr<Font> Font::sans() {
     static std::shared_ptr<Font> f = firstAvailable({
         "/System/Library/Fonts/SFNS.ttf",

@@ -97,8 +97,8 @@ private:
                 shell.settingsChanged();
             }
         };
-        file("Interface font file", st.uiFont, "System sans");
-        file("Code font file", st.monoFont, "System monospace");
+        file("Interface font file", st.uiFont, "Inter (built in)");
+        file("Code font file", st.monoFont, "JetBrains Mono (built in)");
         if (contains("Settings file", filter_)) {
             Rect row = list.next(rowH_);
             std::string path = shell.settingsPath().empty() ? "Not saved" : shell.settingsPath();

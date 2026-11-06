@@ -1,6 +1,7 @@
 #include "fixtures.hpp"
 #include "ui/actions.hpp"
 #include "ui/code_editor.hpp"
+#include "ui/expr.hpp"
 #include "ui/settings.hpp"
 #include "ui/widgets.hpp"
 #include "ui_harness.hpp"
@@ -273,6 +274,166 @@ TEST(UiWidgets, NumberFieldDragsAndTypes) {
     h.frame(draw);
     EXPECT_TRUE(last.committed);
     EXPECT_DOUBLE_EQ(v, 2.5);
+}
+
+TEST(UiWidgets, NumberFieldScrubModifiersCancelAndMath) {
+    UiHarness h;
+    double v = 0;
+    DragResult last;
+    NumberStyle style{.step = 1, .min = -100, .max = 100, .decimals = 2, .unit = "px"};
+    bool canceled = false, ended = false;
+    auto draw = [&](Context& ui) {
+        last = numberField(ui, {0, 0, 200, 24}, "x", v, style);
+        canceled |= last.canceled;
+        ended |= last.ended;
+    };
+    // Shift scales motion by a tenth.
+    h.move(100, 10);
+    h.frame(draw);
+    h.press();
+    h.frame(draw);
+    h.in.mods = ModShift;
+    h.move(120, 10);
+    h.frame(draw);
+    EXPECT_DOUBLE_EQ(v, 2.0);
+    EXPECT_TRUE(h.ui->wantsRelativeMouse());
+    // Ctrl snaps to ten steps.
+    h.in.mods = ModCtrl;
+    h.move(124, 10);
+    h.frame(draw);
+    EXPECT_DOUBLE_EQ(v, 10.0) << "6 snaps to 10";
+    // Escape restores the value from before the drag.
+    h.in.mods = 0;
+    h.key(SDL_SCANCODE_ESCAPE);
+    h.frame(draw);
+    EXPECT_DOUBLE_EQ(v, 0.0);
+    EXPECT_TRUE(canceled);
+    EXPECT_TRUE(ended);
+    h.move(180, 10);
+    h.frame(draw);
+    EXPECT_DOUBLE_EQ(v, 0.0) << "motion after cancel does nothing";
+    h.release();
+    h.frame(draw);
+
+    // In relative mode the pointer stays put and motion comes from the input.
+    h.in.relative = true;
+    h.move(100, 10);
+    h.frame(draw);
+    h.press();
+    h.frame(draw);
+    h.in.motion = {5, 0};
+    h.frame(draw);
+    h.in.motion = {3, 0};
+    h.frame(draw);
+    EXPECT_DOUBLE_EQ(v, 8.0);
+    h.in.motion = {};
+    h.release();
+    h.frame(draw);
+    h.in.relative = false;
+
+    // Typed math, with the unit allowed.
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    h.in.text = "2*pi + 1 px";
+    h.frame(draw);
+    h.key(SDL_SCANCODE_RETURN);
+    h.frame(draw);
+    EXPECT_TRUE(last.committed);
+    EXPECT_NEAR(v, 2 * M_PI + 1, 1e-9);
+}
+
+TEST(UiExpr, EvaluatesMathAndRejectsTheRest) {
+    EXPECT_EQ(evalNumber("42"), 42.0);
+    EXPECT_EQ(evalNumber(" -1.5 "), -1.5);
+    EXPECT_NEAR(*evalNumber("sqrt(2)^2"), 2.0, 1e-12);
+    EXPECT_NEAR(*evalNumber("floor(pi*100)/100"), 3.14, 1e-12);
+    std::string err;
+    EXPECT_FALSE(evalNumber("os.exit()", &err));
+    EXPECT_FALSE(err.empty());
+    EXPECT_FALSE(evalNumber("1/0"));
+    EXPECT_FALSE(evalNumber("'text'"));
+    EXPECT_FALSE(evalNumber("(function() while true do end end)()"));
+}
+
+TEST(UiWidgets, MenuFiltersByWordInitials) {
+    EXPECT_TRUE(menuMatches("Add Text Clip", "a t c"));
+    EXPECT_TRUE(menuMatches("Add Text Clip", "add cl"));
+    EXPECT_TRUE(menuMatches("Add Text Clip", "text"));
+    EXPECT_FALSE(menuMatches("Add Text Clip", "clip add"));
+    EXPECT_TRUE(menuMatches("Timeline##view", "time"));
+    EXPECT_FALSE(menuMatches("Timeline##view", "view"));
+
+    UiHarness h;
+    std::vector<std::string> options{"preview", "timeline", "media", "scopes"};
+    int index = 0;
+    auto draw = [&](Context& ui) { dropdown(ui, {0, 0, 120, 24}, "view", index, options); };
+    h.move(10, 10);
+    h.frame(draw);
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    h.in.text = "sc";
+    h.frame(draw);
+    EXPECT_TRUE(h.ui->typing()) << "an open menu takes plain keys";
+    h.key(SDL_SCANCODE_RETURN);
+    h.frame(draw);
+    EXPECT_EQ(index, 3);
+    EXPECT_EQ(h.ui->popup(), 0u);
+
+    // Escape clears the filter first, then closes.
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    h.in.text = "m";
+    h.frame(draw);
+    h.key(SDL_SCANCODE_ESCAPE);
+    h.frame(draw);
+    EXPECT_NE(h.ui->popup(), 0u);
+    h.key(SDL_SCANCODE_DOWN);
+    h.key(SDL_SCANCODE_DOWN);
+    h.frame(draw);
+    h.key(SDL_SCANCODE_RETURN);
+    h.frame(draw);
+    EXPECT_EQ(index, 1) << "the first Down lights the first item, the second Down the next";
+}
+
+TEST(UiWidgets, PanelsCollapseAndDrawUnderTheirContent) {
+    UiHarness h;
+    bool open = false;
+    bool clicked = false;
+    auto draw = [&](Context& ui) {
+        Panel p = beginPanel(ui, {0, 0, 200, 24}, "Transform");
+        open = p.open;
+        float y = 24;
+        if (p.open) {
+            clicked |= button(ui, {8, y, 184, 24}, "Reset");
+            y += 24;
+        }
+        endPanel(ui, p, y);
+    };
+    h.move(100, 36);
+    h.frame(draw);
+    EXPECT_TRUE(open);
+    // The body box is inserted under the button, so the button still shows.
+    SDL_Color body = h.pixel(4, 44), btn = h.pixel(100, 36);
+    EXPECT_NE(body.r, btn.r);
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    EXPECT_TRUE(clicked);
+    h.move(100, 12);
+    h.frame(draw);
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    h.frame(draw);
+    EXPECT_FALSE(open);
 }
 
 TEST(UiWidgets, DropdownMenuBlocksClicksUnderneath) {

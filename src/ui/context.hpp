@@ -27,6 +27,10 @@ struct Input {
     std::vector<KeyChord> keys;  // presses and repeats not taken by actions
     std::string text;            // typed text
     uint8_t mods = 0;
+    // While the platform holds the pointer in relative mode, mouse stays put
+    // and motion carries the movement, so a drag never hits the screen edge.
+    bool relative = false;
+    Vec motion;
 };
 
 enum class Cursor { Arrow, Text, ResizeH, ResizeV, Hand, Move };
@@ -102,6 +106,12 @@ public:
     bool anyActive() const { return active_ != 0; }
     void setCursor(Cursor c) { cursor_ = c; }
     Cursor cursor() const { return cursor_; }
+    // Asks the platform to hide the pointer and report relative motion while
+    // a value is scrubbed. Call every frame it is needed.
+    void requestRelativeMouse() { relativeNext_ = true; }
+    bool wantsRelativeMouse() const { return relativeNext_; }
+    // Pointer movement this frame, from relative motion when the platform gives it.
+    Vec motion() const { return in_.relative ? in_.motion : Vec{in_.mouse.x - prevMouse_.x, in_.mouse.y - prevMouse_.y}; }
     // Wheel movement over r, consumed by the first caller.
     Vec takeWheel(const Rect& r);
     // Records a widget that takes no input, such as a disabled button, so
@@ -181,6 +191,7 @@ private:
     bool typing_ = false, typingNext_ = false;
     TextState text_;
     Cursor cursor_ = Cursor::Arrow;
+    bool relativeNext_ = false;
     bool wheelTaken_ = false;
     std::vector<std::pair<Rect, std::function<void()>>> overlays_;
     std::vector<Rect> blockers_;

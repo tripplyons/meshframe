@@ -42,6 +42,15 @@ void DrawList::add(const Shape& s, const Texture* image) {
     ++batches.back().count;
 }
 
+void DrawList::insert(size_t at, const Shape& s) {
+    if (at >= shapes.size()) return add(s);
+    size_t b = 0;
+    while (b + 1 < batches.size() && batches[b + 1].first <= at) ++b;
+    ++batches[b].count;
+    for (size_t k = b + 1; k < batches.size(); ++k) ++batches[k].first;
+    shapes.insert(shapes.begin() + ptrdiff_t(at), s);
+}
+
 // ---- coverage ----------------------------------------------------------------------
 //
 // Everything below mirrors the fragment shader in gpu_renderer.cpp.
@@ -52,7 +61,6 @@ struct V2 {
     float x, y;
 };
 V2 operator-(V2 a, V2 b) { return {a.x - b.x, a.y - b.y}; }
-V2 operator+(V2 a, V2 b) { return {a.x + b.x, a.y + b.y}; }
 V2 operator*(V2 a, float s) { return {a.x * s, a.y * s}; }
 float dot(V2 a, V2 b) { return a.x * b.x + a.y * b.y; }
 float len(V2 a) { return std::sqrt(dot(a, a)); }

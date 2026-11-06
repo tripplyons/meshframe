@@ -36,6 +36,8 @@ public:
 
     // Loads (or returns the already loaded) font at path. Null on failure.
     static std::shared_ptr<Font> load(const std::string& path, std::string* err = nullptr);
+    // Loads a font from bytes that outlive it, such as an embedded file. name stands in for the path.
+    static std::shared_ptr<Font> fromMemory(const std::string& name, const uint8_t* data, size_t size);
     // System UI font and monospace font; never null when any fallback exists.
     static std::shared_ptr<Font> sans();
     static std::shared_ptr<Font> mono();

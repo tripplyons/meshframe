@@ -1,5 +1,7 @@
 #include "ui/painter.hpp"
 
+#include "ui/fonts.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -22,8 +24,8 @@ Painter::Painter() {
     atlas_.size = kAtlasSize;
     atlas_.alpha.assign(size_t(kAtlasSize) * kAtlasSize, 0);
     list_.atlas = &atlas_;
-    setFont(FontRole::Ui, Font::sans(), 13);
-    setFont(FontRole::Mono, Font::mono(), 13);
+    setFont(FontRole::Ui, bundledSans(), 13);
+    setFont(FontRole::Mono, bundledMono(), 13);
 }
 
 void Painter::setFont(FontRole role, std::shared_ptr<Font> font, float px) {
@@ -137,7 +139,14 @@ void Painter::triangle(Vec a, Vec b, Vec c, const Color& col) {
 void Painter::circle(Vec c, float rad, const Color& col) { roundFill({c.x - rad, c.y - rad, 2 * rad, 2 * rad}, rad, col); }
 
 void Painter::box(const Rect& r, const BoxStyle& st) {
-    if (r.empty()) return;
+    if (!r.empty()) list_.add(boxShape(r, st));
+}
+
+void Painter::boxAt(size_t mark, const Rect& r, const BoxStyle& st) {
+    if (!r.empty()) list_.insert(mark, boxShape(r, st));
+}
+
+Shape Painter::boxShape(const Rect& r, const BoxStyle& st) const {
     Shape s = shape(ShapeKind::Box, r.x, r.y, r.r(), r.b(), st.top);
     put(s.fill1, st.bottom);
     put(s.stroke, st.stroke);
@@ -146,7 +155,7 @@ void Painter::box(const Rect& r, const BoxStyle& st) {
     s.rTR = st.corners & CornerTR ? st.radius : 0;
     s.rBR = st.corners & CornerBR ? st.radius : 0;
     s.rBL = st.corners & CornerBL ? st.radius : 0;
-    list_.add(s);
+    return s;
 }
 
 void Painter::roundFill(const Rect& r, float radius, const Color& c, uint8_t corners) {

@@ -3,6 +3,7 @@
 #include "model/edit.hpp"
 #include "model/path_edit.hpp"
 #include "render/image.hpp"
+#include "ui/fonts.hpp"
 #include "ui/widgets.hpp"
 
 #include <fmt/format.h>
@@ -141,7 +142,7 @@ void Shell::applyFonts(float scale) {
             if (auto f = Font::load(path, &err)) return f;
             notify(fmt::format("Cannot load font {}: {}", path, err), true);
         }
-        return mono ? Font::mono() : Font::sans();
+        return mono ? bundledMono() : bundledSans();
     };
     painter_.setFont(FontRole::Ui, load(settings_.uiFont, false), std::round(settings_.uiSize * scale));
     painter_.setFont(FontRole::Mono, load(settings_.monoFont, true), std::round(settings_.monoSize * scale));

@@ -29,6 +29,7 @@ void Context::beginFrame(const Input& in, Rect screen, float scale, double now) 
     hotNext_ = 0;
     activeSeen_ = false;
     cursor_ = Cursor::Arrow;
+    relativeNext_ = false;
     wheelTaken_ = false;
     wantsFrame_ = false;
     focusClaimed_ = false;

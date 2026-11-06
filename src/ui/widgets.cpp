@@ -1,11 +1,14 @@
 #include "ui/widgets.hpp"
 
+#include "ui/expr.hpp"
+#include "ui/style.hpp"
+
 #include <SDL3/SDL_clipboard.h>
 #include <SDL3/SDL_stdinc.h>
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <charconv>
+#include <cctype>
 #include <cmath>
 
 namespace mf::ui {
@@ -26,36 +29,33 @@ std::string formatNumber(double v, int decimals) {
     return s;
 }
 
-void drawChevronDown(Context& ui, Vec c, float size, const Color& col) {
-    float h = size * 0.5f;
-    ui.painter.triangle({c.x - size, c.y - h}, {c.x + size, c.y - h}, {c.x, c.y + h}, col);
-}
+void drawChevronDown(Context& ui, Vec c, float size, const Color& col) { disclosure(ui, c, size, true, col); }
 
 bool button(Context& ui, const Rect& r, std::string_view label, bool selected, bool enabled) {
     WidgetId id = ui.id(label);
     Hit h;
     if (enabled) h = ui.interact(id, r);
     else ui.markItem(id, r);
-    Color bg = selected ? ui.col(Slot::Selection) : ui.col(Slot::Panel);
-    if (h.held) bg = ui.col(Slot::Pressed);
-    else if (h.hovered) bg = selected ? ui.col(Slot::Selection) : ui.col(Slot::Hover);
-    ui.painter.fill(r, bg);
-    ui.painter.textIn(r.inset(ui.dp(4), 0), displayLabel(label), enabled ? ui.col(Slot::Text) : ui.col(Slot::TextFaint), Align::Center);
+    Color base = selected ? ui.col(Slot::Accent) : ui.col(Slot::Widget);
+    if (!enabled) base = withAlpha(base, 0.5f);
+    Rect b = widgetBox(ui, r, widgetInner(base, h.hovered, h.held));
+    Color text = !enabled ? ui.col(Slot::TextFaint) : selected ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
+    ui.painter.textIn(b.inset(ui.dp(4), 0), displayLabel(label), text, Align::Center);
     return h.clicked;
 }
 
 bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value) {
     WidgetId id = ui.id(label);
     Hit h = ui.interact(id, r);
-    if (h.hovered) ui.painter.fill(r, ui.col(Slot::Hover));
-    float box = ui.dp(12);
+    float box = std::min(ui.dp(15), r.h - ui.dp(4));
     Rect b{r.x + ui.dp(4), r.y + std::floor((r.h - box) / 2), box, box};
-    ui.painter.fill(b, ui.col(Slot::Field));
-    ui.painter.outline(b, ui.col(Slot::TextFaint));
-    if (value) ui.painter.fill(b.inset(ui.dp(3)), ui.col(Slot::Accent));
+    Color inner = widgetInner(value ? ui.col(Slot::Accent) : ui.col(Slot::Widget), h.hovered, h.held);
+    ui.painter.roundFill({b.x, b.y + ui.dp(1), b.w, b.h}, ui.dp(3), ui.col(Slot::Emboss));
+    ui.painter.box(b, {shade(inner, 0.02f), shade(inner, -0.015f), ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)), ui.dp(3)});
+    if (value) checkMark(ui, b.inset(ui.dp(1)), {1, 1, 1, 1});
     Rect t = r;
     cutLeft(t, box + ui.dp(10));
-    ui.painter.textIn(t, displayLabel(label), ui.col(Slot::Text));
+    ui.painter.textIn(t, displayLabel(label), h.hovered ? shade(ui.col(Slot::Text), 0.1f) : ui.col(Slot::Text));
     if (h.clicked) {
         value = !value;
         return true;
@@ -67,94 +67,196 @@ bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value) {
 
 namespace {
 
+std::string lower(std::string_view s) {
+    std::string out(s);
+    for (char& c : out) c = char(std::tolower(uint8_t(c)));
+    return out;
+}
+
+std::vector<std::string_view> words(std::string_view s) {
+    std::vector<std::string_view> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && !std::isalnum(uint8_t(s[i])) && !(uint8_t(s[i]) & 0x80)) ++i;
+        size_t start = i;
+        while (i < s.size() && (std::isalnum(uint8_t(s[i])) || (uint8_t(s[i]) & 0x80))) ++i;
+        if (i > start) out.push_back(s.substr(start, i - start));
+    }
+    return out;
+}
+
 struct MenuState {
     WidgetId id = 0;
     Rect area;
     float y = 0;
     size_t mark = 0;
-    int count = 0;
+    int count = 0;     // items laid out
+    int matches = 0;   // items that pass the filter
+    int activate = -1; // match index Enter picked
 };
 MenuState g_menu;
 
+// Typing and keyboard highlight of the open menu.
+struct MenuSearch {
+    WidgetId id = 0;
+    std::string query;
+    int highlight = -1;
+    int lastMatches = 0;
+};
+MenuSearch g_search;
+
 }  // namespace
 
+bool menuMatches(std::string_view label, std::string_view query) {
+    std::string l = lower(displayLabel(label)), q = lower(query);
+    auto qw = words(q);
+    if (qw.empty()) return true;
+    auto lw = words(l);
+    size_t k = 0;
+    for (std::string_view w : lw)
+        if (k < qw.size() && w.starts_with(qw[k])) ++k;
+    if (k == qw.size()) return true;
+    return l.find(q) != std::string::npos;
+}
+
 bool beginMenu(Context& ui, WidgetId id, float width) {
+    if (!ui.popupOpen(id)) {
+        if (g_search.id == id) g_search = {};
+        return false;
+    }
+    if (g_search.id != id) g_search = {id, {}, -1, 0};
+    // Keys the menu takes: typing filters, arrows move, Enter picks, Escape
+    // clears the filter and then closes. Plain keys skip actions while a menu is open.
+    ui.setTyping();
+    int activate = -1;
+    for (const KeyChord& k : ui.input().keys) {
+        if (k.mods & (ModCtrl | ModGui | ModAlt)) continue;
+        switch (k.key) {
+        case SDL_SCANCODE_BACKSPACE:
+            if (!g_search.query.empty()) {
+                g_search.query.erase(prevBoundary(g_search.query, g_search.query.size()));
+                g_search.highlight = 0;
+            }
+            break;
+        case SDL_SCANCODE_ESCAPE:
+            if (g_search.query.empty()) ui.closePopup();
+            g_search.query.clear();
+            g_search.highlight = -1;
+            break;
+        case SDL_SCANCODE_DOWN: g_search.highlight = std::min(g_search.highlight + 1, std::max(0, g_search.lastMatches - 1)); break;
+        case SDL_SCANCODE_UP: g_search.highlight = std::max(0, g_search.highlight - 1); break;
+        case SDL_SCANCODE_RETURN:
+        case SDL_SCANCODE_KP_ENTER: activate = std::max(0, g_search.highlight); break;
+        default: break;
+        }
+    }
+    std::string typed = ui.input().text;
+    std::erase_if(typed, [](char c) { return uint8_t(c) < 0x20; });
+    if (!typed.empty()) {
+        g_search.query += typed;
+        g_search.highlight = 0;
+    }
+    for (SDL_Scancode sc : {SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_DOWN, SDL_SCANCODE_UP, SDL_SCANCODE_RETURN})
+        ui.consumeKey(sc);
     if (!ui.popupOpen(id)) return false;
+
     Vec pos = ui.popupPos();
     if (width <= 0) width = ui.dp(200);
     float lastH = ui.popupHeight(id);
     Rect s = ui.screen();
     pos.x = std::clamp(pos.x, s.x, std::max(s.x, s.r() - width));
     if (lastH > 0 && pos.y + lastH > s.b()) pos.y = std::max(s.y, s.b() - lastH);
-    g_menu = {id, {pos.x, pos.y, width, 0}, pos.y + ui.dp(4), ui.overlayMark(), 0};
+    g_menu = {id, {pos.x, pos.y, width, 0}, pos.y + ui.dp(4), ui.overlayMark(), 0, 0, activate};
     ui.setInOverlay(true);
     ui.pushId(id);
+    if (!g_search.query.empty()) {
+        Rect r{g_menu.area.x, g_menu.y, width, ui.rowHeight()};
+        g_menu.y += r.h + ui.dp(4);
+        std::string q = g_search.query;
+        ui.overlay(r, [&ui, r, q] {
+            Rect f = r.inset(ui.dp(4), ui.dp(1));
+            ui.painter.box(f, {ui.col(Slot::Field), ui.col(Slot::Field), ui.col(Slot::Accent), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
+            Rect t = f.inset(ui.dp(8), 0);
+            float w = ui.painter.text(t.x, t.y + std::floor((t.h - ui.painter.lineHeight()) / 2), q, ui.col(Slot::Text));
+            ui.painter.fill({t.x + w + ui.dp(1), t.y + ui.dp(4), std::max(1.0f, ui.dp(1)), t.h - ui.dp(8)}, ui.col(Slot::Caret));
+        });
+    }
     return true;
 }
 
 bool menuItem(Context& ui, std::string_view label, std::string_view shortcut, bool enabled, bool checked) {
+    if (!g_search.query.empty() && !menuMatches(label, g_search.query)) return false;
+    int index = g_menu.matches++;
     Rect r{g_menu.area.x, g_menu.y, g_menu.area.w, ui.rowHeight()};
     g_menu.y += r.h;
     ++g_menu.count;
     WidgetId id = ui.id(label);
     Hit h = enabled ? ui.interact(id, r) : Hit{};
+    if (h.hovered && ui.motion().x * ui.motion().x + ui.motion().y * ui.motion().y > 0) g_search.highlight = index;
     std::string text(displayLabel(label)), keys(shortcut);
-    bool hovered = h.hovered;
-    ui.overlay(r, [&ui, r, text, keys, hovered, enabled, checked] {
-        if (hovered) ui.painter.fill(r, ui.col(Slot::Selection));
-        Rect t = r.inset(ui.dp(10), 0);
-        Rect mark = cutLeft(t, ui.dp(14));
-        if (checked) ui.painter.fill(Rect{mark.x, mark.y + std::floor(mark.h / 2) - ui.dp(3), ui.dp(6), ui.dp(6)}, ui.col(Slot::Accent));
-        Color c = enabled ? ui.col(Slot::Text) : ui.col(Slot::TextFaint);
+    bool lit = enabled && (h.hovered || index == g_search.highlight);
+    ui.overlay(r, [&ui, r, text, keys, lit, enabled, checked] {
+        if (lit) ui.painter.roundFill(r.inset(ui.dp(4), ui.dp(1)), widgetRadius(ui), ui.col(Slot::MenuHover));
+        Rect t = r.inset(ui.dp(12), 0);
+        Rect mark = cutLeft(t, ui.dp(16));
+        if (checked) checkMark(ui, {mark.x - ui.dp(2), mark.y + std::floor(mark.h / 2) - ui.dp(6), ui.dp(12), ui.dp(12)}, ui.col(Slot::Text));
+        Color c = !enabled ? ui.col(Slot::TextFaint) : lit ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
         if (!keys.empty()) {
             float kw = ui.painter.measure(keys);
-            ui.painter.textIn(cutRight(t, kw), keys, ui.col(Slot::TextDim), Align::Right);
+            ui.painter.textIn(cutRight(t, kw), keys, lit ? c : ui.col(Slot::TextFaint), Align::Right);
         }
         ui.painter.textIn(t, text, c);
     });
-    if (h.clicked) {
+    if (h.clicked || (enabled && g_menu.activate == index)) {
         ui.closePopup();
+        g_search = {};
         return true;
     }
     return false;
 }
 
 void menuSeparator(Context& ui) {
+    if (!g_search.query.empty()) return;
     Rect r{g_menu.area.x, g_menu.y, g_menu.area.w, ui.dp(9)};
     g_menu.y += r.h;
-    ui.overlay(r, [&ui, r] { ui.painter.hline(r.x, r.r(), r.y + std::floor(r.h / 2), ui.col(Slot::Border)); });
+    ui.overlay(r, [&ui, r] {
+        ui.painter.hline(r.x + ui.dp(8), r.r() - ui.dp(8), r.y + std::floor(r.h / 2), withAlpha(ui.col(Slot::Text), 0.1f));
+    });
 }
 
 void endMenu(Context& ui) {
     ui.popId();
     ui.setInOverlay(false);
+    if (g_menu.matches == 0 && !g_search.query.empty()) {
+        Rect r{g_menu.area.x, g_menu.y, g_menu.area.w, ui.rowHeight()};
+        g_menu.y += r.h;
+        ui.overlay(r, [&ui, r] { ui.painter.textIn(r.inset(ui.dp(28), 0), "No matches", ui.col(Slot::TextFaint)); });
+    }
+    g_search.lastMatches = g_menu.matches;
+    if (g_search.highlight >= g_menu.matches) g_search.highlight = g_menu.matches - 1;
     Rect area = g_menu.area;
     area.h = g_menu.y + ui.dp(4) - area.y;
     ui.popupHeight(g_menu.id) = area.h;
-    ui.overlayAt(g_menu.mark, area, [&ui, area] {
-        ui.painter.fill(area, ui.col(Slot::Panel));
-        ui.painter.outline(area, ui.col(Slot::Border));
-    });
+    ui.overlayAt(g_menu.mark, area, [&ui, area] { popupBox(ui, area); });
 }
 
 bool dropdown(Context& ui, const Rect& r, std::string_view label, int& index, std::span<const std::string> options) {
     WidgetId id = ui.id(label);
     Hit h = ui.interact(id, r);
     bool open = ui.popupOpen(id);
-    Color bg = open || h.held ? ui.col(Slot::Pressed) : h.hovered ? ui.col(Slot::Hover) : ui.col(Slot::Field);
-    ui.painter.fill(r, bg);
-    Rect t = r.inset(ui.dp(6), 0);
+    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Field), h.hovered || open, h.held));
+    Rect t = b.inset(ui.dp(7), 0);
     Rect arrow = cutRight(t, ui.dp(10));
     drawChevronDown(ui, {arrow.x + arrow.w / 2, arrow.y + arrow.h / 2}, ui.dp(3.5f), ui.col(Slot::TextDim));
     std::string_view current = index >= 0 && size_t(index) < options.size() ? std::string_view(options[index]) : std::string_view();
     ui.painter.textIn(t, current, ui.col(Slot::Text));
     if (h.clicked) {
         if (open) ui.closePopup();
-        else ui.openPopup(id, {r.x, r.b()});
+        else ui.openPopup(id, {b.x, b.b() + ui.dp(1)});
     }
     bool changed = false;
-    float width = r.w;
-    for (const auto& o : options) width = std::max(width, ui.painter.measure(o) + ui.dp(44));
+    float width = b.w;
+    for (const auto& o : options) width = std::max(width, ui.painter.measure(o) + ui.dp(52));
     if (beginMenu(ui, id, width)) {
         for (size_t i = 0; i < options.size(); ++i) {
             ui.pushId(uint64_t(i));
@@ -168,6 +270,37 @@ bool dropdown(Context& ui, const Rect& r, std::string_view label, int& index, st
         ui.markItem(id, {});  // no tooltip for the dropdown while its menu is open
     }
     return changed;
+}
+
+// ---- panels -----------------------------------------------------------------------
+
+Panel beginPanel(Context& ui, const Rect& r, std::string_view label, bool defaultOpen) {
+    WidgetId id = ui.id(label);
+    double& state = ui.number(id ^ 0x2545f491);
+    if (state == 0) state = defaultOpen ? 1 : -1;
+    Hit h = ui.interact(id, r);
+    if (h.clicked) state = -state;
+    Panel p;
+    p.open = state > 0;
+    p.header = r.inset(ui.dp(4), ui.dp(1));
+    p.mark = ui.painter.mark();
+    float radius = widgetRadius(ui);
+    Color head = h.hovered ? shade(ui.col(Slot::PanelHeader), 0.03f) : ui.col(Slot::PanelHeader);
+    ui.painter.roundFill(p.header, radius, head, p.open ? CornersTop : CornersAll);
+    Rect t = p.header.inset(ui.dp(8), 0);
+    Rect icon = cutLeft(t, ui.dp(14));
+    disclosure(ui, {icon.x + icon.w / 2 - ui.dp(2), icon.y + icon.h / 2}, ui.dp(3.5f), p.open, ui.col(Slot::TextDim));
+    ui.painter.textIn(t, displayLabel(label), ui.col(Slot::Text));
+    ui.tooltip(p.open ? "Click to collapse" : "Click to expand");
+    return p;
+}
+
+void endPanel(Context& ui, const Panel& p, float bottom) {
+    if (!p.open) return;
+    Rect body{p.header.x, p.header.b(), p.header.w, bottom - p.header.b() + ui.dp(4)};
+    if (body.h <= 0) return;
+    Color c = ui.col(Slot::PanelBody);
+    ui.painter.boxAt(p.mark, body, {c, c, {0, 0, 0, 0}, 0, widgetRadius(ui), CornersBottom});
 }
 
 // ---- text editing ---------------------------------------------------------------
@@ -200,7 +333,8 @@ FieldResult editLine(Context& ui, WidgetId id, const Rect& r, const Hit& h, Font
         ts.caret += s.size();
         ts.anchor = ts.caret;
     };
-    Rect inner = r.inset(ui.dp(6), 0);
+    Rect box = r.inset(ui.dp(1));
+    Rect inner = box.inset(ui.dp(7), 0);
     auto caretAt = [&](float mx) {
         auto stops = ui.painter.caretStops(b, role);
         float x = mx - inner.x + ts.scroll;
@@ -301,16 +435,18 @@ FieldResult editLine(Context& ui, WidgetId id, const Rect& r, const Hit& h, Font
     if (cx - ts.scroll < 0) ts.scroll = cx;
     if (stops.back() - ts.scroll < inner.w) ts.scroll = std::max(0.0f, stops.back() - inner.w + ui.dp(2));
 
-    ui.painter.fill(r, ui.col(Slot::Field));
+    // An editing field is darker, with an accent outline, as in Blender.
+    Color field = shade(ui.col(Slot::Field), -0.02f);
+    ui.painter.box(box, {field, field, ui.col(Slot::Accent), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
     ui.painter.pushClip(inner);
     float lh = ui.painter.lineHeight(role);
     float ty = r.y + std::floor((r.h - lh) / 2);
     if (ts.caret != ts.anchor) {
         float x0 = stops[selMin()] - ts.scroll, x1 = stops[selMax()] - ts.scroll;
-        ui.painter.fill({inner.x + x0, ty, x1 - x0, lh}, ui.col(Slot::TextSelection));
+        ui.painter.roundFill({inner.x + x0, ty, x1 - x0, lh}, ui.dp(2), ui.col(Slot::TextSelection));
     }
     ui.painter.text(inner.x - ts.scroll, ty, b, ui.col(Slot::Text), role);
-    ui.painter.fill({inner.x + cx - ts.scroll, ty, std::max(1.0f, ui.dp(1)), lh}, ui.col(Slot::Caret));
+    ui.painter.fill({inner.x + cx - ts.scroll, ty, std::max(1.0f, ui.dp(1.5f)), lh}, ui.col(Slot::Caret));
     ui.painter.popClip();
     res.editing = true;
     return res;
@@ -363,21 +499,11 @@ FieldResult textField(Context& ui, const Rect& r, std::string_view label, std::s
         }
         return res;
     }
-    ui.painter.fill(r, h.hovered ? ui.col(Slot::Hover) : ui.col(Slot::Field));
-    Rect inner = r.inset(ui.dp(6), 0);
+    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Field), h.hovered, false));
+    Rect inner = b.inset(ui.dp(7), 0);
     if (value.empty() && !placeholder.empty()) ui.painter.textIn(inner, placeholder, ui.col(Slot::TextFaint), Align::Left, role);
     else ui.painter.textIn(inner, value, ui.col(Slot::Text), Align::Left, role);
     return res;
-}
-
-static std::optional<double> parseDouble(std::string_view s) {
-    while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
-    while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
-    if (!s.empty() && s.front() == '+') s.remove_prefix(1);
-    double d = 0;
-    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), d);
-    if (ec != std::errc() || s.empty()) return std::nullopt;
-    return d;
 }
 
 DragResult numberField(Context& ui, const Rect& r, std::string_view label, double& value, const NumberStyle& st) {
@@ -385,8 +511,10 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
     Hit h = ui.interact(id, r);
     DragResult res;
     auto clamp = [&](double v) { return std::clamp(v, st.min, st.max); };
-    auto apply = [&](const std::string& text) {
-        if (auto d = parseDouble(text); d && clamp(*d) != value) {
+    auto apply = [&](std::string text) {
+        // A unit typed after the number, such as "1920 px", is the field's own.
+        if (!st.unit.empty() && text.size() > st.unit.size() && text.ends_with(st.unit)) text.resize(text.size() - st.unit.size());
+        if (auto d = evalNumber(text); d && clamp(*d) != value) {
             value = clamp(*d);
             res.committed = res.changed = true;
         }
@@ -406,41 +534,71 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
         return res;
     }
 
+    // Drag state: 0 idle, 1 pressed, 2 scrubbing, 3 canceled until release.
     double& start = ui.number(id);
-    double& dragging = ui.number(id ^ 0x5bd1e995);
-    if (h.hovered || h.held) ui.setCursor(Cursor::ResizeH);
+    double& raw = ui.number(id ^ 0x27d4eb2f);
+    double& moved = ui.number(id ^ 0x165667b1);
+    double& state = ui.number(id ^ 0x5bd1e995);
+    if (h.hovered && state == 0) ui.setCursor(Cursor::ResizeH);
     if (h.pressed) {
-        start = value;
-        dragging = 0;
+        start = raw = value;
+        moved = 0;
+        state = 1;
     }
-    if (h.held) {
-        float dx = ui.mouse().x - h.origin.x;
-        if (dragging == 0 && std::abs(dx) > ui.dp(3)) dragging = 1;
-        if (dragging != 0) {
-            double fine = (ui.input().mods & ModShift) ? 0.1 : 1.0;
-            double v = start + double(dx / ui.dp(1)) * st.step * fine;
+    if (h.held && state != 3) {
+        float dx = ui.motion().x;
+        moved += std::abs(dx);
+        if (state == 1 && moved > ui.dp(3)) {
+            state = 2;
+            res.began = true;
+        }
+        if (state == 2) {
+            ui.requestRelativeMouse();
+            ui.setTyping();  // Escape cancels the drag instead of running an action
+            uint8_t mods = ui.input().mods;
+            double fine = (mods & ModShift) ? 0.1 : 1.0;
+            raw += double(dx / ui.dp(1)) * st.step * fine;
+            double v = raw;
+            if (mods & ModCtrl) {
+                double snap = st.snap > 0 ? st.snap : st.step * 10;
+                if (mods & ModShift) snap /= 10;
+                v = std::round(v / snap) * snap;
+            }
             if (st.decimals >= 0) v = std::round(v * std::pow(10.0, st.decimals)) / std::pow(10.0, st.decimals);
             v = clamp(v);
-            if (dragging == 1) {
-                res.began = true;
-                dragging = 2;
-            }
             if (v != value) {
                 value = v;
                 res.changed = true;
             }
+            if (ui.key(SDL_SCANCODE_ESCAPE)) {
+                ui.consumeKey(SDL_SCANCODE_ESCAPE);
+                if (value != start) res.changed = true;
+                value = start;
+                res.canceled = res.ended = true;
+                state = 3;
+            }
         }
     }
     if (h.released) {
-        if (dragging == 0 && h.clicked) startEditing(ui, id, formatNumber(value, std::max(st.decimals, 0)), true);
-        else if (dragging != 0) res.ended = true;
-        dragging = 0;
+        if (state == 1 && h.clicked) startEditing(ui, id, formatNumber(value, std::max(st.decimals, 0)), true);
+        else if (state == 2) res.ended = true;
+        state = 0;
     }
-    ui.tooltip("Drag to change, with Shift for fine steps. Click to type a value.");
-    ui.painter.fill(r, h.held ? ui.col(Slot::Pressed) : h.hovered ? ui.col(Slot::Hover) : ui.col(Slot::Field));
+    ui.tooltip("Drag to change: Shift for fine steps, Ctrl to snap, Esc to cancel. Click to type a value or an expression such as 2*pi.");
+
+    bool active = state == 2;
+    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Widget), h.hovered, active));
+    // Blender's step arrows show on hover.
+    if ((h.hovered || active) && b.w > ui.dp(60)) {
+        Color a = ui.col(Slot::TextDim);
+        float s = ui.dp(3.5f), cy = b.y + b.h / 2;
+        float lx = b.x + ui.dp(8), rx = b.r() - ui.dp(8);
+        ui.painter.triangle({lx + s * 0.5f, cy - s}, {lx + s * 0.5f, cy + s}, {lx - s * 0.5f, cy}, a);
+        ui.painter.triangle({rx - s * 0.5f, cy - s}, {rx - s * 0.5f, cy + s}, {rx + s * 0.5f, cy}, a);
+    }
     std::string text = formatNumber(value, st.decimals);
     if (!st.unit.empty()) text += fmt::format(" {}", st.unit);
-    ui.painter.textIn(r.inset(ui.dp(6), 0), text, ui.col(Slot::Text));
+    ui.painter.textIn(b.inset(ui.dp(14), 0), text, ui.col(Slot::Text), Align::Center);
     return res;
 }
 
@@ -459,10 +617,16 @@ DragResult slider(Context& ui, const Rect& r, std::string_view label, double& va
         }
     }
     if (h.released) res.ended = true;
-    ui.painter.fill(r, h.hovered || h.held ? ui.col(Slot::Hover) : ui.col(Slot::Field));
+    Rect b = widgetBox(ui, r, widgetInner(ui.col(Slot::Widget), h.hovered, h.held));
     double f = max > min ? std::clamp((value - min) / (max - min), 0.0, 1.0) : 0;
-    ui.painter.fill({r.x, r.y, float(std::round(r.w * f)), r.h}, ui.col(Slot::Selection));
-    ui.painter.textIn(r.inset(ui.dp(6), 0), formatNumber(value, decimals), ui.col(Slot::Text));
+    float fw = std::round(b.w * float(f));
+    if (fw > 0) {
+        ui.painter.pushClip({b.x, b.y, fw, b.h});
+        Color a = widgetInner(ui.col(Slot::Accent), h.hovered, h.held);
+        ui.painter.box(b, {shade(a, 0.02f), shade(a, -0.015f), ui.col(Slot::Border), std::max(1.0f, ui.dp(0.5f)), widgetRadius(ui)});
+        ui.painter.popClip();
+    }
+    ui.painter.textIn(b.inset(ui.dp(7), 0), formatNumber(value, decimals), ui.col(Slot::Text), Align::Center);
     return res;
 }
 
@@ -470,8 +634,9 @@ bool selectable(Context& ui, const Rect& r, std::string_view label, bool selecte
     WidgetId id = ui.id(label);
     Hit h = ui.interact(id, r, true);
     if (hit) *hit = h;
-    if (selected) ui.painter.fill(r, ui.col(Slot::Selection));
-    else if (h.hovered) ui.painter.fill(r, ui.col(Slot::Hover));
+    Rect b = r.inset(ui.dp(2), 0);
+    if (selected) ui.painter.roundFill(b, ui.dp(3), ui.col(Slot::Selection));
+    else if (h.hovered) ui.painter.roundFill(b, ui.dp(3), withAlpha(ui.col(Slot::Text), 0.06f));
     ui.painter.textIn(r.inset(ui.dp(8), 0), displayLabel(label), ui.col(Slot::Text), Align::Left, role);
     return h.pressed;
 }
@@ -484,6 +649,7 @@ struct ScrollFrame {
     WidgetId id;
     Rect view;
     float content;
+    bool active;
 };
 std::vector<ScrollFrame> g_scroll;
 
@@ -496,9 +662,11 @@ float beginScroll(Context& ui, const Rect& view, std::string_view label, float c
     Vec w = ui.takeWheel(view);
     if (w.y != 0) off -= w.y * ui.dp(48);
     // The scrollbar track takes drags on the right edge.
+    bool active = false;
     if (maxOff > 0) {
-        Rect track{view.r() - ui.dp(8), view.y, ui.dp(8), view.h};
+        Rect track{view.r() - ui.dp(10), view.y, ui.dp(10), view.h};
         Hit h = ui.interact(id ^ 0x7f4a7c15, track);
+        active = h.hovered || h.held;
         if (h.held) {
             float thumbH = std::max(ui.dp(20), view.h * view.h / contentHeight);
             float f = (ui.mouse().y - view.y - thumbH / 2) / std::max(1.0f, view.h - thumbH);
@@ -507,7 +675,7 @@ float beginScroll(Context& ui, const Rect& view, std::string_view label, float c
     }
     off = std::clamp(off, 0.0f, maxOff);
     off = std::round(off);
-    g_scroll.push_back({id, view, contentHeight});
+    g_scroll.push_back({id, view, contentHeight, active});
     ui.painter.pushClip(view);
     return off;
 }
@@ -521,7 +689,10 @@ void endScroll(Context& ui) {
     float off = ui.scroll(f.id);
     float thumbH = std::max(ui.dp(20), f.view.h * f.view.h / f.content);
     float y = f.view.y + (f.view.h - thumbH) * (off / maxOff);
-    ui.painter.fill({f.view.r() - ui.dp(5), y, ui.dp(3), thumbH}, ui.col(Slot::TextFaint));
+    // A thin rounded bar that widens under the pointer, as in Blender.
+    float w = f.active ? ui.dp(6) : ui.dp(4);
+    Rect bar{f.view.r() - w - ui.dp(3), y + ui.dp(2), w, thumbH - ui.dp(4)};
+    ui.painter.roundFill(bar, w / 2, withAlpha(ui.col(Slot::Text), f.active ? 0.45f : 0.25f));
 }
 
 void scrollTo(Context& ui, std::string_view label, float y, float h, float viewHeight) {
