@@ -137,8 +137,8 @@ TEST(Shell, CmdKeysSwitchAndSwapSpaces) {
     EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_0, ModGui}));
     EXPECT_EQ(ws.current(), 9) << "Cmd+0 is space 10";
     h.shell->handleKey({SDL_SCANCODE_3, ModGui});
-    // Cmd+Shift+1 on space 3: space 1 gets the code layout and the user follows it.
-    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_1, ModGui | ModShift}));
+    // Cmd+Option+1 on space 3: space 1 gets the code layout and the user follows it.
+    EXPECT_TRUE(h.shell->handleKey({SDL_SCANCODE_1, ModGui | ModAlt}));
     EXPECT_EQ(ws.current(), 0);
     EXPECT_EQ(ws.space(0).layout, "code");
     EXPECT_EQ(ws.space(2).layout, "editor");
@@ -191,7 +191,7 @@ TEST(Shell, CommandsControlSpacesLayoutsPanesAndBindings) {
     auto actions = h.run({"ui.actions"})["result"];
     bool found = false;
     for (const auto& a : actions)
-        if (a["id"] == "space.swap.3") found = a["keys"] == json{"Shift+Cmd+3"};
+        if (a["id"] == "space.swap.3") found = a["keys"] == json{"Alt+Cmd+3"};
     EXPECT_TRUE(found);
 }
 

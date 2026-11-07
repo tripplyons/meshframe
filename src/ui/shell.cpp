@@ -865,7 +865,7 @@ void Shell::registerActions() {
     }
     for (int n = 1; n <= Workspace::kSpaces; ++n) {
         add(fmt::format("space.swap.{}", n), fmt::format("Swap with space {} and follow", n), "Spaces",
-            {{digitKey(n), ModGui | ModShift}},
+            {{digitKey(n), ModGui | ModAlt}},  // not Shift: macOS takes Cmd+Shift+3, 4, and 5
             [this, n] {
                 workspace_.swapWith(n - 1);
                 workspaceChanged();

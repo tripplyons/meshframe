@@ -111,7 +111,7 @@ defaults.
 | Keys | Action |
 | --- | --- |
 | Cmd+1 … Cmd+0 | Switch to space 1–10 |
-| Cmd+Shift+1 … Cmd+Shift+0 | Swap the current space with that space and follow it |
+| Cmd+Option+1 … Cmd+Option+0 | Swap the current space with that space and follow it |
 | Space | Play or pause |
 | Left, Right | Previous or next frame |
 | Shift+Left, Shift+Right | Back or forward one second |
