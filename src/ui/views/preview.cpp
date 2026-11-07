@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -21,8 +22,7 @@ public:
         Context& ui = env.ui;
         Session& s = env.session;
         Rect area = body;
-        Rect bar = cutBottom(area, ui.rowHeight());
-        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Background));
+        Rect bar = cutBottom(area, barHeight(ui));  // a footer region, as in Blender
         ui.painter.fill(area, ui.col(Slot::PreviewBackground));
 
         const ProjectSettings& ps = s.project().settings;
@@ -62,23 +62,27 @@ private:
         Context& ui = env.ui;
         Session& s = env.session;
         ui.painter.fill(bar, ui.col(Slot::Panel));
+        Rect row = barRow(ui, bar);
         float b = ui.dp(44);
         double fps = s.project().settings.fps;
         Shell& shell = env.shell;
-        // A transport button with a tooltip that names its shortcut.
-        auto transport = [&](std::string_view label, bool selected, std::string_view tip, std::string_view action) {
-            bool clicked = button(ui, cutLeft(bar, b), label, selected);
+        // A transport button with a tooltip that names its shortcut. The
+        // buttons join into one group, as Blender aligns a row of buttons.
+        auto transport = [&](std::string_view label, bool selected, std::string_view tip, std::string_view action,
+                             uint8_t corners = 0) {
+            bool clicked = button(ui, cutLeft(row, b), label, selected, true, corners);
             ui.tooltip(shell.withShortcut(tip, action));
             return clicked;
         };
-        if (transport("Start", false, "Go to the start", "transport.start")) s.seek(0);
+        if (transport("Start", false, "Go to the start", "transport.start", CornersLeft)) s.seek(0);
         if (transport("Prev", false, "Previous frame", "transport.prev-frame"))
             s.seek(std::max(0.0, std::round(s.time() * fps - 1) / fps));
         if (transport(s.player().playing() ? "Pause" : "Play", false, "Play or pause", "transport.toggle")) s.togglePlay();
         if (transport("Next", false, "Next frame", "transport.next-frame")) s.seek(std::round(s.time() * fps + 1) / fps);
-        if (transport("End", false, "Go to the end", "transport.end")) s.seek(s.project().duration());
-        if (transport("Loop", s.player().loop(), "Loop playback", "transport.loop")) s.player().setLoop(!s.player().loop());
-        Rect text = bar.inset(ui.pad(), 0);
+        if (transport("End", false, "Go to the end", "transport.end", CornersRight)) s.seek(s.project().duration());
+        cutLeft(row, ui.dp(6));
+        if (transport("Loop", s.player().loop(), "Loop playback", "transport.loop", CornersAll)) s.player().setLoop(!s.player().loop());
+        Rect text = row.inset(ui.dp(4), 0);
         std::string tc = fmt::format("{} / {}", formatTimecode(s.time(), fps), formatTimecode(s.project().duration(), fps));
         ui.painter.textIn(text, tc, ui.col(Slot::Text), Align::Right, FontRole::Mono);
     }

@@ -529,12 +529,15 @@ void Shell::frame(const Input& in, Rect screen, float displayScale, double now) 
     if (capture_ && (in.pressed[0] || in.pressed[1] || in.pressed[2])) capture_.reset();
 
     painter_.fill(screen, ui_.col(Slot::Background));
+    // The panes sit inside a gap on every side, as Blender's areas do; the
+    // status bar runs the full width under them.
     Rect area = screen;
-    Rect status = cutBottom(area, ui_.rowHeight());
-    painter_.fill(cutBottom(area, 1), ui_.col(Slot::Background));
+    status_ = cutBottom(area, barHeight(ui_));
+    float gap = areaGap(ui_);
+    paneArea_ = {area.x + gap, area.y + gap, std::max(0.0f, area.w - 2 * gap), std::max(0.0f, area.h - 2 * gap)};
     ui_.setModal(dialog_ || palette_);
-    drawPanes(area);
-    drawStatus(status);
+    drawPanes();
+    drawStatus(status_);
     if (palette_) drawPalette();
     if (dialog_) drawDialog();
     ui_.endFrame();
@@ -567,10 +570,21 @@ void Shell::watchSession() {
     }
 }
 
-void Shell::drawPanes(const Rect& area) {
+LayoutRects Shell::paneLayout() const {
+    return Workspace::compute(workspace_.active(), paneArea_, barHeight(ui_) + ui_.rowHeight(), areaGap(ui_));
+}
+
+Shell::PaneParts Shell::paneParts(const Rect& pane) const {
+    PaneParts p{pane, {}, {}, pane};
+    p.header = cutTop(p.body, barHeight(ui_));
+    p.headerRow = barRow(ui_, p.header);
+    return p;
+}
+
+void Shell::drawPanes() {
     int spaceIndex = workspace_.current();
     Space& s = workspace_.active();
-    LayoutRects lr = Workspace::compute(s, area, ui_.rowHeight() * 2 + 1);
+    LayoutRects lr = paneLayout();
     if (focusedPane_ >= int(lr.panes.size())) focusedPane_ = 0;
     static const std::vector<std::string> labels = viewLabels();
 
@@ -584,11 +598,12 @@ void Shell::drawPanes(const Rect& area) {
 
         // Blender's areas: a header over the editor's body, with rounded
         // corners against the gaps between areas.
-        Rect whole = r;
-        Rect header = cutTop(r, ui_.rowHeight() + 1);
-        painter_.fill(header, ui_.col(Slot::Panel));
+        PaneParts parts = paneParts(lr.panes[i]);
+        Rect whole = parts.whole;
+        painter_.fill(parts.header, ui_.col(Slot::Panel));
+        r = parts.body;
         painter_.fill(r, ui_.col(Slot::Editor));
-        header = header.inset(ui_.dp(2), 0);
+        Rect header = parts.headerRow;
         int index = 0;
         for (size_t k = 0; k < viewTypes().size(); ++k)
             if (viewTypes()[k].id == s.panes[i].view) index = int(k);
@@ -600,8 +615,9 @@ void Shell::drawPanes(const Rect& area) {
             workspaceChanged();
             view = paneView(i);
         }
+        // The focused pane's selector has an accent line in the header's bottom margin.
         if (i == focusedPane_)
-            painter_.roundFill({selector.x + ui_.dp(6), selector.b() - ui_.dp(2), selector.w - ui_.dp(12), ui_.dp(2)}, ui_.dp(1),
+            painter_.roundFill({selector.x + ui_.dp(6), parts.header.b() - ui_.dp(2), selector.w - ui_.dp(12), ui_.dp(2)}, ui_.dp(1),
                                ui_.col(Slot::Accent));
         painter_.pushClip(header);
         view->header(env, header);
@@ -639,7 +655,7 @@ void Shell::drawPanes(const Rect& area) {
 
 void Shell::drawStatus(const Rect& bar) {
     painter_.fill(bar, ui_.col(Slot::Panel));
-    Rect r = bar.inset(ui_.dp(2), 0);
+    Rect r = barRow(ui_, bar);
     float cell = ui_.dp(24);
     for (int i = 0; i < Workspace::kSpaces; ++i) {
         Rect b = cutLeft(r, cell);

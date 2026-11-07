@@ -51,7 +51,7 @@ struct Space {
 
 // A divider between two children of a split; dragging it moves `index` in Space::dividers.
 struct Divider {
-    Rect rect;       // the 1 px border line
+    Rect rect;       // the gap between the two panes
     Rect split;      // the split's whole area
     bool vertical;   // a vertical line between side-by-side panes
     int index;       // into Space::dividers
@@ -74,6 +74,7 @@ public:
     Space& space(int index) { return spaces_[index]; }
     const Space& space(int index) const { return spaces_[index]; }
     Space& active() { return spaces_[current_]; }
+    const Space& active() const { return spaces_[current_]; }
 
     void switchTo(int index);
     // Swaps the contents of the current space and `index`, then shows `index`,
@@ -85,7 +86,8 @@ public:
     void setPaneView(int space, int pane, const std::string& view);
 
     // Pane rectangles and dividers for a space inside `area`, separated by 1 px borders.
-    static LayoutRects compute(const Space& s, const Rect& area, float minPane);
+    // Panes are separated by gaps `gap` pixels wide.
+    static LayoutRects compute(const Space& s, const Rect& area, float minPane, float gap = 1);
 
     nlohmann::json toJson() const;
     void loadJson(const nlohmann::json& j);

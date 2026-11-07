@@ -42,7 +42,8 @@ void collectDividers(const LayoutNode& n, std::vector<float>& out) {
     for (const auto& ch : n.children) collectDividers(ch, out);
 }
 
-void layout(const LayoutNode& n, const Rect& r, const std::vector<float>& div, int& di, int& pi, float minPane, LayoutRects& out) {
+void layout(const LayoutNode& n, const Rect& r, const std::vector<float>& div, int& di, int& pi, float minPane, float gap,
+            LayoutRects& out) {
     if (n.kind == K::Pane) {
         out.panes[pi++] = r;
         return;
@@ -53,13 +54,13 @@ void layout(const LayoutNode& n, const Rect& r, const std::vector<float>& div, i
     di += int(k) - 1;
     float origin = side ? r.x : r.y;
     float extent = side ? r.w : r.h;
-    // Border positions; each child starts one pixel after the previous border.
+    // Gap positions; each child starts after the previous gap.
     std::vector<float> borders;
     for (size_t i = 0; i + 1 < k; ++i) {
         float f = div[first + i];
         float pos = std::round(origin + f * extent);
-        float lo = (borders.empty() ? origin : borders.back() + 1) + minPane;
-        float hi = origin + extent - float(k - 1 - i) * (minPane + 1) ;
+        float lo = (borders.empty() ? origin : borders.back() + gap) + minPane;
+        float hi = origin + extent - float(k - 1 - i) * (minPane + gap);
         pos = std::clamp(pos, std::min(lo, hi), std::max(lo, hi));
         borders.push_back(pos);
     }
@@ -68,14 +69,14 @@ void layout(const LayoutNode& n, const Rect& r, const std::vector<float>& div, i
         float end = i + 1 < k ? borders[i] : origin + extent;
         Rect c = side ? Rect{start, r.y, std::max(0.0f, end - start), r.h} : Rect{r.x, start, r.w, std::max(0.0f, end - start)};
         if (i + 1 < k) {
-            Rect line = side ? Rect{end, r.y, 1, r.h} : Rect{r.x, end, r.w, 1};
+            Rect line = side ? Rect{end, r.y, gap, r.h} : Rect{r.x, end, r.w, gap};
             float prev = i == 0 ? 0.0f : div[first + i - 1];
             float next = i + 2 < k ? div[first + i + 1] : 1.0f;
-            float m = extent > 0 ? (minPane + 1) / extent : 0;
+            float m = extent > 0 ? (minPane + gap) / extent : 0;
             out.dividers.push_back({line, r, side, first + int(i), prev + m, next - m});
         }
-        layout(n.children[i], c, div, di, pi, minPane, out);
-        start = end + 1;
+        layout(n.children[i], c, div, di, pi, minPane, gap, out);
+        start = end + gap;
     }
 }
 
@@ -158,7 +159,7 @@ void Workspace::setPaneView(int space, int pane, const std::string& view) {
     s.panes[pane] = {view, nullptr};
 }
 
-LayoutRects Workspace::compute(const Space& s, const Rect& area, float minPane) {
+LayoutRects Workspace::compute(const Space& s, const Rect& area, float minPane, float gap) {
     LayoutRects out;
     const LayoutPreset* preset = findLayout(s.layout);
     if (!preset) preset = &layoutPresets().front();
@@ -166,7 +167,7 @@ LayoutRects Workspace::compute(const Space& s, const Rect& area, float minPane) 
     if (int(div.size()) != dividerCount(preset->root)) div = defaultDividers(preset->root);
     out.panes.resize(preset->panes());
     int di = 0, pi = 0;
-    layout(preset->root, area, div, di, pi, minPane, out);
+    layout(preset->root, area, div, di, pi, minPane, gap, out);
     return out;
 }
 

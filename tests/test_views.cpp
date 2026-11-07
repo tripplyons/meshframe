@@ -15,11 +15,7 @@ json ok(ShellHarness& h, std::vector<std::string> words) {
 }
 
 // The body of the only pane in the "single" layout.
-Rect singleBody(ShellHarness& h) {
-    Rect a = h.paneArea();
-    float row = h.shell->ui().rowHeight();
-    return {a.x, a.y + row + 1, a.w, a.h - row - 1};
-}
+Rect singleBody(ShellHarness& h) { return h.shell->paneParts(h.shell->paneLayout().panes[0]).body; }
 
 void key(ShellHarness& h, SDL_Scancode k) {
     h.in.keys.push_back({k, 0});
@@ -101,12 +97,12 @@ TEST(Views, EffectsAddMenuAddsTheClickedEffect) {
     ok(h, {"ui.layout", "single"});
     ok(h, {"ui.pane", "1", "video-effects"});
     h.frame();
-    Rect a = h.paneArea();
+    Rect head = h.shell->paneParts(h.shell->paneLayout().panes[0]).headerRow;
     Context& ui = h.shell->ui();
     float row = ui.rowHeight();
     // The menu opens below the header's Add button and extends past the header.
-    h.click(a.r() - ui.dp(30), a.y + row / 2);
-    h.click(a.r() - ui.dp(100), a.y + row + ui.dp(4) + row / 2);
+    h.click(head.r() - ui.dp(30), head.y + row / 2);
+    h.click(head.r() - ui.dp(100), head.b() + ui.dp(4) + row / 2);
     const Clip* c = h.session.project().findClip(bg);
     ASSERT_NE(c, nullptr);
     ASSERT_EQ(c->videoEffects.size(), 1u);

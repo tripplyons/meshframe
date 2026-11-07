@@ -1,3 +1,4 @@
+#include "ui/style.hpp"
 #include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
@@ -23,8 +24,7 @@ public:
         Context& ui = env.ui;
         Session& s = env.session;
         Rect area = body;
-        Rect input = cutBottom(area, ui.rowHeight());
-        ui.painter.fill(cutBottom(area, 1), ui.col(Slot::Background));
+        Rect bar = cutBottom(area, barHeight(ui));  // a footer region, as in Blender
 
         const auto& lines = s.logLines();
         uint64_t count = s.logCount();
@@ -52,7 +52,8 @@ public:
             }
         }
 
-        ui.painter.fill(input, ui.col(Slot::Panel));
+        ui.painter.fill(bar, ui.col(Slot::Panel));
+        Rect input = barRow(ui, bar);
         Rect prompt = cutLeft(input, ui.dp(20));
         ui.painter.textIn(prompt, ">", ui.col(Slot::TextDim), Align::Center, FontRole::Mono);
         FieldResult f = textField(ui, input, "##input", input_, FontRole::Mono, "Lua expression, or :command args");

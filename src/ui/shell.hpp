@@ -137,11 +137,21 @@ public:
 
     // Window size in physical pixels of the last frame.
     Rect screen() const { return screen_; }
+    // The area the panes tile and the status bar, as of the last frame.
+    Rect paneArea() const { return paneArea_; }
+    Rect statusArea() const { return status_; }
+    // The panes of the active space and the gaps between them.
+    LayoutRects paneLayout() const;
+    // A pane's header (with its row of widgets) and body, split as drawn.
+    struct PaneParts {
+        Rect whole, header, headerRow, body;
+    };
+    PaneParts paneParts(const Rect& pane) const;
 
 private:
     void registerActions();
     void applyFonts(float scale);
-    void drawPanes(const Rect& area);
+    void drawPanes();
     void drawStatus(const Rect& bar);
     void drawFileMenu(WidgetId id);
     void drawRecentMenu(WidgetId id);
@@ -169,7 +179,7 @@ private:
     Workspace workspace_;
     Actions actions_;
 
-    Rect screen_;
+    Rect screen_, paneArea_, status_;
     float fontScale_ = 0;
     bool fontsDirty_ = true;
     int focusedPane_ = 0;

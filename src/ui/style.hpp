@@ -2,6 +2,9 @@
 
 #include "ui/context.hpp"
 
+#include <algorithm>
+#include <cmath>
+
 namespace mf::ui {
 
 // Shared shapes of the Blender-style look. Widgets fill the rect they get
@@ -10,8 +13,17 @@ namespace mf::ui {
 // Corner radius of buttons and fields, and of popups.
 inline float widgetRadius(const Context& ui) { return ui.dp(4); }
 inline float popupRadius(const Context& ui) { return ui.dp(5); }
-// Corner radius of the panes between the workspace gaps.
+// Corner radius of the panes, and the gap between them where the background
+// shows. The gap is wide enough that the rounded corners read as corners.
 inline float areaRadius(const Context& ui) { return ui.dp(5); }
+inline float areaGap(const Context& ui) { return std::max(2.0f, ui.dp(2)); }
+// Blender's header and footer regions are 1.3 rows tall, with one row of
+// widgets centered in them, clear of the pane's rounded corners.
+inline float barHeight(const Context& ui) { return std::round(ui.rowHeight() * 1.3f); }
+inline Rect barRow(const Context& ui, const Rect& bar) {
+    float m = std::floor((bar.h - ui.rowHeight()) / 2);
+    return {bar.x + ui.dp(4), bar.y + m, std::max(0.0f, bar.w - ui.dp(8)), std::min(bar.h, ui.rowHeight())};
+}
 
 // Adds v to each channel, clamped; a negative v darkens.
 Color shade(const Color& c, float v);

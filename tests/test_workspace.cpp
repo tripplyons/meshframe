@@ -1,6 +1,7 @@
 #include "fixtures.hpp"
 #include "model/serialize.hpp"
 #include "shell_harness.hpp"
+#include "ui/style.hpp"
 #include "ui/workspace.hpp"
 
 #include <gtest/gtest.h>
@@ -195,7 +196,7 @@ TEST(Shell, CommandsControlSpacesLayoutsPanesAndBindings) {
     EXPECT_TRUE(found);
 }
 
-TEST(Shell, ScreenshotHasOnePixelGapsAndRoundedPanes) {
+TEST(Shell, ScreenshotHasGapsAndRoundedPanes) {
     Settings s;
     s.theme[Slot::Background] = *parseColor("#ff00ff");
     ShellHarness h(s);
@@ -216,14 +217,18 @@ TEST(Shell, ScreenshotHasOnePixelGapsAndRoundedPanes) {
         SDL_Color c = h.pixel(x, y);
         return c.r == 255 && c.g == 0 && c.b == 255;
     };
-    // Each divider is a one-pixel gap, and the pixels beside it belong to the panes.
-    LayoutRects lr = Workspace::compute(h.shell->workspace().active(), h.paneArea(), h.shell->ui().rowHeight() * 2 + 1);
+    int gap = int(areaGap(h.shell->ui()));
+    ASSERT_GE(gap, 2);
+    // Each divider is a gap `gap` pixels wide, and the pixels beside it belong to the panes.
+    LayoutRects lr = h.shell->paneLayout();
     ASSERT_EQ(lr.dividers.size(), 3u);
     for (const auto& d : lr.dividers) {
-        int mx = int(d.rect.x + d.rect.w / 2), my = int(d.rect.y + d.rect.h / 2);
-        EXPECT_TRUE(isGap(mx, my));
-        if (d.vertical) EXPECT_FALSE(isGap(mx - 1, my) || isGap(mx + 1, my));
-        else EXPECT_FALSE(isGap(mx, my - 1) || isGap(mx, my + 1));
+        EXPECT_EQ(d.vertical ? d.rect.w : d.rect.h, gap);
+        int x = int(d.rect.x), y = int(d.rect.y + d.rect.h / 2);
+        if (!d.vertical) x = int(d.rect.x + d.rect.w / 2), y = int(d.rect.y);
+        for (int k = 0; k < gap; ++k) EXPECT_TRUE(d.vertical ? isGap(x + k, y) : isGap(x, y + k));
+        if (d.vertical) EXPECT_FALSE(isGap(x - 1, y) || isGap(x + gap, y));
+        else EXPECT_FALSE(isGap(x, y - 1) || isGap(x, y + gap));
     }
     // Pane corners are rounded: the corner pixel shows the gap, the middle of an edge does not.
     for (const Rect& r : lr.panes) {
@@ -232,17 +237,22 @@ TEST(Shell, ScreenshotHasOnePixelGapsAndRoundedPanes) {
         EXPECT_FALSE(isGap(int(r.x + r.w / 2), int(r.y)));
         EXPECT_FALSE(isGap(int(r.x), int(r.y + r.h / 2)));
     }
-    // A one-pixel gap separates the panes from the status bar across the full width.
-    int statusTop = int(h.paneArea().b());
-    for (int x = 0; x < h.w; x += 7) EXPECT_TRUE(isGap(x, statusTop)) << x;
-    for (int x = 20; x < h.w - 20; x += 7) EXPECT_FALSE(isGap(x, statusTop + 1)) << x;
+    // The panes sit inside a gap at the window edges, and a gap separates
+    // them from the full-width status bar.
+    Rect area = h.paneArea(), status = h.shell->statusArea();
+    EXPECT_EQ(area.x, gap);
+    EXPECT_EQ(area.y, gap);
+    EXPECT_EQ(status.y - area.b(), gap);
+    EXPECT_EQ(status.w, h.w);
+    for (int x = 0; x < h.w; x += 7) EXPECT_TRUE(isGap(x, int(status.y) - 1)) << x;
+    for (int x = 20; x < h.w - 20; x += 7) EXPECT_FALSE(isGap(x, int(status.y) + 1)) << x;
 }
 
 TEST(Shell, DividerDragAndPaneViewSelector) {
     ShellHarness h;
     h.run({"ui.layout", "columns-2"});
     h.frame();
-    LayoutRects lr = Workspace::compute(h.shell->workspace().active(), h.paneArea(), h.shell->ui().rowHeight() * 2 + 1);
+    LayoutRects lr = h.shell->paneLayout();
     ASSERT_EQ(lr.dividers.size(), 1u);
     float x = lr.dividers[0].rect.x, y = 300;
     h.in.mouse = {x + 2, y};
@@ -257,13 +267,13 @@ TEST(Shell, DividerDragAndPaneViewSelector) {
     EXPECT_NEAR(h.shell->workspace().active().dividers[0], (x - 200) / h.w, 0.01);
 
     // Pick "Graph" from the second pane's view selector.
-    Rect pane = Workspace::compute(h.shell->workspace().active(), h.paneArea(), h.shell->ui().rowHeight() * 2 + 1).panes[1];
+    Rect head = h.shell->paneParts(h.shell->paneLayout().panes[1]).headerRow;
     float row = h.shell->ui().rowHeight();
-    h.click(pane.x + 20, row / 2);
+    h.click(head.x + 20, head.y + row / 2);
     int graph = 0;
     for (size_t i = 0; i < viewTypes().size(); ++i)
         if (viewTypes()[i].id == "graph") graph = int(i);
-    h.click(pane.x + 20, row + 4 + row * (graph + 0.5f));
+    h.click(head.x + 20, head.b() + 4 + row * (graph + 0.5f));
     EXPECT_EQ(h.shell->workspace().active().panes[1].view, "graph");
     EXPECT_EQ(h.shell->focusedPane(), 1);
 }

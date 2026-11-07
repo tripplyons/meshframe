@@ -51,10 +51,7 @@ struct ShellHarness {
         frame();
     }
     nlohmann::json run(std::vector<std::string> words) { return commands.runSync(mf::Commands::requestFromWords(words, fixtures::dir().string())); }
-    mf::ui::Rect paneArea() const {
-        float row = shell->ui().rowHeight();
-        return {0, 0, float(w), float(h) - row - 1};
-    }
+    mf::ui::Rect paneArea() const { return shell->paneArea(); }
     // Rasterizes the last frame on first use.
     SDL_Color pixel(int x, int y) const {
         if (!rendered) rendered = painter->rasterize();
