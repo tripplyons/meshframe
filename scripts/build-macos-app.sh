@@ -9,7 +9,7 @@
 # runs on the Mac that built it. Other Macs need a Developer ID signature and
 # notarization, or the user must remove the quarantine attribute.
 #
-# Needs the build dependencies from the README and rsvg-convert
+# Needs the build dependencies from docs/building.md and rsvg-convert
 # (brew install librsvg) to draw the icon.
 set -euo pipefail
 
