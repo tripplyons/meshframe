@@ -1548,6 +1548,8 @@ TEST(Commands, CheckIgnoresKindsAndNames) {
     EXPECT_EQ(kinds(some).count("unused-media:sine.wav"), 0u);
     EXPECT_EQ(kinds(some).count("unused-media:tone_silence.wav"), 1u);
     EXPECT_EQ(some["ignored"], 1);
+    std::string folder = std::filesystem::path(fixtures::sineAudio()).parent_path().string();
+    EXPECT_EQ(ok(c, {"check", "ignore=unused-media:" + folder + "/*"})["ignored"], 2) << "a glob on the path ignores a folder";
     json none = ok(c, {"check", R"(ignore=["unused-media", "loudness"])"});
     for (const auto& i : none["issues"]) EXPECT_NE(i["kind"], "unused-media");
     EXPECT_EQ(none["warnings"].get<int>() + none["errors"].get<int>(), int(none["issues"].size()));

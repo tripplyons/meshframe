@@ -1463,7 +1463,7 @@ void Commands::registerBuiltins() {
     add({"check", "Look for problems: gaps, missing media, black frames, unsafe or overlapping text, clipping, loudness, errors",
          {opt("step", "time", "seconds between sampled frames (default 0.5)"), opt("lufs", "number", "loudness target (default -14)"),
           opt("truePeak", "number", "true peak limit in dBTP (default -1)"),
-          opt("ignore", "value", "issues to leave out, as a JSON list or comma-separated: KIND (such as unused-media), or KIND:GLOB to match a clip or media name (unused-media:whoosh*.wav)")},
+          opt("ignore", "value", "issues to leave out, as a JSON list or comma-separated: KIND (such as unused-media), or KIND:GLOB to match a clip name, media name, or media path (unused-media:whoosh*.wav, unused-media:*/sfx/*)")},
          [](A a, C c) -> json {
              CheckOptions o;
              if (a.contains("ignore")) o.ignore = nameList(a["ignore"], "ignore");

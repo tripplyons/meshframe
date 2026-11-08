@@ -29,8 +29,8 @@ cmake --build build
 
 The build produces `build/meshframe` and `build/meshframe-cli`.
 
-Transcription (`media.transcribe`, and the `captions` made from it) is
-optional. It runs `whisper-cli` from whisper.cpp with a model file from
+Transcription (`media.transcribe`, `timeline.transcribe`, and the `captions`
+made from them) is optional. It runs `whisper-cli` from whisper.cpp with a model file from
 `~/.cache/meshframe/whisper`: `ggml-large-v3-turbo.bin` (or its `-q8_0` or
 `-q5_0` version) when present, else `ggml-base.en.bin`. The large model
 spells names and numbers much better, which matters for captions, and takes
@@ -42,6 +42,12 @@ mkdir -p ~/.cache/meshframe/whisper
 curl -L -o ~/.cache/meshframe/whisper/ggml-large-v3-turbo-q5_0.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
+
+The `denoise` audio effect is optional too. It runs RNNoise through FFmpeg's
+`arnndn` filter and needs a model file, such as one from
+[GregorR/rnnoise-models](https://github.com/GregorR/rnnoise-models), in
+`~/.cache/meshframe/rnnoise` (any `*.rnnn` file) or at
+`$MESHFRAME_RNNOISE_MODEL`.
 
 To build a self-contained `meshframe.app` that runs without Homebrew:
 
@@ -140,7 +146,8 @@ The running editor listens on a Unix socket in `$MESHFRAME_RUNTIME_DIR` or
 
 ```sh
 ./build/meshframe-cli sessions                       # running editors
-./build/meshframe-cli help                           # every command
+./build/meshframe-cli help                           # every command; needs no session
+./build/meshframe-cli help clip.add                  # its arguments (--json for JSON)
 ./build/meshframe-cli schema                         # clip props, effects, eases, Lua API
 ./build/meshframe-cli clip.add text V2 0 4 title 'props={"text":"Hello"}'
 ./build/meshframe-cli effect.add title drop_shadow
@@ -152,11 +159,27 @@ The running editor listens on a Unix socket in `$MESHFRAME_RUNTIME_DIR` or
 ```
 
 Without a running editor, add `--project FILE.mfproj` to edit a file
-headless. `meshframe-cli serve FILE.mfproj` keeps a headless session open in
+headless. Without `--project`, `--session`, or `--socket`, the CLI uses the
+file in `$MESHFRAME_PROJECT`, else the one running session, else the one
+`.mfproj` file in the working directory. `meshframe-cli serve FILE.mfproj` keeps a headless session open in
 the background so separate calls share one undo history; while any session
 has FILE open, `--project FILE` sends commands to it. `quit` stops it. Use `-` to read many commands from stdin in one session, or
 `--batch -` to run them as one undo step that has no effect if any command fails.
 `examples/demo.sh` builds, renders, and exports a demo project this way.
+
+For talking-head and screen recordings:
+
+```sh
+meshframe-cli media.speech talk.mov place=0                 # jump cuts between pauses
+meshframe-cli effect.add 12 denoise                         # clip 12; RNNoise, see Build
+meshframe-cli track.loudness A1 -16 peak=-3                 # static gain and a limiter
+meshframe-cli timeline.transcribe prompt="Hi, I'm Ada."     # words for the script
+meshframe-cli export out.mp4 lufs=-14 wait=true             # loudness target
+```
+
+The project script reads the timeline words as `transcript.words`, so it can
+place captions or titles on them. Media files that change on disk are probed
+again when the project opens and while a session runs.
 
 ## Path animation
 

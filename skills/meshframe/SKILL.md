@@ -56,6 +56,10 @@ any existing editor session and its unsaved work.
   lists running sessions with their pid, kind (`editor` or `headless`),
   project path, and dirty state. With one session, the CLI connects to it
   automatically. With several, pass `--session PID`.
+- Without `--project`, `--session`, or `--socket`, the CLI picks a target in
+  this order: the file in `$MESHFRAME_PROJECT`, the one running session, then
+  the one `.mfproj` file in the working directory. Set `MESHFRAME_PROJECT`
+  once per task instead of passing `--project` to every call.
 - With no editor open, start a headless session and use it for the whole
   task: `meshframe-cli serve FILE.mfproj`. It returns once the session is
   ready and prints its pid and socket. Then run `meshframe-cli --project
@@ -103,7 +107,7 @@ lines as one `batch` request. They become one undo step, and if any command
 fails, none of them take effect. The reply holds each command's result in
 order, or an error naming the command that failed. A batch cannot run
 `undo`, `redo`, `new`, `open`, `save`, `export`, `export.cancel`, `play`,
-`pause`, `toggle`, `media.transcribe`, `wait`, or `ui.*` commands. Refer to clips made in the same batch
+`pause`, `toggle`, `media.transcribe`, `timeline.transcribe`, `wait`, or `ui.*` commands. Refer to clips made in the same batch
 by name.
 
 ```sh
@@ -125,6 +129,9 @@ meshframe-cli COMMAND ARG... [name=value...]
 meshframe-cli help              # every command with its usage line
 meshframe-cli help clip.add     # one command's arguments
 ```
+
+`help` and `schema` need no session or project. `help` prints text: each
+argument with its type and description. Add `--json` for the same as JSON.
 
 - Arguments are positional in usage order, or `name=value` in any order.
 - Values are parsed as JSON when they look like JSON. Otherwise they are
@@ -277,18 +284,18 @@ Run `meshframe-cli help NAME` for exact arguments.
 | --- | --- |
 | Files | `new`, `open PATH`, `save [PATH]`, `status`, `show [WHAT]`, `schema [SECTION]`, `quit` |
 | Project | `settings [width] [height] [fps] [sampleRate] [background]` |
-| Tracks | `track.add KIND [NAME]`, `track.set TRACK [name] [muted] [hidden] [locked]`, `track.move TRACK INDEX`, `track.remove TRACK` |
-| Media | `media.import PATH`, `media.list`, `media.inspect MEDIA [sheet] [count] [threshold]`, `media.transcribe MEDIA [model] [language] [force]`, `transcript.get MEDIA [start] [end] [words]`, `transcript.find TEXT [media]`, `captions PATH [replace] [lineLength]`, `media.remove MEDIA` |
+| Tracks | `track.add KIND [NAME]`, `track.ensure TRACKS [order]`, `track.set TRACK [name] [muted] [hidden] [locked] [gain] [limit]`, `track.loudness TRACK LUFS [peak] [start] [end]`, `track.move TRACK INDEX`, `track.remove TRACK` |
+| Media | `media.import PATH`, `media.list`, `media.refresh [force]`, `media.inspect MEDIA [sheet] [count] [threshold]`, `media.speech MEDIA [start] [end] [pad] [min] [threshold] [place] [track] [audioTrack]`, `media.transcribe MEDIA [model] [language] [force] [start] [end] [prompt]`, `transcript.get MEDIA [start] [end] [words]`, `transcript.find TEXT [media]`, `timeline.transcribe [tracks] [start] [end] [prompt] [model] [language]`, `timeline.transcript [start] [end] [words]`, `captions PATH [replace] [lineLength]`, `media.remove MEDIA` |
 | Clips | `clip.bounds CLIP [TIME]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
 | Paths | `path.import PATH TRACK START DURATION [NAME]` |
 | Properties | `prop.set TARGET NAME VALUE`, `prop.key TARGET NAME TIME VALUE [EASE]`, `prop.unkey TARGET NAME TIME`, `prop.expr TARGET NAME EXPR`, `prop.get TARGET NAME [TIME]` |
 | Effects | `effect.add TARGET TYPE [INDEX]`, `effect.enable EFFECT [ENABLED]`, `effect.move EFFECT DELTA`, `effect.remove EFFECT` |
 | Transitions | `transition.add A B [TYPE] [DURATION]`, `transition.set TR [TYPE] [DURATION]`, `transition.curve TR CURVE`, `transition.remove TR` |
 | Markers | `marker.add [NAME] [TIME] [title]`, `marker.move MARKER TIME`, `marker.rename MARKER NAME`, `marker.title MARKER TITLE`, `marker.remove MARKER`, `show markers`, `chapters [PATH]` |
-| Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH]`, `eval CODE [TIME]`, `graph [TIME]`, `errors` |
+| Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 | GUI | `ui.state`, `ui.space N`, `ui.swap N`, `ui.layout NAME [space]`, `ui.pane N VIEW [space]`, `ui.actions`, `ui.action ID`, `ui.dialog CHOICE`, `ui.bind ID [KEYS]`, `ui.theme [SLOT] [COLOR]`, `ui.settings [set]`, `ui.screenshot PATH` |
 
@@ -321,6 +328,18 @@ Notes:
   description, writes them to PATH when given, and reports `problems` that
   keep YouTube from showing them: the first must start at 0:00, there must
   be at least three, and each must last at least 10 seconds.
+- `export` covers the whole timeline by default, script clips included.
+  `lufs=-14` sets a loudness target: a first pass measures the mix, then a
+  static gain reaches the target and a peak limiter holds `peak` (default
+  -1 dBFS). This is not a moment-to-moment normalizer, so the mix keeps its
+  dynamics. `export.status` reports `measuredLufs` and the `gain` applied.
+- `track.ensure V1:video,Titles:video,A1:audio,Music:audio` adds the listed
+  tracks that are missing and puts them at the bottom in that order. A name
+  without `:KIND` must already exist. It makes no undo step when nothing
+  changes, so build scripts can call it every time.
+- `check ignore=unused-media:whoosh*.wav,gap` leaves out issues by kind, or
+  by kind and a glob on the clip name, media name, or media path
+  (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`.
 - `select` changes what the GUI's inspector, curves, and effects views show.
 - Each change raises the `revision` in `status`. `diff SINCE` lists the
   objects added, removed, and changed since that revision, with the old and
@@ -444,8 +463,39 @@ Look at media before you place it:
   error says how to get it; ask the user before installing or downloading.
   Transcription can take a while for long files, so over the socket pass
   `--timeout 0` (or a long timeout) to the CLI.
+- `media.transcribe MEDIA start=S end=E` transcribes only that source range
+  and replaces the words in it, keeping the rest of the transcript.
+  `prompt="..."` gives whisper text to continue from: a punctuated sentence
+  that uses the names to spell keeps capitals, punctuation, and spellings.
 - `transcript.get MEDIA [start] [end] [words=true]` shows the transcript
   between source times.
+- `timeline.transcribe [tracks] [prompt]` mixes the audio tracks (default
+  every unmuted one; `tracks=A1,Voice` to choose) from the first clip to
+  the last, transcribes the mix, and stores the words in timeline seconds.
+  Words whisper gives one shared start get their own, spread by letter count.
+  `timeline.transcript` shows them, and the project script reads them as
+  `transcript.words` (see scripting). Run it again after you change the
+  voice edit.
+- `media.speech MEDIA [start] [end]` lists the spoken ranges between pauses:
+  quiet (20 ms windows under `threshold`, default -40 dBFS) of at least
+  `min` seconds (default 0.5) is cut, keeping `pad` seconds (default 0.07)
+  on each side. `place=TIME` also places the ranges back to back from that
+  timeline time as linked media clips: jump cuts in one undo step.
+- A media file that changes on disk (by size or modification time) is probed
+  again when the project opens, and every second in a running session. Its
+  decoded frames and audio are read again, and its transcript is dropped.
+  `media.refresh` does this now; `force=true` probes every file.
+
+Audio cleanup uses effects (`schema audioEffects`): `highpass`, `eq` (a
+peaking band: `freq`, `gain`, `q`), `compressor`, `limiter` (`ceiling`,
+`release`), and `denoise`, which runs RNNoise at 48 kHz through FFmpeg's
+`arnndn`. `denoise` needs a model file: `model=PATH.rnnn`,
+`$MESHFRAME_RNNOISE_MODEL`, or the first `.rnnn` file in
+`~/.cache/meshframe/rnnoise`; without one it passes audio through and
+`errors` says why. RNNoise removes anything that is not speech, so keep
+music on another track. For the level, `track.loudness Voice -16 peak=-3`
+measures that track alone and sets its static `gain` and peak `limit`
+(`track.set` changes them; `limit=off` removes the limiter).
 - `captions PATH [replace] [lineLength]` writes captions for the speech on
   the timeline: SRT, or WebVTT for a `.vtt` path. It uses the transcripts of
   media clips on unmuted audio tracks, at the times the clips play them, so
@@ -463,7 +513,7 @@ Look at media before you place it:
 
 Property and signal expressions are Lua expressions. They can read `t`
 (project time), `lt` (time since the clip's start), `progress` (0 to 1 across
-the clip or transition), `sig.NAME`, `marker.NAME`, `prop("clip name", "prop")`, project
+the clip or transition), `sig.NAME`, `marker.NAME`, `transcript.words`, `prop("clip name", "prop")`, project
 settings, math and color helpers, and functions defined in the project script.
 `schema lua` lists every variable and helper with its signature.
 
@@ -517,6 +567,13 @@ local label = measure("Photo", 48)
 if photo then
   mf.clip{ track = "V3", kind = "text", text = "Photo", size = 48, start = 0, duration = 4,
            y = photo.h * 0.4 / 2 + label.height / 2 }
+end
+
+-- transcript.words and transcript.segments hold the speech timeline.transcribe
+-- found: {text, start, ["end"], dur} in timeline seconds, empty before. The
+-- script reruns when they change.
+for _, w in ipairs(transcript.words) do
+  mf.clip{ track = "V4", kind = "text", text = w.text, start = w.start, duration = w.dur, y = 400 }
 end
 
 -- Script clips take an effect chain. Types and parameters are the video or

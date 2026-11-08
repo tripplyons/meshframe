@@ -137,7 +137,8 @@ struct Issue {
     double start = 0, end = 0;
     Id clip = 0;
     std::string message;
-    std::string media;  // the media file's name, for media issues
+    std::string media;      // the media file's name, for media issues
+    std::string mediaPath;  // and its path
 };
 
 // Whether an ignore rule "KIND" or "KIND:GLOB" covers an issue.
@@ -148,7 +149,7 @@ bool ignored(const std::string& rule, const Issue& issue, const std::string& cli
     if (colon == std::string::npos) return true;
     std::string glob = rule.substr(colon + 1);
     auto match = [&](const std::string& name) { return !name.empty() && fnmatch(glob.c_str(), name.c_str(), 0) == 0; };
-    return match(issue.media) || (issue.clip && match(clipName));
+    return match(issue.media) || match(issue.mediaPath) || (issue.clip && match(clipName));
 }
 
 std::optional<double> constantNumber(const Clip& c, const char* name, double fallback) {
@@ -247,7 +248,7 @@ json checkProject(Session& s, const CheckOptions& o) {
             if (reportedMissing.insert(m->id).second)
                 issues.push_back({"error", "missing-media", c.start, c.end(), c.id,
                                   fmt::format("{} cannot be read: {}", m->name, cacheError.empty() ? m->path + " does not exist" : cacheError),
-                                  m->name});
+                                  m->name, m->path});
             continue;
         }
         if (m->kind == MediaKind::Image || m->duration <= 0) continue;
@@ -256,12 +257,12 @@ json checkProject(Session& s, const CheckOptions& o) {
             double from = c.start + (m->duration - c.in) / c.speed;
             issues.push_back({"error", "past-media", std::max(c.start, from), c.end(), c.id,
                               fmt::format("clip '{}' runs {:.2f} s past the end of {}", clipName(c.id), (srcEnd - m->duration) / c.speed, m->name),
-                              m->name});
+                              m->name, m->path});
         }
     }
     for (const MediaSource& m : p.media)
         if (!usedMedia.contains(m.id))
-            issues.push_back({"warning", "unused-media", 0, 0, 0, fmt::format("{} is not on the timeline", m.name), m.name});
+            issues.push_back({"warning", "unused-media", 0, 0, 0, fmt::format("{} is not on the timeline", m.name), m.name, m.path});
 
     for (const Clip& c : p.clips) {
         if (!onVisibleVideoTrack(p, c)) continue;

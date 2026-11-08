@@ -36,7 +36,7 @@ struct CheckOptions {
     double lufs = -14, lufsTolerance = 2;
     double truePeak = -1;  // dBTP
     // Issues to leave out: "KIND", or "KIND:GLOB" where GLOB matches the clip
-    // or media name the issue names. KIND may be * for any kind.
+    // name, media name, or media path the issue names. KIND may be * for any kind.
     std::vector<std::string> ignore;
 };
 
