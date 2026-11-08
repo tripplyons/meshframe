@@ -49,6 +49,7 @@ Slot clipSlot(const Clip& c, TrackKind track) {
     case ClipKind::Text: return Slot::ClipText;
     case ClipKind::Solid: return Slot::ClipSolid;
     case ClipKind::Path: return Slot::ClipGenerator;
+    case ClipKind::Group: return Slot::ClipSolid;
     case ClipKind::Generator: return Slot::ClipGenerator;
     case ClipKind::Synth: return Slot::ClipAudio;
     }

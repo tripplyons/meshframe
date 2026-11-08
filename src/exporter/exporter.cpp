@@ -35,6 +35,7 @@ struct Range {
     double start, end;
 };
 
+// `p` is the evaluated project, so script clips count toward the default end.
 Range rangeOf(const Project& p, const ExportOptions& o) {
     double end = o.end < 0 ? p.duration() : o.end;
     return {std::max(0.0, o.start), end};
@@ -412,11 +413,6 @@ bool writeMp4(Evaluator& ev, MediaCache& cache, AudioMixer& mixer, Range r, cons
 bool exportProject(const Project& p, const ExportOptions& opts, ExportProgress* progress, std::string* err) {
     std::string localErr;
     if (!err) err = &localErr;
-    Range r = rangeOf(p, opts);
-    if (r.end <= r.start) {
-        *err = "nothing to export: the range is empty";
-        return false;
-    }
     std::string ext = std::filesystem::path(opts.path).extension().string();
     std::ranges::transform(ext, ext.begin(), ::tolower);
     if (ext != ".mp4" && ext != ".wav") {
@@ -428,6 +424,11 @@ bool exportProject(const Project& p, const ExportOptions& opts, ExportProgress* 
     AudioMixer mixer(cache);
     Evaluator ev;
     ev.setProject(p);
+    Range r = rangeOf(ev.project(), opts);
+    if (r.end <= r.start) {
+        *err = "nothing to export: the range is empty";
+        return false;
+    }
     if (progress) progress->fraction = 0;
     bool ok = ext == ".wav" ? writeWav(ev, mixer, r, opts.path, progress, err)
                             : writeMp4(ev, cache, mixer, r, opts, progress, err);

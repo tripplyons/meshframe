@@ -6,6 +6,7 @@
 #include "render/raster.hpp"
 #include "render/scopes.hpp"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -609,4 +610,99 @@ TEST(Render, ThresholdPreservesEveryAlphaByteAndBinaryCutoffs) {
                 for (int c = 0; c < 3; ++c) EXPECT_EQ(output[c], expected);
             }
     }
+}
+
+TEST(Render, ScriptClipEffectsRender) {
+    Project p = smallProject();
+    p.settings.background = Color::gray(0.0f);
+    p.script = R"(mf.clip{ track = "V1", kind = "solid", color = "#ff0000", start = 0, duration = 2,
+  effects = { { type = "invert", mix = function() return t / 2 end } } })";
+    Fixture f;
+    auto img = f.render(p, 0);
+    EXPECT_PX(*img, 32, 16, 255, 0, 0, 1);
+    img = f.render(p, 1);  // half inverted: red (1,0,0) mixes with cyan (0,1,1)
+    EXPECT_PX(*img, 32, 16, 128, 128, 128, 2);
+}
+
+TEST(Render, AnchorKeepsItsPointInPlace) {
+    Project p = smallProject();
+    p.settings.background = Color::gray(0.0f);
+    // A 64x32 red frame zoomed 2x on the point 16 px right of center: that
+    // point stays put, so the left edge moves from x=0 to x=-16 and pixel 0..15 stay red,
+    // and the right half grows past the frame.
+    Id id = addSolid(p, "V1", 0, 2, red);
+    Fixture f;
+    edit::setPropConstant(p, id, "scale", 0.5);
+    auto img = f.render(p, 1);
+    EXPECT_PX(*img, 10, 16, 0, 0, 0, 0);  // centered 32x16 box spans x 16..48
+    edit::setPropConstant(p, id, "anchorX", 32.0);
+    img = f.render(p, 1);
+    // Anchored on the right edge, the half-size box spans x 32..64.
+    EXPECT_PX(*img, 30, 16, 0, 0, 0, 0);
+    EXPECT_PX(*img, 34, 16, 255, 0, 0, 1);
+    EXPECT_PX(*img, 62, 16, 255, 0, 0, 1);
+    // At scale 1 and no rotation, the anchor does not move the clip.
+    edit::setPropConstant(p, id, "scale", 1.0);
+    edit::setPropConstant(p, id, "anchorY", -10.0);
+    img = f.render(p, 1);
+    EXPECT_PX(*img, 1, 1, 255, 0, 0, 1);
+    EXPECT_PX(*img, 62, 30, 255, 0, 0, 1);
+}
+
+TEST(Render, ParentsComposePositionScaleRotationAndOpacity) {
+    Project p = smallProject();
+    p.settings.width = 64;
+    p.settings.height = 64;
+    p.settings.background = Color::gray(0.0f);
+    p.script = R"(
+local g = mf.clip{ track = "V1", kind = "group", start = 0, duration = 2, x = 10, y = 4, scale = 2,
+                   rotation = 90, opacity = 0.5 }
+mf.clip{ track = "V2", kind = "solid", color = "#ff0000", start = 0, duration = 2, parent = g,
+         x = 8, scale = 0.125, opacity = function() return 1 end }
+)";
+    Fixture f;
+    auto img = f.render(p, 1, 64, 64);
+    ASSERT_TRUE(f.ev.errors().empty()) << f.ev.errors()[0].message;
+    // Child center: (8, 0) scaled 2x and turned 90 degrees is (0, 16), plus the
+    // group's (10, 4): (10, 20) from the frame center, so pixel (42, 52). Its
+    // 64 * 0.125 * 2 = 16 px square spans x 34..50 and y 44..60, at half opacity.
+    EXPECT_PX(*img, 42, 52, 128, 0, 0, 2);
+    EXPECT_PX(*img, 35, 45, 128, 0, 0, 2);
+    EXPECT_PX(*img, 32, 32, 0, 0, 0, 0);
+    EXPECT_PX(*img, 42, 41, 0, 0, 0, 0);
+    // The group itself draws nothing.
+    EXPECT_PX(*img, 10, 10, 0, 0, 0, 0);
+}
+
+TEST(Render, ParentByNameAndBadParentsReportErrors) {
+    Project p = smallProject();
+    p.settings.background = Color::gray(0.0f);
+    Clip g;
+    g.kind = ClipKind::Group;
+    g.track = p.findTrackByName("V1")->id;
+    g.duration = 2;
+    g.name = "rig";
+    Id gid = edit::addClip(p, g);
+    edit::setPropConstant(p, gid, "x", 16.0);
+    Id child = addSolid(p, "V2", 0, 2, red);
+    edit::setPropConstant(p, child, "scale", 0.25);
+    edit::setPropConstant(p, child, "parent", std::string("rig"));
+    Fixture f;
+    auto img = f.render(p, 1);
+    EXPECT_TRUE(f.ev.errors().empty());
+    EXPECT_PX(*img, 48, 16, 255, 0, 0, 1);  // moved 16 px right with the group
+    EXPECT_PX(*img, 32, 16, 0, 0, 0, 0);
+
+    edit::setPropConstant(p, child, "parent", std::string("nobody"));
+    f.render(p, 1);
+    ASSERT_EQ(f.ev.errors().size(), 1u);
+    EXPECT_NE(f.ev.errors()[0].message.find("no parent clip 'nobody'"), std::string::npos);
+
+    // A cycle is reported and ignored.
+    edit::setPropConstant(p, child, "parent", std::string("rig"));
+    edit::setPropConstant(p, gid, "parent", fmt::format("#{}", child));
+    img = f.render(p, 1);
+    ASSERT_EQ(f.ev.errors().size(), 2u);
+    EXPECT_NE(f.ev.errors()[0].message.find("cycle"), std::string::npos);
+    EXPECT_PX(*img, 32, 16, 255, 0, 0, 1);
 }

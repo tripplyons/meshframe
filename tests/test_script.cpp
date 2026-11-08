@@ -195,3 +195,49 @@ TEST(Script, SynthBlockErrorsAndTimeoutRemainRecoverable) {
     EXPECT_FLOAT_EQ(samples[0], .25f);
     EXPECT_FLOAT_EQ(samples[1], -.25f);
 }
+
+TEST(Script, ScriptClipsHoldVideoAndAudioEffects) {
+    Project p = Project::makeDefault();
+    p.script = R"(
+mf.synth("tone", function(time) return 0 end)
+mf.clip{ track = "V1", kind = "solid", start = 0, duration = 2, effects = {
+  { type = "drop_shadow", opacity = function() return t / 4 end, x = 12, color = "#ff0000" },
+  { "blur", radius = 3, enabled = false },
+} }
+mf.clip{ track = "A1", synth = "tone", start = 0, duration = 2, effects = { { type = "gain", gain = -6 } } }
+)";
+    Evaluator ev;
+    ev.setProject(p);
+    ASSERT_TRUE(ev.errors().empty()) << ev.errors()[0].message;
+    ASSERT_EQ(ev.project().clips.size(), 2u);
+    const Clip& v = ev.project().clips[0];
+    ASSERT_EQ(v.videoEffects.size(), 2u);
+    const Effect& shadow = v.videoEffects[0];
+    EXPECT_EQ(shadow.type, "drop_shadow");
+    EXPECT_GE(shadow.id, kScriptIdBase);
+    ev.setTime(1.0);
+    auto params = ev.effectParams(shadow, false);
+    EXPECT_DOUBLE_EQ(asNumber(params("opacity")), 0.25);
+    EXPECT_DOUBLE_EQ(asNumber(params("x")), 12.0);
+    EXPECT_DOUBLE_EQ(asNumber(params("blur")), 8.0);  // the spec default
+    EXPECT_EQ(formatColor(asColor(params("color"))), "#ff0000");
+    EXPECT_EQ(v.videoEffects[1].type, "blur");
+    EXPECT_FALSE(v.videoEffects[1].enabled);
+    const Clip& a = ev.project().clips[1];
+    ASSERT_EQ(a.audioEffects.size(), 1u);
+    EXPECT_DOUBLE_EQ(asNumber(ev.effectParams(a.audioEffects[0], true)("gain")), -6.0);
+}
+
+TEST(Script, ScriptClipEffectErrorsNameTheEffect) {
+    Project p = Project::makeDefault();
+    p.script = R"(
+mf.clip{ track = "V1", kind = "solid", effects = { { type = "gain" } } }
+mf.clip{ track = "V1", kind = "solid", effects = { { type = "blur", size = 3 } } }
+)";
+    Evaluator ev;
+    ev.setProject(p);
+    auto errs = ev.errors();
+    ASSERT_EQ(errs.size(), 2u);
+    EXPECT_NE(errs[0].message.find("unknown video effect 'gain'"), std::string::npos) << errs[0].message;
+    EXPECT_NE(errs[1].message.find("blur has no parameter 'size'"), std::string::npos) << errs[1].message;
+}

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace mf {
 
@@ -42,6 +43,7 @@ void Evaluator::setProject(const Project& p) {
     }
     effective_ = p;
     instantiateScriptClips();
+    resolveParents();
     trackClips_.clear();
     clipTransitions_.clear();
     std::unordered_map<Id, const Clip*> byId;
@@ -62,6 +64,9 @@ void Evaluator::setProject(const Project& p) {
 void Evaluator::instantiateScriptClips() {
     scriptClipErrors_.clear();
     Id next = kScriptIdBase;
+    // mf.clip returns a handle (its 1-based index); parent = handle names that clip.
+    std::vector<Id> handleIds(script_.clips.size(), 0);
+    std::vector<std::pair<Id, int>> parentHandles;  // child id, parent handle
     for (size_t i = 0; i < script_.clips.size(); ++i) {
         const ScriptClipSpec& s = script_.clips[i];
         auto failSpec = [&](const std::string& msg) {
@@ -109,7 +114,18 @@ void Evaluator::instantiateScriptClips() {
         }
         auto specs = clipPropSpecs(c.kind, track->kind);
         bool bad = false;
+        int parentHandle = 0;
         for (const auto& [name, prop] : s.props) {
+            if (name == "parent" && prop.mode == PropMode::Constant && typeOf(prop.constant) == ValueType::Number &&
+                track->kind == TrackKind::Video) {
+                parentHandle = int(asNumber(prop.constant));
+                if (parentHandle < 1 || size_t(parentHandle) > script_.clips.size()) {
+                    failSpec(fmt::format("parent {} is not a clip handle from mf.clip", parentHandle));
+                    bad = true;
+                    break;
+                }
+                continue;
+            }
             const PropSpec* spec = nullptr;
             for (const auto& sp : specs)
                 if (name == sp.name) spec = &sp;
@@ -131,13 +147,131 @@ void Evaluator::instantiateScriptClips() {
             c.props[name] = std::move(copy);
         }
         if (bad) continue;
+        bool audioTrack = track->kind == TrackKind::Audio;
+        auto& chain = audioTrack ? c.audioEffects : c.videoEffects;
+        for (size_t k = 0; k < s.effects.size() && !bad; ++k) {
+            const ScriptEffectSpec& fx = s.effects[k];
+            const EffectSpec* es = audioTrack ? findAudioEffect(fx.type) : findVideoEffect(fx.type);
+            if (!es) {
+                failSpec(fmt::format("effects[{}]: unknown {} effect '{}'", k + 1, audioTrack ? "audio" : "video", fx.type));
+                bad = true;
+                break;
+            }
+            Effect e;
+            e.type = fx.type;
+            e.enabled = fx.enabled;
+            for (const auto& [name, prop] : fx.props) {
+                const PropSpec* ps = findSpec(es->props, name);
+                if (!ps) {
+                    failSpec(fmt::format("effects[{}]: {} has no parameter '{}'", k + 1, fx.type, name));
+                    bad = true;
+                    break;
+                }
+                Property copy = prop;
+                if (copy.mode == PropMode::Constant) {
+                    try {
+                        copy.constant = coerce(*ps, copy.constant);
+                    } catch (const std::exception& ex) {
+                        failSpec(fmt::format("effects[{}]: {}", k + 1, ex.what()));
+                        bad = true;
+                        break;
+                    }
+                }
+                e.props[name] = std::move(copy);
+            }
+            applyDefaults(e.props, es->props);
+            chain.push_back(std::move(e));
+        }
+        if (bad) continue;
         try {
             Id assigned = edit::addClip(effective_, c);
-            effective_.findClip(assigned)->id = next++;
+            Clip* added = effective_.findClip(assigned);
+            added->id = next++;
+            handleIds[i] = added->id;
+            if (parentHandle) parentHandles.emplace_back(added->id, parentHandle);
+            // Script ids keep edit commands away from script-owned effects too.
+            for (auto& e : added->videoEffects) e.id = next++;
+            for (auto& e : added->audioEffects) e.id = next++;
         } catch (const std::exception& e) {
             failSpec(e.what());
         }
     }
+    for (auto [child, handle] : parentHandles) {
+        Clip* c = effective_.findClip(child);
+        Id parent = handleIds[size_t(handle) - 1];
+        if (!parent) {
+            scriptClipErrors_.push_back({0, fmt::format("clip '{}': its parent, mf.clip #{}, was not created", c->name, handle)});
+            continue;
+        }
+        c->props["parent"] = Property::of(Value(fmt::format("#{}", parent)));
+    }
+}
+
+void Evaluator::resolveParents() {
+    parents_.clear();
+    parentErrors_.clear();
+    std::unordered_map<std::string, std::vector<const Clip*>> byName;
+    std::unordered_map<Id, const Clip*> byId;
+    for (const auto& c : effective_.clips) {
+        byName[c.name].push_back(&c);
+        byId[c.id] = &c;
+    }
+    for (const auto& c : effective_.clips) {
+        auto it = c.props.find("parent");
+        if (it == c.props.end()) continue;
+        if (it->second.mode != PropMode::Constant) {
+            parentErrors_.push_back(fmt::format("clip '{}': parent must be a constant clip name or #id", c.name));
+            continue;
+        }
+        std::string ref = asString(it->second.constant);
+        if (ref.empty()) continue;
+        const Clip* parent = nullptr;
+        if (ref[0] == '#') {
+            char* end = nullptr;
+            unsigned long long id = std::strtoull(ref.c_str() + 1, &end, 10);
+            auto found = end && *end == 0 ? byId.find(Id(id)) : byId.end();
+            if (found != byId.end()) parent = found->second;
+        } else if (auto found = byName.find(ref); found != byName.end()) {
+            if (found->second.size() > 1) {
+                parentErrors_.push_back(fmt::format("clip '{}': {} clips are named '{}'; give the parent as #id", c.name,
+                                                    found->second.size(), ref));
+                continue;
+            }
+            parent = found->second[0];
+        }
+        if (!parent) {
+            parentErrors_.push_back(fmt::format("clip '{}': no parent clip '{}'", c.name, ref));
+            continue;
+        }
+        const Track* t = effective_.findTrack(parent->track);
+        if (!t || t->kind != TrackKind::Video) {
+            parentErrors_.push_back(fmt::format("clip '{}': parent '{}' is not a video clip", c.name, ref));
+            continue;
+        }
+        parents_[c.id] = parent;
+    }
+    // Drop every link that is part of a cycle.
+    std::vector<Id> cyclic;
+    for (const auto& [id, parent] : parents_) {
+        const Clip* p = parent;
+        for (size_t depth = 0; p && depth <= parents_.size(); ++depth) {
+            if (p->id == id) {
+                cyclic.push_back(id);
+                break;
+            }
+            auto next = parents_.find(p->id);
+            p = next == parents_.end() ? nullptr : next->second;
+        }
+    }
+    for (Id id : cyclic) {
+        parentErrors_.push_back(fmt::format("clip '{}': its parents form a cycle", byId[id]->name));
+        parents_.erase(id);
+    }
+}
+
+const Clip* Evaluator::parentOf(const Clip& c) const {
+    auto it = parents_.find(c.id);
+    return it == parents_.end() ? nullptr : it->second;
 }
 
 Graph::Index Evaluator::addPropertyNode(const std::string& key, uint64_t owner, const std::string& name,
@@ -389,6 +523,7 @@ std::vector<NodeError> Evaluator::errors() const {
     std::vector<NodeError> out;
     if (script_.error) out.push_back({"script", script_.error->message, script_.error->line});
     for (const auto& e : scriptClipErrors_) out.push_back({"script", e.message, e.line});
+    for (const auto& m : parentErrors_) out.push_back({"parent", m, 0});
     for (const auto& n : graph_.nodes())
         if (!n.error.empty()) out.push_back({n.key, n.error, 0});
     for (const auto& [k, m] : runtimeErrors_) out.push_back({k, m, 0});

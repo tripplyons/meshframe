@@ -84,7 +84,8 @@ struct Track {
     bool locked = false;
 };
 
-enum class ClipKind { Media, Text, Solid, Generator, Synth, Path };
+// A group draws nothing; clips that name it as `parent` move with it.
+enum class ClipKind { Media, Text, Solid, Generator, Synth, Path, Group };
 const char* clipKindName(ClipKind k);
 std::optional<ClipKind> parseClipKind(std::string_view s);
 

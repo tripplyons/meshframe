@@ -1,6 +1,7 @@
 #include "session/server.hpp"
 #include "shell_harness.hpp"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <cstdio>
@@ -238,4 +239,81 @@ TEST(Bridge, ServeKeepsOneSessionAcrossCalls) {
     EXPECT_NE(kill(pid, 0), 0) << "the idle session exited";
 
     EXPECT_EQ(cli({"serve", (dir / "missing" / "x.mfproj").string()}).status, 2);
+}
+
+namespace {
+
+std::string fileBytes(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+}  // namespace
+
+// The kit reported a black or stale first `frame` after `script.set`. A frame
+// must show the script that was set before it, in one-shot calls, in stdin
+// batches, and in a long-lived session whose caches outlive the change.
+TEST(Bridge, FrameAfterScriptSetShowsTheNewScript) {
+    if (!fixtures::haveFfmpeg()) GTEST_SKIP() << "ffmpeg not installed";
+    std::string video = fixtures::countingVideo();
+    ASSERT_FALSE(video.empty());
+    RuntimeDir runtime;
+    fs::path dir = fixtures::dir() / "script-frame";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    auto script = [](double in, const char* color) {
+        return fmt::format(R"(mf.clip{{ track = "V1", kind = "solid", color = "{}", start = 0, duration = 3 }}
+mf.clip{{ track = "V2", media = "counting.mp4", start = 0, duration = 1, ["in"] = {}, scale = 0.5,
+  effects = {{ {{ type = "drop_shadow" }} }} }})", color, in);
+    };
+    std::string a = writeFile(dir / "a.lua", script(0, "#202020"));
+    std::string b = writeFile(dir / "b.lua", script(1.5, "#d0c0a0"));
+    auto init = [&](const std::string& file) {
+        ASSERT_EQ(cli({"--project", file, "settings", "width=64", "height=48", "fps=10"}).status, 0);
+        ASSERT_EQ(cli({"--project", file, "media.import", video}).status, 0);
+    };
+
+    // References: each script in its own project, rendered once.
+    std::string refA = (dir / "refA.mfproj").string(), refB = (dir / "refB.mfproj").string();
+    init(refA);
+    init(refB);
+    ASSERT_EQ(cli({"--project", refA, "script.set", "file=" + a}).status, 0);
+    ASSERT_EQ(cli({"--project", refB, "script.set", "file=" + b}).status, 0);
+    ASSERT_EQ(cli({"--project", refA, "frame", (dir / "refA.png").string(), "time=0.5"}).status, 0);
+    ASSERT_EQ(cli({"--project", refB, "frame", (dir / "refB.png").string(), "time=0.5"}).status, 0);
+    std::string wantA = fileBytes(dir / "refA.png"), wantB = fileBytes(dir / "refB.png");
+    ASSERT_FALSE(wantA.empty());
+    ASSERT_NE(wantA, wantB);
+
+    // One-shot calls: render A, switch to B, render right away.
+    std::string file = (dir / "p.mfproj").string();
+    init(file);
+    ASSERT_EQ(cli({"--project", file, "script.set", "file=" + a}).status, 0);
+    ASSERT_EQ(cli({"--project", file, "frame", (dir / "1.png").string(), "time=0.5"}).status, 0);
+    EXPECT_EQ(fileBytes(dir / "1.png"), wantA);
+    ASSERT_EQ(cli({"--project", file, "script.set", "file=" + b}).status, 0);
+    ASSERT_EQ(cli({"--project", file, "frame", (dir / "2.png").string(), "time=0.5"}).status, 0);
+    EXPECT_EQ(fileBytes(dir / "2.png"), wantB) << "the frame after script.set shows the new script";
+
+    // One stdin batch in one process.
+    std::string input = writeFile(dir / "batch.txt", fmt::format("script.set file={}\nframe {} time=0.5\nscript.set file={}\nframe {} time=0.5\n",
+                                                                 a, (dir / "3.png").string(), b, (dir / "4.png").string()));
+    ASSERT_EQ(cli({"--project", file, "-"}, input).status, 0);
+    EXPECT_EQ(fileBytes(dir / "3.png"), wantA);
+    EXPECT_EQ(fileBytes(dir / "4.png"), wantB);
+
+    // A served session keeps its media and layer caches across calls.
+    CliResult r = cli({"--idle-timeout", "30", "serve", file});
+    ASSERT_EQ(r.status, 0) << r.out;
+    int pid = json::parse(r.out)["pid"];
+    for (int round = 0; round < 2; ++round) {
+        ASSERT_EQ(cli({"--project", file, "script.set", "file=" + a}).status, 0);
+        ASSERT_EQ(cli({"--project", file, "frame", (dir / "5.png").string(), "time=0.5"}).status, 0);
+        EXPECT_EQ(fileBytes(dir / "5.png"), wantA) << "round " << round;
+        ASSERT_EQ(cli({"--project", file, "script.set", "file=" + b}).status, 0);
+        ASSERT_EQ(cli({"--project", file, "frame", (dir / "6.png").string(), "time=0.5"}).status, 0);
+        EXPECT_EQ(fileBytes(dir / "6.png"), wantB) << "round " << round;
+    }
+    EXPECT_EQ(cli({"--project", file, "quit"}).status, 0);
+    for (int i = 0; i < 200 && kill(pid, 0) == 0; ++i) usleep(10000);
 }

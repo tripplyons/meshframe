@@ -26,7 +26,8 @@ namespace {
 bool isPlacementProp(std::string_view name) {
     static constexpr std::string_view kPlacement[] = {"x",        "y",         "scale",  "rotation",
                                                      "opacity",  "blend",     "motionPath",
-                                                     "motionProgress", "motionRotate"};
+                                                     "motionProgress", "motionRotate", "anchorX",
+                                                     "anchorY",  "parent"};
     return std::ranges::any_of(kPlacement, [&](std::string_view p) { return p == name; });
 }
 
@@ -46,6 +47,52 @@ bool gpuEffectsFor(Evaluator& ev, const Clip& c, double unit, const GpuFrame& gp
         }
     }
     return any;
+}
+
+// Where a clip sits in its parent's space: position (with the motion path),
+// rotation in radians, scale, opacity, and the anchor that scale and rotation
+// keep in place, in pixels from the clip's center.
+struct Pose {
+    double x = 0, y = 0, rotation = 0, scale = 1, opacity = 1, anchorX = 0, anchorY = 0;
+};
+
+bool localPose(Evaluator& ev, const Clip& c, Pose& out) {
+    double motionX = 0, motionY = 0, motionAngle = 0;
+    const std::string motionKey = fmt::format("clip:{}:motionPath", c.id);
+    try {
+        std::string data = ev.str(c, "motionPath");
+        if (!data.empty()) {
+            VectorPath path = parsePath(data);
+            double progress = ev.num(c, "motionProgress");
+            double rotate = ev.num(c, "motionRotate");
+            if (!std::isfinite(progress) || !std::isfinite(rotate))
+                throw std::runtime_error("motion progress and orientation must be finite");
+            auto point = pointOnPath(path, progress);
+            motionX = point.x;
+            motionY = point.y;
+            if (rotate >= 0.5) motionAngle = pathAngle(path, progress);
+        }
+        ev.clearRuntimeError(motionKey);
+    } catch (const std::exception& e) {
+        ev.reportRuntimeError(motionKey, e.what());
+        return false;
+    }
+    out.x = ev.num(c, "x") + motionX;
+    out.y = ev.num(c, "y") + motionY;
+    out.rotation = (ev.num(c, "rotation") + motionAngle) * std::numbers::pi / 180;
+    out.scale = ev.num(c, "scale", 1);
+    out.opacity = std::clamp(ev.num(c, "opacity", 1), 0.0, 1.0);
+    out.anchorX = ev.num(c, "anchorX");
+    out.anchorY = ev.num(c, "anchorY");
+    return true;
+}
+
+// Maps a point in a clip's own space (pixels from its center) into its parent's space.
+void applyPose(const Pose& p, double& x, double& y) {
+    double dx = (x - p.anchorX) * p.scale, dy = (y - p.anchorY) * p.scale;
+    double cs = std::cos(p.rotation), sn = std::sin(p.rotation);
+    x = p.x + p.anchorX + dx * cs - dy * sn;
+    y = p.y + p.anchorY + dx * sn + dy * cs;
 }
 
 void appendNumber(std::string& key, double v) {
@@ -379,7 +426,8 @@ FrameRenderer::Layer FrameRenderer::content(Evaluator& ev, const Clip& c, double
             }
             break;
         }
-        case ClipKind::Synth: break;
+        case ClipKind::Synth:
+        case ClipKind::Group: break;
     }
     layer.opaque = opaque;
     layer.solid = solidLayer;
@@ -389,6 +437,7 @@ FrameRenderer::Layer FrameRenderer::content(Evaluator& ev, const Clip& c, double
 
 bool FrameRenderer::drawClip(Evaluator& ev, const std::shared_ptr<Image>& target, const Clip& c, double t, double unit,
                              bool useBlend, GpuFrame* gpu, int padX, int padY) {
+    if (c.kind == ClipKind::Group) return false;  // a group only places its children
     Image& dst = *target;
     const int layerW = dst.w - 2 * padX, layerH = dst.h - 2 * padY;
     // A generator's pixels come straight out of its script, so it is rebuilt
@@ -542,38 +591,31 @@ bool FrameRenderer::drawClip(Evaluator& ev, const std::shared_ptr<Image>& target
             });
         }
     }
-    double scale = ev.num(c, "scale", 1);
-    Placement at;
-    double motionX = 0, motionY = 0, motionAngle = 0;
-    const std::string motionKey = fmt::format("clip:{}:motionPath", c.id);
-    try {
-        std::string data = ev.str(c, "motionPath");
-        if (!data.empty()) {
-            VectorPath path = parsePath(data);
-            double progress = ev.num(c, "motionProgress");
-            double rotate = ev.num(c, "motionRotate");
-            if (!std::isfinite(progress) || !std::isfinite(rotate))
-                throw std::runtime_error("motion progress and orientation must be finite");
-            auto point = pointOnPath(path, progress);
-            motionX = point.x;
-            motionY = point.y;
-            if (rotate >= 0.5) motionAngle = pathAngle(path, progress);
-        }
-        ev.clearRuntimeError(motionKey);
-    } catch (const std::exception& e) {
-        ev.reportRuntimeError(motionKey, e.what());
-        return false;
+    // The layer's center, in project pixels from the clip's origin, carried
+    // through the clip's own pose and then each parent's.
+    Pose pose;
+    if (!localPose(ev, c, pose)) return false;
+    double cx = layer.offsetX / unit, cy = layer.offsetY / unit;
+    applyPose(pose, cx, cy);
+    double scale = pose.scale, rotation = pose.rotation, opacityD = pose.opacity;
+    for (const Clip* parent = ev.parentOf(c); parent; parent = ev.parentOf(*parent)) {
+        Pose pp;
+        if (!localPose(ev, *parent, pp)) return false;
+        applyPose(pp, cx, cy);
+        scale *= pp.scale;
+        rotation += pp.rotation;
+        opacityD *= pp.opacity;
     }
-    at.rotation = (ev.num(c, "rotation") + motionAngle) * std::numbers::pi / 180;
-    double ox = layer.offsetX * scale, oy = layer.offsetY * scale;
-    at.cx = dst.w / 2.0 + (ev.num(c, "x") + motionX) * unit + ox * std::cos(at.rotation) - oy * std::sin(at.rotation);
-    at.cy = dst.h / 2.0 + (ev.num(c, "y") + motionY) * unit + ox * std::sin(at.rotation) + oy * std::cos(at.rotation);
+    Placement at;
+    at.rotation = rotation;
+    at.cx = dst.w / 2.0 + cx * unit;
+    at.cy = dst.h / 2.0 + cy * unit;
     // A solid layer has no image, so its drawn size is its display size times scale.
     int solidW = layer.image ? layer.image->w : int(layer.displayW);
     int solidH = layer.image ? layer.image->h : int(layer.displayH);
     at.sx = scale * layer.displayW / solidW;
     at.sy = scale * layer.displayH / solidH;
-    float opacity = float(std::clamp(ev.num(c, "opacity", 1), 0.0, 1.0));
+    float opacity = float(opacityD);
     Blend mode = useBlend ? parseBlend(ev.str(c, "blend")) : Blend::Normal;
     if (useBlend && fillBackground_) {
         fillBackground_ = false;

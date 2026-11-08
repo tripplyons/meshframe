@@ -27,6 +27,9 @@ std::vector<PropSpec> visualProps() {
         num("scale", 1, 0, 10, 0.01),
         num("rotation", 0, -360, 360, 0.1, "deg"),
         num("opacity", 1, 0, 1, 0.01),
+        num("anchorX", 0, -4000, 4000, 1, "px"),
+        num("anchorY", 0, -4000, 4000, 1, "px"),
+        str("parent", "", {}, false),
         str("motionPath", ""),
         num("motionProgress", 0, 0, 1, 0.01),
         num("motionRotate", 0, 0, 1, 1),
@@ -80,6 +83,7 @@ struct ClipSpecs {
         num("morph", 0, 0, 1, 0.01),
     });
     std::vector<PropSpec> synth = concat(audioProps(), {str("synth", "", {}, false)});
+    std::vector<PropSpec> group = visualProps();
 };
 
 const ClipSpecs& clipSpecs() {
@@ -98,6 +102,7 @@ std::span<const PropSpec> clipPropSpecs(ClipKind kind, TrackKind track) {
         case ClipKind::Generator: return s.generator;
         case ClipKind::Synth: return s.synth;
         case ClipKind::Path: return s.path;
+        case ClipKind::Group: return s.group;
     }
     return {};
 }

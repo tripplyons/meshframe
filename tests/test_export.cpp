@@ -196,3 +196,32 @@ TEST(Export, CancelWhileEncodingJoinsTheWriterAndRemovesOutput) {
     EXPECT_EQ(job.error(), "export canceled");
     EXPECT_FALSE(std::filesystem::exists(options.path));
 }
+
+TEST(Export, DefaultEndCoversScriptClips) {
+    // The stored project ends at 1 s; the script adds a solid that runs to 2 s.
+    Project p = exportProjectFixture();
+    p.script += "\nmf.clip{ track = \"V1\", kind = \"solid\", start = 1, duration = 1 }\n";
+    ASSERT_NEAR(p.duration(), 1.0, 1e-9);
+    ExportOptions o;
+    o.path = outPath("export-default-end.wav");
+    std::string err;
+    ASSERT_TRUE(exportProject(p, o, nullptr, &err)) << err;
+    auto audio = decodeAudio(o.path, 48000, &err);
+    ASSERT_TRUE(audio) << err;
+    EXPECT_EQ(audio->frames(), 96000u);
+}
+
+TEST(Export, DefaultEndExportsAScriptOnlyProject) {
+    Project p = Project::makeDefault();
+    p.settings.width = 32;
+    p.settings.height = 16;
+    p.script = "mf.clip{ track = \"V1\", kind = \"solid\", start = 0, duration = 0.5 }\n";
+    ASSERT_EQ(p.duration(), 0.0);
+    ExportOptions o;
+    o.path = outPath("export-script-only.wav");
+    std::string err;
+    ASSERT_TRUE(exportProject(p, o, nullptr, &err)) << err;
+    auto audio = decodeAudio(o.path, 48000, &err);
+    ASSERT_TRUE(audio) << err;
+    EXPECT_EQ(audio->frames(), 24000u);
+}

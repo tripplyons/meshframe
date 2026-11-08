@@ -211,7 +211,7 @@ from the same specs the editor uses, so read it instead of guessing names.
   Higher video tracks draw over lower ones. Track kinds: `video` or `audio`.
 - **Clips** have a kind, track, start, duration, properties, and effect
   chains. Video tracks hold `text`, `solid`, `generator` (drawn by a script
-  generator), `path`, and `media` clips. Audio tracks hold `synth` (a script synth)
+  generator), `path`, `group`, and `media` clips. Audio tracks hold `synth` (a script synth)
   and `media` clips.
   - `media` clips are placed with `clip.media`. `media.import` names media by
     file name, extension included (`clip.mp4`). Video and audio stay linked as
@@ -235,6 +235,16 @@ from the same specs the editor uses, so read it instead of guessing names.
   - Video clips share `x`, `y` (pixels from the frame center; +y is down),
     `scale`, `rotation` (degrees), `opacity`, and `blend`. Audio clips share
     `gain` (dB) and `pan`.
+  - `anchorX` and `anchorY` (pixels from the clip's center) name the point
+    that `scale` and `rotation` keep in place. They do not move the clip at
+    scale 1 and rotation 0, so `anchorX=200 scale=1.2` zooms in on a point
+    200 px right of center.
+  - `parent` names another video clip, by name or as `#id`. The child's `x`,
+    `y`, `scale`, `rotation`, and `opacity` then apply inside the parent's:
+    it moves, scales, turns, and fades with the parent. A `group` clip draws
+    nothing and exists to be a parent. A child still shows only during its
+    own time range. `errors` reports a missing or ambiguous parent and
+    parent cycles.
 - **Effects** run in chain order. Audio effects can also go on `master`.
   Video effects work on any video clip, including text and images.
   `drop_shadow` draws a blurred, offset copy of the clip's shape behind it.
@@ -489,6 +499,22 @@ for i = 0, 3 do
   mf.clip{ track = "V3", kind = "text", text = "Item " .. i, start = i, duration = 1,
            x = function() return -300 + lt * 200 end }
 end
+
+-- mf.clip returns a handle. parent = handle makes a clip follow another one,
+-- usually a group, which draws nothing.
+local card = mf.clip{ track = "V2", kind = "group", start = 4, duration = 3, x = -200,
+                      rotation = function() return 3 * (1 - progress) end }
+mf.clip{ track = "V2", kind = "solid", color = "#ffffff", start = 4, duration = 3, parent = card, scale = 0.4 }
+mf.clip{ track = "V3", kind = "text", text = "Hello", start = 4, duration = 3, parent = card, y = 60 }
+
+-- Script clips take an effect chain. Types and parameters are the video or
+-- audio effects in `schema videoEffects` or `schema audioEffects`, chosen by
+-- the clip's track. Parameters
+-- can be functions too; unset ones use their defaults.
+mf.clip{ track = "V2", media = "photo.png", start = 0, duration = 4, effects = {
+  { type = "drop_shadow", opacity = 0.4, x = 0, y = 12, blur = 24 },
+  { type = "blur", radius = function() return 8 * (1 - progress) end },
+} }
 
 mf.log("script loaded")  -- appears in `log` and the console view
 ```

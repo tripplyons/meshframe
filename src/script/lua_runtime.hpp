@@ -20,6 +20,14 @@ struct ScriptError {
     std::string message;
 };
 
+// An effect on a script clip, from mf.clip{ effects = {{type = "blur", radius = 4}} }.
+// Whether it is a video or audio effect depends on the clip's track.
+struct ScriptEffectSpec {
+    std::string type;
+    bool enabled = true;
+    PropertyMap props;
+};
+
 // A clip declared by the project script with mf.clip{...}.
 struct ScriptClipSpec {
     std::string track;  // track name, or empty when trackIndex is used
@@ -29,6 +37,7 @@ struct ScriptClipSpec {
     std::string media;
     double start = 0, duration = 1, in = 0, speed = 1;
     PropertyMap props;
+    std::vector<ScriptEffectSpec> effects;
 };
 
 struct ScriptOutput {

@@ -9,6 +9,7 @@
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -1189,4 +1190,89 @@ TEST(Session, AnalysisFrameReusesOnlyCurrentRevisionAndTime) {
     auto changed = s.analysisFrame(0, 32, 18);
     EXPECT_EQ(changed->px[0], 255);
     EXPECT_NE(s.analysisFrame(1, 32, 18), changed);
+}
+
+namespace {
+
+// Reads a PNG as tightly packed RGBA rows.
+std::vector<uint8_t> readRgba(const std::filesystem::path& path, int* w, int* h) {
+    SDL_Surface* png = SDL_LoadPNG(path.c_str());
+    if (!png) return {};
+    SDL_Surface* rgba = SDL_ConvertSurface(png, SDL_PIXELFORMAT_RGBA32);
+    SDL_DestroySurface(png);
+    if (!rgba) return {};
+    *w = rgba->w, *h = rgba->h;
+    std::vector<uint8_t> out(size_t(rgba->w) * rgba->h * 4);
+    for (int y = 0; y < rgba->h; ++y)
+        std::memcpy(out.data() + size_t(y) * rgba->w * 4, static_cast<uint8_t*>(rgba->pixels) + size_t(y) * rgba->pitch,
+                    size_t(rgba->w) * 4);
+    SDL_DestroySurface(rgba);
+    return out;
+}
+
+}  // namespace
+
+// The kit once reported gray sheet cells for a video inside a print, where
+// `frame` showed the video. Sheet cells must match separate frame renders.
+TEST(Commands, SheetCellsMatchFramesForVideoInAPrint) {
+    if (!fixtures::haveFfmpeg()) GTEST_SKIP() << "ffmpeg not installed";
+    std::string video = fixtures::countingVideo();
+    ASSERT_FALSE(video.empty());
+    auto dir = fixtures::dir() / "sheet-print";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    const std::string script = R"(
+mf.clip{ track = "V1", kind = "solid", color = "#e8e0d0", start = 0, duration = 3 }
+mf.clip{ track = "V2", media = "counting.mp4", start = 0.2, duration = 2.6, ["in"] = 0.3,
+  scale = 0.7, rotation = -3, x = 6, opacity = function() return math.min(1, lt / 0.4) end,
+  effects = { { type = "drop_shadow", opacity = 0.5, blur = 2 } } }
+)";
+    auto setup = [&](Commands& c) {
+        ok(c, {"settings", "width=128", "height=96", "fps=10"});
+        ok(c, {"media.import", video});
+        ok(c, {"script.set", script});
+    };
+    Session s;
+    Commands c(s);
+    setup(c);
+    ASSERT_TRUE(s.evaluator().errors().empty()) << s.evaluator().errors()[0].message;
+    // Every 0.3 s skips frames, so the decoder reads forward sparsely.
+    json sheet = ok(c, {"sheet", (dir / "sheet.png").string(), "every=0.3", "width=64", "columns=4"});
+    int sw = 0, sh = 0;
+    auto sheetPx = readRgba(dir / "sheet.png", &sw, &sh);
+    ASSERT_FALSE(sheetPx.empty());
+    ASSERT_GE(sheet["cells"].size(), 9u);
+
+    // Each cell's layout, from a sheet of the same shape.
+    std::vector<SheetCell> shape;
+    for (size_t i = 0; i < sheet["cells"].size(); ++i) shape.push_back({std::make_shared<Image>(64, 48), ""});
+    SheetLayout l;
+    composeSheet(shape, 4, &l);
+    ASSERT_EQ(sw, l.gap + 4 * (l.cellW + l.gap));
+
+    for (size_t i = 0; i < sheet["cells"].size(); ++i) {
+        double t = sheet["cells"][i]["time"];
+        // A fresh session per frame, so no decoder state carries over.
+        Session fresh;
+        Commands fc(fresh);
+        setup(fc);
+        auto path = dir / fmt::format("f{}.png", i);
+        ok(fc, {"frame", path.string(), fmt::format("time={}", t), "width=64"});
+        int fw = 0, fh = 0;
+        auto framePx = readRgba(path, &fw, &fh);
+        ASSERT_EQ(fw, 64);
+        ASSERT_EQ(fh, 48);
+        int worst = 0;
+        for (int y = 0; y < fh; ++y)
+            for (int x = 0; x < fw; ++x)
+                for (int ch = 0; ch < 3; ++ch) {
+                    int a = framePx[(size_t(y) * fw + x) * 4 + ch];
+                    int b = sheetPx[(size_t(l.y(int(i)) + y) * sw + l.x(int(i)) + x) * 4 + ch];
+                    worst = std::max(worst, std::abs(a - b));
+                }
+        EXPECT_LE(worst, 2) << "cell " << i << " at t=" << t;
+    }
+    // The video shows in a cell: the counting fixture's luma differs from the paper.
+    int vx = l.x(4) + 32, vy = l.y(4) + 24;
+    EXPECT_LT(sheetPx[(size_t(vy) * sw + vx) * 4], 200) << "the print shows video, not a blank card";
 }

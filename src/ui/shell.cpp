@@ -891,7 +891,7 @@ void Shell::registerActions() {
 
     add("transport.toggle", "Play or pause", "Transport", {{SDL_SCANCODE_SPACE, 0}}, [this] { session_.togglePlay(); });
     add("transport.start", "Go to start", "Transport", {{SDL_SCANCODE_HOME, 0}}, [this] { session_.seek(0); });
-    add("transport.end", "Go to end", "Transport", {{SDL_SCANCODE_END, 0}}, [this] { session_.seek(session_.project().duration()); });
+    add("transport.end", "Go to end", "Transport", {{SDL_SCANCODE_END, 0}}, [this] { session_.seek(session_.evaluator().project().duration()); });
     auto step = [this](double frames, double seconds) {
         double fps = session_.project().settings.fps;
         double t = session_.time() + frames / fps + seconds;

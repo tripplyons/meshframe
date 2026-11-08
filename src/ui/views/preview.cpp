@@ -79,11 +79,11 @@ private:
             s.seek(std::max(0.0, std::round(s.time() * fps - 1) / fps));
         if (transport(s.player().playing() ? "Pause" : "Play", false, "Play or pause", "transport.toggle")) s.togglePlay();
         if (transport("Next", false, "Next frame", "transport.next-frame")) s.seek(std::round(s.time() * fps + 1) / fps);
-        if (transport("End", false, "Go to the end", "transport.end", CornersRight)) s.seek(s.project().duration());
+        if (transport("End", false, "Go to the end", "transport.end", CornersRight)) s.seek(s.evaluator().project().duration());
         cutLeft(row, ui.dp(6));
         if (transport("Loop", s.player().loop(), "Loop playback", "transport.loop", CornersAll)) s.player().setLoop(!s.player().loop());
         Rect text = row.inset(ui.dp(4), 0);
-        std::string tc = fmt::format("{} / {}", formatTimecode(s.time(), fps), formatTimecode(s.project().duration(), fps));
+        std::string tc = fmt::format("{} / {}", formatTimecode(s.time(), fps), formatTimecode(s.evaluator().project().duration(), fps));
         ui.painter.textIn(text, tc, ui.col(Slot::Text), Align::Right, FontRole::Mono);
     }
 

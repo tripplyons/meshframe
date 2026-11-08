@@ -153,6 +153,8 @@ bool opaqueFullFrame(const Project& p, const Clip& c) {
     auto num = [&](const char* name, double fallback) { return constantNumber(c, name, fallback); };
     auto opacity = num("opacity", 1), scale = num("scale", 1), x = num("x", 0), y = num("y", 0), rotation = num("rotation", 0);
     if (opacity != 1.0 || !scale || *scale < 1 || x != 0.0 || y != 0.0 || !rotation || std::fmod(*rotation, 360) != 0) return false;
+    if (num("anchorX", 0) != 0.0 || num("anchorY", 0) != 0.0) return false;
+    if (auto it = c.props.find("parent"); it != c.props.end() && it->second.constant != Value(std::string())) return false;
     if (auto it = c.props.find("blend"); it != c.props.end() && !(it->second.mode == PropMode::Constant && it->second.constant == Value(std::string("normal"))))
         return false;
     if (c.kind == ClipKind::Solid) {

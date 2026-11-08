@@ -56,7 +56,7 @@ public:
         ui.tooltip(fmt::format("Set the size to {} x {}", ps.width, ps.height));
         if (projectSize) width_ = ps.width, height_ = ps.height;
 
-        double duration = s.project().duration();
+        double duration = s.evaluator().project().duration();
         auto timeRow = [&](const char* label, double& v) {
             Rect f = labeled(ui, list.next(rowH), label, labelW);
             numberField(ui, f, fmt::format("##{}", label), v, NumberStyle{0.1, 0, std::max(duration, 0.0), 2, "s"});

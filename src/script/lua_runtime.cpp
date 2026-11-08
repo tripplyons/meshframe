@@ -292,7 +292,8 @@ const LuaApi& luaApi() {
                 {"signal", "mf.signal(name, fn)", "Declares a signal computed per frame"},
                 {"generator", "mf.generator(name, fn(g))", "Declares a generator; g has w, h, t, lt, progress"},
                 {"synth", "mf.synth(name, fn(time))", "Declares a synth that returns one sample in -1..1"},
-                {"clip", "mf.clip{track=, kind=, start=, duration=, ...}", "Declares a read-only clip; props may be functions"},
+                {"clip", "mf.clip{track=, kind=, start=, duration=, effects={{type=, ...}}, ...}",
+                 "Declares a read-only clip and returns its handle; parent = handle makes the clip follow another one. Props and effect params may be functions. Effects use the video or audio effect types from `schema`"},
                 {"log", "mf.log(...)", "Writes a log line"},
             },
     };
@@ -781,6 +782,36 @@ int mfClip(lua_State* L) {
             spec.in = luaL_checknumber(L, -1);
         } else if (key == "speed") {
             spec.speed = luaL_checknumber(L, -1);
+        } else if (key == "effects") {
+            luaL_checktype(L, -1, LUA_TTABLE);
+            int list = lua_gettop(L);
+            int n = int(lua_objlen(L, list));
+            for (int i = 1; i <= n; ++i) {
+                lua_rawgeti(L, list, i);
+                int fx = lua_gettop(L);
+                ScriptEffectSpec effect;
+                if (lua_type(L, fx) == LUA_TSTRING) {
+                    effect.type = lua_tostring(L, fx);
+                } else {
+                    if (!lua_istable(L, fx)) return luaL_error(L, "effects[%d] must be a table like {type = \"blur\"}", i);
+                    lua_pushnil(L);
+                    while (lua_next(L, fx) != 0) {
+                        int kt = lua_type(L, -2);
+                        if (kt == LUA_TNUMBER && lua_tonumber(L, -2) == 1 && lua_type(L, -1) == LUA_TSTRING) {
+                            effect.type = lua_tostring(L, -1);
+                        } else if (kt == LUA_TSTRING) {
+                            std::string k = lua_tostring(L, -2);
+                            if (k == "type") effect.type = luaL_checkstring(L, -1);
+                            else if (k == "enabled") effect.enabled = lua_toboolean(L, -1);
+                            else effect.props[k] = propFromLua(L, rt, lua_gettop(L));
+                        }
+                        lua_pop(L, 1);
+                    }
+                }
+                if (effect.type.empty()) return luaL_error(L, "effects[%d] needs a type", i);
+                spec.effects.push_back(std::move(effect));
+                lua_pop(L, 1);
+            }
         } else if (key == "props") {
             luaL_checktype(L, -1, LUA_TTABLE);
             int props = lua_gettop(L);

@@ -39,6 +39,7 @@ const char* clipKindName(ClipKind k) {
         case ClipKind::Generator: return "generator";
         case ClipKind::Synth: return "synth";
         case ClipKind::Path: return "path";
+        case ClipKind::Group: return "group";
     }
     return "media";
 }
@@ -50,6 +51,7 @@ std::optional<ClipKind> parseClipKind(std::string_view s) {
     if (s == "generator") return ClipKind::Generator;
     if (s == "synth") return ClipKind::Synth;
     if (s == "path") return ClipKind::Path;
+    if (s == "group") return ClipKind::Group;
     return std::nullopt;
 }
 

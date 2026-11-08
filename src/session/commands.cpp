@@ -953,13 +953,13 @@ void Commands::registerBuiltins() {
          }});
 
     // ---- clips ----
-    add({"clip.add", "Add a text, solid, path, generator, or synth clip",
-         {req("kind", "string", "text, solid, path, generator, synth"), req("track", "id"), req("start", "time"),
+    add({"clip.add", "Add a text, solid, path, group, generator, or synth clip",
+         {req("kind", "string", "text, solid, path, group, generator, synth"), req("track", "id"), req("start", "time"),
           req("duration", "time"), opt("name", "string"), opt("props", "json", "property object; for path clips use shape, path, fill, stroke, width, height; see schema clips"),
           opt("insert", "bool", "push later clips right to make room")},
          [edit](A a, C c) -> json {
              auto kind = parseClipKind(a["kind"].get<std::string>());
-             if (!kind || *kind == ClipKind::Media) throw EditError("kind must be text, solid, path, generator, or synth; use clip.media for media");
+             if (!kind || *kind == ClipKind::Media) throw EditError("kind must be text, solid, path, group, generator, or synth; use clip.media for media");
              Clip clip;
              clip.kind = *kind;
              clip.track = resolveTrack(c.session.project(), a["track"]);
@@ -1298,7 +1298,7 @@ void Commands::registerBuiltins() {
          }});
     add({"chapters", "List the chapters that titled markers make, as YouTube description lines",
          {opt("path", "path", "also write the lines to this file")}, [](A a, C c) -> json {
-             const Project& p = c.session.project();
+             const Project& p = c.session.evaluator().project();
              auto chapters = chaptersIn(p, 0, p.duration());
              std::string text = youtubeChapterList(chapters);
              if (a.contains("path")) writeTextFile(a["path"], text);

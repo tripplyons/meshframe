@@ -60,6 +60,8 @@ public:
         double start, end;
     };
     const std::vector<const Clip*>& trackClips(Id track) const;
+    // The clip that a clip's `parent` prop names: a clip name or #id. Null when unset or invalid.
+    const Clip* parentOf(const Clip& c) const;
     const std::vector<ClipTransition>& clipTransitions(Id clip) const;
 
     // Pulls output nodes so the graph shows current state.
@@ -95,6 +97,7 @@ private:
     };
 
     void instantiateScriptClips();
+    void resolveParents();
     void rebuildGraph();
     Graph::Index addPropertyNode(const std::string& key, uint64_t owner, const std::string& name, const std::string& label,
                                  const Property& prop,
@@ -108,6 +111,8 @@ private:
     Project effective_;
     ScriptOutput script_;
     std::vector<ScriptError> scriptClipErrors_;
+    std::unordered_map<Id, const Clip*> parents_;
+    std::vector<std::string> parentErrors_;
     std::string lastScript_;
     bool scriptRan_ = false;
     LuaRuntime lua_;
