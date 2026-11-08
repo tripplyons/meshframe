@@ -13,9 +13,11 @@ namespace mf {
 
 namespace {
 
+// Never destroyed: statics that hold fonts, such as the Lua measure() cache, can be
+// built before this one and so destroyed after it, and ~Font locks it.
 std::mutex& libraryMutex() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex;
+    return *m;
 }
 
 FT_Library library() {
