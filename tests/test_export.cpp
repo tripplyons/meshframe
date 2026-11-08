@@ -1,3 +1,5 @@
+#include "audio/analysis.hpp"
+#include "audio/dsp.hpp"
 #include "exporter/exporter.hpp"
 #include "fixtures.hpp"
 #include "media/decoder.hpp"
@@ -224,4 +226,31 @@ TEST(Export, DefaultEndExportsAScriptOnlyProject) {
     auto audio = decodeAudio(o.path, 48000, &err);
     ASSERT_TRUE(audio) << err;
     EXPECT_EQ(audio->frames(), 24000u);
+}
+
+TEST(Export, LoudnessTargetSetsStaticGainAndLimitsPeaks) {
+    Project p = exportProjectFixture();
+    // A quiet tone with a 0.5 ms spike: the spike barely moves the loudness but sets the peak.
+    p.script = R"(mf.synth("tone", function(t) return 0.1 * sin(2 * pi * 440 * t) + (t > 0.5 and t < 0.5005 and 0.85 or 0) end))";
+    ExportOptions o;
+    o.path = outPath("loud.wav");
+    o.lufs = -16;
+    o.peak = -3;
+    ExportProgress progress;
+    std::string err;
+    ASSERT_TRUE(exportProject(p, o, &progress, &err)) << err;
+    auto audio = decodeAudio(o.path, 48000, &err);
+    ASSERT_TRUE(audio) << err;
+    AudioAnalyzer a(48000, 0, int64_t(audio->frames()), {.step = 1});
+    a.push(audio->samples.data(), int(audio->frames()));
+    AudioAnalysis r = a.finish();
+    ASSERT_TRUE(r.integrated);
+    EXPECT_NEAR(*r.integrated, -16, 0.5) << "measured " << progress.measuredLufs << ", gain " << progress.appliedGain;
+    EXPECT_LE(gainToDb(r.samplePeak), -3 + 0.01);
+    EXPECT_GT(progress.appliedGain, 4);
+
+    // Away from the click the waveform is the tone times one gain.
+    double gain = dbToGain(progress.appliedGain);
+    double t = 0.25 + 100.0 / 48000;
+    EXPECT_NEAR(audio->samples[size_t(t * 48000) * 2], 0.1 * gain * std::sin(2 * std::numbers::pi * 440 * t), 2e-3);
 }

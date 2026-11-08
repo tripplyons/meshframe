@@ -9,6 +9,7 @@
 #include "model/history.hpp"
 #include "model/project.hpp"
 
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -96,6 +97,11 @@ public:
 
     // Probes a file and adds it to the media pool. Returns 0 and sets err on failure.
     Id importMedia(const std::string& path, std::string* err);
+    // Probes media files again whose size or modification time changed since
+    // import, as one undo step, and drops their decoded data and transcripts.
+    // With force, probes every file. Returns the names it updated. Open and
+    // tick (at most once a second) call it.
+    std::vector<std::string> refreshMedia(bool force = false);
     MediaCache& cache() { return *cache_; }
 
     // Transport.
@@ -158,6 +164,7 @@ private:
     ExportJob exportJob_;
     std::deque<LogLine> log_;
     uint64_t logCount_ = 0;
+    std::chrono::steady_clock::time_point lastMediaCheck_{};
 };
 
 }  // namespace mf

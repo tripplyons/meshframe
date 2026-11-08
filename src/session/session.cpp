@@ -5,7 +5,10 @@
 #include "model/serialize.hpp"
 #include "render/compositor.hpp"
 
+#include <fmt/format.h>
+
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 
 namespace mf {
@@ -154,6 +157,7 @@ bool Session::open(const std::string& path, std::string* err) {
         changed("open");
         savedRevision_ = revision_;
         log(LogLine::Level::Info, "opened " + path_);
+        refreshMedia();
         return true;
     } catch (const std::exception& e) {
         if (err) *err = e.what();
@@ -210,7 +214,69 @@ void Session::togglePlay() {
     else player_->play(evaluator());
 }
 
+std::vector<std::string> Session::refreshMedia(bool force) {
+    lastMediaCheck_ = std::chrono::steady_clock::now();
+    struct Update {
+        Id id;
+        MediaSource probed;
+        bool content;  // the file changed, not just its first stamp
+    };
+    std::vector<Update> updates;
+    for (const MediaSource& m : project_->media) {
+        int64_t size = 0, time = 0;
+        if (!fileStamp(m.path, size, time)) continue;  // missing files are for check to report
+        if (!force && m.fileSize == size && m.fileTime == time) continue;
+        MediaSource probed;
+        std::string err;
+        if (!probeMedia(m.path, probed, &err)) {
+            log(LogLine::Level::Warn, fmt::format("cannot probe {} again: {}", m.name, err));
+            continue;
+        }
+        bool same = probed.kind == m.kind && probed.duration == m.duration && probed.width == m.width && probed.height == m.height &&
+                    probed.fps == m.fps && probed.hasVideo == m.hasVideo && probed.hasAudio == m.hasAudio &&
+                    probed.sampleRate == m.sampleRate && probed.channels == m.channels;
+        // An older project has no stamp: when the probe agrees, only record the stamp.
+        bool content = force || m.fileSize >= 0 || !same;
+        updates.push_back({m.id, std::move(probed), content});
+    }
+    if (updates.empty()) return {};
+    std::vector<std::string> names;
+    auto applyTo = [&](Project& p, bool contentOnly) {
+        for (const Update& u : updates) {
+            if (contentOnly != u.content) continue;
+            MediaSource* m = p.findMedia(u.id);
+            if (!m) continue;
+            std::string name = m->name, path = m->path;
+            Id id = m->id;
+            auto transcript = m->transcript;
+            *m = u.probed;
+            m->id = id, m->name = name, m->path = path;
+            if (!u.content) m->transcript = transcript;  // the same file, so the words still hold
+        }
+    };
+    bool anyContent = std::ranges::any_of(updates, [](const Update& u) { return u.content; });
+    if (std::ranges::any_of(updates, [](const Update& u) { return !u.content; })) {
+        // Stamps alone are no edit: no undo step, saved with the next change.
+        Project next = *project_;
+        applyTo(next, false);
+        project_ = std::make_shared<const Project>(std::move(next));
+    }
+    if (!anyContent) return {};
+    for (const Update& u : updates)
+        if (u.content) {
+            const MediaSource* m = project_->findMedia(u.id);
+            cache_->forget(m->path);
+            names.push_back(m->name);
+            log(LogLine::Level::Info, fmt::format("{} changed on disk; probed it again{}", m->name,
+                                                  m->transcript ? " and dropped its transcript" : ""));
+        }
+    apply("refresh media", [&](Project& p) { applyTo(p, true); });
+    return names;
+}
+
 double Session::tick() {
+    // Not during a drag or a batch, which a refresh's undo step would split.
+    if (!gesture_ && !batch_ && std::chrono::steady_clock::now() - lastMediaCheck_ > std::chrono::seconds(1)) refreshMedia();
     double t = player_->update(evaluator());
     std::erase_if(pollers, [](auto& poll) { return poll(); });
     return t;

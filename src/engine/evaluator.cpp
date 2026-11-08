@@ -38,10 +38,16 @@ void Evaluator::setProject(const Project& p) {
         mediaKey += fmt::format("{}|{}|{}|{}|{}|{}\n", m.name, m.path, m.width, m.height, m.duration, int(m.kind));
     bool mediaChanged = mediaKey != lastMediaKey_;
     lastMediaKey_ = std::move(mediaKey);
+    // A new timeline transcript is a new object, so the pointer tells.
+    bool transcriptChanged = p.timelineTranscript.get() != lastTranscript_;
+    if (transcriptChanged) {
+        lastTranscript_ = p.timelineTranscript.get();
+        lua_.setTranscript(lastTranscript_);
+    }
     lua_.setConstants(p.settings.fps, p.settings.width, p.settings.height, p.settings.sampleRate);
     lua_.setMarkers(p.markers);
     scriptMedia_ = &p.media;
-    if (!scriptRan_ || p.script != lastScript_ || markersChanged || mediaChanged) {
+    if (!scriptRan_ || p.script != lastScript_ || markersChanged || mediaChanged || transcriptChanged) {
         // Rebuilding drops graph nodes that point at compiled expressions.
         graph_.clear();
         script_ = lua_.runScript(p.script);

@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 
 using namespace mf;
 
@@ -1351,4 +1352,264 @@ TEST(Script, SplitScriptFilesKeepsLines) {
     chunks = splitScriptFiles("x = '--@file no'\n");
     ASSERT_EQ(chunks.size(), 1u);
     EXPECT_EQ(chunks[0].name, "script");
+}
+
+TEST(Commands, MediaTranscribeTakesARangeAndAPrompt) {
+    std::string speech = fixtures::speech();
+    if (speech.empty() || findWhisperCli().empty() || !std::filesystem::exists(defaultWhisperModel()))
+        GTEST_SKIP() << "needs macOS say, whisper-cli, and " << defaultWhisperModel();
+    Session s;
+    Commands c(s);
+    ok(c, {"media.import", speech});
+    // "Welcome to the demo." takes about the first 1.5 s; transcribe after it.
+    json all = ok(c, {"media.transcribe", "speech.aiff"});
+    json full = ok(c, {"transcript.get", "speech.aiff", "words=true"});
+    double cutAt = 0;
+    for (const auto& w : full["words"])
+        if (w["text"].get<std::string>().starts_with("Today")) cutAt = w["start"].get<double>() - 0.05;
+    ASSERT_GT(cutAt, 0.5) << full.dump();
+
+    Session fresh;
+    Commands fc(fresh);
+    ok(fc, {"media.import", speech});
+    EXPECT_NE(fails(fc, {"media.transcribe", "speech.aiff", "start=2", "end=1"}).find("after start"), std::string::npos);
+    json part = ok(fc, {"media.transcribe", "speech.aiff", fmt::format("start={}", cutAt), "prompt=Hello. Today we cut it."});
+    json words = ok(fc, {"transcript.get", "speech.aiff", "words=true"})["words"];
+    ASSERT_FALSE(words.empty());
+    EXPECT_GE(words[0]["start"].get<double>(), cutAt - 0.01) << "times stay source times";
+    EXPECT_EQ(part["text"].get<std::string>().find("Welcome"), std::string::npos) << part.dump();
+    EXPECT_NE(part["text"].get<std::string>().find("boring"), std::string::npos) << part.dump();
+
+    // A range on a transcribed file replaces only the words in it.
+    ok(fc, {"media.transcribe", "speech.aiff", "start=0", fmt::format("end={}", cutAt)});
+    json merged = ok(fc, {"transcript.get", "speech.aiff", "words=true"})["words"];
+    EXPECT_EQ(merged.size(), full["words"].size()) << merged.dump();
+    EXPECT_NE(merged[0]["text"].get<std::string>().find("Welcome"), std::string::npos);
+}
+
+TEST(Commands, TimelineTranscribeGivesTheScriptTimedWords) {
+    std::string speech = fixtures::speech();
+    if (speech.empty() || findWhisperCli().empty() || !std::filesystem::exists(defaultWhisperModel()))
+        GTEST_SKIP() << "needs macOS say, whisper-cli, and " << defaultWhisperModel();
+    Session s;
+    Commands c(s);
+    ok(c, {"media.import", speech});
+    ok(c, {"clip.media", "speech.aiff", "3"});
+    // A loud tone on A2 would drown the speech; tracks=A1 leaves it out.
+    ok(c, {"script.set", "mf.synth('buzz', function(time) return sin(time * 2 * pi * 300) * 0.9 end)\n"
+                         "mf.clip{ track = 'A2', synth = 'buzz', start = 0, duration = 12 }\n"
+                         "WORDS = #transcript.words\n"
+                         "for _, w in ipairs(transcript.words) do\n"
+                         "  mf.clip{ track = 'V3', kind = 'text', text = w.text, start = w.start, duration = w.dur }\n"
+                         "end\n"});
+    EXPECT_NE(fails(c, {"timeline.transcribe", "tracks=V1"}).find("not an audio track"), std::string::npos);
+    std::string err;
+    EXPECT_EQ(asNumber(s.evaluator().eval("WORDS", &err)), 0.0);
+
+    json r = ok(c, {"timeline.transcribe", "tracks=A1", "prompt=Welcome to the demo."});
+    EXPECT_DOUBLE_EQ(r["start"].get<double>(), 3.0) << "the mix starts at the first clip";
+    EXPECT_NE(r["text"].get<std::string>().find("boring"), std::string::npos) << r.dump();
+    EXPECT_EQ(s.history().undoLabels().back(), "transcribe timeline");
+
+    // Words are in timeline seconds, and the script reran with them.
+    json t = ok(c, {"timeline.transcript"});
+    ASSERT_GT(t["words"].size(), 10u);
+    EXPECT_GE(t["words"][0]["start"].get<double>(), 3.0);
+    double words = asNumber(s.evaluator().eval("WORDS", &err));
+    EXPECT_EQ(words, double(t["words"].size()));
+    size_t textClips = 0;
+    for (const auto& clip : s.evaluator().project().clips) textClips += clip.kind == ClipKind::Text;
+    EXPECT_EQ(textClips, t["words"].size());
+    for (size_t i = 1; i < t["words"].size(); ++i)
+        EXPECT_GT(t["words"][i]["start"].get<double>(), t["words"][i - 1]["start"].get<double>()) << "each word has its own start";
+
+    // The transcript is saved with the project.
+    auto dir = fixtures::dir() / "timeline-transcript";
+    std::filesystem::create_directories(dir);
+    ok(c, {"save", (dir / "p.mfproj").string()});
+    Session reopened;
+    Commands rc(reopened);
+    ok(rc, {"open", (dir / "p.mfproj").string()});
+    EXPECT_EQ(asNumber(reopened.evaluator().eval("WORDS", &err)), words);
+}
+
+TEST(Transcribe, SeparateSharedStartsSpreadsWordsByLetters) {
+    std::vector<Transcript::Span> w = {{"I", 1.0, 1.0}, {"am", 1.0, 1.0}, {"here", 1.0, 1.7}, {"now", 2.0, 2.3}};
+    separateSharedStarts(w);
+    EXPECT_DOUBLE_EQ(w[0].start, 1.0);
+    EXPECT_NEAR(w[1].start, 1.1, 1e-9);
+    EXPECT_NEAR(w[2].start, 1.3, 1e-9);
+    EXPECT_NEAR(w[2].end, 1.7, 1e-9);
+    EXPECT_DOUBLE_EQ(w[3].start, 2.0);
+}
+
+TEST(Commands, TrackLoudnessAndTrackGainLimit) {
+    Session s;
+    Commands c(s);
+    ok(c, {"script.set", "mf.synth('tone', function(time) return 0.05 * sin(2 * pi * 440 * time) end)"});
+    ok(c, {"clip.add", "synth", "A1", "1", "2", "voice"});
+    ok(c, {"prop.set", "voice", "synth", "tone"});
+    EXPECT_NE(fails(c, {"track.loudness", "V1", "lufs=-16"}).find("not an audio track"), std::string::npos);
+    EXPECT_NE(fails(c, {"track.loudness", "A2", "lufs=-16"}).find("has no clips"), std::string::npos);
+    json t = ok(c, {"track.loudness", "A1", "lufs=-16", "peak=-3"});
+    EXPECT_NEAR(t["gain"].get<double>(), -16 - t["measuredLufs"].get<double>(), 1e-9);
+    EXPECT_EQ(t["limit"], -3.0);
+    EXPECT_DOUBLE_EQ(t["start"].get<double>(), 1.0);
+    json mix = ok(c, {"audio.analyze", "start=1", "end=3"});
+    ASSERT_TRUE(mix["integratedLufs"].is_number()) << mix.dump();
+    EXPECT_NEAR(mix["integratedLufs"].get<double>(), -16, 0.3) << mix.dump();
+    // Measuring again ignores the gain already set, so the result is stable.
+    EXPECT_NEAR(ok(c, {"track.loudness", "A1", "lufs=-16"})["gain"].get<double>(), t["gain"].get<double>(), 1e-6);
+
+    ok(c, {"track.set", "A1", "gain=0", "limit=off"});
+    json shown = ok(c, {"show", "tracks"});
+    for (const auto& tr : shown)
+        if (tr["name"] == "A1") EXPECT_FALSE(tr.contains("gain") || tr.contains("limit")) << tr.dump();
+    EXPECT_NE(fails(c, {"track.set", "A1", "limit=3"}).find("-60 to 0"), std::string::npos);
+}
+
+TEST(Commands, MediaSpeechFindsPaddedSpokenRangesAndPlacesJumpCuts) {
+    if (!fixtures::haveFfmpeg()) GTEST_SKIP() << "ffmpeg is not installed";
+    // 1 s tone, 1 s silence, 1 s tone, 0.3 s silence, 0.5 s tone.
+    std::string path = fixtures::make("talk.wav",
+        "-f lavfi -i sine=frequency=300:sample_rate=48000:duration=1 -f lavfi -i anullsrc=r=48000:cl=mono:d=1 "
+        "-f lavfi -i sine=frequency=300:sample_rate=48000:duration=1 -f lavfi -i anullsrc=r=48000:cl=mono:d=0.3 "
+        "-f lavfi -i sine=frequency=300:sample_rate=48000:duration=0.5 "
+        "-filter_complex \"[0][1][2][3][4]concat=n=5:v=0:a=1\"");
+    ASSERT_FALSE(path.empty());
+    Session s;
+    Commands c(s);
+    ok(c, {"media.import", path});
+    json r = ok(c, {"media.speech", "talk.wav"});
+    ASSERT_EQ(r["ranges"].size(), 2u) << r.dump();
+    EXPECT_NEAR(r["ranges"][0]["start"].get<double>(), 0, 0.001);
+    EXPECT_NEAR(r["ranges"][0]["end"].get<double>(), 1.07, 0.021);
+    EXPECT_NEAR(r["ranges"][1]["start"].get<double>(), 1.93, 0.021);
+    EXPECT_NEAR(r["ranges"][1]["end"].get<double>(), 3.8, 0.021) << "a 0.3 s pause stays";
+    // A shorter min cuts the 0.3 s pause too; a range limits the search.
+    EXPECT_EQ(ok(c, {"media.speech", "talk.wav", "min=0.2"})["ranges"].size(), 3u);
+    json part = ok(c, {"media.speech", "talk.wav", "start=0.5", "end=2.5", "pad=0"});
+    ASSERT_EQ(part["ranges"].size(), 2u) << part.dump();
+    EXPECT_NEAR(part["ranges"][0]["end"].get<double>(), 1.0, 0.021);
+    EXPECT_NEAR(part["ranges"][1]["start"].get<double>(), 2.0, 0.021);
+
+    json placed = ok(c, {"media.speech", "talk.wav", "place=10"});
+    ASSERT_EQ(placed["clips"].size(), 2u);
+    EXPECT_EQ(s.history().undoLabels().back(), "place speech");
+    json first = ok(c, {"clip.get", std::to_string(placed["clips"][0][0].get<int>())});
+    json second = ok(c, {"clip.get", std::to_string(placed["clips"][1][0].get<int>())});
+    EXPECT_DOUBLE_EQ(first["start"].get<double>(), 10);
+    EXPECT_NEAR(first["in"].get<double>(), 0, 1e-9);
+    EXPECT_NEAR(second["start"].get<double>(), first["start"].get<double>() + first["duration"].get<double>(), 1e-9);
+    EXPECT_NEAR(second["in"].get<double>(), r["ranges"][1]["start"].get<double>(), 1e-9);
+    EXPECT_NEAR(placed["placedEnd"].get<double>(), 10 + r["kept"].get<double>(), 1e-6);
+}
+
+TEST(Commands, TrackEnsureAddsAndOrdersTracksOnce) {
+    Session s;
+    Commands c(s);
+    json r = ok(c, {"track.ensure", "V1:video,Title:video,V2,A1:audio,Music:audio"});
+    EXPECT_EQ(r["added"], json({"Title", "Music"}));
+    std::vector<std::string> names;
+    for (const auto& t : r["tracks"]) names.push_back(t["name"]);
+    ASSERT_GE(names.size(), 5u);
+    EXPECT_EQ(std::vector<std::string>(names.begin(), names.begin() + 5),
+              (std::vector<std::string>{"V1", "Title", "V2", "A1", "Music"}));
+    EXPECT_EQ(s.project().findTrackByName("Music")->kind, TrackKind::Audio);
+
+    // Nothing to do: no undo step.
+    size_t steps = s.history().undoLabels().size();
+    EXPECT_TRUE(ok(c, {"track.ensure", R"(["V1", "Title:video"])"})["added"].empty());
+    EXPECT_EQ(s.history().undoLabels().size(), steps);
+
+    EXPECT_NE(fails(c, {"track.ensure", "Music:video"}).find("is an audio track"), std::string::npos);
+    EXPECT_NE(fails(c, {"track.ensure", "Nope"}).find("Nope:video or Nope:audio"), std::string::npos);
+    EXPECT_NE(fails(c, {"track.ensure", "V1,V1"}).find("listed twice"), std::string::npos);
+}
+
+TEST(Commands, CheckIgnoresKindsAndNames) {
+    if (!fixtures::haveFfmpeg()) GTEST_SKIP() << "ffmpeg is not installed";
+    Session s;
+    Commands c(s);
+    ok(c, {"media.import", fixtures::sineAudio()});
+    ok(c, {"media.import", fixtures::toneThenSilence()});
+    ok(c, {"clip.add", "solid", "V1", "0", "1", "bg"});
+    auto kinds = [](const json& r) {
+        std::multiset<std::string> out;
+        for (const auto& i : r["issues"]) out.insert(i["kind"].get<std::string>() + ":" + i.value("media", std::string()));
+        return out;
+    };
+    json all = ok(c, {"check"});
+    EXPECT_EQ(kinds(all).count("unused-media:sine.wav"), 1u) << all.dump();
+    EXPECT_EQ(kinds(all).count("unused-media:tone_silence.wav"), 1u);
+    EXPECT_EQ(all["ignored"], 0);
+
+    json some = ok(c, {"check", "ignore=unused-media:sine*"});
+    EXPECT_EQ(kinds(some).count("unused-media:sine.wav"), 0u);
+    EXPECT_EQ(kinds(some).count("unused-media:tone_silence.wav"), 1u);
+    EXPECT_EQ(some["ignored"], 1);
+    json none = ok(c, {"check", R"(ignore=["unused-media", "loudness"])"});
+    for (const auto& i : none["issues"]) EXPECT_NE(i["kind"], "unused-media");
+    EXPECT_EQ(none["warnings"].get<int>() + none["errors"].get<int>(), int(none["issues"].size()));
+}
+
+TEST(Session, MediaChangedOnDiskIsProbedAgain) {
+    if (!fixtures::haveFfmpeg()) GTEST_SKIP() << "ffmpeg is not installed";
+    namespace fs = std::filesystem;
+    fs::path dir = fixtures::dir() / "refresh";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    auto tone = [&](double seconds) {
+        std::string cmd = fmt::format("ffmpeg -nostdin -loglevel error -y -f lavfi -i sine=frequency=440:sample_rate=48000:duration={} '{}'",
+                                      seconds, (dir / "voice.wav").string());
+        ASSERT_EQ(std::system(cmd.c_str()), 0);
+    };
+    tone(1);
+    std::string project = (dir / "p.mfproj").string();
+    {
+        Session s;
+        Commands c(s);
+        ok(c, {"media.import", (dir / "voice.wav").string()});
+        auto t = std::make_shared<Transcript>();
+        t->words = {{"hello", 0.1, 0.5}};
+        s.apply("transcribe", [&](Project& p) { edit::setTranscript(p, p.media[0].id, t); });
+        ok(c, {"save", project});
+        // Unchanged: nothing to do.
+        EXPECT_TRUE(ok(c, {"media.refresh"})["refreshed"].empty());
+    }
+    tone(2);  // the kit's voice step writes a new file at the same path
+    {
+        Session s;
+        std::string err;
+        ASSERT_TRUE(s.open(project, &err)) << err;
+        const MediaSource& m = s.project().media[0];
+        EXPECT_NEAR(m.duration, 2.0, 0.05) << "open probes a changed file again";
+        EXPECT_FALSE(m.transcript) << "the old words no longer fit";
+        EXPECT_EQ(s.history().undoLabels().back(), "refresh media");
+        EXPECT_TRUE(s.dirty());
+
+        // A running session notices too.
+        tone(3);
+        Commands c(s);
+        EXPECT_EQ(ok(c, {"media.refresh"})["refreshed"], json({"voice.wav"}));
+        EXPECT_NEAR(s.project().media[0].duration, 3.0, 0.05);
+        auto audio = s.cache().audio(s.project().media[0], 48000, true);
+        ASSERT_TRUE(audio);
+        EXPECT_NEAR(audio->duration(), 3.0, 0.05) << "decoded audio is read again";
+    }
+    // A project saved before stamps existed: the probe agrees, so only the stamp is recorded.
+    {
+        Session s;
+        Commands c(s);
+        ok(c, {"media.import", (dir / "voice.wav").string()});
+        ok(c, {"save", project});
+        json j = json::parse(std::ifstream(project));
+        for (auto& m : j["media"]) m.erase("fileSize"), m.erase("fileTime");
+        std::ofstream(project) << j.dump();
+        Session old;
+        std::string err;
+        ASSERT_TRUE(old.open(project, &err)) << err;
+        EXPECT_FALSE(old.dirty());
+        EXPECT_GE(old.project().media[0].fileSize, 0);
+    }
 }

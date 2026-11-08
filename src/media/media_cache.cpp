@@ -132,6 +132,29 @@ size_t MediaCache::frameBytes() const {
     return bytes_;
 }
 
+void MediaCache::forget(const std::string& path) {
+    std::unique_lock lock(mu_);
+    audioCv_.wait(lock, [&] {
+        for (auto& [k, e] : audio_)
+            if (e.pending && k.first == path) return false;
+        return true;
+    });
+    for (auto it = frames_.begin(); it != frames_.end();) {
+        if (it->first.path == path) {
+            bytes_ -= it->second.first ? it->second.first->bytes() : 0;
+            lru_.erase(it->second.second);
+            it = frames_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::erase_if(decoders_, [&](auto& s) { return !s->busy && s->path == path; });
+    for (auto& s : decoders_)
+        if (s->path == path) s->path.clear();  // busy: never matched again, and evicted later
+    std::erase_if(audio_, [&](auto& kv) { return kv.first.first == path; });
+    errors_.erase(path);
+}
+
 void MediaCache::clear() {
     std::unique_lock lock(mu_);
     audioCv_.wait(lock, [&] {

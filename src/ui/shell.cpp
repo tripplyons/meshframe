@@ -1034,17 +1034,17 @@ void Shell::registerCommands(Commands& commands) {
                       requestQuit();
                       return state();
                   }});
-    commands.add({"ui.space", "Switch to a space (1-10)", {req("space", "int")}, [this](A a, C) -> json {
+    commands.add({"ui.space", "Switch to a space (1-10)", {req("space", "int", "space number, 1-10")}, [this](A a, C) -> json {
                       workspace_.switchTo(spaceArg(a, "space", 0));
                       workspaceChanged();
                       return state();
                   }});
-    commands.add({"ui.swap", "Swap the current space with another and follow it", {req("space", "int")}, [this](A a, C) -> json {
+    commands.add({"ui.swap", "Swap the current space with another and follow it", {req("space", "int", "space number, 1-10")}, [this](A a, C) -> json {
                       workspace_.swapWith(spaceArg(a, "space", 0));
                       workspaceChanged();
                       return state();
                   }});
-    commands.add({"ui.layout", "Set a space's layout preset", {req("layout", "string"), opt("space", "int", "default: current")},
+    commands.add({"ui.layout", "Set a space's layout preset", {req("layout", "string", "layout preset; see ui.state"), opt("space", "int", "default: current")},
                   [this](A a, C) -> json {
                       std::string name = a["layout"];
                       if (!findLayout(name)) {
@@ -1057,7 +1057,7 @@ void Shell::registerCommands(Commands& commands) {
                       return state();
                   }});
     commands.add({"ui.pane", "Set the view of a pane (1-based, reading order)",
-                  {req("pane", "int"), req("view", "string"), opt("space", "int", "default: current")}, [this](A a, C) -> json {
+                  {req("pane", "int", "pane number, 1-based in reading order"), req("view", "string", "view name; see ui.state"), opt("space", "int", "default: current")}, [this](A a, C) -> json {
                       std::string view = a["view"];
                       if (!findViewType(view)) {
                           std::string names;
@@ -1082,13 +1082,13 @@ void Shell::registerCommands(Commands& commands) {
                       }
                       return out;
                   }});
-    commands.add({"ui.action", "Run an action by id, as if its key was pressed", {req("id", "string")}, [this](A a, C) -> json {
+    commands.add({"ui.action", "Run an action by id, as if its key was pressed", {req("id", "string", "action id; see ui.actions")}, [this](A a, C) -> json {
                       std::string id = a["id"];
                       if (!actions_.run(id)) throw EditError(fmt::format("unknown action \"{}\" (see ui.actions)", id));
                       return state();
                   }});
     commands.add({"ui.bind", "Set an action's keys, comma separated (\"Alt+1, Ctrl+1\"); no keys resets to defaults",
-                  {req("id", "string"), opt("keys", "string")}, [this](A a, C) -> json {
+                  {req("id", "string", "action id; see ui.actions"), opt("keys", "string", "comma-separated keys such as \"Alt+1, Ctrl+1\"; omit to reset")}, [this](A a, C) -> json {
                       std::string id = a["id"];
                       if (!actions_.find(id)) throw EditError(fmt::format("unknown action \"{}\" (see ui.actions)", id));
                       std::string keys = a.value("keys", "");
@@ -1117,7 +1117,7 @@ void Shell::registerCommands(Commands& commands) {
                       return out;
                   }});
     commands.add({"ui.theme", "Show theme colors, or set one (\"accent #808080\"); color \"default\" resets it",
-                  {opt("slot", "string"), opt("color", "string")}, [this](A a, C) -> json {
+                  {opt("slot", "string", "color slot name; omit to list"), opt("color", "string", "\"#rrggbb\", or default")}, [this](A a, C) -> json {
                       if (!a.contains("slot") || a["slot"].is_null()) {
                           json out = json::object();
                           for (int i = 0; i < kSlotCount; ++i) out[slotName(Slot(i))] = formatColor(settings_.theme.colors[i]);
@@ -1139,7 +1139,7 @@ void Shell::registerCommands(Commands& commands) {
                       }
                       return formatColor(settings_.theme[*slot]);
                   }});
-    commands.add({"ui.settings", "Show settings, or merge a JSON object into them", {opt("set", "json")}, [this](A a, C) -> json {
+    commands.add({"ui.settings", "Show settings, or merge a JSON object into them", {opt("set", "json", "JSON object to merge into the settings")}, [this](A a, C) -> json {
                       settings_.workspace = workspace_.toJson();
                       settings_.bindings = actions_.overridesJson();
                       if (a.contains("set") && !a["set"].is_null()) {
@@ -1160,7 +1160,7 @@ void Shell::registerCommands(Commands& commands) {
                       return settings_.toJson();
                   }});
     commands.add({"ui.dialog", "Answer the open dialog with one of its choices, such as save, discard, or cancel",
-                  {req("answer", "string")}, [this](A a, C) -> json {
+                  {req("answer", "string", "one of the dialog's choices; see ui.state dialog")}, [this](A a, C) -> json {
                       if (!dialog_) throw EditError("no dialog is open");
                       std::string answer = a["answer"];
                       if (!answerDialog(answer)) {
@@ -1170,7 +1170,7 @@ void Shell::registerCommands(Commands& commands) {
                       }
                       return state();
                   }});
-    commands.add({"ui.screenshot", "Save the window as a PNG after the next frame", {req("path", "path")}, [this](A a, C c) -> json {
+    commands.add({"ui.screenshot", "Save the window as a PNG after the next frame", {req("path", "path", "PNG file to write")}, [this](A a, C c) -> json {
                       std::string path = a["path"];
                       if (std::filesystem::path(path).extension() != ".png") throw EditError("screenshot path must end in .png");
                       screenshots_.push_back({path, c.defer()});

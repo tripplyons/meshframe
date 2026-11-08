@@ -96,6 +96,9 @@ public:
     void setConstants(double fps, int width, int height, int sampleRate);
     // Replaces the marker table that expressions read as marker.NAME.
     void setMarkers(const std::vector<Marker>& markers);
+    // Replaces the transcript table: transcript.words and transcript.segments,
+    // each a list of {text, start, ["end"], dur} in timeline seconds.
+    void setTranscript(const Transcript* t);
 
     // Runs the project script in a new environment. Clears compiled expressions.
     ScriptOutput runScript(const std::string& source);

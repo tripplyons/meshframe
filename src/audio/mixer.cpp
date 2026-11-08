@@ -10,6 +10,14 @@ namespace mf {
 void AudioMixer::reset() {
     for (auto& [id, s] : fx_)
         if (s.fx) s.fx->reset();
+    for (auto& [id, l] : trackLimiters_) l.reset();
+    if (outputLimiter_) outputLimiter_->reset();
+}
+
+void AudioMixer::setOutput(double gainDb, std::optional<double> limitDb) {
+    outputGain_ = dbToGain(gainDb);
+    outputLimit_ = limitDb;
+    outputLimiter_.reset();
 }
 
 void AudioMixer::runChain(Evaluator& ev, const std::vector<Effect>& chain, float* buf, int frames) {
@@ -21,7 +29,11 @@ void AudioMixer::runChain(Evaluator& ev, const std::vector<Effect>& chain, float
             s.type = e.type;
             s.fx = makeAudioEffect(e.type, sr);
         }
-        if (s.fx) s.fx->process(buf, frames, ev.effectParams(e, true));
+        if (!s.fx) continue;
+        s.fx->process(buf, frames, ev.effectParams(e, true));
+        std::string key = fmt::format("effect:{}", e.id);
+        if (std::string err = s.fx->error(); !err.empty()) ev.reportRuntimeError(key, e.type + ": " + err);
+        else ev.clearRuntimeError(key);
     }
 }
 
@@ -102,10 +114,24 @@ void AudioMixer::renderBlock(Evaluator& ev, double t0, int frames, float* out, b
             }
             any = true;
         }
-        if (any)
-            for (int i = 0; i < frames * 2; ++i) out[i] += trackBuf_[i];
+        if (!any && !track.limit) continue;
+        if (track.gain != 0) {
+            float g = float(dbToGain(track.gain));
+            for (int i = 0; i < frames * 2; ++i) trackBuf_[i] *= g;
+        }
+        if (track.limit) {
+            auto it = trackLimiters_.try_emplace(track.id, int(sr)).first;
+            it->second.process(trackBuf_.data(), frames, *track.limit, 0.06);
+        }
+        for (int i = 0; i < frames * 2; ++i) out[i] += trackBuf_[i];
     }
     runChain(ev, p.masterAudio, out, frames);
+    if (outputGain_ != 1)
+        for (int i = 0; i < frames * 2; ++i) out[i] *= float(outputGain_);
+    if (outputLimit_) {
+        if (!outputLimiter_) outputLimiter_.emplace(int(sr));
+        outputLimiter_->process(out, frames, *outputLimit_, 0.06);
+    }
 }
 
 void AudioMixer::render(Evaluator& ev, double t0, int frames, float* out, bool wait) {

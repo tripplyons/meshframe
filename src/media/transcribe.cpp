@@ -100,6 +100,49 @@ Transcript parseWhisperJson(const json& j, std::string model) {
 
 std::optional<Transcript> transcribeFile(const std::string& path, const std::string& model, const std::string& language,
                                          std::string* err) {
+    return transcribeFile(path, TranscribeOptions{model, language}, err);
+}
+
+Transcript mergeTranscript(const Transcript& old, const Transcript& fresh, double start, double end) {
+    Transcript t;
+    t.model = fresh.model;
+    auto merge = [&](const std::vector<Transcript::Span>& a, const std::vector<Transcript::Span>& b) {
+        std::vector<Transcript::Span> out;
+        for (const auto& s : a)
+            if (s.end <= start || s.start >= end) out.push_back(s);
+        out.insert(out.end(), b.begin(), b.end());
+        std::ranges::stable_sort(out, {}, &Transcript::Span::start);
+        return out;
+    };
+    t.segments = merge(old.segments, fresh.segments);
+    t.words = merge(old.words, fresh.words);
+    return t;
+}
+
+void separateSharedStarts(std::vector<Transcript::Span>& words, double shortest) {
+    size_t i = 0;
+    while (i < words.size()) {
+        size_t stop = i + 1;
+        while (stop < words.size() && words[stop].start - words[i].start < shortest) ++stop;
+        if (stop - i > 1) {
+            double at = words[i].start, end = at;
+            size_t letters = 0;
+            for (size_t k = i; k < stop; ++k) end = std::max(end, words[k].end), letters += std::max<size_t>(1, words[k].text.size());
+            double span = end - at;
+            for (size_t k = i; k < stop; ++k) {
+                double length = span * double(std::max<size_t>(1, words[k].text.size())) / double(letters);
+                words[k].start = at;
+                words[k].end = at + length;
+                at += length;
+            }
+        }
+        i = stop;
+    }
+}
+
+std::optional<Transcript> transcribeFile(const std::string& path, const TranscribeOptions& o, std::string* err) {
+    const std::string& model = o.model;
+    const std::string& language = o.language;
     auto fail = [&](std::string msg) -> std::optional<Transcript> {
         if (err) *err = std::move(msg);
         return std::nullopt;
@@ -115,9 +158,14 @@ std::optional<Transcript> transcribeFile(const std::string& path, const std::str
     std::string decodeErr;
     auto audio = decodeAudio(path, kRate, &decodeErr);
     if (!audio) return fail("cannot decode audio: " + decodeErr);
-    std::vector<int16_t> mono(audio->frames());
+    // whisper-cli ignores its own offset options, so cut the range here.
+    size_t first = size_t(std::clamp(std::llround(std::max(0.0, o.start) * kRate), 0LL, (long long)audio->frames()));
+    size_t last = o.end < 0 ? audio->frames()
+                            : size_t(std::clamp(std::llround(o.end * kRate), (long long)first, (long long)audio->frames()));
+    if (last <= first) return fail("the range has no audio");
+    std::vector<int16_t> mono(last - first);
     for (size_t i = 0; i < mono.size(); ++i) {
-        float v = (audio->samples[2 * i] + audio->samples[2 * i + 1]) / 2;
+        float v = (audio->samples[2 * (first + i)] + audio->samples[2 * (first + i) + 1]) / 2;
         mono[i] = int16_t(std::clamp(v, -1.0f, 1.0f) * 32767);
     }
 
@@ -136,6 +184,7 @@ std::optional<Transcript> transcribeFile(const std::string& path, const std::str
 
     std::vector<std::string> args = {cli, "-m", model, "-f", wav.string(), "-l", language.empty() ? "auto" : language,
                                      "-ojf", "-of", base.string(), "-np"};
+    if (!o.prompt.empty()) args.insert(args.end(), {"--prompt", o.prompt});
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
@@ -158,7 +207,11 @@ std::optional<Transcript> transcribeFile(const std::string& path, const std::str
     std::ifstream in(base.string() + ".json");
     json j = json::parse(in, nullptr, false);
     if (j.is_discarded()) return fail("whisper-cli wrote no readable JSON");
-    return parseWhisperJson(j, model);
+    Transcript t = parseWhisperJson(j, model);
+    double offset = double(first) / kRate;
+    for (auto* spans : {&t.segments, &t.words})
+        for (auto& s : *spans) s.start += offset, s.end += offset;
+    return t;
 }
 
 }  // namespace mf

@@ -18,6 +18,8 @@ namespace mf {
 
 // Reads stream facts. Returns false and sets err when the file has no usable stream.
 bool probeMedia(const std::string& path, MediaSource& out, std::string* err);
+// A file's size in bytes and modification time in nanoseconds. False when it cannot be read.
+bool fileStamp(const std::string& path, int64_t& size, int64_t& time);
 
 // Interleaved stereo float samples at a fixed rate, with min/max peaks for drawing.
 struct AudioBuffer {

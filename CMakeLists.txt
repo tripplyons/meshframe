@@ -39,7 +39,7 @@ macro(mf_pkg_check prefix)
 endmacro()
 mf_pkg_check(LUAJIT luajit)
 mf_pkg_check(LIBXML2 libxml-2.0)
-mf_pkg_check(FFMPEG libavformat libavcodec libavutil libswscale libswresample)
+mf_pkg_check(FFMPEG libavformat libavcodec libavutil libswscale libswresample libavfilter)
 
 set(MF_WARNINGS -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers)
 

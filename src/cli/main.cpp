@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 
 #include <cerrno>
+#include <cstdlib>
 #include <chrono>
 #include <condition_variable>
 #include <fcntl.h>
@@ -34,7 +35,8 @@ constexpr const char* kUsage = R"(usage: meshframe-cli [options] COMMAND [ARGS..
 
 Runs a command in a running meshframe session, or headless on a project file.
 ARGS are positional values or name=value pairs. Run "help" for the command
-list and "help COMMAND" for one command's arguments.
+list and "help COMMAND" for one command's arguments; both work without a
+session, and --json prints them as JSON.
 
 With "-", reads one request per line from stdin: words as on the command line,
 or a JSON object {"cmd": ..., "args": {...}}. Prints one JSON reply per line.
@@ -53,6 +55,9 @@ options:
   --project FILE    run on FILE: in the running session that has it open, or
                     else headless (created if missing), saving FILE after
                     changes. GUI commands (ui.*) need a running editor.
+                    Without --project, --session, or --socket, the CLI uses
+                    $MESHFRAME_PROJECT, else the one running session, else
+                    the one .mfproj file in the working directory.
   --no-save         with --project, do not save
   --json            print the full JSON reply
   --batch           with "-", run stdin as one batch
@@ -138,7 +143,7 @@ json requestFromLine(const std::string& line, const std::string& cwd) {
 }
 
 // Prints a reply as the user asked. Returns false when the command failed.
-bool printReply(const json& reply, bool raw) {
+bool printReply(const json& reply, bool raw, bool help = false) {
     bool ok = reply.value("ok", false);
     if (raw) {
         fmt::print("{}\n", reply.dump());
@@ -146,7 +151,8 @@ bool printReply(const json& reply, bool raw) {
         fmt::print(stderr, "error: {}\n", reply.value("error", std::string("unknown error")));
     } else {
         const json& r = reply.contains("result") ? reply["result"] : json();
-        if (r.is_string()) fmt::print("{}\n", r.get<std::string>());
+        if (help) fmt::print("{}", Commands::helpText(r));
+        else if (r.is_string()) fmt::print("{}\n", r.get<std::string>());
         else if (!r.is_null()) fmt::print("{}\n", r.dump(2));
     }
     std::fflush(stdout);
@@ -223,7 +229,7 @@ std::string findSocket(const Options& o) {
             if (s.pid == *o.session) return s.socket;
         usageError(fmt::format("no meshframe session with process id {} (run \"meshframe-cli sessions\")", *o.session));
     }
-    if (sessions.empty()) usageError("no running meshframe session; start meshframe, or use --project FILE to work headless");
+    if (sessions.empty()) usageError("no running meshframe session; start meshframe, use --project FILE, set MESHFRAME_PROJECT, or run in a folder with one .mfproj file");
     if (sessions.size() > 1) {
         std::string pids;
         for (const auto& s : sessions) pids += fmt::format(" {}", s.pid);
@@ -259,7 +265,7 @@ int runRequests(const Options& o, const std::function<std::optional<json>(const 
         std::string err;
         auto reply = call(Commands::requestFromWords(o.words, cwd), &err);
         if (!reply) usageError(err);
-        return printReply(*reply, o.rawJson) ? 0 : 1;
+        return printReply(*reply, o.rawJson, o.words[0] == "help") ? 0 : 1;
     }
     int status = 0;
     std::string line;
@@ -344,6 +350,42 @@ int runHeadless(const Options& o) {
 }
 
 int runRemote(const Options& o) { return runRemoteOn(o, findSocket(o)); }
+
+// The one .mfproj file in `dir`, or empty when there are none or several.
+std::string soleProjectIn(const std::filesystem::path& dir) {
+    std::error_code ec;
+    std::string found;
+    for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+        if (e.path().extension() != ".mfproj" || !e.is_regular_file(ec)) continue;
+        if (!found.empty()) return {};
+        found = e.path().string();
+    }
+    return found;
+}
+
+// Chooses where commands go when no --session, --socket, or --project is
+// given: $MESHFRAME_PROJECT, else the one running session, else the one
+// .mfproj file in the working directory.
+int runDefault(Options o) {
+    if (const char* env = std::getenv("MESHFRAME_PROJECT"); env && *env) {
+        o.project = env;
+        return runHeadless(o);
+    }
+    std::vector<SessionInfo> sessions = listSessions();
+    if (sessions.size() != 1)
+        if (std::string file = soleProjectIn(std::filesystem::current_path()); !file.empty()) {
+            o.project = file;
+            return runHeadless(o);
+        }
+    // help and schema describe this build, so they need no session.
+    bool reference = !o.stdinMode && (o.words[0] == "help" || o.words[0] == "schema");
+    if (reference && sessions.size() != 1) {
+        Session session;
+        Commands commands(session);
+        return runRequests(o, [&](const json& request, std::string*) { return std::optional<json>(commands.runSync(request)); });
+    }
+    return runRemote(o);
+}
 
 // Runs a headless session on `file` until `quit` or the idle timeout. Writes
 // one JSON line to `ready` once it serves requests, or an error.
@@ -444,5 +486,7 @@ int main(int argc, char** argv) {
     Options o = parseOptions(argc, argv);
     if (!o.stdinMode && o.words.size() == 1 && o.words[0] == "sessions" && o.project.empty()) return listSessionsCommand(o);
     if (!o.stdinMode && !o.words.empty() && o.words[0] == "serve" && o.project.empty()) return serveCommand(o);
-    return o.project.empty() ? runRemote(o) : runHeadless(o);
+    if (!o.project.empty()) return runHeadless(o);
+    if (o.session || !o.socket.empty()) return runRemote(o);
+    return runDefault(o);
 }

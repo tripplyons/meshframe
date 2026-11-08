@@ -30,9 +30,9 @@ std::string quote(const std::string& s) {
     return q + "'";
 }
 
-// Runs meshframe-cli with a shell `stdinFile` redirect when given.
-CliResult cli(const std::vector<std::string>& args, const std::string& stdinFile = {}) {
-    std::string cmd = quote(std::string(MF_TEST_BIN_DIR) + "/meshframe-cli");
+// Runs meshframe-cli with a shell `stdinFile` redirect when given, in `cwd` when given.
+CliResult cli(const std::vector<std::string>& args, const std::string& stdinFile = {}, const std::string& cwd = {}) {
+    std::string cmd = (cwd.empty() ? std::string() : "cd " + quote(cwd) + " && ") + quote(std::string(MF_TEST_BIN_DIR) + "/meshframe-cli");
     for (const auto& a : args) cmd += " " + quote(a);
     if (!stdinFile.empty()) cmd += " < " + quote(stdinFile);
     cmd += " 2>&1";
@@ -316,4 +316,82 @@ mf.clip{{ track = "V2", media = "counting.mp4", start = 0, duration = 1, ["in"] 
     }
     EXPECT_EQ(cli({"--project", file, "quit"}).status, 0);
     for (int i = 0; i < 200 && kill(pid, 0) == 0; ++i) usleep(10000);
+}
+
+TEST(Bridge, HelpWorksWithoutASessionAsTextOrJson) {
+    RuntimeDir runtime;  // no sessions
+    fs::path dir = fixtures::dir() / "help-cwd";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    unsetenv("MESHFRAME_PROJECT");
+
+    CliResult r = cli({"help"}, {}, dir.string());
+    ASSERT_EQ(r.status, 0) << r.out;
+    EXPECT_NE(r.out.find("usage: meshframe-cli"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("  clip.add <kind> <track> <start> <duration>"), std::string::npos) << r.out;
+
+    r = cli({"help", "clip.add"}, {}, dir.string());
+    ASSERT_EQ(r.status, 0) << r.out;
+    EXPECT_NE(r.out.find("arguments:"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("track (id)"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("required; track id or name"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("A time is seconds"), std::string::npos) << r.out;
+
+    r = cli({"--json", "help", "clip.add"}, {}, dir.string());
+    ASSERT_EQ(r.status, 0) << r.out;
+    json j = json::parse(r.out);
+    EXPECT_EQ(j["result"]["name"], "clip.add");
+    EXPECT_FALSE(j["result"]["args"].empty());
+
+    r = cli({"schema", "audioEffects"}, {}, dir.string());
+    ASSERT_EQ(r.status, 0) << r.out;
+    EXPECT_NE(r.out.find("denoise"), std::string::npos);
+    EXPECT_EQ(fs::directory_iterator(dir), fs::directory_iterator()) << "help writes no project file";
+    EXPECT_EQ(cli({"status"}, {}, dir.string()).status, 2) << "other commands still need a session or a project";
+}
+
+TEST(Bridge, ProjectFromTheEnvironmentOrTheOnlyFileInTheFolder) {
+    RuntimeDir runtime;
+    fs::path dir = fixtures::dir() / "find-project";
+    fs::remove_all(dir);
+    fs::create_directories(dir / "other");
+    unsetenv("MESHFRAME_PROJECT");
+    std::string here = (dir / "film.mfproj").string(), other = (dir / "other" / "b.mfproj").string();
+    ASSERT_EQ(cli({"--project", here, "clip.add", "solid", "V1", "0", "2", "here"}).status, 0);
+    ASSERT_EQ(cli({"--project", other, "clip.add", "solid", "V1", "0", "2", "there"}).status, 0);
+
+    // The only .mfproj in the working directory.
+    CliResult r = cli({"clip.get", "here"}, {}, dir.string());
+    EXPECT_EQ(r.status, 0) << r.out;
+    ASSERT_EQ(cli({"clip.add", "solid", "V1", "2", "1", "more"}, {}, dir.string()).status, 0);
+    EXPECT_EQ(cli({"--project", here, "clip.get", "more"}).status, 0) << "the change was saved to film.mfproj";
+
+    // $MESHFRAME_PROJECT wins over the folder.
+    setenv("MESHFRAME_PROJECT", other.c_str(), 1);
+    r = cli({"clip.get", "there"}, {}, dir.string());
+    EXPECT_EQ(r.status, 0) << r.out;
+    unsetenv("MESHFRAME_PROJECT");
+
+    // Two project files: no guess.
+    ASSERT_EQ(cli({"--project", (dir / "second.mfproj").string(), "status"}).status, 0);
+    std::ofstream(dir / "second.mfproj") << fileBytes(here);
+    r = cli({"status"}, {}, dir.string());
+    EXPECT_EQ(r.status, 2) << r.out;
+    EXPECT_NE(r.out.find("MESHFRAME_PROJECT"), std::string::npos) << r.out;
+}
+
+TEST(Bridge, EveryCommandArgumentHasHelp) {
+    ShellHarness h;  // registers the ui.* commands as well
+    json list = h.run({"help"});
+    ASSERT_TRUE(list["ok"].get<bool>());
+    size_t args = 0;
+    for (const auto& c : list["result"]) {
+        json spec = h.run({"help", c["name"].get<std::string>()})["result"];
+        EXPECT_FALSE(spec["summary"].get<std::string>().empty()) << c["name"];
+        for (const auto& a : spec["args"]) {
+            ++args;
+            EXPECT_FALSE(a["help"].get<std::string>().empty()) << c["name"].get<std::string>() << " " << a["name"].get<std::string>();
+        }
+    }
+    EXPECT_GT(args, 200u);
 }

@@ -118,6 +118,7 @@ private:
     std::vector<std::string> parentErrors_;
     std::string lastScript_;
     std::string lastMediaKey_;
+    const Transcript* lastTranscript_ = nullptr;
     const std::vector<MediaSource>* scriptMedia_ = nullptr;  // what media() reads
     bool scriptRan_ = false;
     LuaRuntime lua_;

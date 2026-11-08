@@ -145,6 +145,9 @@ const std::vector<EffectSpec>& audioEffectSpecs() {
         {"compressor", "Compressor",
          {num("threshold", -18, -60, 0, 0.1, "dB"), num("ratio", 4, 1, 20, 0.1), num("attack", 0.01, 0.0005, 0.5, 0.0005, "s"),
           num("release", 0.15, 0.01, 2, 0.01, "s"), num("makeup", 0, 0, 24, 0.1, "dB")}},
+        {"eq", "Peaking EQ", {num("freq", 1000, 20, 20000, 1, "Hz"), num("gain", 0, -24, 24, 0.1, "dB"), num("q", 1, 0.1, 10, 0.01)}},
+        {"limiter", "Limiter", {num("ceiling", -1, -60, 0, 0.1, "dB"), num("release", 0.06, 0.001, 2, 0.001, "s")}},
+        {"denoise", "Denoise (RNNoise)", {str("model", "", {}, false), num("mix", 1, 0, 1, 0.01)}},
     };
     return specs;
 }

@@ -3,6 +3,7 @@
 #include "audio/mixer.hpp"
 #include "core/timecode.hpp"
 
+#include <fnmatch.h>
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -136,7 +137,19 @@ struct Issue {
     double start = 0, end = 0;
     Id clip = 0;
     std::string message;
+    std::string media;  // the media file's name, for media issues
 };
+
+// Whether an ignore rule "KIND" or "KIND:GLOB" covers an issue.
+bool ignored(const std::string& rule, const Issue& issue, const std::string& clipName) {
+    size_t colon = rule.find(':');
+    std::string kind = rule.substr(0, colon);
+    if (kind != "*" && kind != issue.kind) return false;
+    if (colon == std::string::npos) return true;
+    std::string glob = rule.substr(colon + 1);
+    auto match = [&](const std::string& name) { return !name.empty() && fnmatch(glob.c_str(), name.c_str(), 0) == 0; };
+    return match(issue.media) || (issue.clip && match(clipName));
+}
 
 std::optional<double> constantNumber(const Clip& c, const char* name, double fallback) {
     auto it = c.props.find(name);
@@ -233,7 +246,8 @@ json checkProject(Session& s, const CheckOptions& o) {
         if (!std::filesystem::exists(m->path) || !cacheError.empty()) {
             if (reportedMissing.insert(m->id).second)
                 issues.push_back({"error", "missing-media", c.start, c.end(), c.id,
-                                  fmt::format("{} cannot be read: {}", m->name, cacheError.empty() ? m->path + " does not exist" : cacheError)});
+                                  fmt::format("{} cannot be read: {}", m->name, cacheError.empty() ? m->path + " does not exist" : cacheError),
+                                  m->name});
             continue;
         }
         if (m->kind == MediaKind::Image || m->duration <= 0) continue;
@@ -241,11 +255,13 @@ json checkProject(Session& s, const CheckOptions& o) {
         if (srcEnd > m->duration + frame) {
             double from = c.start + (m->duration - c.in) / c.speed;
             issues.push_back({"error", "past-media", std::max(c.start, from), c.end(), c.id,
-                              fmt::format("clip '{}' runs {:.2f} s past the end of {}", clipName(c.id), (srcEnd - m->duration) / c.speed, m->name)});
+                              fmt::format("clip '{}' runs {:.2f} s past the end of {}", clipName(c.id), (srcEnd - m->duration) / c.speed, m->name),
+                              m->name});
         }
     }
     for (const MediaSource& m : p.media)
-        if (!usedMedia.contains(m.id)) issues.push_back({"warning", "unused-media", 0, 0, 0, fmt::format("{} is not on the timeline", m.name)});
+        if (!usedMedia.contains(m.id))
+            issues.push_back({"warning", "unused-media", 0, 0, 0, fmt::format("{} is not on the timeline", m.name), m.name});
 
     for (const Clip& c : p.clips) {
         if (!onVisibleVideoTrack(p, c)) continue;
@@ -360,15 +376,20 @@ json checkProject(Session& s, const CheckOptions& o) {
         return a.start != b.start ? a.start < b.start : (a.severity == "error") > (b.severity == "error");
     });
     json out = json::array();
-    int errors = 0, warnings = 0;
+    int errors = 0, warnings = 0, skipped = 0;
     for (const Issue& i : issues) {
+        if (std::ranges::any_of(o.ignore, [&](const std::string& rule) { return ignored(rule, i, i.clip ? clipName(i.clip) : ""); })) {
+            ++skipped;
+            continue;
+        }
         json j = {{"severity", i.severity}, {"kind", i.kind}, {"start", std::round(i.start * 1e6) / 1e6},
                   {"end", std::round(i.end * 1e6) / 1e6}, {"message", i.message}};
         if (i.clip) j["clip"] = i.clip, j["name"] = clipName(i.clip);
+        if (!i.media.empty()) j["media"] = i.media;
         (i.severity == "error" ? errors : warnings)++;
         out.push_back(std::move(j));
     }
-    return {{"issues", out}, {"samples", times.size()}, {"errors", errors}, {"warnings", warnings}};
+    return {{"issues", out}, {"samples", times.size()}, {"errors", errors}, {"warnings", warnings}, {"ignored", skipped}};
 }
 
 }  // namespace mf

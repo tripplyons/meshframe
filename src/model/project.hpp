@@ -70,6 +70,10 @@ struct MediaSource {
     bool hasVideo = false, hasAudio = false;
     int sampleRate = 0, channels = 0;
     std::shared_ptr<const Transcript> transcript;  // shared: undo snapshots copy projects
+    // The file's size in bytes and modification time when it was probed, so a
+    // replaced file is probed again. fileSize is -1 when unknown (older projects).
+    int64_t fileSize = -1;
+    int64_t fileTime = 0;
 };
 
 enum class TrackKind { Video, Audio };
@@ -82,6 +86,10 @@ struct Track {
     bool muted = false;
     bool hidden = false;
     bool locked = false;
+    // Audio tracks: a static gain in dB on the track's mix, then a peak limiter
+    // with this ceiling in dBFS when set. track.loudness sets both from a target.
+    double gain = 0;
+    std::optional<double> limit;
 };
 
 // A group draws nothing; clips that name it as `parent` move with it.
@@ -160,6 +168,9 @@ struct Project {
     std::vector<Marker> markers;  // sorted by time
     std::vector<Effect> masterAudio;
     std::string script;
+    // Words heard on the timeline, in timeline seconds, from timeline.transcribe.
+    // The script reads them as transcript.words.
+    std::shared_ptr<const Transcript> timelineTranscript;
     Id nextId = 1;
 
     Id newId() { return nextId++; }

@@ -1,3 +1,4 @@
+#include "audio/dsp.hpp"
 #include "audio/mixer.hpp"
 #include "engine/player.hpp"
 #include "fixtures.hpp"
@@ -235,4 +236,75 @@ TEST(Audio, PlayerWithoutDeviceUsesTheClock) {
     player.seek(4.0);
     now = 102.0;
     EXPECT_DOUBLE_EQ(player.time(), 4.5);
+}
+
+TEST(Audio, EqBoostsItsBandAndLimiterHoldsTheCeiling) {
+    Project p = audioProject(kSynths);
+    Id hi = addSynth(p, "A1", 0, 2, "hi");
+    Id eq = edit::addEffect(p, hi, true, "eq");
+    edit::setPropConstant(p, eq, "freq", 8000.0);
+    edit::setPropConstant(p, eq, "gain", 6.0);
+    Mix m;
+    edit::setPropConstant(p, eq, "freq", 200.0);  // far from 8 kHz: no change
+    // At 48 kHz an 8 kHz sine has 6 samples a cycle, so its sample peak is 0.5 * sin(60 deg).
+    float flat = peakOf(m.render(p, 0, 9600), 4000);
+    EXPECT_NEAR(flat, 0.5 * std::sin(std::numbers::pi / 3), 0.01);
+    edit::setPropConstant(p, eq, "freq", 8000.0);
+    EXPECT_NEAR(gainToDb(peakOf(m.render(p, 0, 9600), 4000) / flat), 6.0, 0.1);
+
+    Project q = audioProject(kSynths);
+    Id dc = addSynth(q, "A1", 0, 2, "dc");
+    Id gain = edit::addEffect(q, dc, true, "gain");
+    edit::setPropConstant(q, gain, "gain", 12.0);
+    Id lim = edit::addEffect(q, dc, true, "limiter");
+    edit::setPropConstant(q, lim, "ceiling", -6.0);
+    auto out = m.render(q, 0, 9600);
+    EXPECT_LE(peakOf(out), float(std::pow(10, -6.0 / 20)) + 1e-6f);
+    EXPECT_NEAR(out[2 * 5000], std::pow(10, -6.0 / 20), 1e-3);
+
+    // A track's static gain and limiter apply to its mix.
+    Project r = audioProject(kSynths);
+    addSynth(r, "A1", 0, 2, "dc");
+    Id a1 = r.findTrackByName("A1")->id;
+    edit::setTrack(r, a1, edit::TrackFlags{.gain = -6.0});
+    EXPECT_NEAR(m.render(r, 0, 256)[100], 0.5 * std::pow(10, -6.0 / 20), 1e-4);
+    edit::setTrack(r, a1, edit::TrackFlags{.gain = 6.0, .limit = std::optional<double>(-12.0)});
+    EXPECT_LE(peakOf(m.render(r, 0, 9600)), float(std::pow(10, -12.0 / 20)) + 1e-6f);
+    EXPECT_THROW(edit::setTrack(r, r.findTrackByName("V1")->id, edit::TrackFlags{.gain = 1.0}), EditError);
+}
+
+TEST(Audio, DenoiseRemovesNoiseAndNamesAMissingModel) {
+    // Noise from a hash of the sample index, steady in level.
+    const char* noise = R"(
+mf.synth("noise", function(t) local x = sin(t * 48000 * 12.9898) * 43758.5453; return 0.3 * (2 * (x - math.floor(x)) - 1) end)
+)";
+    Project p = audioProject(noise);
+    Id clip = addSynth(p, "A1", 0, 3, "noise");
+    Id dn = edit::addEffect(p, clip, true, "denoise");
+    edit::setPropConstant(p, dn, "model", std::string("/nope.rnnn"));
+    Mix m;
+    auto out = m.render(p, 0, 9600);
+    EXPECT_GT(peakOf(out), 0.2f) << "a missing model passes audio through";
+    bool named = false;
+    for (const auto& e : m.ev.errors()) named |= e.message.find("no RNNoise model at /nope.rnnn") != std::string::npos;
+    EXPECT_TRUE(named);
+
+    std::string model = defaultRnnoiseModel();
+    if (model.empty()) GTEST_SKIP() << "no RNNoise model in ~/.cache/meshframe/rnnoise";
+    edit::setPropConstant(p, dn, "model", std::string());
+    m.ev.setProject(p);
+    m.mixer.reset();
+    // Feed in 1024-frame blocks as playback does; measure the last second.
+    std::vector<float> all;
+    std::vector<float> block(2048);
+    for (int i = 0; i < 3 * 48000 / 1024; ++i) {
+        m.mixer.render(m.ev, i * 1024.0 / kRate, 1024, block.data(), true);
+        all.insert(all.end(), block.begin(), block.end());
+    }
+    double in = 0, outSum = 0;
+    size_t from = all.size() - 2 * 48000;
+    for (size_t i = from; i < all.size(); ++i) outSum += double(all[i]) * all[i];
+    in = 0.3 * 0.3 / 3 * double(all.size() - from);  // uniform noise of amplitude 0.3
+    EXPECT_LT(gainToDb(std::sqrt(outSum / in)), -20) << "RNNoise takes at least 20 dB off steady noise";
+    for (const auto& e : m.ev.errors()) EXPECT_EQ(e.message.find("RNNoise"), std::string::npos) << e.message;
 }

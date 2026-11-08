@@ -24,6 +24,8 @@ void removeTrack(Project& p, Id track);
 struct TrackFlags {
     std::optional<std::string> name;
     std::optional<bool> muted, hidden, locked;
+    std::optional<double> gain;
+    std::optional<std::optional<double>> limit;  // a ceiling in dBFS, or nullopt to remove it
 };
 void setTrack(Project& p, Id track, const TrackFlags& flags);
 void moveTrack(Project& p, Id track, int newIndex);
@@ -92,6 +94,7 @@ void setTransitionCurve(Project& p, Id transition, Curve curve);
 void setSignal(Project& p, const std::string& name, Property value);
 void removeSignal(Project& p, const std::string& name);
 void setTranscript(Project& p, Id media, std::shared_ptr<const Transcript> transcript);
+void setTimelineTranscript(Project& p, std::shared_ptr<const Transcript> transcript);
 
 // Marker names are Lua identifiers, so expressions can read marker.NAME.
 // An empty name picks the next free M1, M2, ... A title makes the marker

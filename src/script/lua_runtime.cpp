@@ -332,6 +332,8 @@ const LuaApi& luaApi() {
                 {"progress", "progress", "0 to 1 across the clip, or across a transition's window"},
                 {"sig", "sig.NAME", "A project or script signal"},
                 {"marker", "marker.NAME", "A timeline marker's time in seconds"},
+                {"transcript", "transcript.words, transcript.segments",
+                 "Speech on the timeline from timeline.transcribe: lists of {text, start, [\"end\"], dur} in timeline seconds; empty before"},
                 {"fps", "fps", "Project frame rate"},
                 {"w", "w", "Project width in pixels"},
                 {"h", "h", "Project height in pixels"},
@@ -523,6 +525,7 @@ void LuaRuntime::installBase() {
     }
     lua_pop(L, 1);  // env
 
+    setTranscript(nullptr);
     // Until a script runs, expressions use a plain child of the base env.
     runScript("");
 }
@@ -549,6 +552,33 @@ void LuaRuntime::setMarkers(const std::vector<Marker>& markers) {
         lua_setfield(L_, -2, m.name.c_str());
     }
     lua_setfield(L_, -2, "marker");
+    lua_pop(L_, 1);
+}
+
+void LuaRuntime::setTranscript(const Transcript* t) {
+    lua_rawgeti(L_, LUA_REGISTRYINDEX, baseEnv_);
+    lua_createtable(L_, 0, 2);
+    auto spans = [&](const std::vector<Transcript::Span>* v, const char* name) {
+        lua_createtable(L_, v ? int(v->size()) : 0, 0);
+        if (v)
+            for (size_t i = 0; i < v->size(); ++i) {
+                const auto& s = (*v)[i];
+                lua_createtable(L_, 0, 4);
+                lua_pushlstring(L_, s.text.data(), s.text.size());
+                lua_setfield(L_, -2, "text");
+                lua_pushnumber(L_, s.start);
+                lua_setfield(L_, -2, "start");
+                lua_pushnumber(L_, s.end);
+                lua_setfield(L_, -2, "end");
+                lua_pushnumber(L_, s.end - s.start);
+                lua_setfield(L_, -2, "dur");
+                lua_rawseti(L_, -2, int(i + 1));
+            }
+        lua_setfield(L_, -2, name);
+    };
+    spans(t ? &t->words : nullptr, "words");
+    spans(t ? &t->segments : nullptr, "segments");
+    lua_setfield(L_, -2, "transcript");
     lua_pop(L_, 1);
 }
 

@@ -7,6 +7,7 @@
 #include "model/schema.hpp"
 #include "audio/analysis.hpp"
 #include "core/timecode.hpp"
+#include "exporter/exporter.hpp"
 #include "media/scenes.hpp"
 #include "media/transcribe.hpp"
 #include "render/font.hpp"
@@ -21,6 +22,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <chrono>
@@ -30,6 +32,8 @@
 #include <future>
 #include <set>
 #include <thread>
+
+#include <unistd.h>
 
 namespace mf {
 
@@ -179,6 +183,35 @@ json coerceArg(const ArgSpec& a, const json& v, const std::string& cwd, const Pr
 }
 
 }  // namespace
+
+std::string Commands::helpText(const json& r) {
+    std::string out;
+    auto str = [](const json& j, const char* key) { return j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : std::string(); };
+    if (r.is_array()) {
+        out += "usage: meshframe-cli [options] COMMAND [ARGS...]   (meshframe-cli --help for options)\n"
+               "<arg> is required, [arg] optional. Pass args in order or as name=value.\n"
+               "Run \"help COMMAND\" for its arguments, or add --json for JSON.\n\ncommands:\n";
+        for (const auto& c : r) out += fmt::format("  {}\n      {}\n", str(c, "usage"), str(c, "summary"));
+        return out;
+    }
+    out += fmt::format("usage: meshframe-cli {}\n\n{}\n", str(r, "usage"), str(r, "summary"));
+    if (!r.contains("args") || r["args"].empty()) return out;
+    out += "\narguments:\n";
+    size_t width = 0;
+    for (const auto& a : r["args"]) width = std::max(width, str(a, "name").size() + str(a, "type").size() + 3);
+    bool times = false;
+    for (const auto& a : r["args"]) {
+        std::string head = fmt::format("{} ({})", str(a, "name"), str(a, "type"));
+        std::string help = str(a, "help");
+        if (a.value("required", false)) help = help.empty() ? "required" : "required; " + help;
+        out += fmt::format("  {:<{}}  {}\n", head, width, help);
+        times |= str(a, "type") == "time" || str(a, "type") == "keytime";
+    }
+    if (times)
+        out += "\nA time is seconds (2.5), frames (90f), a clock (1:15.5), a timecode (00:00:03:12),\n"
+               "a marker (@intro, @intro+12f), or a clip edge (bg.end, bg.start-0.5).\n";
+    return out;
+}
 
 // ---- id resolution ----------------------------------------------------------
 
@@ -455,6 +488,35 @@ json analysisJson(const AudioAnalysis& a) {
             {"steps", steps}};
 }
 
+constexpr const char* kWhisperModelHelp =
+    "whisper model file (default $MESHFRAME_WHISPER_MODEL, else ggml-large-v3-turbo*.bin or ggml-base.en.bin in ~/.cache/meshframe/whisper)";
+constexpr const char* kWhisperLanguageHelp = "spoken language, or auto (default en for .en models, else auto)";
+constexpr const char* kWhisperPromptHelp =
+    "text whisper continues from; a punctuated sentence with the names to spell keeps capitals, punctuation, and spellings";
+
+// A list of names from a JSON list or a comma-separated string.
+std::vector<std::string> nameList(const json& v, const char* what) {
+    std::vector<std::string> out;
+    if (v.is_array()) {
+        for (const auto& item : v) {
+            if (!item.is_string()) throw EditError(fmt::format("{} must be a list of names", what));
+            out.push_back(item.get<std::string>());
+        }
+    } else if (v.is_string()) {
+        std::string rest = v.get<std::string>();
+        for (size_t at = 0; at <= rest.size();) {
+            size_t comma = rest.find(',', at);
+            if (comma == std::string::npos) comma = rest.size();
+            if (comma > at) out.push_back(rest.substr(at, comma - at));
+            at = comma + 1;
+        }
+    } else {
+        throw EditError(fmt::format("{} must be a list of names", what));
+    }
+    if (out.empty()) throw EditError(fmt::format("{} is empty", what));
+    return out;
+}
+
 json transcriptSummary(const MediaSource& m) {
     if (!m.transcript) return nullptr;
     std::string text;
@@ -482,6 +544,11 @@ json exportStatus(Session& s) {
     json j = {{"running", job.running()}, {"progress", job.progress()}, {"finished", job.finished()},
               {"path", job.options().path}};
     if (job.finished() && !job.error().empty()) j["error"] = job.error();
+    if (job.options().lufs) {
+        j["lufs"] = *job.options().lufs;
+        if (std::isfinite(job.measuredLufs())) j["measuredLufs"] = job.measuredLufs();
+        j["gain"] = job.appliedGain();
+    }
     return j;
 }
 
@@ -615,7 +682,7 @@ void Commands::registerBuiltins() {
     auto edit = [](Session& s, const std::string& label, const std::function<void(Project&)>& fn) { s.apply(label, fn); };
 
     // ---- project ----
-    add({"help", "List commands, or describe one", {opt("command", "string")}, [this](A a, C) -> json {
+    add({"help", "List commands, or describe one", {opt("command", "string", "command to describe; omit to list every command")}, [this](A a, C) -> json {
              if (a.contains("command")) {
                  auto it = commands_.find(a["command"]);
                  if (it == commands_.end()) throw EditError(fmt::format("unknown command '{}'", text(a["command"])));
@@ -648,7 +715,7 @@ void Commands::registerBuiltins() {
              // These change files, history, or playback, or reply later.
              auto allowed = [](const std::string& name) {
                  static const std::set<std::string> excluded = {"batch", "undo", "redo", "new", "open", "save", "export",
-                                                                "export.cancel", "play", "pause", "toggle", "media.transcribe", "wait"};
+                                                                "export.cancel", "play", "pause", "toggle", "media.transcribe", "timeline.transcribe", "wait"};
                  return !excluded.contains(name) && !name.starts_with("ui.");
              };
              for (size_t i = 0; i < requests.size(); ++i) {
@@ -752,18 +819,18 @@ void Commands::registerBuiltins() {
              c.session.newProject();
              return nullptr;
          }});
-    add({"open", "Open a project file", {req("path", "path")}, [](A a, C c) -> json {
+    add({"open", "Open a project file", {req("path", "path", ".mfproj file to open")}, [](A a, C c) -> json {
              std::string err;
              if (!c.session.open(a["path"], &err)) throw EditError(err);
              return c.session.path();
          }});
-    add({"save", "Save the project (to path, or its current file)", {opt("path", "path")}, [](A a, C c) -> json {
+    add({"save", "Save the project (to path, or its current file)", {opt("path", "path", "file to save to (default the open file)")}, [](A a, C c) -> json {
              std::string err;
              if (!c.session.save(get<std::string>(a, "path", ""), &err)) throw EditError(err);
              return c.session.path();
          }});
     add({"settings", "Show or change project settings",
-         {opt("width", "int"), opt("height", "int"), opt("fps", "number"), opt("sampleRate", "int"), opt("background", "value")},
+         {opt("width", "int", "frame width in pixels"), opt("height", "int", "frame height in pixels"), opt("fps", "number", "frames per second"), opt("sampleRate", "int", "audio sample rate in Hz"), opt("background", "value", "background color, such as \"#101820\" or [r, g, b, a] in 0..1")},
          [edit](A a, C c) -> json {
              if (!a.empty()) {
                  json patch = a;
@@ -774,11 +841,15 @@ void Commands::registerBuiltins() {
          }});
 
     // ---- media and tracks ----
-    add({"media.import", "Probe a file and add it to the media pool", {req("path", "path")}, [](A a, C c) -> json {
+    add({"media.import", "Probe a file and add it to the media pool", {req("path", "path", "video, audio, or image file")}, [](A a, C c) -> json {
              std::string err;
              Id id = c.session.importMedia(a["path"], &err);
              if (!id) throw EditError(err);
              return mediaToJson(*c.session.project().findMedia(id));
+         }});
+    add({"media.refresh", "Probe media files again that changed on disk since import (open and the editor do this on their own)",
+         {opt("force", "bool", "probe every file, changed or not")}, [](A a, C c) -> json {
+             return {{"refreshed", c.session.refreshMedia(get<bool>(a, "force", false))}};
          }});
     add({"media.list", "List media sources", {}, [](A, C c) -> json {
              json out = json::array();
@@ -791,7 +862,7 @@ void Commands::registerBuiltins() {
              return out;
          }});
     add({"media.inspect", "Describe a media file: scene cuts, silence, loudness, transcript status, and a thumbnail sheet",
-         {req("media", "id"), opt("sheet", "path", "also write a contact sheet of the file"), opt("count", "int", "sheet frames (default 12)"),
+         {req("media", "id", "media id or name"), opt("sheet", "path", "also write a contact sheet of the file"), opt("count", "int", "sheet frames (default 12)"),
           opt("threshold", "number", "scene cut sensitivity, 0..1 (default 0.15; lower finds more)")},
          [](A a, C c) -> json {
              Session& s = c.session;
@@ -840,20 +911,31 @@ void Commands::registerBuiltins() {
              return j;
          }});
     add({"media.transcribe", "Transcribe speech with whisper-cli; stores words with source times in the project",
-         {req("media", "id"), opt("model", "path", "whisper model file (default $MESHFRAME_WHISPER_MODEL, else ggml-large-v3-turbo*.bin or ggml-base.en.bin in ~/.cache/meshframe/whisper)"),
-          opt("language", "string", "spoken language, or auto (default en for .en models, else auto)"), opt("force", "bool", "transcribe again")},
+         {req("media", "id", "media id or name"), opt("model", "path", kWhisperModelHelp), opt("language", "string", kWhisperLanguageHelp),
+          opt("force", "bool", "transcribe again"),
+          opt("start", "time", "source time to start at; with start or end, only that range is transcribed and replaces the words there"),
+          opt("end", "time", "source time to stop at"), opt("prompt", "string", kWhisperPromptHelp)},
          [](A a, C c) -> json {
              Session& s = c.session;
              Id id = resolveMedia(s.project(), a["media"]);
              const MediaSource& m = *s.project().findMedia(id);
              if (!m.hasAudio) throw EditError(fmt::format("{} has no audio", m.name));
-             if (m.transcript && !get<bool>(a, "force", false)) return transcriptSummary(m);
-             std::string model = a.contains("model") ? a["model"].get<std::string>() : defaultWhisperModel();
-             std::string language = get<std::string>(a, "language", fs::path(model).stem().extension() == ".en" ? "en" : "auto");
+             bool ranged = a.contains("start") || a.contains("end");
+             if (m.transcript && !ranged && !get<bool>(a, "force", false)) return transcriptSummary(m);
+             TranscribeOptions o;
+             o.model = a.contains("model") ? a["model"].get<std::string>() : defaultWhisperModel();
+             o.language = get<std::string>(a, "language", fs::path(o.model).stem().extension() == ".en" ? "en" : "auto");
+             o.prompt = get<std::string>(a, "prompt", "");
+             o.start = get<double>(a, "start", 0.0);
+             o.end = get<double>(a, "end", -1.0);
+             if (o.start < 0) throw EditError("start must be 0 or later");
+             if (o.end >= 0 && o.end <= o.start) throw EditError("end must be after start");
              auto job = std::make_shared<std::future<std::pair<std::optional<Transcript>, std::string>>>(
-                 std::async(std::launch::async, [path = m.path, model, language] {
+                 std::async(std::launch::async, [path = m.path, o, old = m.transcript, ranged] {
                      std::string err;
-                     auto t = transcribeFile(path, model, language, &err);
+                     auto t = transcribeFile(path, o, &err);
+                     // A range replaces the words there and keeps the rest.
+                     if (t && ranged && old) t = mergeTranscript(*old, *t, o.start, o.end < 0 ? 1e300 : o.end);
                      return std::pair{std::move(t), err};
                  }));
              s.log(LogLine::Level::Info, "transcribing " + m.name);
@@ -878,8 +960,100 @@ void Commands::registerBuiltins() {
              });
              return nullptr;
          }});
+    add({"timeline.transcribe", "Transcribe the timeline's audio mix with whisper-cli; the script reads the words as transcript.words",
+         {opt("tracks", "value", "audio tracks to mix, as a JSON list or comma-separated names (default every unmuted audio track)"),
+          opt("start", "time", "default: the first clip on those tracks"), opt("end", "time", "default: the last clip's end"),
+          opt("prompt", "string", kWhisperPromptHelp), opt("model", "path", kWhisperModelHelp),
+          opt("language", "string", kWhisperLanguageHelp)},
+         [](A a, C c) -> json {
+             Session& s = c.session;
+             Project copy = s.project();
+             const Project& ep = s.evaluator().project();
+             std::set<Id> chosen;
+             if (a.contains("tracks")) {
+                 for (const std::string& name : nameList(a["tracks"], "tracks")) {
+                     Id t = resolveTrack(ep, name);
+                     if (ep.findTrack(t)->kind != TrackKind::Audio) throw EditError(fmt::format("{} is not an audio track", name));
+                     chosen.insert(t);
+                 }
+             } else {
+                 for (const auto& t : ep.tracks)
+                     if (t.kind == TrackKind::Audio && !t.muted) chosen.insert(t.id);
+             }
+             for (auto& t : copy.tracks)
+                 if (t.kind == TrackKind::Audio) t.muted = !chosen.contains(t.id);
+             // whisper puts the first word at 0 s, even after silence, so start at the first clip.
+             double first = std::numeric_limits<double>::infinity(), last = 0;
+             for (const auto& clip : ep.clips)
+                 if (chosen.contains(clip.track)) first = std::min(first, clip.start), last = std::max(last, clip.end());
+             if (!std::isfinite(first)) throw EditError("no clips on those audio tracks");
+             ExportOptions eo;
+             eo.start = get<double>(a, "start", first);
+             eo.end = get<double>(a, "end", last);
+             if (eo.end <= eo.start) throw EditError("end must be after start");
+             TranscribeOptions o;
+             o.model = a.contains("model") ? a["model"].get<std::string>() : defaultWhisperModel();
+             o.language = get<std::string>(a, "language", fs::path(o.model).stem().extension() == ".en" ? "en" : "auto");
+             o.prompt = get<std::string>(a, "prompt", "");
+             static std::atomic<int> counter = 0;
+             eo.path = (fs::temp_directory_path() / fmt::format("meshframe-mix-{}-{}.wav", getpid(), counter++)).string();
+             auto job = std::make_shared<std::future<std::pair<std::optional<Transcript>, std::string>>>(
+                 std::async(std::launch::async, [copy = std::move(copy), eo, o] {
+                     std::string err;
+                     std::optional<Transcript> t;
+                     if (exportProject(copy, eo, nullptr, &err)) t = transcribeFile(eo.path, o, &err);
+                     std::error_code ec;
+                     fs::remove(eo.path, ec);
+                     if (t) {
+                         for (auto* spans : {&t->segments, &t->words})
+                             for (auto& sp : *spans) sp.start += eo.start, sp.end += eo.start;
+                         separateSharedStarts(t->words);
+                     }
+                     return std::pair{std::move(t), err};
+                 }));
+             s.log(LogLine::Level::Info, "transcribing the timeline");
+             Reply reply = c.defer();
+             s.pollers.push_back([&s, job, reply, eo] {
+                 if (job->wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+                 auto [transcript, err] = job->get();
+                 if (!transcript) {
+                     reply({{"error", err}});
+                     return true;
+                 }
+                 std::string source = s.setSource("cli");
+                 try {
+                     auto shared = std::make_shared<const Transcript>(std::move(*transcript));
+                     s.apply("transcribe timeline", [&](Project& p) { edit::setTimelineTranscript(p, shared); });
+                     std::string text;
+                     for (const auto& sp : shared->segments) text += (text.empty() ? "" : " ") + sp.text;
+                     reply({{"start", eo.start}, {"end", eo.end}, {"model", shared->model}, {"words", shared->words.size()},
+                            {"segments", shared->segments.size()}, {"text", text}});
+                 } catch (const std::exception& e) {
+                     reply({{"error", e.what()}});
+                 }
+                 s.setSource(std::move(source));
+                 return true;
+             });
+             return nullptr;
+         }});
+    add({"timeline.transcript", "Show the timeline transcript's words or segments between timeline times",
+         {opt("start", "time", "timeline time (default 0)"), opt("end", "time", "timeline time (default the end)"), opt("words", "bool", "include each word (default true)")},
+         [](A a, C c) -> json {
+             const auto& t = c.session.project().timelineTranscript;
+             if (!t) throw EditError("no timeline transcript; run timeline.transcribe first");
+             double start = get<double>(a, "start", 0.0), end = get<double>(a, "end", std::numeric_limits<double>::infinity());
+             auto spans = [&](const std::vector<Transcript::Span>& v) {
+                 json out = json::array();
+                 for (const auto& sp : v)
+                     if (sp.end > start && sp.start < end) out.push_back({{"text", sp.text}, {"start", sp.start}, {"end", sp.end}});
+                 return out;
+             };
+             json j = {{"model", t->model}, {"segments", spans(t->segments)}};
+             if (get<bool>(a, "words", true)) j["words"] = spans(t->words);
+             return j;
+         }});
     add({"transcript.get", "Show a media file's transcript between source times",
-         {req("media", "id"), opt("start", "time"), opt("end", "time"), opt("words", "bool", "include each word")},
+         {req("media", "id", "media id or name"), opt("start", "time", "source time (default 0)"), opt("end", "time", "source time (default the end)"), opt("words", "bool", "include each word")},
          [](A a, C c) -> json {
              const MediaSource& m = *c.session.project().findMedia(resolveMedia(c.session.project(), a["media"]));
              if (!m.transcript) throw EditError(fmt::format("{} has no transcript; run media.transcribe first", m.name));
@@ -895,7 +1069,7 @@ void Commands::registerBuiltins() {
              return j;
          }});
     add({"captions", "Write captions (SRT, or WebVTT for .vtt) for the speech on the timeline, from media transcripts",
-         {req("path", "path"), opt("replace", "value", R"(words to respell, such as {"VLLM": "vLLM"})"),
+         {req("path", "path", ".srt or .vtt file to write"), opt("replace", "value", R"(words to respell, such as {"VLLM": "vLLM"})"),
           opt("lineLength", "int", "most characters on a line, default 42; captions have up to two lines")},
          [](A a, C c) -> json {
              CaptionOptions o;
@@ -911,17 +1085,71 @@ void Commands::registerBuiltins() {
              return {{"path", path}, {"captions", captions.size()}, {"start", captions.front().start}, {"end", captions.back().end}};
          }});
     add({"transcript.find", "Find spoken words in transcripts; returns source times and where they play on the timeline",
-         {req("text", "string"), opt("media", "id", "search one media file (default all)")}, [](A a, C c) -> json {
+         {req("text", "string", "words to find, matched without case or punctuation"), opt("media", "id", "search one media file (default all)")}, [](A a, C c) -> json {
              const Project& p = c.session.evaluator().project();
              Id media = a.contains("media") ? resolveMedia(p, a["media"]) : 0;
              return findSpeech(p, a["text"], media);
          }});
-    add({"media.remove", "Remove a media source and its clips", {req("media", "id")}, [edit](A a, C c) -> json {
+    add({"media.speech", "Find the spoken ranges of a media file between its pauses, padded; optionally place them as jump cuts",
+         {req("media", "id", "media id or name"), opt("start", "time", "source time (default 0)"), opt("end", "time", "source time (default the file's end)"),
+          opt("pad", "time", "seconds kept on each side of a removed pause (default 0.07)"),
+          opt("min", "time", "shortest quiet that counts as a pause (default 0.5)"),
+          opt("threshold", "number", "RMS in dBFS below which 20 ms of audio is quiet (default -40)"),
+          opt("place", "time", "place the ranges back to back from this timeline time, as linked media clips"),
+          opt("track", "id", "video track for placed clips"), opt("audioTrack", "id", "audio track for placed clips")},
+         [edit](A a, C c) -> json {
+             Session& s = c.session;
+             const Project& cur = s.project();
+             const MediaSource& m = *cur.findMedia(resolveMedia(cur, a["media"]));
+             if (!m.hasAudio) throw EditError(fmt::format("{} has no audio", m.name));
+             auto buffer = s.cache().audio(m, cur.settings.sampleRate, true);
+             if (!buffer) throw EditError(fmt::format("cannot decode audio of {}: {}", m.name, s.cache().error(m.path)));
+             SpeechOptions o;
+             o.pad = get<double>(a, "pad", o.pad);
+             o.minPause = get<double>(a, "min", o.minPause);
+             o.quietDb = get<double>(a, "threshold", o.quietDb);
+             if (o.pad < 0 || o.minPause <= 0) throw EditError("pad must be 0 or more and min above 0");
+             double start = get<double>(a, "start", 0.0), end = get<double>(a, "end", buffer->duration());
+             if (end <= start) throw EditError("end must be after start");
+             auto ranges = spokenRanges(buffer->samples.data(), int64_t(buffer->samples.size() / 2), buffer->sampleRate, start, end, o);
+             auto round = [](double v) { return std::round(v * 1000) / 1000; };
+             json list = json::array();
+             double kept = 0;
+             for (auto& r : ranges) {
+                 r.start = round(r.start), r.end = round(r.end);
+                 kept += r.end - r.start;
+                 list.push_back({{"start", r.start}, {"end", r.end}});
+             }
+             json j = {{"media", m.id}, {"start", start}, {"end", std::min(end, buffer->duration())}, {"kept", round(kept)}, {"ranges", list}};
+             if (!a.contains("place")) return j;
+             if (ranges.empty()) throw EditError("no speech to place");
+             Id mediaId = m.id;
+             Id vt = a.contains("track") ? resolveTrack(cur, a["track"]) : 0;
+             Id at = a.contains("audioTrack") ? resolveTrack(cur, a["audioTrack"]) : 0;
+             double t = get<double>(a, "place", 0.0);
+             json clips = json::array();
+             edit(s, "place speech", [&](Project& p) {
+                 for (const auto& r : ranges) {
+                     auto ids = edit::addMediaClips(p, mediaId, t, vt, at);
+                     for (Id id : ids) {
+                         Clip& clip = *p.findClip(id);
+                         clip.in = r.start;
+                         clip.duration = r.end - r.start;
+                     }
+                     clips.push_back(ids);
+                     t += r.end - r.start;
+                 }
+             });
+             j["clips"] = clips;
+             j["placedEnd"] = t;
+             return j;
+         }});
+    add({"media.remove", "Remove a media source and its clips", {req("media", "id", "media id or name; clips that use it are removed too")}, [edit](A a, C c) -> json {
              Id id = resolveMedia(c.session.project(), a["media"]);
              edit(c.session, "remove media", [&](Project& p) { edit::removeMedia(p, id); });
              return nullptr;
          }});
-    add({"track.add", "Add a track", {req("kind", "string", "video or audio"), opt("name", "string")}, [edit](A a, C c) -> json {
+    add({"track.add", "Add a track", {req("kind", "string", "video or audio"), opt("name", "string", "default V1, V2, ... or A1, A2, ...")}, [edit](A a, C c) -> json {
              std::string kind = a["kind"];
              if (kind != "video" && kind != "audio") throw EditError("track kind must be video or audio");
              Id id = 0;
@@ -930,13 +1158,67 @@ void Commands::registerBuiltins() {
              });
              return trackToJson(*c.session.project().findTrack(id));
          }});
-    add({"track.remove", "Remove a track and its clips", {req("track", "id")}, [edit](A a, C c) -> json {
+    add({"track.ensure", "Add the listed tracks that are missing and put them in order from the bottom; returns every track",
+         {req("tracks", "value", "NAME:KIND entries, bottom first, as a JSON list or comma-separated (V1:video,V2:video,A1:audio); "
+                                 "KIND may be left out for a track that exists"),
+          opt("order", "bool", "move the listed tracks to the bottom in list order (default true); other tracks stay above them")},
+         [edit](A a, C c) -> json {
+             struct Want {
+                 std::string name;
+                 std::optional<TrackKind> kind;
+             };
+             std::vector<Want> wants;
+             std::set<std::string> seen;
+             for (const std::string& entry : nameList(a["tracks"], "tracks")) {
+                 size_t colon = entry.find(':');
+                 Want w{entry.substr(0, colon), std::nullopt};
+                 if (colon != std::string::npos) {
+                     std::string kind = entry.substr(colon + 1);
+                     if (kind != "video" && kind != "audio") throw EditError(fmt::format("{}: kind must be video or audio", entry));
+                     w.kind = kind == "audio" ? TrackKind::Audio : TrackKind::Video;
+                 }
+                 if (w.name.empty()) throw EditError(fmt::format("{}: no track name", entry));
+                 if (!seen.insert(w.name).second) throw EditError(fmt::format("{} is listed twice", w.name));
+                 wants.push_back(std::move(w));
+             }
+             bool order = get<bool>(a, "order", true);
+             json added;
+             bool moved = false;
+             auto run = [&](Project& p) {
+                 added = json::array();
+                 moved = false;
+                 for (const Want& w : wants) {
+                     const Track* t = p.findTrackByName(w.name);
+                     if (t && w.kind && t->kind != *w.kind)
+                         throw EditError(fmt::format("{} is an {} track, not {}", w.name, trackKindName(t->kind), trackKindName(*w.kind)));
+                     if (t) continue;
+                     if (!w.kind) throw EditError(fmt::format("no track {}; give its kind as {}:video or {}:audio", w.name, w.name, w.name));
+                     edit::addTrack(p, *w.kind, w.name);
+                     added.push_back(w.name);
+                 }
+                 if (order)
+                     for (size_t i = 0; i < wants.size(); ++i) {
+                         Id id = p.findTrackByName(wants[i].name)->id;
+                         if (p.trackIndex(id) != int(i)) edit::moveTrack(p, id, int(i)), moved = true;
+                     }
+             };
+             // Only a change makes an undo step, so repeated calls leave no trace.
+             Project trial = c.session.project();
+             run(trial);
+             if (!added.empty() || moved) edit(c.session, "ensure tracks", run);
+             json tracks = json::array();
+             for (const auto& t : c.session.project().tracks) tracks.push_back(trackToJson(t));
+             return {{"added", added}, {"tracks", tracks}};
+         }});
+    add({"track.remove", "Remove a track and its clips", {req("track", "id", "track id or name")}, [edit](A a, C c) -> json {
              Id id = resolveTrack(c.session.project(), a["track"]);
              edit(c.session, "remove track", [&](Project& p) { edit::removeTrack(p, id); });
              return nullptr;
          }});
-    add({"track.set", "Rename, mute, hide, or lock a track",
-         {req("track", "id"), opt("name", "string"), opt("muted", "bool"), opt("hidden", "bool"), opt("locked", "bool")},
+    add({"track.set", "Rename, mute, hide, or lock a track, or set an audio track's gain and limiter",
+         {req("track", "id", "track id or name"), opt("name", "string", "new name"), opt("muted", "bool", "audio tracks: leave out of the mix"), opt("hidden", "bool", "video tracks: leave out of the frame"), opt("locked", "bool", "refuse edits to its clips"),
+          opt("gain", "number", "audio tracks: static gain in dB"),
+          opt("limit", "value", "audio tracks: peak limiter ceiling in dBFS, or off")},
          [edit](A a, C c) -> json {
              Id id = resolveTrack(c.session.project(), a["track"]);
              edit::TrackFlags f;
@@ -944,10 +1226,71 @@ void Commands::registerBuiltins() {
              if (a.contains("muted")) f.muted = a["muted"].get<bool>();
              if (a.contains("hidden")) f.hidden = a["hidden"].get<bool>();
              if (a.contains("locked")) f.locked = a["locked"].get<bool>();
+             if (a.contains("gain")) f.gain = a["gain"].get<double>();
+             if (a.contains("limit")) {
+                 const json& l = a["limit"];
+                 if (l.is_string() && l == "off") f.limit = std::optional<double>();
+                 else if (l.is_number()) f.limit = std::optional<double>(l.get<double>());
+                 else throw EditError("limit must be a number of dBFS or off");
+             }
              edit(c.session, "track settings", [&](Project& p) { edit::setTrack(p, id, f); });
              return trackToJson(*c.session.project().findTrack(id));
          }});
-    add({"track.move", "Move a track to an index (0 = bottom)", {req("track", "id"), req("index", "int")}, [edit](A a, C c) -> json {
+    add({"track.loudness", "Set an audio track's static gain to reach a loudness target, with a peak limiter",
+         {req("track", "id", "audio track id or name"), req("lufs", "number", "integrated loudness target of the track alone"),
+          opt("peak", "value", "limiter ceiling in dBFS (default -1), or off for no limiter"),
+          opt("start", "time", "default: the track's first clip"), opt("end", "time", "default: its last clip's end")},
+         [edit](A a, C c) -> json {
+             Session& s = c.session;
+             Id id = resolveTrack(s.project(), a["track"]);
+             const Track& track = *s.project().findTrack(id);
+             if (track.kind != TrackKind::Audio) throw EditError(fmt::format("{} is not an audio track", track.name));
+             // Measure the track alone, before its own gain and limiter and the master chain.
+             Project solo = s.project();
+             for (auto& t : solo.tracks) {
+                 if (t.kind == TrackKind::Audio) t.muted = t.id != id;
+                 if (t.id == id) t.gain = 0, t.limit.reset();
+             }
+             solo.masterAudio.clear();
+             Evaluator ev;
+             ev.setProject(solo);
+             double first = std::numeric_limits<double>::infinity(), last = 0;
+             for (const auto& clip : ev.project().clips)
+                 if (clip.track == id) first = std::min(first, clip.start), last = std::max(last, clip.end());
+             if (!std::isfinite(first)) throw EditError(fmt::format("{} has no clips", track.name));
+             double start = get<double>(a, "start", first), end = get<double>(a, "end", last);
+             if (end <= start) throw EditError("end must be after start");
+             auto measured = measureMixLoudness(ev, start, end);
+             if (!measured) throw EditError(fmt::format("{} is silent from {} to {}", track.name, start, end));
+             double target = a["lufs"].get<double>();
+             edit::TrackFlags f;
+             bool off = a.contains("peak") && a["peak"].is_string() && a["peak"] == "off";
+             std::optional<double> limit;
+             if (!off) {
+                 const json& pk = a.contains("peak") ? a["peak"] : json(-1.0);
+                 if (!pk.is_number()) throw EditError("peak must be a number of dBFS or off");
+                 limit = pk.get<double>();
+             }
+             double gain = std::clamp(target - *measured, -60.0, 40.0);
+             // The limiter can take some loudness off; measure with it and make that up.
+             for (int pass = 0; limit && pass < 2; ++pass) {
+                 for (auto& t : solo.tracks)
+                     if (t.id == id) t.gain = gain, t.limit = limit;
+                 ev.setProject(solo);
+                 auto limited = measureMixLoudness(ev, start, end);
+                 if (!limited || std::abs(target - *limited) < 0.1) break;
+                 gain = std::clamp(gain + target - *limited, -60.0, 40.0);
+             }
+             f.gain = gain;
+             f.limit = limit;
+             edit(s, "track loudness", [&](Project& p) { edit::setTrack(p, id, f); });
+             json j = trackToJson(*s.project().findTrack(id));
+             j["measuredLufs"] = *measured;
+             j["start"] = start;
+             j["end"] = end;
+             return j;
+         }});
+    add({"track.move", "Move a track to an index (0 = bottom)", {req("track", "id", "track id or name"), req("index", "int", "new position, 0 at the bottom")}, [edit](A a, C c) -> json {
              Id id = resolveTrack(c.session.project(), a["track"]);
              edit(c.session, "move track", [&](Project& p) { edit::moveTrack(p, id, a["index"].get<int>()); });
              return nullptr;
@@ -955,8 +1298,8 @@ void Commands::registerBuiltins() {
 
     // ---- clips ----
     add({"clip.add", "Add a text, solid, path, group, generator, or synth clip",
-         {req("kind", "string", "text, solid, path, group, generator, synth"), req("track", "id"), req("start", "time"),
-          req("duration", "time"), opt("name", "string"), opt("props", "json", "property object; for path clips use shape, path, fill, stroke, width, height; see schema clips"),
+         {req("kind", "string", "text, solid, path, group, generator, synth"), req("track", "id", "track id or name"), req("start", "time", "timeline time"),
+          req("duration", "time", "seconds, or a timecode"), opt("name", "string", "name for prop and clip commands; need not be unique, but ids are then required"), opt("props", "json", "property object; for path clips use shape, path, fill, stroke, width, height; see schema clips"),
           opt("insert", "bool", "push later clips right to make room")},
          [edit](A a, C c) -> json {
              auto kind = parseClipKind(a["kind"].get<std::string>());
@@ -993,7 +1336,7 @@ void Commands::registerBuiltins() {
              return result;
          }});
     add({"clip.media", "Place a media source on the timeline (linked A/V pair when it has both)",
-         {req("media", "id"), opt("start", "time"), opt("track", "id", "video track"), opt("audioTrack", "id"),
+         {req("media", "id", "media id or name"), opt("start", "time", "timeline time (default 0)"), opt("track", "id", "video track"), opt("audioTrack", "id", "audio track (default the first)"),
           opt("insert", "bool", "push later clips right to make room")},
          [edit](A a, C c) -> json {
              const Project& cur = c.session.project();
@@ -1008,7 +1351,7 @@ void Commands::registerBuiltins() {
              return ids;
          }});
     add({"clip.move", "Move a clip in time and optionally to another track",
-         {req("clip", "id"), req("start", "time"), opt("track", "id"), opt("linked", "bool", "move linked clips (default true)")},
+         {req("clip", "id", "clip id or name"), req("start", "time", "new timeline start"), opt("track", "id", "move to this track too"), opt("linked", "bool", "move linked clips (default true)")},
          [edit](A a, C c) -> json {
              const Project& cur = c.session.project();
              Id id = resolveClip(cur, a["clip"]);
@@ -1018,7 +1361,7 @@ void Commands::registerBuiltins() {
              return clipToJson(*c.session.project().findClip(id));
          }});
     add({"clip.trim", "Set a clip's start and duration (source offset follows the start)",
-         {req("clip", "id"), req("start", "time"), req("duration", "time"), opt("linked", "bool"),
+         {req("clip", "id", "clip id or name"), req("start", "time", "new timeline start"), req("duration", "time", "new duration"), opt("linked", "bool", "trim linked clips too (default true)"),
           opt("ripple", "bool", "shift later clips by the change in end time")},
          [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
@@ -1030,14 +1373,14 @@ void Commands::registerBuiltins() {
              return clipToJson(*c.session.project().findClip(id));
          }});
     add({"clip.split", "Split a clip at a timeline time; returns the new right-hand ids",
-         {req("clip", "id"), req("time", "time"), opt("linked", "bool")}, [edit](A a, C c) -> json {
+         {req("clip", "id", "clip id or name"), req("time", "time", "timeline time inside the clip"), opt("linked", "bool", "split linked clips too (default true)")}, [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
              std::vector<Id> ids;
              edit(c.session, "split clip", [&](Project& p) { ids = edit::splitClip(p, id, a["time"], get<bool>(a, "linked", true)); });
              return ids;
          }});
     add({"clip.remove", "Remove a clip",
-         {req("clip", "id"), opt("linked", "bool"), opt("ripple", "bool", "pull later clips left to fill its time")},
+         {req("clip", "id", "clip id or name"), opt("linked", "bool", "remove linked clips too (default true)"), opt("ripple", "bool", "pull later clips left to fill its time")},
          [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
              bool linked = get<bool>(a, "linked", true);
@@ -1048,7 +1391,7 @@ void Commands::registerBuiltins() {
              return nullptr;
          }});
     add({"close-gaps", "Remove empty time where no track has a clip, pulling later clips left",
-         {opt("start", "time"), opt("end", "time")}, [edit](A a, C c) -> json {
+         {opt("start", "time", "timeline time to start from (default 0)"), opt("end", "time", "timeline time to stop at (default the end)")}, [edit](A a, C c) -> json {
              std::vector<std::pair<double, double>> gaps;
              edit(c.session, "close gaps", [&](Project& p) {
                  gaps = edit::closeGaps(p, get<double>(a, "start", 0.0), get<double>(a, "end", std::numeric_limits<double>::infinity()));
@@ -1057,23 +1400,23 @@ void Commands::registerBuiltins() {
              for (auto [start, end] : gaps) out.push_back({{"start", start}, {"end", end}});
              return out;
          }});
-    add({"clip.rename", "Rename a clip", {req("clip", "id"), req("name", "string")}, [edit](A a, C c) -> json {
+    add({"clip.rename", "Rename a clip", {req("clip", "id", "clip id or name"), req("name", "string", "new name")}, [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
              edit(c.session, "rename clip", [&](Project& p) { edit::renameClip(p, id, a["name"]); });
              return nullptr;
          }});
     add({"clip.speed", "Set playback speed, including linked clips by default",
-         {req("clip", "id"), req("speed", "number"), opt("linked", "bool")}, [edit](A a, C c) -> json {
+         {req("clip", "id", "clip id or name"), req("speed", "number", "playback rate; 2 plays twice as fast and halves the duration"), opt("linked", "bool", "change linked clips too (default true)")}, [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
              edit(c.session, "clip speed", [&](Project& p) { edit::setClipSpeed(p, id, a["speed"], get<bool>(a, "linked", true)); });
              return clipToJson(*c.session.project().findClip(id));
          }});
-    add({"clip.unlink", "Unlink a clip from its A/V partner", {req("clip", "id")}, [edit](A a, C c) -> json {
+    add({"clip.unlink", "Unlink a clip from its A/V partner", {req("clip", "id", "clip id or name")}, [edit](A a, C c) -> json {
              Id id = resolveClip(c.session.project(), a["clip"]);
              edit(c.session, "unlink clip", [&](Project& p) { edit::unlinkClip(p, id); });
              return nullptr;
          }});
-    add({"clip.get", "Show a clip with its evaluated property values", {req("clip", "id"), opt("time", "time")}, [](A a, C c) -> json {
+    add({"clip.get", "Show a clip with its evaluated property values", {req("clip", "id", "clip id or name"), opt("time", "time", "timeline time to evaluate at (default the playhead)")}, [](A a, C c) -> json {
              Session& s = c.session;
              Evaluator& ev = s.evaluator();
              const Project& ep = ev.project();
@@ -1092,7 +1435,7 @@ void Commands::registerBuiltins() {
          }});
 
     add({"clip.bounds", "Show the box of pixels a video clip covers at a time, and how it sits in the frame",
-         {req("clip", "id"), opt("time", "time")}, [](A a, C c) -> json {
+         {req("clip", "id", "clip id or name"), opt("time", "time", "timeline time (default the playhead)")}, [](A a, C c) -> json {
              Session& s = c.session;
              const Project& ep = s.evaluator().project();
              const Clip& clip = *ep.findClip(resolveClip(ep, a["clip"]));
@@ -1119,9 +1462,11 @@ void Commands::registerBuiltins() {
          }});
     add({"check", "Look for problems: gaps, missing media, black frames, unsafe or overlapping text, clipping, loudness, errors",
          {opt("step", "time", "seconds between sampled frames (default 0.5)"), opt("lufs", "number", "loudness target (default -14)"),
-          opt("truePeak", "number", "true peak limit in dBTP (default -1)")},
+          opt("truePeak", "number", "true peak limit in dBTP (default -1)"),
+          opt("ignore", "value", "issues to leave out, as a JSON list or comma-separated: KIND (such as unused-media), or KIND:GLOB to match a clip or media name (unused-media:whoosh*.wav)")},
          [](A a, C c) -> json {
              CheckOptions o;
+             if (a.contains("ignore")) o.ignore = nameList(a["ignore"], "ignore");
              o.step = get<double>(a, "step", o.step);
              if (o.step <= 0) throw EditError("step must be positive");
              o.lufs = get<double>(a, "lufs", o.lufs);
@@ -1129,7 +1474,7 @@ void Commands::registerBuiltins() {
              return checkProject(c.session, o);
          }});
     add({"text.measure", "Measure a text clip's block before scale and rotation",
-         {req("text", "string"), opt("size", "number", "default 96"), opt("font", "path", "font file; default the built-in sans"),
+         {req("text", "string", "text to lay out; a newline starts a line"), opt("size", "number", "default 96"), opt("font", "path", "font file; default the built-in sans"),
           opt("wrap", "number", "width in px to wrap at"), opt("lineHeight", "number", "multiple of the font's line height"),
           opt("outline", "number", "outline width in px")},
          [](A a, C) -> json {
@@ -1145,7 +1490,7 @@ void Commands::registerBuiltins() {
          }});
 
     // ---- properties ----
-    add({"prop.set", "Set a property to a constant", {req("target", "id", "clip, effect, or transition"), req("name", "string"), req("value", "value")},
+    add({"prop.set", "Set a property to a constant", {req("target", "id", "clip, effect, or transition"), req("name", "string", "property name; see schema clips"), req("value", "value", "number, string, bool, color \"#rrggbb\", or JSON")},
          [edit](A a, C c) -> json {
              Id id = resolveTarget(c.session.project(), a["target"]);
              edit(c.session, "set " + a["name"].get<std::string>(),
@@ -1153,7 +1498,7 @@ void Commands::registerBuiltins() {
              return propertyToJson(propOf(c.session.project(), id, a["name"]));
          }});
     add({"prop.expr", "Set a property to a Lua expression (t, lt, progress, sig.*, prop(clip, name))",
-         {req("target", "id"), req("name", "string"), req("expr", "string")}, [edit](A a, C c) -> json {
+         {req("target", "id", "clip, effect, or transition id or name"), req("name", "string", "property name"), req("expr", "string", "Lua expression; see schema lua for its variables")}, [edit](A a, C c) -> json {
              Id id = resolveTarget(c.session.project(), a["target"]);
              edit(c.session, "expression " + a["name"].get<std::string>(), [&](Project& p) { edit::setPropExpr(p, id, a["name"], a["expr"]); });
              // Evaluate the new expression once while its clip is active, so errors show now.
@@ -1161,7 +1506,7 @@ void Commands::registerBuiltins() {
              return {{"errors", errorsJson(c.session, c.session.time())}};
          }});
     add({"prop.key", "Add or replace a keyframe at clip-local time",
-         {req("target", "id"), req("name", "string"), req("time", "keytime"), req("value", "number"),
+         {req("target", "id", "clip, effect, or transition id or name"), req("name", "string", "property name"), req("time", "keytime", "clip-local seconds, or @marker for a timeline time"), req("value", "number", "value at the key"),
           opt("ease", "string", "hold, linear, bezier, or a preset like ease-in-out")},
          [edit](A a, C c) -> json {
              Id id = resolveTarget(c.session.project(), a["target"]);
@@ -1181,14 +1526,14 @@ void Commands::registerBuiltins() {
              });
              return propertyToJson(propOf(c.session.project(), id, name));
          }});
-    add({"prop.unkey", "Remove the keyframe at clip-local time", {req("target", "id"), req("name", "string"), req("time", "keytime")},
+    add({"prop.unkey", "Remove the keyframe at clip-local time", {req("target", "id", "clip, effect, or transition id or name"), req("name", "string", "property name"), req("time", "keytime", "clip-local time of the key")},
          [edit](A a, C c) -> json {
              Id id = resolveTarget(c.session.project(), a["target"]);
              double t = keyTime(c.session.project(), id, a["time"]);
              edit(c.session, "remove keyframe", [&](Project& p) { edit::removeKeyframe(p, id, a["name"], t); });
              return nullptr;
          }});
-    add({"prop.get", "Show a property definition and its value at a time", {req("target", "id"), req("name", "string"), opt("time", "time")},
+    add({"prop.get", "Show a property definition and its value at a time", {req("target", "id", "clip, effect, or transition id or name"), req("name", "string", "property name"), opt("time", "time", "timeline time (default the playhead)")},
          [](A a, C c) -> json {
              Session& s = c.session;
              const Project& ep = s.evaluator().project();
@@ -1202,7 +1547,7 @@ void Commands::registerBuiltins() {
 
     // ---- effects and transitions ----
     add({"effect.add", "Add a video or audio effect to a clip, or an audio effect to 'master'",
-         {req("target", "id", "clip or master"), req("type", "string"), opt("index", "int")}, [edit](A a, C c) -> json {
+         {req("target", "id", "clip or master"), req("type", "string", "effect type; see schema videoEffects and audioEffects"), opt("index", "int", "position in the chain (default the end)")}, [edit](A a, C c) -> json {
              std::string type = a["type"];
              bool master = a["target"].is_string() && a["target"] == "master";
              Id clip = master ? 0 : resolveClip(c.session.project(), a["target"]);
@@ -1212,24 +1557,24 @@ void Commands::registerBuiltins() {
              edit(c.session, "add " + type, [&](Project& p) { id = edit::addEffect(p, clip, audio, type, get<int>(a, "index", -1)); });
              return effectToJson(*findEffectIn(c.session.project(), id));
          }});
-    add({"effect.remove", "Remove an effect", {req("effect", "id")}, [edit](A a, C c) -> json {
+    add({"effect.remove", "Remove an effect", {req("effect", "id", "effect id")}, [edit](A a, C c) -> json {
              Id id = a["effect"].is_number() ? a["effect"].get<Id>() : throw EditError("effect needs an id");
              edit(c.session, "remove effect", [&](Project& p) { edit::removeEffect(p, id); });
              return nullptr;
          }});
-    add({"effect.move", "Move an effect up (-1) or down (+1) its chain", {req("effect", "id"), req("delta", "int")}, [edit](A a, C c) -> json {
+    add({"effect.move", "Move an effect up (-1) or down (+1) its chain", {req("effect", "id", "effect id"), req("delta", "int", "steps to move: -1 earlier, +1 later")}, [edit](A a, C c) -> json {
              Id id = a["effect"].is_number() ? a["effect"].get<Id>() : throw EditError("effect needs an id");
              edit(c.session, "move effect", [&](Project& p) { edit::moveEffect(p, id, a["delta"]); });
              return nullptr;
          }});
-    add({"effect.enable", "Enable or bypass an effect", {req("effect", "id"), opt("enabled", "bool")}, [edit](A a, C c) -> json {
+    add({"effect.enable", "Enable or bypass an effect", {req("effect", "id", "effect id"), opt("enabled", "bool", "default true")}, [edit](A a, C c) -> json {
              Id id = a["effect"].is_number() ? a["effect"].get<Id>() : throw EditError("effect needs an id");
              bool on = get<bool>(a, "enabled", true);
              edit(c.session, on ? "enable effect" : "bypass effect", [&](Project& p) { edit::setEffectEnabled(p, id, on); });
              return nullptr;
          }});
     add({"transition.add", "Add a transition across the cut from clip a to clip b",
-         {req("a", "id"), req("b", "id"), opt("type", "string", "crossfade, wipe, dip, slide"), opt("duration", "time")},
+         {req("a", "id", "outgoing clip id or name"), req("b", "id", "incoming clip id or name, starting where a ends"), opt("type", "string", "crossfade, wipe, dip, slide"), opt("duration", "time", "seconds, centered on the cut (default 1)")},
          [edit](A a, C c) -> json {
              const Project& cur = c.session.project();
              Id ca = resolveClip(cur, a["a"]), cb = resolveClip(cur, a["b"]);
@@ -1239,12 +1584,12 @@ void Commands::registerBuiltins() {
              });
              return transitionToJson(*c.session.project().findTransition(id));
          }});
-    add({"transition.remove", "Remove a transition", {req("transition", "id")}, [edit](A a, C c) -> json {
+    add({"transition.remove", "Remove a transition", {req("transition", "id", "transition id")}, [edit](A a, C c) -> json {
              Id id = a["transition"].is_number() ? a["transition"].get<Id>() : throw EditError("transition needs an id");
              edit(c.session, "remove transition", [&](Project& p) { edit::removeTransition(p, id); });
              return nullptr;
          }});
-    add({"transition.set", "Change a transition's type or duration", {req("transition", "id"), opt("type", "string"), opt("duration", "time")},
+    add({"transition.set", "Change a transition's type or duration", {req("transition", "id", "transition id"), opt("type", "string", "crossfade, wipe, dip, or slide"), opt("duration", "time", "seconds, centered on the cut")},
          [edit](A a, C c) -> json {
              Id id = a["transition"].is_number() ? a["transition"].get<Id>() : throw EditError("transition needs an id");
              std::optional<std::string> type;
@@ -1255,7 +1600,7 @@ void Commands::registerBuiltins() {
              return transitionToJson(*c.session.project().findTransition(id));
          }});
     add({"transition.curve", "Set a transition's mix curve: an ease name or a JSON key list",
-         {req("transition", "id"), req("curve", "value")}, [edit](A a, C c) -> json {
+         {req("transition", "id", "transition id"), req("curve", "value", "ease name, or a JSON list of keys [{\"t\": 0, \"v\": 0}, ...]")}, [edit](A a, C c) -> json {
              Id id = a["transition"].is_number() ? a["transition"].get<Id>() : throw EditError("transition needs an id");
              Curve curve = curveArg(a["curve"]);
              edit(c.session, "transition curve", [&](Project& p) { edit::setTransitionCurve(p, id, curve); });
@@ -1264,14 +1609,14 @@ void Commands::registerBuiltins() {
 
     // ---- script and evaluation ----
     add({"signal.set", "Define a project signal as a constant or an expression",
-         {req("name", "string"), opt("value", "value"), opt("expr", "string")}, [edit](A a, C c) -> json {
+         {req("name", "string", "signal name; expressions read it as sig.NAME"), opt("value", "value", "constant value"), opt("expr", "string", "Lua expression")}, [edit](A a, C c) -> json {
              if (a.contains("value") == a.contains("expr")) throw EditError("give exactly one of value or expr");
              Property prop = a.contains("expr") ? Property::expression(a["expr"]) : Property::of(valueFromJson(a["value"]));
              edit(c.session, "signal " + a["name"].get<std::string>(), [&](Project& p) { edit::setSignal(p, a["name"], prop); });
              return {{"errors", errorsJson(c.session, c.session.time())}};
          }});
     add({"marker.add", "Add a timeline marker (at the playhead by default); returns it",
-         {opt("name", "string", "letters, digits, and _; default M1, M2, ..."), opt("time", "time"),
+         {opt("name", "string", "letters, digits, and _; default M1, M2, ..."), opt("time", "time", "timeline time (default the playhead)"),
           opt("title", "string", "chapter title; titled markers become chapters in exports")},
          [edit](A a, C c) -> json {
              Id id = 0;
@@ -1281,18 +1626,18 @@ void Commands::registerBuiltins() {
              });
              return markerToJson(*c.session.project().findMarker(id));
          }});
-    add({"marker.move", "Move a marker to a time", {req("marker", "id"), req("time", "time")}, [edit](A a, C c) -> json {
+    add({"marker.move", "Move a marker to a time", {req("marker", "id", "marker id or name"), req("time", "time", "new timeline time")}, [edit](A a, C c) -> json {
              Id id = resolveMarker(c.session.project(), a["marker"]);
              edit(c.session, "move marker", [&](Project& p) { edit::moveMarker(p, id, a["time"]); });
              return markerToJson(*c.session.project().findMarker(id));
          }});
-    add({"marker.rename", "Rename a marker", {req("marker", "id"), req("name", "string")}, [edit](A a, C c) -> json {
+    add({"marker.rename", "Rename a marker", {req("marker", "id", "marker id or name"), req("name", "string", "letters, digits, and _")}, [edit](A a, C c) -> json {
              Id id = resolveMarker(c.session.project(), a["marker"]);
              edit(c.session, "rename marker", [&](Project& p) { edit::renameMarker(p, id, a["name"]); });
              return markerToJson(*c.session.project().findMarker(id));
          }});
     add({"marker.title", "Set a marker's chapter title; an empty title makes it a plain marker",
-         {req("marker", "id"), req("title", "string")}, [edit](A a, C c) -> json {
+         {req("marker", "id", "marker id or name"), req("title", "string", "chapter title; empty removes it")}, [edit](A a, C c) -> json {
              Id id = resolveMarker(c.session.project(), a["marker"]);
              edit(c.session, "title marker", [&](Project& p) { edit::setMarkerTitle(p, id, a["title"]); });
              return markerToJson(*c.session.project().findMarker(id));
@@ -1307,12 +1652,12 @@ void Commands::registerBuiltins() {
              for (const Chapter& ch : chapters) list.push_back({{"title", ch.title}, {"start", ch.start}, {"end", ch.end}});
              return {{"chapters", list}, {"text", text}, {"problems", youtubeChapterProblems(chapters)}};
          }});
-    add({"marker.remove", "Remove a marker", {req("marker", "id")}, [edit](A a, C c) -> json {
+    add({"marker.remove", "Remove a marker", {req("marker", "id", "marker id or name")}, [edit](A a, C c) -> json {
              Id id = resolveMarker(c.session.project(), a["marker"]);
              edit(c.session, "remove marker", [&](Project& p) { edit::removeMarker(p, id); });
              return nullptr;
          }});
-    add({"signal.remove", "Remove a project signal", {req("name", "string")}, [edit](A a, C c) -> json {
+    add({"signal.remove", "Remove a project signal", {req("name", "string", "signal name")}, [edit](A a, C c) -> json {
              edit(c.session, "remove signal", [&](Project& p) { edit::removeSignal(p, a["name"]); });
              return nullptr;
          }});
@@ -1397,7 +1742,7 @@ void Commands::registerBuiltins() {
              if (!clipErrors.empty()) j["clipErrors"] = clipErrors;
              return j;
          }});
-    add({"eval", "Evaluate a Lua expression or statement at a time", {req("code", "string"), opt("time", "time")}, [](A a, C c) -> json {
+    add({"eval", "Evaluate a Lua expression or statement at a time", {req("code", "string", "Lua expression, or statements"), opt("time", "time", "timeline time (default the playhead)")}, [](A a, C c) -> json {
              Evaluator& ev = c.session.evaluator();
              ev.setTime(get<double>(a, "time", c.session.time()));
              std::string err;
@@ -1405,7 +1750,7 @@ void Commands::registerBuiltins() {
              if (!err.empty()) throw EditError(err);
              return valueToJson(v);
          }});
-    add({"graph", "Show the reactive graph: nodes, values, and dependencies", {opt("time", "time")}, [](A a, C c) -> json {
+    add({"graph", "Show the reactive graph: nodes, values, and dependencies", {opt("time", "time", "timeline time (default the playhead)")}, [](A a, C c) -> json {
              Evaluator& ev = c.session.evaluator();
              ev.setTime(get<double>(a, "time", c.session.time()));
              ev.refreshOutputs();
@@ -1425,7 +1770,7 @@ void Commands::registerBuiltins() {
     add({"errors", "List script, expression, and render errors", {}, [](A, C c) -> json { return errorsJson(c.session, c.session.time()); }});
 
     // ---- transport and output ----
-    add({"seek", "Move the playhead", {req("time", "time")}, [](A a, C c) -> json {
+    add({"seek", "Move the playhead", {req("time", "time", "timeline time")}, [](A a, C c) -> json {
              c.session.seek(a["time"]);
              return c.session.time();
          }});
@@ -1446,7 +1791,7 @@ void Commands::registerBuiltins() {
                      {"duration", c.session.evaluator().project().duration()}};
          }});
     add({"frame", "Render the frame at a time to a PNG",
-         {req("path", "path"), opt("time", "time"), opt("width", "int"), opt("height", "int")}, [](A a, C c) -> json {
+         {req("path", "path", "PNG file to write"), opt("time", "time", "timeline time (default the playhead)"), opt("width", "int", "output width (default the project width)"), opt("height", "int", "output height (default keeps the aspect)")}, [](A a, C c) -> json {
              Session& s = c.session;
              const auto& st = s.project().settings;
              int w = get<int>(a, "width", 0), h = get<int>(a, "height", 0);
@@ -1461,9 +1806,9 @@ void Commands::registerBuiltins() {
              return {{"path", path}, {"time", t}, {"width", img->w}, {"height", img->h}, {"errors", errorsJson(s, t)}};
          }});
     add({"sheet", "Render a grid of frames with timecodes to a PNG (a contact sheet)",
-         {req("path", "path"), opt("start", "time", "default: project or clip start"), opt("end", "time", "default: project or clip end"),
+         {req("path", "path", "PNG file to write"), opt("start", "time", "default: project or clip start"), opt("end", "time", "default: project or clip end"),
           opt("count", "int", "evenly spaced frames (default 12)"), opt("every", "time", "a frame at this step instead of count"),
-          opt("clip", "id", "use this clip's range"), opt("width", "int", "cell width (default 320)"), opt("columns", "int")},
+          opt("clip", "id", "use this clip's range"), opt("width", "int", "cell width (default 320)"), opt("columns", "int", "cells per row (default about square)")},
          [](A a, C c) -> json {
              Session& s = c.session;
              const Project& ep = s.evaluator().project();
@@ -1584,8 +1929,10 @@ void Commands::registerBuiltins() {
              return j;
          }});
     add({"export", "Export MP4 (H.264 + AAC) or WAV in the background",
-         {req("path", "path"), opt("width", "int"), opt("height", "int"), opt("start", "time"), opt("end", "time"),
-          opt("crf", "int"), opt("wait", "bool", "reply when the export finishes")},
+         {req("path", "path", ".mp4 or .wav file to write"), opt("width", "int", "output width (default the project width)"), opt("height", "int", "output height (default the project height)"), opt("start", "time", "timeline time (default 0)"), opt("end", "time", "timeline time (default the end of the last clip, script clips included)"),
+          opt("crf", "int", "x264 quality, lower is better (default 18)"), opt("wait", "bool", "reply when the export finishes"),
+          opt("lufs", "number", "loudness target: measure the mix, apply a static gain to reach it, and limit peaks"),
+          opt("peak", "number", "peak ceiling in dBFS with lufs (default -1)")},
          [](A a, C c) -> json {
              Session& s = c.session;
              ExportOptions o;
@@ -1595,6 +1942,9 @@ void Commands::registerBuiltins() {
              o.start = get<double>(a, "start", 0.0);
              o.end = get<double>(a, "end", -1.0);
              o.crf = get<int>(a, "crf", 18);
+             if (a.contains("lufs")) o.lufs = a["lufs"].get<double>();
+             o.peak = get<double>(a, "peak", -1.0);
+             if (o.peak > 0) throw EditError("peak must be 0 dBFS or lower");
              std::string err;
              if (!s.exportJob().start(s.project(), o, &err)) throw EditError(err);
              s.log(LogLine::Level::Info, "export started: " + o.path);
@@ -1622,8 +1972,8 @@ void Commands::registerBuiltins() {
              return {{"undo", c.session.history().undoLabels()}, {"redo", c.session.history().redoLabels()}};
          }});
     add({"select", "Show or set the selection",
-         {opt("clips", "value", "id, name, or list"), opt("track", "id"), opt("media", "id"), opt("effect", "id"),
-          opt("transition", "id"), opt("prop", "string")},
+         {opt("clips", "value", "id, name, or list"), opt("track", "id", "track id or name"), opt("media", "id", "media id or name"), opt("effect", "id", "effect id"),
+          opt("transition", "id", "transition id"), opt("prop", "string", "property name of the selected clip")},
          [](A a, C c) -> json {
              Session& s = c.session;
              const Project& p = s.project();
@@ -1643,7 +1993,7 @@ void Commands::registerBuiltins() {
              }
              return selectionJson(s.selection);
          }});
-    add({"log", "Show log lines after a sequence number", {opt("since", "int")}, [](A a, C c) -> json {
+    add({"log", "Show log lines after a sequence number", {opt("since", "int", "sequence number; lines after it (default all)")}, [](A a, C c) -> json {
              c.session.evaluator();  // run a pending script so its log lines are included
              const auto& lines = c.session.logLines();
              uint64_t first = c.session.logCount() - lines.size();

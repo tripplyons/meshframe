@@ -222,4 +222,50 @@ AudioAnalysis AudioAnalyzer::finish() {
     return std::move(out_);
 }
 
+std::vector<TimeRange> spokenRanges(const float* stereo, int64_t frames, int sr, double start, double end,
+                                    const SpeechOptions& o) {
+    start = std::max(0.0, start);
+    end = std::min(end, double(frames) / sr);
+    if (end <= start) return {};
+    // 20 ms windows from the range's start; a window is quiet when its mono RMS is under the threshold.
+    int window = std::max(1, sr / 50);
+    double step = double(window) / sr;
+    int64_t first = int64_t(std::llround(start * sr)), last = int64_t(std::llround(end * sr));
+    double limit = std::pow(10.0, o.quietDb / 20);
+    std::vector<bool> quiet;
+    for (int64_t k = first; k + window <= last; k += window) {
+        double sum = 0;
+        for (int64_t i = k; i < k + window; ++i) {
+            double m = 0.5 * (stereo[i * 2] + stereo[i * 2 + 1]);
+            sum += m * m;
+        }
+        quiet.push_back(std::sqrt(sum / window) < limit);
+    }
+    std::vector<TimeRange> cuts = {{start, end}};
+    for (size_t k = 0; k < quiet.size();) {
+        if (!quiet[k]) {
+            ++k;
+            continue;
+        }
+        size_t j = k;
+        while (j < quiet.size() && quiet[j]) ++j;
+        double from = start + double(k) * step, to = start + double(j) * step;
+        if (j == quiet.size()) to = end;  // quiet to the end of the range
+        k = j;
+        if (to - from < o.minPause - 1e-9) continue;
+        TimeRange& lastCut = cuts.back();
+        if (from <= lastCut.start) {
+            lastCut.start = std::max(lastCut.start, to - o.pad);  // leading quiet
+        } else if (to >= lastCut.end) {
+            lastCut.end = std::min(lastCut.end, from + o.pad);  // trailing quiet
+        } else {
+            double tail = lastCut.end;
+            lastCut.end = from + o.pad;
+            cuts.push_back({to - o.pad, tail});
+        }
+    }
+    std::erase_if(cuts, [&](const TimeRange& r) { return r.end - r.start <= o.shortest; });
+    return cuts;
+}
+
 }  // namespace mf

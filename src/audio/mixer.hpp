@@ -5,6 +5,7 @@
 #include "media/media_cache.hpp"
 
 #include <array>
+#include <optional>
 #include <unordered_map>
 
 namespace mf {
@@ -28,6 +29,9 @@ public:
     void render(Evaluator& ev, double t0, int frames, float* out, bool wait = false);
     void reset();
     const AudioLevels& levels() const { return levels_; }
+    // A static gain and optional peak limiter after the master chain, as an
+    // export with a loudness target uses.
+    void setOutput(double gainDb, std::optional<double> limitDb);
 
 private:
     struct FxState {
@@ -41,6 +45,10 @@ private:
 
     MediaCache& cache_;
     std::unordered_map<Id, FxState> fx_;
+    std::unordered_map<Id, PeakLimiter> trackLimiters_;
+    double outputGain_ = 1;
+    std::optional<double> outputLimit_;
+    std::optional<PeakLimiter> outputLimiter_;
     AudioLevels levels_;
     std::vector<float> clipBuf_, trackBuf_;
 };

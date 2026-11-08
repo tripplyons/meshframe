@@ -146,6 +146,15 @@ void setTrack(Project& p, Id track, const TrackFlags& f) {
     if (f.muted) t.muted = *f.muted;
     if (f.hidden) t.hidden = *f.hidden;
     if (f.locked) t.locked = *f.locked;
+    if ((f.gain || f.limit) && t.kind != TrackKind::Audio) fail("gain and limit apply to audio tracks");
+    if (f.gain) {
+        if (!std::isfinite(*f.gain) || *f.gain < -60 || *f.gain > 40) fail("track gain must be -60 to 40 dB");
+        t.gain = *f.gain;
+    }
+    if (f.limit) {
+        if (*f.limit && (!std::isfinite(**f.limit) || **f.limit > 0 || **f.limit < -60)) fail("track limit must be -60 to 0 dBFS");
+        t.limit = *f.limit;
+    }
 }
 
 void moveTrack(Project& p, Id track, int newIndex) {
@@ -706,6 +715,8 @@ void setTranscript(Project& p, Id media, std::shared_ptr<const Transcript> trans
     if (!m) fail(fmt::format("no media {}", media));
     m->transcript = std::move(transcript);
 }
+
+void setTimelineTranscript(Project& p, std::shared_ptr<const Transcript> transcript) { p.timelineTranscript = std::move(transcript); }
 
 Id addMarker(Project& p, std::string name, double time, std::string title) {
     if (time < 0) fail("marker time must be 0 or later");

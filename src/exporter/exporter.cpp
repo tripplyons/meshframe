@@ -1,5 +1,6 @@
 #include "exporter/exporter.hpp"
 
+#include "audio/analysis.hpp"
 #include "audio/mixer.hpp"
 #include "engine/frame_renderer.hpp"
 #include "model/chapters.hpp"
@@ -410,6 +411,23 @@ bool writeMp4(Evaluator& ev, MediaCache& cache, AudioMixer& mixer, Range r, cons
 
 }  // namespace
 
+std::optional<double> measureMixLoudness(Evaluator& ev, double start, double end, double gainDb, std::optional<double> limitDb) {
+    int sr = ev.project().settings.sampleRate;
+    MediaCache cache(size_t(256) << 20);
+    AudioMixer mixer(cache);
+    mixer.setOutput(gainDb, limitDb);
+    int64_t total = std::max<int64_t>(0, int64_t(std::llround((end - start) * sr)));
+    AudioAnalyzer analyzer(sr, start, total, {.step = std::max(1.0, end - start)});
+    constexpr int kChunk = 4096;
+    std::vector<float> buf(kChunk * 2);
+    for (int64_t done = 0; done < total; done += kChunk) {
+        int n = int(std::min<int64_t>(kChunk, total - done));
+        mixer.render(ev, start + double(done) / sr, n, buf.data(), true);
+        analyzer.push(buf.data(), n);
+    }
+    return analyzer.finish().integrated;
+}
+
 bool exportProject(const Project& p, const ExportOptions& opts, ExportProgress* progress, std::string* err) {
     std::string localErr;
     if (!err) err = &localErr;
@@ -430,6 +448,20 @@ bool exportProject(const Project& p, const ExportOptions& opts, ExportProgress* 
         return false;
     }
     if (progress) progress->fraction = 0;
+    if (opts.lufs) {
+        auto measured = measureMixLoudness(ev, r.start, r.end);
+        double gain = measured ? std::clamp(*opts.lufs - *measured, -60.0, 40.0) : 0;
+        for (int pass = 0; measured && pass < 2; ++pass) {
+            auto limited = measureMixLoudness(ev, r.start, r.end, gain, opts.peak);
+            if (!limited || std::abs(*opts.lufs - *limited) < 0.1) break;
+            gain = std::clamp(gain + *opts.lufs - *limited, -60.0, 40.0);
+        }
+        mixer.setOutput(gain, opts.peak);
+        if (progress) {
+            progress->measuredLufs = measured.value_or(std::numeric_limits<double>::quiet_NaN());
+            progress->appliedGain = gain;
+        }
+    }
     bool ok = ext == ".wav" ? writeWav(ev, mixer, r, opts.path, progress, err)
                             : writeMp4(ev, cache, mixer, r, opts, progress, err);
     if (!ok) {

@@ -14,6 +14,8 @@ extern "C" {
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
+#include <filesystem>
 #include <cmath>
 #include <cstring>
 #include <tuple>
@@ -65,8 +67,20 @@ FormatPtr openFormat(const std::string& path, std::string* err) {
 
 }  // namespace
 
+bool fileStamp(const std::string& path, int64_t& size, int64_t& time) {
+    std::error_code ec;
+    auto bytes = std::filesystem::file_size(path, ec);
+    if (ec) return false;
+    auto when = std::filesystem::last_write_time(path, ec);
+    if (ec) return false;
+    size = int64_t(bytes);
+    time = int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(when.time_since_epoch()).count());
+    return true;
+}
+
 bool probeMedia(const std::string& path, MediaSource& out, std::string* err) {
     av_log_set_level(AV_LOG_ERROR);
+    if (!fileStamp(path, out.fileSize, out.fileTime)) out.fileSize = -1, out.fileTime = 0;
     FormatPtr fmt = openFormat(path, err);
     if (!fmt) return false;
     int v = av_find_best_stream(fmt.get(), AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);

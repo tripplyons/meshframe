@@ -100,4 +100,17 @@ double lufsOf(double meanSquare);
 // Decibels of a linear amplitude; -inf for 0.
 double dbOf(double amplitude);
 
+struct SpeechOptions {
+    double quietDb = -40;   // mono RMS in 20 ms windows below this is quiet
+    double minPause = 0.5;  // quiet at least this long is a pause; shorter pauses stay
+    double pad = 0.07;      // seconds kept on each side of a removed pause
+    double shortest = 0.12; // spoken ranges shorter than this are dropped
+};
+
+// Splits [start, end) of interleaved stereo into the spoken ranges between its
+// pauses, each padded into the pause on both sides. Times are in seconds of the
+// buffer, which starts at 0.
+std::vector<TimeRange> spokenRanges(const float* stereo, int64_t frames, int sampleRate, double start, double end,
+                                    const SpeechOptions& options = {});
+
 }  // namespace mf

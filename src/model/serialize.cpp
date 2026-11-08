@@ -211,8 +211,11 @@ json transitionToJson(const Transition& t) {
 }
 
 json trackToJson(const Track& t) {
-    return {{"id", t.id}, {"name", t.name}, {"kind", trackKindName(t.kind)},
-            {"muted", t.muted}, {"hidden", t.hidden}, {"locked", t.locked}};
+    json j = {{"id", t.id}, {"name", t.name}, {"kind", trackKindName(t.kind)},
+              {"muted", t.muted}, {"hidden", t.hidden}, {"locked", t.locked}};
+    if (t.gain != 0) j["gain"] = t.gain;
+    if (t.limit) j["limit"] = *t.limit;
+    return j;
 }
 
 json mediaToJson(const MediaSource& m) {
@@ -272,6 +275,7 @@ json projectToJson(const Project& p) {
     for (const auto& m : p.media) {
         json jm = mediaToJson(m);
         if (m.transcript) jm["transcript"] = transcriptToJson(*m.transcript);
+        if (m.fileSize >= 0) jm["fileSize"] = m.fileSize, jm["fileTime"] = m.fileTime;
         j["media"].push_back(std::move(jm));
     }
     j["tracks"] = json::array();
@@ -287,6 +291,7 @@ json projectToJson(const Project& p) {
     j["masterAudio"] = json::array();
     for (const auto& e : p.masterAudio) j["masterAudio"].push_back(effectToJson(e));
     j["script"] = p.script;
+    if (p.timelineTranscript) j["timelineTranscript"] = transcriptToJson(*p.timelineTranscript);
     return j;
 }
 
@@ -313,6 +318,8 @@ Project projectFromJson(const json& j) {
         m.sampleRate = jm.value("sampleRate", 0);
         m.channels = jm.value("channels", 0);
         if (jm.contains("transcript")) m.transcript = std::make_shared<const Transcript>(transcriptFromJson(jm["transcript"]));
+        m.fileSize = jm.value("fileSize", int64_t(-1));
+        m.fileTime = jm.value("fileTime", int64_t(0));
         p.media.push_back(m);
     }
     for (const auto& jt : j.value("tracks", json::array())) {
@@ -323,6 +330,8 @@ Project projectFromJson(const json& j) {
         t.muted = jt.value("muted", false);
         t.hidden = jt.value("hidden", false);
         t.locked = jt.value("locked", false);
+        t.gain = jt.value("gain", 0.0);
+        if (jt.contains("limit") && jt["limit"].is_number()) t.limit = jt["limit"].get<double>();
         p.tracks.push_back(t);
     }
     for (const auto& jc : j.value("clips", json::array())) {
@@ -370,6 +379,8 @@ Project projectFromJson(const json& j) {
     std::ranges::stable_sort(p.markers, {}, &Marker::time);
     for (const auto& je : j.value("masterAudio", json::array())) p.masterAudio.push_back(effectFromJson(je, true));
     p.script = j.value("script", "");
+    if (j.contains("timelineTranscript"))
+        p.timelineTranscript = std::make_shared<const Transcript>(transcriptFromJson(j["timelineTranscript"]));
     // Guard against hand-edited files with stale counters.
     Id maxId = 0;
     for (const auto& m : p.media) maxId = std::max(maxId, m.id);

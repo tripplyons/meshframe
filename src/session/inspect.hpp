@@ -35,11 +35,15 @@ struct CheckOptions {
     double step = 0.5;  // seconds between sampled frames
     double lufs = -14, lufsTolerance = 2;
     double truePeak = -1;  // dBTP
+    // Issues to leave out: "KIND", or "KIND:GLOB" where GLOB matches the clip
+    // or media name the issue names. KIND may be * for any kind.
+    std::vector<std::string> ignore;
 };
 
 // Looks for common problems across the project. Returns {"issues": [...],
-// "samples": N, "errors": N, "warnings": N}; each issue has severity, kind,
-// start, end, a message, and the clip it concerns when there is one.
+// "samples": N, "errors": N, "warnings": N, "ignored": N}; each issue has
+// severity, kind, start, end, a message, and the clip or media it concerns
+// when there is one.
 nlohmann::json checkProject(Session& s, const CheckOptions& options);
 
 }  // namespace mf

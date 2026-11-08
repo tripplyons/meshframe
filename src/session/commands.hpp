@@ -70,6 +70,9 @@ public:
     // Splits a command line into words. Single and double quotes group words;
     // a backslash escapes the next character outside single quotes.
     static std::vector<std::string> splitWords(std::string_view line);
+    // Plain text for a `help` result: the command list, or one command's
+    // usage, summary, and arguments.
+    static std::string helpText(const json& result);
 
 private:
     json normalize(const CommandSpec& spec, const json& request) const;

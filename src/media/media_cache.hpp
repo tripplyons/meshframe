@@ -34,6 +34,8 @@ public:
     std::string error(const std::string& path) const;
     size_t frameBytes() const;
     void clear();
+    // Drops everything decoded from one file, so the next request reads it again.
+    void forget(const std::string& path);
 
 private:
     struct FrameKey {
