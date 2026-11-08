@@ -31,13 +31,16 @@ public:
         bool snap = button(ui, cutRight(r, b), "Snap", snap_);
         ui.tooltip("Snap to clip edges and the playhead. Hold Option while dragging to skip snapping.");
         if (snap) snap_ = !snap_;
+        cutRight(r, ui.dp(4));
         bool fitAll = button(ui, cutRight(r, b), "Fit");
         ui.tooltip(shell.withShortcut("Fit the project in view", "timeline.zoom-fit"));
         if (fitAll) fit(env);
-        bool in = button(ui, cutRight(r, ui.dp(26)), "+");
+        cutRight(r, ui.dp(4));
+        // Zoom out and in join into one segmented pair.
+        bool in = button(ui, cutRight(r, ui.dp(26)), "+", false, true, CornersRight);
         ui.tooltip(shell.withShortcut("Zoom in", "timeline.zoom-in"));
         if (in) zoomAround(zoom_ * 1.5f, lanes_.x + lanes_.w / 2);
-        bool out = button(ui, cutRight(r, ui.dp(26)), "-");
+        bool out = button(ui, cutRight(r, ui.dp(26)), "-", false, true, CornersLeft);
         ui.tooltip(shell.withShortcut("Zoom out", "timeline.zoom-out"));
         if (out) zoomAround(zoom_ / 1.5f, lanes_.x + lanes_.w / 2);
     }
@@ -199,16 +202,17 @@ private:
             Rect flags = row.inset(ui.dp(4), ui.dp(2));
             float fb = ui.dp(22);
             Id id = t.id;
-            auto flag = [&](const char* label, bool on, const char* tip, auto set) {
-                bool clicked = button(ui, cutLeft(flags, fb), label, on);
+            // The two flags join into one segmented pair.
+            auto flag = [&](const char* label, bool on, const char* tip, uint8_t corners, auto set) {
+                bool clicked = button(ui, cutLeft(flags, fb), label, on, true, corners);
                 ui.tooltip(tip);
                 if (clicked)
                     env.shell.edit(fmt::format("{} {}", on ? "Clear" : "Set", label), [&](Project& pr) { edit::setTrack(pr, id, set(!on)); });
             };
             if (t.kind == TrackKind::Audio)
-                flag("M", t.muted, t.muted ? "Unmute track" : "Mute track", [](bool v) { return edit::TrackFlags{.muted = v}; });
-            else flag("H", t.hidden, t.hidden ? "Show track" : "Hide track", [](bool v) { return edit::TrackFlags{.hidden = v}; });
-            flag("L", t.locked, t.locked ? "Unlock track" : "Lock track", [](bool v) { return edit::TrackFlags{.locked = v}; });
+                flag("M", t.muted, t.muted ? "Unmute track" : "Mute track", CornersLeft, [](bool v) { return edit::TrackFlags{.muted = v}; });
+            else flag("H", t.hidden, t.hidden ? "Show track" : "Hide track", CornersLeft, [](bool v) { return edit::TrackFlags{.hidden = v}; });
+            flag("L", t.locked, t.locked ? "Unlock track" : "Lock track", CornersRight, [](bool v) { return edit::TrackFlags{.locked = v}; });
             ui.popId();
         }
         ui.painter.popClip();

@@ -33,6 +33,23 @@ bool editNumber(ViewEnv& env, const Rect& r, std::string_view id, double value, 
 // Drags become one undo step. Read-only rows show the value without editors.
 void propertyRow(ViewEnv& env, const Rect& row, Id target, const PropSpec& spec, float labelWidth, bool readOnly = false);
 
+// A readable label for a property name, such as "Motion progress" for
+// motionProgress. The name stays the property's id in scripts and the CLI.
+std::string propertyLabel(std::string_view name);
+// A readable label for a choice value, such as "Even-odd" for evenodd.
+std::string choiceLabel(std::string_view value);
+
+// Choices for a clip's parent property: "None", then the other clips on video
+// tracks. values hold what the property stores: the clip name, or #id when
+// several clips share the name.
+struct ClipChoices {
+    std::vector<std::string> values, labels;
+    std::vector<Id> ids;  // 0 for "None"
+    // The index of a stored parent value, given by name or #id, or -1.
+    int find(std::string_view value) const;
+};
+ClipChoices parentChoices(const Project& p, Id self);
+
 // Draws a field label on the left of row and returns the editor area.
 Rect labeled(Context& ui, Rect row, std::string_view label, float labelWidth);
 

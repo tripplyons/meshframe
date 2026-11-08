@@ -1,6 +1,8 @@
 #include "shell_harness.hpp"
+#include "ui/views/common.hpp"
 #include "ui/views/views.hpp"
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 using namespace mf;
@@ -22,7 +24,97 @@ void key(ShellHarness& h, SDL_Scancode k) {
     h.frame();
 }
 
+// Moves the pointer down column x of area until the tooltip reads `tip`.
+// Returns the y where it showed, or -1.
+float findByTooltip(ShellHarness& h, float x, const Rect& area, std::string_view tip) {
+    for (float y = area.y + 2; y < area.b(); y += 4) {
+        h.in.mouse = {x, y};
+        h.frame();
+        h.now += 1;  // past the tooltip delay
+        h.frame();
+        if (h.shell->ui().shownTooltip() == tip) return y;
+    }
+    return -1;
+}
+
 }  // namespace
+
+TEST(Views, PropertyLabelsAreReadable) {
+    EXPECT_EQ(views::propertyLabel("motionProgress"), "Motion progress");
+    EXPECT_EQ(views::propertyLabel("anchorX"), "Anchor X");
+    EXPECT_EQ(views::propertyLabel("strokeMiterLimit"), "Miter limit");
+    EXPECT_EQ(views::propertyLabel("x"), "X");
+    EXPECT_EQ(views::propertyLabel("lineHeight"), "Line height");
+    EXPECT_EQ(views::choiceLabel("evenodd"), "Even-odd");
+    EXPECT_EQ(views::choiceLabel("center"), "Center");
+}
+
+TEST(Views, ParentChoicesNameOtherVideoClips) {
+    ShellHarness h;
+    Id a = ok(h, {"clip.add", "solid", "V1", "0", "4", "box"})["id"];
+    Id b = ok(h, {"clip.add", "solid", "V2", "0", "4", "box"})["id"];
+    Id c = ok(h, {"clip.add", "text", "V3", "0", "4", "title"})["id"];
+    ok(h, {"clip.add", "synth", "A1", "0", "4", "tone"});
+    views::ClipChoices ch = views::parentChoices(h.session.project(), c);
+    // Repeated names are stored as #id; audio clips and the clip itself are left out.
+    std::vector<std::string> values = {"", fmt::format("#{}", a), fmt::format("#{}", b)};
+    std::vector<std::string> labels = {"None", fmt::format("box (#{})", a), fmt::format("box (#{})", b)};
+    EXPECT_EQ(ch.values, values);
+    EXPECT_EQ(ch.labels, labels);
+    ch = views::parentChoices(h.session.project(), a);
+    EXPECT_EQ(ch.values, (std::vector<std::string>{"", fmt::format("#{}", b), "title"}));
+    // A stored #id finds its clip even when the list names it.
+    EXPECT_EQ(ch.find(fmt::format("#{}", c)), 2);
+    EXPECT_EQ(ch.find("title"), 2);
+    EXPECT_EQ(ch.find(""), 0);
+    EXPECT_EQ(ch.find("gone"), -1);
+}
+
+TEST(Views, InspectorChoiceSegmentsAndFlagsEditProperties) {
+    ShellHarness h({}, {}, 900, 1100);
+    ok(h, {"ui.layout", "single"});
+    ok(h, {"ui.pane", "1", "inspector"});
+    ok(h, {"clip.add", "text", "V1", "0", "4", "title"});
+    ok(h, {"select", "clips=title"});
+    h.frame();
+    Rect body = singleBody(h);
+
+    // Align is a row of segments: Left, Center, Right. Click Right, the last one.
+    float y = findByTooltip(h, body.x + 60, body, "align in scripts");
+    ASSERT_GE(y, 0);
+    size_t edits = h.session.history().undoLabels().size();
+    h.click(body.r() - 50, y);
+    EXPECT_EQ(ok(h, {"prop.get", "title", "align"})["value"], "right");
+    EXPECT_EQ(h.session.history().undoLabels().size(), edits + 1);
+
+    // motionRotate is a checkbox that stores 0 or 1.
+    y = findByTooltip(h, body.x + 60, body, "motionRotate in scripts. Click to edit it in the curves view.");
+    ASSERT_GE(y, 0);
+    h.click(body.x + 4 + 110 + 26 + 10, y);
+    EXPECT_EQ(ok(h, {"prop.get", "title", "motionRotate"})["value"], 1.0);
+    h.click(body.x + 4 + 110 + 26 + 10, y);
+    EXPECT_EQ(ok(h, {"prop.get", "title", "motionRotate"})["value"], 0.0);
+}
+
+TEST(Views, FrameRatePresetsSetNtscRates) {
+    ShellHarness h({}, {}, 900, 800);
+    ok(h, {"ui.layout", "single"});
+    ok(h, {"ui.pane", "1", "inspector"});
+    ok(h, {"select"});
+    h.frame();
+    Rect body = singleBody(h);
+    float x = body.r() - 20;
+    float y = findByTooltip(h, x, body, "Common values");  // frame rate comes before sample rate
+    ASSERT_GE(y, 0);
+    h.click(x, y);
+    // The menu filters as you type; Enter picks the match.
+    h.in.text = "29.97";
+    h.frame();
+    key(h, SDL_SCANCODE_RETURN);
+    EXPECT_DOUBLE_EQ(h.session.project().settings.fps, 30000.0 / 1001);
+    ok(h, {"undo"});
+    EXPECT_DOUBLE_EQ(h.session.project().settings.fps, 30);
+}
 
 TEST(Views, EveryViewDrawsAPopulatedProject) {
     ShellHarness h;

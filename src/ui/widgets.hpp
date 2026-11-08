@@ -16,6 +16,15 @@ std::string_view displayLabel(std::string_view label);
 // `corners` picks the rounded corners, so buttons in a row can join.
 bool button(Context& ui, const Rect& r, std::string_view label, bool selected = false, bool enabled = true,
             uint8_t corners = CornersAll);
+// Segmented controls: buttons joined in a row with one outline and thin
+// dividers. segmentCorners gives the rounded corners of button i of n, so only
+// the outer ends round. Pass them to button() for a row of action buttons.
+uint8_t segmentCorners(int i, int n);
+// One choice of several as joined buttons, each as wide as its label plus an
+// even share of the spare width. Returns true when the choice changed.
+bool segmented(Context& ui, const Rect& r, std::string_view label, int& index, std::span<const std::string> options);
+// The width segmented() needs to show every option in full.
+float segmentedWidth(Context& ui, std::span<const std::string> options);
 // A checkbox with a label. Returns true when toggled.
 bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value);
 // Returns true when the choice changed.
@@ -43,6 +52,7 @@ struct NumberStyle {
     int decimals = 2;
     std::string_view unit;
     double snap = 0;  // Ctrl-drag increment; 0 picks ten drag steps
+    bool bar = false;  // fills the field to show the value's place between min and max
 };
 // Blender's number field. Drag sideways to scrub: the pointer hides and never
 // hits the screen edge, Shift moves a tenth as fast, Ctrl snaps, and Escape

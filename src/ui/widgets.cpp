@@ -37,14 +37,60 @@ bool button(Context& ui, const Rect& r, std::string_view label, bool selected, b
     // Blender's regular button: gray, blue while pressed or selected.
     Color base = selected || h.held ? ui.col(Slot::Accent) : ui.col(Slot::Widget);
     if (!enabled) base = withAlpha(base, 0.5f);
-    // Joined edges keep no gap, so the row reads as one control.
+    // Joined edges grow past widgetBox's side inset so that neighbors draw
+    // their outlines on the same pixels: one thin divider, no gap.
     Rect box = r;
-    if (!(corners & CornersLeft)) box.x -= ui.dp(1), box.w += ui.dp(1);
-    if (!(corners & CornersRight)) box.w += ui.dp(1);
+    float stroke = std::max(1.0f, ui.dp(1)), half = std::floor(stroke / 2);
+    if (!(corners & CornersLeft)) {
+        float grow = ui.dp(1) + stroke - half;
+        box.x -= grow, box.w += grow;
+    }
+    if (!(corners & CornersRight)) box.w += ui.dp(1) + half;
     Rect b = widgetBox(ui, box, h.hovered && !h.held ? hoverColor(base) : base, corners);
     Color text = !enabled ? ui.col(Slot::TextFaint) : selected || h.held ? Color{1, 1, 1, 1} : ui.col(Slot::Text);
     ui.painter.textIn(b.inset(ui.dp(4), 0), displayLabel(label), text, Align::Center);
     return h.clicked;
+}
+
+uint8_t segmentCorners(int i, int n) {
+    uint8_t c = 0;
+    if (i == 0) c |= CornersLeft;
+    if (i == n - 1) c |= CornersRight;
+    return c;
+}
+
+namespace {
+float segmentNeed(Context& ui, std::string_view option) { return ui.painter.measure(displayLabel(option)) + ui.dp(14); }
+}  // namespace
+
+float segmentedWidth(Context& ui, std::span<const std::string> options) {
+    float total = 0;
+    for (const auto& o : options) total += segmentNeed(ui, o);
+    return total;
+}
+
+bool segmented(Context& ui, const Rect& r, std::string_view label, int& index, std::span<const std::string> options) {
+    ui.pushId(label);
+    int n = int(options.size());
+    // Each segment gets its label's width, and the spare width is shared evenly.
+    float spare = std::max(0.0f, r.w - segmentedWidth(ui, options)) / float(std::max(n, 1));
+    float x = r.x, need = 0;
+    bool changed = false;
+    for (int i = 0; i < n; ++i) {
+        need += segmentNeed(ui, options[i]) + spare;
+        float x1 = i == n - 1 ? r.r() : std::round(r.x + need);
+        Rect seg{x, r.y, x1 - x, r.h};
+        x = x1;
+        // The index goes in the label, not the id stack: one-letter labels
+        // under pushed indexes can hash to the same id.
+        if (button(ui, seg, fmt::format("{}##{}", displayLabel(options[i]), i), i == index, true, segmentCorners(i, n)) &&
+            i != index) {
+            index = i;
+            changed = true;
+        }
+    }
+    ui.popId();
+    return changed;
 }
 
 bool toggle(Context& ui, const Rect& r, std::string_view label, bool& value) {
@@ -617,6 +663,17 @@ DragResult numberField(Context& ui, const Rect& r, std::string_view label, doubl
     bool active = state == 2;
     // While scrubbing, the field takes Blender's dark active color.
     Rect b = widgetBox(ui, r, active ? ui.col(Slot::FieldActive) : widgetInner(ui.col(Slot::Widget), h.hovered, false));
+    // A factor field, as Blender's number slider: the filled part is the value's place in its range.
+    if (st.bar && std::isfinite(st.min) && std::isfinite(st.max) && st.max > st.min) {
+        float fw = std::round(b.w * float(std::clamp((value - st.min) / (st.max - st.min), 0.0, 1.0)));
+        if (fw > 0) {
+            Color a = widgetInner(ui.col(Slot::Accent), h.hovered, false);
+            if (active) a = withAlpha(a, 0.6f);
+            ui.painter.pushClip({b.x, b.y, fw, b.h});
+            ui.painter.box(b, {a, a, ui.col(Slot::Border), std::max(1.0f, ui.dp(1)), widgetRadius(ui)});
+            ui.painter.popClip();
+        }
+    }
     // Blender's step arrows show on hover, in fields wide enough for them.
     bool arrows = b.w > ui.dp(60);
     if ((h.hovered || active) && arrows) {

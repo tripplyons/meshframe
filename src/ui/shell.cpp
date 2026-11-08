@@ -659,9 +659,9 @@ void Shell::drawStatus(const Rect& bar) {
     float cell = ui_.dp(24);
     for (int i = 0; i < Workspace::kSpaces; ++i) {
         Rect b = cutLeft(r, cell);
-        // The space buttons join into one row, as Blender aligns button groups.
-        uint8_t corners = i == 0 ? CornersLeft : i == Workspace::kSpaces - 1 ? CornersRight : 0;
-        bool clicked = button(ui_, b, fmt::format("{}##space", i + 1), i == workspace_.current(), true, corners);
+        // The space buttons join into one segmented row, as Blender aligns button groups.
+        bool clicked = button(ui_, b, fmt::format("{}##space", i + 1), i == workspace_.current(), true,
+                              segmentCorners(i, Workspace::kSpaces));
         ui_.tooltip(withShortcut(fmt::format("Space {}", i + 1), fmt::format("space.{}", i + 1)));
         if (clicked) {
             workspace_.switchTo(i);

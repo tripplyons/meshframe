@@ -146,6 +146,53 @@ TEST(UiWidgets, ButtonClickNeedsPressAndReleaseInside) {
     EXPECT_EQ(over, 1);
 }
 
+TEST(UiWidgets, SegmentedPicksAChoiceAndJoinsItsButtons) {
+    UiHarness h;
+    std::vector<std::string> options = {"A", "B", "C"};
+    Rect r{10, 10, 180, 24};
+    int index = 0, changes = 0;
+    auto draw = [&](Context& ui) {
+        ui.painter.fill({0, 0, 400, 300}, ui.col(Slot::Background));
+        if (segmented(ui, r, "##choice", index, options)) ++changes;
+    };
+    h.move(300, 200);
+    h.frame(draw);
+    // Neighbors share one 1 px divider: no background shows between them.
+    auto same = [](SDL_Color a, mf::Color b) {
+        auto e = [](uint8_t x, float y) { return std::abs(int(x) - int(std::round(y * 255))) <= 1; };
+        return e(a.r, b.r) && e(a.g, b.g) && e(a.b, b.b);
+    };
+    // Across the row, above the text: fills and exactly two 1 px dividers, no background.
+    const Theme& t = h.theme;
+    int dividers = 0, gaps = 0;
+    for (int x = 15; x < 185; ++x) {
+        SDL_Color c = h.pixel(x, 13);
+        dividers += same(c, t[Slot::Border]);
+        gaps += same(c, t[Slot::Background]);
+    }
+    EXPECT_EQ(dividers, 2);
+    EXPECT_EQ(gaps, 0);
+    EXPECT_EQ(segmentCorners(0, 3), CornersLeft);
+    EXPECT_EQ(segmentCorners(1, 3), 0);
+    EXPECT_EQ(segmentCorners(2, 3), CornersRight);
+    EXPECT_EQ(segmentCorners(0, 1), CornersAll);
+
+    h.move(170, 20);
+    h.frame(draw);
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    EXPECT_EQ(index, 2);
+    EXPECT_EQ(changes, 1);
+    // Clicking the current choice changes nothing.
+    h.press();
+    h.frame(draw);
+    h.release();
+    h.frame(draw);
+    EXPECT_EQ(changes, 1);
+}
+
 TEST(UiWidgets, TooltipsShowAfterHoverAndHideOnPress) {
     UiHarness h;
     bool enabled = true;

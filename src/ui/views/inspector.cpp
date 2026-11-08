@@ -246,21 +246,46 @@ private:
         Shell& shell = env.shell;
         const ProjectSettings ps = s.project().settings;
         section(ui, list, "Project");
-        auto setting = [&](const char* label, const char* id, double value, NumberStyle style, auto set) {
-            editNumber(env, field(ui, list, label), id, value, style, fmt::format("Set {}", label), [&](Project& pr, double v) {
+        using Preset = std::pair<const char*, double>;
+        // A number setting; with presets, a menu button beside it offers common values.
+        auto setting = [&](const char* label, const char* id, double value, NumberStyle style, auto set,
+                           std::span<const Preset> presets = {}) {
+            auto apply = [&](Project& pr, double v) {
                 ProjectSettings next = pr.settings;
                 set(next, v);
                 edit::setSettings(pr, next);
-            });
+            };
+            Rect r = field(ui, list, label);
+            if (!presets.empty()) {
+                Rect b = cutRight(r, std::min(r.w, ui.dp(24)));
+                cutRight(r, ui.dp(2));
+                WidgetId menu = ui.id(fmt::format("{}-presets", id));
+                bool open = button(ui, b, fmt::format("{}-presets", id));
+                disclosure(ui, {b.x + b.w / 2, b.y + b.h / 2}, ui.dp(3.5f), true, ui.col(Slot::Text));
+                ui.tooltip("Common values");
+                float width = ui.dp(130);
+                if (open) ui.openPopup(menu, {b.r() - width, b.b() + ui.dp(1)});
+                if (beginMenu(ui, menu, width)) {
+                    for (const auto& [name, v] : presets)
+                        if (menuItem(ui, name, {}, true, std::abs(value - v) < 1e-6) && value != v)
+                            shell.edit(fmt::format("Set {}", label), [&](Project& pr) { apply(pr, v); });
+                    endMenu(ui);
+                }
+            }
+            editNumber(env, r, id, value, style, fmt::format("Set {}", label), apply);
         };
+        static const Preset fpsPresets[] = {{"23.976 fps", 24000.0 / 1001}, {"24 fps", 24}, {"25 fps", 25},
+                                            {"29.97 fps", 30000.0 / 1001}, {"30 fps", 30}, {"50 fps", 50},
+                                            {"59.94 fps", 60000.0 / 1001}, {"60 fps", 60}};
+        static const Preset ratePresets[] = {{"44100 Hz", 44100}, {"48000 Hz", 48000}, {"96000 Hz", 96000}};
         setting("Width", "##width", ps.width, {.step = 2, .min = 16, .max = 8192, .decimals = 0, .unit = "px"},
                 [](ProjectSettings& n, double v) { n.width = int(v) & ~1; });
         setting("Height", "##height", ps.height, {.step = 2, .min = 16, .max = 8192, .decimals = 0, .unit = "px"},
                 [](ProjectSettings& n, double v) { n.height = int(v) & ~1; });
         setting("Frame rate", "##fps", ps.fps, {.step = 0.1, .min = 1, .max = 240, .decimals = 3, .unit = "fps"},
-                [](ProjectSettings& n, double v) { n.fps = v; });
+                [](ProjectSettings& n, double v) { n.fps = v; }, fpsPresets);
         setting("Sample rate", "##rate", ps.sampleRate, {.step = 100, .min = 8000, .max = 192000, .decimals = 0, .unit = "Hz"},
-                [](ProjectSettings& n, double v) { n.sampleRate = int(v); });
+                [](ProjectSettings& n, double v) { n.sampleRate = int(v); }, ratePresets);
         std::string bg = formatColor(ps.background);
         Rect r = field(ui, list, "Background");
         colorSwatch(ui, cutLeft(r, r.h * 1.6f), ps.background);

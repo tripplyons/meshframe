@@ -39,6 +39,17 @@ work like Blender's:
   in order, so `sa as` finds "Save as".
 - Click a panel header in the inspector, effects, and settings views to
   collapse or expand the panel.
+- The inspector shows readable property names, such as "Motion progress".
+  Hover a name to see the name that scripts and the CLI use, such as
+  `motionProgress`.
+- Each property gets a widget that fits its value. A choice shows as
+  segmented buttons when every option fits the row, and as a dropdown when
+  they do not. A value in a short range, such as opacity, fills its field to
+  show where it is in the range. `motionRotate` is a checkbox. `parent`,
+  `generator`, and `synth` list the clips or script functions that you can
+  pick. Click `...` beside `font` or the denoise `model` to choose a file.
+- Click the arrow beside the project frame rate or sample rate to pick a
+  common value, such as 29.97 fps or 48000 Hz.
 
 ## Settings
 
