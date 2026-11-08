@@ -15,7 +15,9 @@ namespace mf {
 struct NodeError {
     std::string key;
     std::string message;
-    int line = 0;  // script line, when known
+    int line = 0;          // script line, when known: in `file` when that is set
+    std::string file;      // script file, for scripts made of files
+    int sourceLine = 0;    // line in the whole script text
 };
 
 // Evaluates a project's properties, signals, and transitions over time through
@@ -85,6 +87,7 @@ public:
     Value hostSignal(std::string_view name) override;
     Value hostProp(std::string_view clip, std::string_view prop) override;
     void hostLog(std::string line) override;
+    const MediaSource* hostMedia(std::string_view name) override;
 
 private:
     struct Context {
@@ -114,6 +117,8 @@ private:
     std::unordered_map<Id, const Clip*> parents_;
     std::vector<std::string> parentErrors_;
     std::string lastScript_;
+    std::string lastMediaKey_;
+    const std::vector<MediaSource>* scriptMedia_ = nullptr;  // what media() reads
     bool scriptRan_ = false;
     LuaRuntime lua_;
     Graph graph_;

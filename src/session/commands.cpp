@@ -471,6 +471,7 @@ json errorsJson(Session& s, double t) {
     for (const auto& e : ev.errors()) {
         json j = {{"node", e.key}, {"message", e.message}};
         if (e.line) j["line"] = e.line;
+        if (!e.file.empty()) j["file"] = e.file;
         out.push_back(j);
     }
     return out;
@@ -1322,21 +1323,78 @@ void Commands::registerBuiltins() {
              if (out.error) j["error"] = {{"line", out.error->line}, {"message", out.error->message}};
              return j;
          }});
-    add({"script.set", "Replace the project script from text or a file", {opt("source", "string"), opt("file", "path")},
+    add({"script.set", "Replace the project script from text, a file, or a list of files",
+         {opt("source", "string", "Lua source"), opt("file", "path", "a Lua file"),
+          opt("files", "value", "Lua files run in order in one environment, as a JSON list or comma-separated; errors name the file and line")},
          [edit](A a, C c) -> json {
-             if (a.contains("source") == a.contains("file")) throw EditError("give exactly one of source or file");
+             if (int(a.contains("source")) + int(a.contains("file")) + int(a.contains("files")) != 1)
+                 throw EditError("give exactly one of source, file, or files");
+             auto read = [](const std::string& path) {
+                 std::ifstream in(path, std::ios::binary);
+                 if (!in) throw EditError("cannot read " + path);
+                 return std::string(std::istreambuf_iterator<char>(in), {});
+             };
              std::string src;
              if (a.contains("file")) {
-                 std::ifstream in(a["file"].get<std::string>(), std::ios::binary);
-                 if (!in) throw EditError("cannot read " + a["file"].get<std::string>());
-                 src.assign(std::istreambuf_iterator<char>(in), {});
+                 src = read(a["file"].get<std::string>());
+             } else if (a.contains("files")) {
+                 std::vector<std::string> list;
+                 const json& f = a["files"];
+                 if (f.is_array()) {
+                     for (const auto& item : f) {
+                         if (!item.is_string()) throw EditError("files must be a list of paths");
+                         list.push_back(item.get<std::string>());
+                     }
+                 } else if (f.is_string()) {
+                     std::string rest = f.get<std::string>();
+                     for (size_t at = 0; at <= rest.size();) {
+                         size_t comma = rest.find(',', at);
+                         if (comma == std::string::npos) comma = rest.size();
+                         if (comma > at) list.push_back(rest.substr(at, comma - at));
+                         at = comma + 1;
+                     }
+                 } else throw EditError("files must be a list of paths");
+                 if (list.empty()) throw EditError("files is empty");
+                 // Name each file by its path from the client's folder when it is
+                 // inside it, else from the project's folder, else in full.
+                 fs::path cwd = c.cwd.empty() ? fs::current_path() : fs::path(c.cwd);
+                 fs::path projectDir = c.session.path().empty() ? fs::path() : fs::path(c.session.path()).parent_path();
+                 auto inside = [](const fs::path& p, const fs::path& dir) {
+                     if (dir.empty()) return false;
+                     auto rel = p.lexically_relative(dir);
+                     return !rel.empty() && *rel.begin() != "..";
+                 };
+                 std::vector<std::pair<std::string, std::string>> files;
+                 for (const auto& item : list) {
+                     fs::path p = item;
+                     if (p.is_relative()) p = cwd / p;
+                     p = p.lexically_normal();
+                     std::string name = inside(p, cwd)          ? p.lexically_relative(cwd).string()
+                                        : inside(p, projectDir) ? p.lexically_relative(projectDir).string()
+                                                                : p.string();
+                     files.emplace_back(name, read(p.string()));
+                 }
+                 src = bundleScriptFiles(files);
              } else {
                  src = a["source"];
              }
              edit(c.session, "edit script", [&](Project& p) { edit::setScript(p, src); });
              const auto& out = c.session.evaluator().script();
              json j = {{"signals", out.signals}, {"generators", out.generators}, {"synths", out.synths}, {"clips", out.clips.size()}};
-             if (out.error) j["error"] = {{"line", out.error->line}, {"message", out.error->message}};
+             if (!out.files.empty()) j["files"] = out.files;
+             if (out.error) {
+                 j["error"] = {{"line", out.error->line}, {"message", out.error->message}};
+                 if (!out.error->file.empty()) j["error"]["file"] = out.error->file;
+             }
+             json clipErrors = json::array();
+             for (const auto& e : c.session.evaluator().errors())
+                 if (e.key == "script" && (!out.error || e.message != out.error->message)) {
+                     json ej = {{"message", e.message}};
+                     if (e.line) ej["line"] = e.line;
+                     if (!e.file.empty()) ej["file"] = e.file;
+                     clipErrors.push_back(std::move(ej));
+                 }
+             if (!clipErrors.empty()) j["clipErrors"] = clipErrors;
              return j;
          }});
     add({"eval", "Evaluate a Lua expression or statement at a time", {req("code", "string"), opt("time", "time")}, [](A a, C c) -> json {

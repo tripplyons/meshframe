@@ -56,11 +56,13 @@ public:
         std::string errorText;
         const ScriptOutput& out = s.evaluator().script();
         if (out.error) {
-            markers.push_back({out.error->line, out.error->message});
-            errorText = out.error->line > 0 ? fmt::format("Line {}: {}", out.error->line, out.error->message) : out.error->message;
+            markers.push_back({out.error->sourceLine, out.error->message});
+            errorText = out.error->line <= 0      ? out.error->message
+                        : out.error->file.empty() ? fmt::format("Line {}: {}", out.error->line, out.error->message)
+                                                  : fmt::format("{}:{}: {}", out.error->file, out.error->line, out.error->message);
         }
         for (const NodeError& e : s.evaluator().errors())
-            if (e.line > 0 && e.key != "script") markers.push_back({e.line, e.key + ": " + e.message});
+            if (e.sourceLine > 0 && !(e.key == "script" && out.error)) markers.push_back({e.sourceLine, e.key + ": " + e.message});
 
         Rect area = body;
         if (!errorText.empty()) {
@@ -68,7 +70,7 @@ public:
             ui.painter.fill(bar, ui.col(Slot::ErrorBackground));
             ui.painter.textIn(bar.inset(ui.dp(8), 0), errorText, ui.col(Slot::Error), Align::Left, FontRole::Mono);
             Hit h = ui.interact(ui.id("error"), bar);
-            if (h.clicked && out.error->line > 0) editor_.gotoLine(out.error->line);
+            if (h.clicked && out.error->sourceLine > 0) editor_.gotoLine(out.error->sourceLine);
         }
         if (editor_.draw(ui, area, "##script", markers)) external_ = external_ && modified();
         if (autoApply_ && modified() && !external_ && ui.now() - editor_.lastEditTime() > kAutoApplyDelay) apply(env);

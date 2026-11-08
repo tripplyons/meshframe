@@ -16,9 +16,22 @@ struct lua_State;
 namespace mf {
 
 struct ScriptError {
-    int line = 0;
+    int line = 0;          // line in `file`, or in the script when file is empty
     std::string message;
+    std::string file;      // set for scripts made of files (see bundleScriptFiles)
+    int sourceLine = 0;    // line in the whole script text, for the script editor
 };
+
+// A script made of files holds each one after a "--@file NAME" line. It runs
+// the files in order in one environment, and errors name the file and line.
+std::string bundleScriptFiles(const std::vector<std::pair<std::string, std::string>>& files);
+
+struct ScriptChunk {
+    std::string name;       // "script" for text before the first marker
+    std::string_view text;
+    int firstLine = 1;      // line of the chunk's first line in the whole script
+};
+std::vector<ScriptChunk> splitScriptFiles(std::string_view source);
 
 // An effect on a script clip, from mf.clip{ effects = {{type = "blur", radius = 4}} }.
 // Whether it is a video or audio effect depends on the clip's track.
@@ -38,6 +51,10 @@ struct ScriptClipSpec {
     double start = 0, duration = 1, in = 0, speed = 1;
     PropertyMap props;
     std::vector<ScriptEffectSpec> effects;
+    // Where mf.clip was called: the immediate caller, and the outermost script
+    // line when that differs (a helper in one file called from another).
+    std::string file, outerFile;
+    int line = 0, outerLine = 0;
 };
 
 struct ScriptOutput {
@@ -46,6 +63,10 @@ struct ScriptOutput {
     std::vector<std::string> synths;
     std::vector<ScriptClipSpec> clips;
     std::optional<ScriptError> error;
+    std::vector<std::string> files;  // file names when the script is made of files
+    // Builds an error at a chunk line; fills sourceLine.
+    ScriptError errorAt(const std::string& chunk, int line, std::string message) const;
+    std::vector<std::pair<std::string, int>> chunkLines;  // chunk name, first line in the whole script
 };
 
 // Embedded LuaJIT state. One project script runs in a fresh environment each
@@ -62,6 +83,8 @@ public:
         virtual Value hostSignal(std::string_view name) = 0;
         virtual Value hostProp(std::string_view clip, std::string_view prop) = 0;
         virtual void hostLog(std::string line) = 0;
+        // The project's media by name, for media("name"). Null when missing.
+        virtual const MediaSource* hostMedia(std::string_view) { return nullptr; }
     };
 
     LuaRuntime();

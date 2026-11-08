@@ -1276,3 +1276,79 @@ mf.clip{ track = "V2", media = "counting.mp4", start = 0.2, duration = 2.6, ["in
     int vx = l.x(4) + 32, vy = l.y(4) + 24;
     EXPECT_LT(sheetPx[(size_t(vy) * sw + vx) * 4], 200) << "the print shows video, not a blank card";
 }
+
+TEST(Commands, ScriptSetRunsFilesInOrderAndErrorsNameTheFile) {
+    auto dir = fixtures::dir() / "script-files";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir / "lib");
+    auto write = [&](const char* name, const char* text) { std::ofstream(dir / name) << text; };
+    write("lib/core.lua", "K = {}\n"
+                          "function K.box(o)\n"
+                          "  mf.clip{ track = o.track, kind = 'solid', start = 0, duration = 1 }\n"
+                          "end\n"
+                          "function K.boom() return nil + 1 end\n");
+    write("main.lua", "K.box{ track = 'V1' }\n"
+                      "\n"
+                      "K.box{ track = 'NOPE' }\n");
+    write("bad.lua", "local x = 1\n"
+                     "K.boom()\n");
+    write("syntax.lua", "local = 2\n");
+    Session s;
+    Commands c(s);
+    std::string cwd = dir.string();
+    auto run = [&](const std::vector<std::string>& words) { return c.runSync(Commands::requestFromWords(words, cwd)); };
+
+    // Files share one environment; a clip error names the helper's file and line, and the caller's.
+    json r = run({"script.set", "files=lib/core.lua,main.lua"});
+    ASSERT_TRUE(r["ok"].get<bool>()) << r.dump();
+    EXPECT_EQ(r["result"]["files"], json({"lib/core.lua", "main.lua"}));
+    EXPECT_EQ(r["result"]["clips"], 2);
+    ASSERT_EQ(r["result"]["clipErrors"].size(), 1u) << r.dump();
+    json ce = r["result"]["clipErrors"][0];
+    EXPECT_EQ(ce["file"], "lib/core.lua");
+    EXPECT_EQ(ce["line"], 3);
+    EXPECT_NE(ce["message"].get<std::string>().find("called from main.lua:3"), std::string::npos) << ce.dump();
+    EXPECT_EQ(s.evaluator().project().clips.size(), 1u);
+
+    // A runtime error names the file it happens in; JSON lists work too.
+    r = run({"script.set", R"(files=["lib/core.lua", "bad.lua"])"});
+    ASSERT_TRUE(r["ok"].get<bool>()) << r.dump();
+    EXPECT_EQ(r["result"]["error"]["file"], "lib/core.lua") << r.dump();
+    EXPECT_EQ(r["result"]["error"]["line"], 5);
+    EXPECT_NE(r["result"]["error"]["message"].get<std::string>().find("arithmetic"), std::string::npos);
+    json errs = run({"errors"})["result"];
+    ASSERT_GE(errs.size(), 1u);
+    EXPECT_EQ(errs[0]["file"], "lib/core.lua");
+
+    // A syntax error in a later file names that file.
+    r = run({"script.set", "files=lib/core.lua,syntax.lua"});
+    EXPECT_EQ(r["result"]["error"]["file"], "syntax.lua") << r.dump();
+    EXPECT_EQ(r["result"]["error"]["line"], 1);
+
+    // The bundle maps file lines to lines of the whole script.
+    ScriptOutput out = s.evaluator().script();
+    EXPECT_EQ(out.error->sourceLine, 2 + 6);  // core.lua's 5 lines and marker, then syntax.lua's marker
+
+    // A single file or source keeps the old shape: no file, script lines.
+    r = run({"script.set", "source=local x = 1\nerror('here')"});
+    EXPECT_EQ(r["result"]["error"]["line"], 2);
+    EXPECT_FALSE(r["result"]["error"].contains("file"));
+    EXPECT_FALSE(run({"script.set", "files=missing.lua"})["ok"].get<bool>());
+    EXPECT_FALSE(run({"script.set", "file=main.lua", "source=x"})["ok"].get<bool>());
+}
+
+TEST(Script, SplitScriptFilesKeepsLines) {
+    std::string bundle = bundleScriptFiles({{"a.lua", "x = 1\ny = 2"}, {"b.lua", "z = 3\n"}});
+    EXPECT_EQ(bundle, "--@file a.lua\nx = 1\ny = 2\n--@file b.lua\nz = 3\n");
+    auto chunks = splitScriptFiles(bundle);
+    ASSERT_EQ(chunks.size(), 2u);
+    EXPECT_EQ(chunks[0].name, "a.lua");
+    EXPECT_EQ(chunks[0].text, "x = 1\ny = 2\n");
+    EXPECT_EQ(chunks[0].firstLine, 2);
+    EXPECT_EQ(chunks[1].name, "b.lua");
+    EXPECT_EQ(chunks[1].firstLine, 5);
+    // A plain script is one chunk, even with the marker text later in a string.
+    chunks = splitScriptFiles("x = '--@file no'\n");
+    ASSERT_EQ(chunks.size(), 1u);
+    EXPECT_EQ(chunks[0].name, "script");
+}

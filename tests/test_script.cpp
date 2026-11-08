@@ -2,6 +2,8 @@
 
 #include "engine/evaluator.hpp"
 #include "model/edit.hpp"
+#include "render/font.hpp"
+#include "render/raster.hpp"
 
 #include <fmt/format.h>
 
@@ -240,4 +242,65 @@ mf.clip{ track = "V1", kind = "solid", effects = { { type = "blur", size = 3 } }
     ASSERT_EQ(errs.size(), 2u);
     EXPECT_NE(errs[0].message.find("unknown video effect 'gain'"), std::string::npos) << errs[0].message;
     EXPECT_NE(errs[1].message.find("blur has no parameter 'size'"), std::string::npos) << errs[1].message;
+}
+
+TEST(Script, MeasureMatchesTheTextMeasureCommandLayout) {
+    Project p = Project::makeDefault();
+    p.script = R"(
+local m = measure("Hello world", 64)
+W, H, N = m.width, m.height, #m.lines
+local wrapped = measure("Hello world", { size = 64, wrap = 200, lineHeight = 1.5 })
+WW, WN, LH = wrapped.width, #wrapped.lines, wrapped.lineHeight
+mf.clip{ track = "V1", kind = "solid", start = 0, duration = 1, x = W }
+)";
+    Evaluator ev;
+    ev.setProject(p);
+    ASSERT_TRUE(ev.errors().empty()) << ev.errors()[0].message;
+    auto font = Font::sans();
+    ASSERT_TRUE(font);
+    TextBlock one = layoutTextBlock(*font, "Hello world", TextLayout{64, 0, 1, 0});
+    TextBlock two = layoutTextBlock(*font, "Hello world", TextLayout{64, 200, 1.5, 0});
+    std::string err;
+    EXPECT_DOUBLE_EQ(asNumber(ev.eval("W", &err)), one.w);
+    EXPECT_DOUBLE_EQ(asNumber(ev.eval("H", &err)), one.h);
+    EXPECT_DOUBLE_EQ(asNumber(ev.eval("N", &err)), 1);
+    EXPECT_DOUBLE_EQ(asNumber(ev.eval("WW", &err)), two.w);
+    EXPECT_DOUBLE_EQ(asNumber(ev.eval("WN", &err)), 2);
+    EXPECT_FLOAT_EQ(float(asNumber(ev.eval("LH", &err))), two.lineHeight);
+    EXPECT_GT(one.w, 64);
+    ev.eval("measure('x', 12, '/no/such/font.ttf')", &err);
+    EXPECT_NE(err.find("cannot load font"), std::string::npos) << err;
+}
+
+TEST(Script, MediaLookupReadsTheProjectMediaAndRerunsOnImport) {
+    Project p = Project::makeDefault();
+    p.script = R"(
+local m = media("clip.mp4")
+if m then
+  mf.clip{ track = "V1", kind = "solid", start = 0, duration = m.duration, x = m.width, y = m.h, name = m.kind }
+end
+)";
+    Evaluator ev;
+    ev.setProject(p);
+    ASSERT_TRUE(ev.errors().empty()) << ev.errors()[0].message;
+    EXPECT_TRUE(ev.project().clips.empty());
+    MediaSource m;
+    m.id = p.newId();
+    m.name = "clip.mp4";
+    m.path = "/tmp/clip.mp4";
+    m.kind = MediaKind::Video;
+    m.duration = 2.5;
+    m.width = 640;
+    m.height = 360;
+    m.hasVideo = true;
+    p.media.push_back(m);
+    ev.setProject(p);  // same script text, new media: the script reruns
+    ASSERT_EQ(ev.project().clips.size(), 1u);
+    const Clip& c = ev.project().clips[0];
+    EXPECT_DOUBLE_EQ(c.duration, 2.5);
+    EXPECT_EQ(c.name, "video");
+    EXPECT_DOUBLE_EQ(asNumber(c.props.at("x").constant), 640);
+    EXPECT_DOUBLE_EQ(asNumber(c.props.at("y").constant), 360);
+    std::string err;
+    EXPECT_TRUE(std::holds_alternative<std::monostate>(ev.eval("media('nope')", &err))) << err;
 }

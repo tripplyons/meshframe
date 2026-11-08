@@ -1,6 +1,8 @@
 #include "script/lua_runtime.hpp"
 
 #include "core/curve.hpp"
+#include "render/font.hpp"
+#include "render/raster.hpp"
 
 #include <fmt/format.h>
 #include <lua.hpp>
@@ -102,6 +104,98 @@ int printFn(lua_State* L) {
     LuaRuntime* rt = runtimeOf(L);
     if (rt->host()) rt->host()->hostLog(joinArgs(L, 1));
     return 0;
+}
+
+// measure(text, size=96, font=nil) or measure(text, {size=, font=, wrap=, lineHeight=, outline=}).
+// Returns the block a text clip with those props draws: width, height, lines, lineHeight.
+int measureFn(lua_State* L) {
+    size_t len = 0;
+    const char* text = luaL_checklstring(L, 1, &len);
+    double size = 96, wrap = 0, lineHeight = 1, outline = 0;
+    std::string fontPath;
+    if (lua_istable(L, 2)) {
+        auto num = [&](const char* name, double& out) {
+            lua_getfield(L, 2, name);
+            if (!lua_isnil(L, -1)) out = luaL_checknumber(L, -1);
+            lua_pop(L, 1);
+        };
+        num("size", size);
+        num("wrap", wrap);
+        num("lineHeight", lineHeight);
+        num("outline", outline);
+        lua_getfield(L, 2, "font");
+        if (lua_isstring(L, -1)) fontPath = lua_tostring(L, -1);
+        lua_pop(L, 1);
+    } else {
+        size = luaL_optnumber(L, 2, 96);
+        if (lua_isstring(L, 3)) fontPath = lua_tostring(L, 3);
+    }
+    if (!(size >= 1)) return luaL_error(L, "measure: size must be at least 1");
+    // Fonts stay loaded, so a script that measures often does not reopen them.
+    static std::map<std::string, std::shared_ptr<Font>> fonts;
+    std::shared_ptr<Font> font;
+    if (fontPath.empty()) font = Font::sans();
+    else if (auto it = fonts.find(fontPath); it != fonts.end()) font = it->second;
+    else {
+        std::string err;
+        font = Font::load(fontPath, &err);
+        if (font) fonts[fontPath] = font;
+        else return luaL_error(L, "measure: %s", err.empty() ? ("cannot load font " + fontPath).c_str() : err.c_str());
+    }
+    if (!font) return luaL_error(L, "measure: no built-in font");
+    TextBlock b = layoutTextBlock(*font, std::string(text, len), TextLayout{float(size), float(wrap), float(lineHeight), float(outline)});
+    lua_createtable(L, 0, 4);
+    lua_pushnumber(L, b.w);
+    lua_setfield(L, -2, "width");
+    lua_pushnumber(L, b.h);
+    lua_setfield(L, -2, "height");
+    lua_pushnumber(L, b.lineHeight);
+    lua_setfield(L, -2, "lineHeight");
+    lua_createtable(L, int(b.lines.size()), 0);
+    for (size_t i = 0; i < b.lines.size(); ++i) {
+        lua_pushlstring(L, b.lines[i].data(), b.lines[i].size());
+        lua_rawseti(L, -2, int(i + 1));
+    }
+    lua_setfield(L, -2, "lines");
+    return 1;
+}
+
+// media(name): the project's media file of that name, or nil.
+int mediaFn(lua_State* L) {
+    LuaRuntime* rt = runtimeOf(L);
+    size_t len = 0;
+    const char* name = luaL_checklstring(L, 1, &len);
+    const MediaSource* m = rt->host() ? rt->host()->hostMedia(std::string_view(name, len)) : nullptr;
+    if (!m) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, 0, 14);
+    auto num = [&](const char* key, double v) {
+        lua_pushnumber(L, v);
+        lua_setfield(L, -2, key);
+    };
+    auto str = [&](const char* key, const std::string& v) {
+        lua_pushlstring(L, v.data(), v.size());
+        lua_setfield(L, -2, key);
+    };
+    str("name", m->name);
+    str("path", m->path);
+    str("kind", m->kind == MediaKind::Image ? "image" : m->kind == MediaKind::Audio ? "audio" : "video");
+    num("width", m->width);
+    num("height", m->height);
+    num("duration", m->duration);
+    num("w", m->width);
+    num("h", m->height);
+    num("dur", m->duration);
+    num("fps", m->fps);
+    num("sampleRate", m->sampleRate);
+    num("channels", m->channels);
+    lua_pushboolean(L, m->hasVideo);
+    lua_setfield(L, -2, "hasVideo");
+    lua_pushboolean(L, m->hasAudio);
+    lua_setfield(L, -2, "hasAudio");
+    return 1;
 }
 
 int easeFn(lua_State* L) {
@@ -249,6 +343,11 @@ const LuaApi& luaApi() {
             {
                 {"prop", "prop(clip, name)", "Another clip's evaluated property; clip is a name"},
                 {"ease", "ease(name, x)", "Applies an ease preset to x in 0..1"},
+                {"measure", "measure(text, size=96, font=nil) or measure(text, {size=, font=, wrap=, lineHeight=, outline=})",
+                 "Size of the block a text clip draws: {width, height, lines, lineHeight}, in pixels before scale"},
+                {"media", "media(name)",
+                 "A media file by name: {name, path, kind, width, height, duration, fps, hasVideo, hasAudio, sampleRate, channels}, "
+                 "with w, h, dur as short names; nil when missing"},
                 {"clamp", "clamp(x, a=0, b=1)", "Limits x to a..b"},
                 {"lerp", "lerp(a, b, x)", "Linear blend from a to b"},
                 {"smoothstep", "smoothstep(a, b, x)", "Smooth 0..1 step as x goes from a to b"},
@@ -368,6 +467,9 @@ void LuaRuntime::installBase() {
     };
     closure(printFn, "print", env);
     closure(propFn, "prop", env);
+    closure(mediaFn, "media", env);
+    lua_pushcfunction(L, measureFn);
+    lua_setfield(L, env, "measure");
     lua_pushcfunction(L, easeFn);
     lua_setfield(L, env, "ease");
 
@@ -485,6 +587,58 @@ bool LuaRuntime::pcall(int nargs, int nresults, std::string* err, double budgetS
     return true;
 }
 
+std::string bundleScriptFiles(const std::vector<std::pair<std::string, std::string>>& files) {
+    std::string out;
+    for (const auto& [name, text] : files) {
+        out += "--@file " + name + "\n";
+        out += text;
+        if (!text.empty() && text.back() != '\n') out += '\n';
+    }
+    return out;
+}
+
+std::vector<ScriptChunk> splitScriptFiles(std::string_view source) {
+    static constexpr std::string_view kMarker = "--@file ";
+    std::vector<ScriptChunk> out;
+    if (!source.starts_with(kMarker) && source.find("\n--@file ") == std::string_view::npos) {
+        out.push_back({"script", source, 1});
+        return out;
+    }
+    size_t pos = 0;
+    int line = 1;
+    ScriptChunk cur{"script", {}, 1};
+    size_t curBegin = 0;
+    auto close = [&](size_t end) {
+        cur.text = source.substr(curBegin, end - curBegin);
+        bool blank = cur.text.find_first_not_of(" \t\r\n") == std::string_view::npos;
+        if (!(cur.name == "script" && blank)) out.push_back(cur);
+    };
+    while (pos <= source.size()) {
+        size_t eol = source.find('\n', pos);
+        if (eol == std::string_view::npos) eol = source.size();
+        std::string_view l = source.substr(pos, eol - pos);
+        if (l.starts_with(kMarker)) {
+            close(pos);
+            std::string name(l.substr(kMarker.size()));
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            cur = ScriptChunk{name, {}, line + 1};
+            curBegin = std::min(source.size(), eol + 1);
+        }
+        if (eol == source.size()) break;
+        pos = eol + 1;
+        ++line;
+    }
+    close(source.size());
+    return out;
+}
+
+ScriptError ScriptOutput::errorAt(const std::string& chunk, int line, std::string message) const {
+    ScriptError e{line, std::move(message), chunk == "script" ? "" : chunk, line};
+    for (const auto& [name, first] : chunkLines)
+        if (name == chunk && line > 0) e.sourceLine = first + line - 1;
+    return e;
+}
+
 ScriptOutput LuaRuntime::runScript(const std::string& source) {
     releaseCompiled();
     if (scriptEnv_ != -2) luaL_unref(L_, LUA_REGISTRYINDEX, scriptEnv_);
@@ -498,31 +652,46 @@ ScriptOutput LuaRuntime::runScript(const std::string& source) {
 
     ScriptOutput out;
     if (source.empty()) return out;
+    auto chunks = splitScriptFiles(source);
+    for (const auto& ch : chunks) {
+        out.chunkLines.emplace_back(ch.name, ch.firstLine);
+        if (ch.name != "script") out.files.push_back(ch.name);
+    }
     pending_ = &out;
-    if (luaL_loadbuffer(L_, source.data(), source.size(), "=script") != 0) {
-        std::string msg = lua_tostring(L_, -1);
-        lua_pop(L_, 1);
-        out.error = ScriptError{0, msg};
-    } else {
+    std::string err;
+    // One time budget for the whole script, however many files it has.
+    auto start = std::chrono::steady_clock::now();
+    for (const auto& ch : chunks) {
+        std::string chunkName = "=" + ch.name;
+        if (luaL_loadbuffer(L_, ch.text.data(), ch.text.size(), chunkName.c_str()) != 0) {
+            err = lua_tostring(L_, -1);
+            lua_pop(L_, 1);
+            break;
+        }
         lua_rawgeti(L_, LUA_REGISTRYINDEX, scriptEnv_);
         lua_setfenv(L_, -2);
-        std::string err;
+        double left = 2.0 - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         // Interpreted, so the time budget hook can stop runaway loops.
         luaJIT_setmode(L_, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_OFF);
-        if (!pcall(0, 0, &err, 2.0)) out.error = ScriptError{0, err};
+        bool ok = pcall(0, 0, &err, std::max(0.05, left));
         luaJIT_setmode(L_, 0, LUAJIT_MODE_ENGINE | LUAJIT_MODE_ON);
+        if (!ok) break;
     }
     pending_ = nullptr;
-    if (out.error) {
-        // "script:12: message" -> line 12
-        const std::string& m = out.error->message;
-        if (m.starts_with("script:")) {
-            size_t colon = m.find(':', 7);
-            if (colon != std::string::npos) {
-                out.error->line = std::atoi(m.substr(7, colon - 7).c_str());
-                out.error->message = m.substr(colon + 1);
-                if (!out.error->message.empty() && out.error->message[0] == ' ') out.error->message.erase(0, 1);
-            }
+    if (!err.empty()) {
+        // "NAME:12: message" -> file NAME, line 12
+        out.error = ScriptError{0, err};
+        for (const auto& ch : chunks) {
+            if (!err.starts_with(ch.name + ":")) continue;
+            size_t at = ch.name.size() + 1;
+            size_t colon = err.find(':', at);
+            if (colon == std::string::npos) continue;
+            std::string digits = err.substr(at, colon - at);
+            if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) continue;
+            std::string msg = err.substr(colon + 1);
+            if (!msg.empty() && msg[0] == ' ') msg.erase(0, 1);
+            out.error = out.errorAt(ch.name, std::atoi(digits.c_str()), msg);
+            break;
         }
     }
     return out;
@@ -754,6 +923,13 @@ int mfClip(lua_State* L) {
     luaL_checktype(L, 1, LUA_TTABLE);
     ScriptClipSpec spec;
     bool kindSet = false;
+    // Record the call site for error messages: the direct caller and the outermost script frame.
+    lua_Debug ar;
+    for (int level = 1; lua_getstack(L, level, &ar); ++level) {
+        if (!lua_getinfo(L, "Sl", &ar) || ar.currentline <= 0 || ar.source[0] != '=') continue;
+        if (spec.file.empty()) spec.file = ar.source + 1, spec.line = ar.currentline;
+        spec.outerFile = ar.source + 1, spec.outerLine = ar.currentline;
+    }
     lua_pushnil(L);
     while (lua_next(L, 1) != 0) {
         // key at -2, value at -1

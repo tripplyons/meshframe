@@ -507,6 +507,18 @@ local card = mf.clip{ track = "V2", kind = "group", start = 4, duration = 3, x =
 mf.clip{ track = "V2", kind = "solid", color = "#ffffff", start = 4, duration = 3, parent = card, scale = 0.4 }
 mf.clip{ track = "V3", kind = "text", text = "Hello", start = 4, duration = 3, parent = card, y = 60 }
 
+-- media(name) reads an imported file: width, height, duration, fps, kind,
+-- hasVideo, hasAudio (w, h, dur for short), or nil. The script reruns when media
+-- changes. measure(text, size, font) or measure(text, {size=, font=, wrap=,
+-- lineHeight=, outline=}) returns the block a text clip draws: width, height,
+-- lines, lineHeight, in pixels before scale. Use both to size layouts.
+local photo = media("photo.png")
+local label = measure("Photo", 48)
+if photo then
+  mf.clip{ track = "V3", kind = "text", text = "Photo", size = 48, start = 0, duration = 4,
+           y = photo.h * 0.4 / 2 + label.height / 2 }
+end
+
 -- Script clips take an effect chain. Types and parameters are the video or
 -- audio effects in `schema videoEffects` or `schema audioEffects`, chosen by
 -- the clip's track. Parameters
@@ -522,6 +534,13 @@ mf.log("script loaded")  -- appears in `log` and the console view
 `script.set` replies with what the script declared. A script error is
 reported with its line number, and nothing the script declares takes effect
 until the error is fixed. Use `script.set file=path.lua` for longer scripts.
+`script.set files=lib/core.lua,scene.lua` (or a JSON list) runs several
+files in order in one environment, so later files can call functions the
+earlier ones define. The project stores them as one script with a
+`--@file NAME` line before each file. Errors then carry `file` and `line`
+within that file, and an `mf.clip` error inside a helper also names the
+outer line that called it (`called from scene.lua:12`). Run `script.set`
+again after you edit a file; the project keeps the text, not the paths.
 `eval CODE [TIME]` runs Lua in the same environment, which is useful for
 checking an expression before you set it.
 

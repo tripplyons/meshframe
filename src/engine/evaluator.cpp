@@ -32,9 +32,16 @@ void Evaluator::setProject(const Project& p) {
     // The script can read markers, so moving one reruns it.
     bool markersChanged = p.markers != lastMarkers_;
     lastMarkers_ = p.markers;
+    // The script can read media("name"), so importing or changing media reruns it.
+    std::string mediaKey;
+    for (const auto& m : p.media)
+        mediaKey += fmt::format("{}|{}|{}|{}|{}|{}\n", m.name, m.path, m.width, m.height, m.duration, int(m.kind));
+    bool mediaChanged = mediaKey != lastMediaKey_;
+    lastMediaKey_ = std::move(mediaKey);
     lua_.setConstants(p.settings.fps, p.settings.width, p.settings.height, p.settings.sampleRate);
     lua_.setMarkers(p.markers);
-    if (!scriptRan_ || p.script != lastScript_ || markersChanged) {
+    scriptMedia_ = &p.media;
+    if (!scriptRan_ || p.script != lastScript_ || markersChanged || mediaChanged) {
         // Rebuilding drops graph nodes that point at compiled expressions.
         graph_.clear();
         script_ = lua_.runScript(p.script);
@@ -42,6 +49,7 @@ void Evaluator::setProject(const Project& p) {
         scriptRan_ = true;
     }
     effective_ = p;
+    scriptMedia_ = &effective_.media;
     instantiateScriptClips();
     resolveParents();
     trackClips_.clear();
@@ -70,7 +78,11 @@ void Evaluator::instantiateScriptClips() {
     for (size_t i = 0; i < script_.clips.size(); ++i) {
         const ScriptClipSpec& s = script_.clips[i];
         auto failSpec = [&](const std::string& msg) {
-            scriptClipErrors_.push_back({0, fmt::format("mf.clip #{}: {}", i + 1, msg)});
+            std::string text = fmt::format("mf.clip #{}: {}", i + 1, msg);
+            if (s.outerLine && (s.outerFile != s.file || s.outerLine != s.line))
+                text += s.outerFile == "script" ? fmt::format(" (called from line {})", s.outerLine)
+                                                : fmt::format(" (called from {}:{})", s.outerFile, s.outerLine);
+            scriptClipErrors_.push_back(s.line ? script_.errorAt(s.file, s.line, std::move(text)) : ScriptError{0, std::move(text)});
         };
         bool audio = s.kind == ClipKind::Synth;
         const Track* track = nullptr;
@@ -521,11 +533,25 @@ Value Evaluator::eval(const std::string& code, std::string* err) { return lua_.e
 
 std::vector<NodeError> Evaluator::errors() const {
     std::vector<NodeError> out;
-    if (script_.error) out.push_back({"script", script_.error->message, script_.error->line});
-    for (const auto& e : scriptClipErrors_) out.push_back({"script", e.message, e.line});
-    for (const auto& m : parentErrors_) out.push_back({"parent", m, 0});
-    for (const auto& n : graph_.nodes())
-        if (!n.error.empty()) out.push_back({n.key, n.error, 0});
+    if (script_.error) out.push_back({"script", script_.error->message, script_.error->line, script_.error->file, script_.error->sourceLine});
+    for (const auto& e : scriptClipErrors_) out.push_back({"script", e.message, e.line, e.file, e.sourceLine});
+    for (const auto& m : parentErrors_) out.push_back({"parent", m});
+    for (const auto& n : graph_.nodes()) {
+        if (n.error.empty()) continue;
+        NodeError ne{n.key, n.error};
+        // A script function's error starts with "FILE:LINE:"; keep the message whole.
+        for (const auto& [chunk, first] : script_.chunkLines) {
+            if (!n.error.starts_with(chunk + ":")) continue;
+            size_t at = chunk.size() + 1, colon = n.error.find(':', at);
+            if (colon == std::string::npos || colon == at) continue;
+            std::string digits = n.error.substr(at, colon - at);
+            if (digits.find_first_not_of("0123456789") != std::string::npos) continue;
+            ScriptError where = script_.errorAt(chunk, std::atoi(digits.c_str()), "");
+            ne.line = where.line, ne.file = where.file, ne.sourceLine = where.sourceLine;
+            break;
+        }
+        out.push_back(std::move(ne));
+    }
     for (const auto& [k, m] : runtimeErrors_) out.push_back({k, m, 0});
     return out;
 }
@@ -567,6 +593,13 @@ Value Evaluator::hostProp(std::string_view clip, std::string_view prop) {
         if (c.name == clip) return lookup(c.id, prop, c.props);
     graph_.reportError(fmt::format("no clip named '{}'", clip));
     return std::monostate{};
+}
+
+const MediaSource* Evaluator::hostMedia(std::string_view name) {
+    if (!scriptMedia_) return nullptr;
+    for (const auto& m : *scriptMedia_)
+        if (m.name == name) return &m;
+    return nullptr;
 }
 
 void Evaluator::hostLog(std::string line) {
