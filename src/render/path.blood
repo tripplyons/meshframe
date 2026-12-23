@@ -272,15 +272,26 @@ priv fn add_arc(mut p: PathPen, base: PathPoint, end: PathPoint, rx0: f64, ry0: 
     }
 }
 
-/// A named shape centered on the origin.
-pub fn shape_path(shape: str, w: f64, h: f64) -> VectorPath fails { PathError } {
+/// A named shape centered on the origin. `radius` rounds the corners of a rectangle; `sides` counts
+/// a polygon's corners or a star's tips; `inner` is a star's inner radius, as a part of its outer.
+pub fn shape_path(shape: str, w: f64, h: f64, radius: f64 = 0.0, sides: i64 = 5, inner: f64 = 0.45) -> VectorPath fails { PathError } {
     if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 || w > 1e7 || h > 1e7 { fail path_error("invalid shape size") }
     let x = w / 2.0
     let y = h / 2.0
     let l = 0.0 - x
     let t = 0.0 - y
     let points: Vec<PathPoint> = []
-    if shape == "rectangle" {
+    if shape == "rectangle" && radius > 0.0 {
+        for p in round_points(l.to_f32(), t.to_f32(), w.to_f32(), h.to_f32(), radius.to_f32()) { points.push(PathPoint { x: p.x.to_f64(), y: p.y.to_f64() }) }
+    } else if shape == "polygon" || shape == "star" {
+        let n = std.num.clamp(sides, 3, 64)
+        let steps = if shape == "star" { 2 * n } else { n }
+        for i in 0..steps {
+            let a = 2.0 * std.f64.PI * i.to_f64() / steps.to_f64() - std.f64.PI / 2.0
+            let k = if shape == "star" && i % 2 == 1 { mf.core.clamp(inner, 0.01, 1.0) } else { 1.0 }
+            points.push(PathPoint { x: x * k * a.cos(), y: y * k * a.sin() })
+        }
+    } else if shape == "rectangle" {
         points = [PathPoint { x: l, y: t }, PathPoint { x, y: t }, PathPoint { x, y }, PathPoint { x: l, y }]
     } else if shape == "triangle" {
         points = [PathPoint { x: 0.0, y: t }, PathPoint { x, y }, PathPoint { x: l, y }]
@@ -372,7 +383,7 @@ pub fn path_data(p: VectorPath) -> str {
 
 /// How a path is painted.
 pub struct PathStyle {
-    pub fill: mf.core.Color = mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub fill: Paint
     pub stroke: mf.core.Color = mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
     pub stroke_width: f64 = 1.0
     pub trim_start: f64 = 0.0
@@ -381,6 +392,11 @@ pub struct PathStyle {
     pub linecap: str = "round"
     pub linejoin: str = "round"
     pub miter_limit: f64 = 4.0
+    /// Lengths of dashes and gaps, in project units. No dash is a solid line; no gap is as long as
+    /// the dash.
+    pub dash: f64 = 0.0
+    pub gap: f64 = 0.0
+    pub dash_offset: f64 = 0.0
 }
 
 priv fn paint_pixel(mut d: [u8], i: u64, c: mf.core.Color, coverage: f64) {
@@ -436,7 +452,7 @@ pub fn draw_path(mut dst: Image, path: VectorPath, unit: f64, style: PathStyle) 
     let from = mf.core.clamp(style.trim_start, 0.0, 1.0)
     let to = mf.core.clamp(style.trim_end, 0.0, 1.0)
     // During a stroke reveal, the fill waits until the whole contour is visible.
-    if style.fill.a > 0.0 && from == 0.0 && to == 1.0 { fill_path(mut dst, p, style)? }
+    if style.fill.visible() && from == 0.0 && to == 1.0 { fill_path(mut dst, p, style)? }
     if style.stroke.a > 0.0 && style.stroke_width > 0.0 && to > from { stroke_path(mut dst, p, unit, style, from, to)? }
 }
 
@@ -497,7 +513,7 @@ priv fn fill_path(mut dst: Image, p: VectorPath, style: PathStyle) fails { PathE
         let i = dst.at(0, y)
         for x in 0..coverage.len() {
             if coverage[x] > 0.0 {
-                paint_pixel(mut dst.px, i + x * 4, style.fill, coverage[x])
+                paint_pixel(mut dst.px, i + x * 4, style.fill.color(x.to_f32() + 0.5, y.to_f32() + 0.5), coverage[x])
                 coverage[x] = 0.0
             }
         }
@@ -628,6 +644,31 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     for c in p.contours { total += contour_length(c) }
     let begin = total * from
     let finish = total * to
+    let dash = style.dash * unit
+    if dash > 0.05 {
+        let step = dash + (if style.gap > 0.0 { style.gap * unit } else { dash })
+        if (finish - begin) / step > 4096.0 { fail path_error("too many dashes") }
+        // The first dash that ends after the start.
+        let at = begin - (begin + style.dash_offset * unit) % step - step
+        while at < finish {
+            let a = std.f64.max(at, begin)
+            let b = std.f64.min(at + dash, finish)
+            if b > a { m.stretch(p, style, a, b)? }
+            at += step
+        }
+    } else {
+        m.stretch(p, style, begin, finish)?
+    }
+    for i in 0..m.mask.len() {
+        if m.mask[i] > 0.0 { paint_pixel(mut dst.px, i * 4, style.stroke, m.mask[i].to_f64()) }
+    }
+}
+
+/// Covers the stroke between two lengths along the path.
+priv fn StrokeMask.stretch(mut m: StrokeMask, p: VectorPath, style: PathStyle, begin: f64, finish: f64) fails { PathError } {
+    let cap = style.linecap
+    let join = style.linejoin
+    let radius = m.radius
     let cursor: f64 = 0.0
     for c in p.contours {
         let edges = edge_count(c)
@@ -668,9 +709,6 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
             }
             cursor += l
         }
-    }
-    for i in 0..m.mask.len() {
-        if m.mask[i] > 0.0 { paint_pixel(mut dst.px, i * 4, style.stroke, m.mask[i].to_f64()) }
     }
 }
 

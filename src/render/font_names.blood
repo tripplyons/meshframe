@@ -1,0 +1,183 @@
+/// Finds fonts by family name, weight and slant among the system's font files.
+namespace mf.render
+
+pub bundle FontFiles = { mf.native.Ft, std.sys.Fs, std.sys.Env }
+
+/// A face in a font file.
+priv struct FaceInfo {
+    family: str
+    count: i64
+    weight: i64
+    italic: bool
+}
+
+priv fn face_info(handle: u64) -> FaceInfo needs { mf.native.Ft } {
+    let out: [i64; 3] = [0, 0, 0]
+    let name: Vec<u8> = Vec.zeroed_u8(256)
+    mf.native.Ft.info(handle, mut out, mut name)
+    FaceInfo { family: mf.native.from_c(name), count: out[0], weight: out[1], italic: out[2] != 0 }
+}
+
+/// Lower case letters and digits only, so "Avenir Next" is "avenirnext".
+priv fn plain(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 128 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn is_font_file(name: str) -> bool {
+    if name.len() < 5 || name.byte(name.len() - 4) != '.' { return false }
+    let kind = plain(name[name.len() - 3..])
+    kind == "ttf" || kind == "otf" || kind == "ttc"
+}
+
+priv fn stem_of(path: str) -> str {
+    let name = std.path.file_name(path) ?? path.clone()
+    if name.len() > 4 { name[0..name.floor_char_boundary(name.len() - 4)].clone() } else { name }
+}
+
+priv fn add_font_files(dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir { if depth > 0 { add_font_files(path, depth - 1, mut out) } } else if is_font_file(e.name) { out.push(path) }
+    }
+}
+
+/// Every font file on the system, found once.
+priv fn Fonts.files(mut f: Fonts) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    if f.files is .Some(list) { return list.clone() }
+    let out: Vec<str> = []
+    let home = std.sys.Env.var_non_empty("HOME") ?? "/"
+    for dir in ["/System/Library/Fonts", "/Library/Fonts", "$home/Library/Fonts", "/usr/share/fonts", "/usr/local/share/fonts", "$home/.fonts", "$home/.local/share/fonts"] {
+        add_font_files(dir, 3, mut out)
+    }
+    out.sort()
+    f.files = .Some(out.clone())
+    out
+}
+
+/// Short names for fonts that come with the system, best first.
+priv fn generic_font(name: str, italic: bool) -> Vec<str> {
+    let mac = "/System/Library/Fonts"
+    let linux = "/usr/share/fonts/truetype/dejavu"
+    match name {
+        "" | "sans" | "system" | "sfpro" | "sf" => if italic {
+            ["$mac/SFNSItalic.ttf", "$linux/DejaVuSans-Oblique.ttf"]
+        } else {
+            ["$mac/SFNS.ttf", "$mac/Helvetica.ttc", "$linux/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"]
+        }
+        "rounded" | "sfrounded" => ["$mac/SFNSRounded.ttf", "$linux/DejaVuSans.ttf"]
+        "serif" | "newyork" => if italic { ["$mac/NewYorkItalic.ttf", "$linux/DejaVuSerif-Italic.ttf"] } else { ["$mac/NewYork.ttf", "$linux/DejaVuSerif.ttf"] }
+        "mono" | "monospace" | "sfmono" => if italic { ["$mac/SFNSMonoItalic.ttf", "$linux/DejaVuSansMono-Oblique.ttf"] } else { ["$mac/SFNSMono.ttf", "$linux/DejaVuSansMono.ttf"] }
+        _ => []
+    }
+}
+
+priv fn weight_word(s: str) -> i64 {
+    match plain(s) {
+        "thin" => 100
+        "light" => 300
+        "regular" | "book" => 400
+        "medium" => 500
+        "semibold" | "demibold" => 600
+        "bold" => 700
+        "heavy" | "extrabold" => 800
+        "black" => 900
+        _ => 0
+    }
+}
+
+/// The face of a family nearest to a weight, as its file and place in it.
+priv fn Fonts.match_family(mut f: Fonts, family: str, weight: i64, italic: bool) -> Option<(str, i64)> needs { FontFiles } {
+    let want = if weight > 0 { weight } else { 400 }
+    let best: Option<(str, i64)> = .None
+    // Files named after the family are quick to find. Failing that, every file is opened.
+    for pass in 0..2u64 {
+        let least: i64 = 1000000
+        for path in f.files() {
+            if (pass == 0) != plain(stem_of(path)).starts_with(family) { continue }
+            let i: i64 = 0
+            let count: i64 = 1
+            while i < count {
+                let handle = mf.native.Ft.open(mf.native.c_text(path), i)
+                if handle == 0 { break }
+                let info = face_info(handle)
+                mf.native.Ft.close(handle)
+                count = info.count
+                if plain(info.family) == family {
+                    let off = (info.weight - want).abs() + (if info.italic == italic { 0 } else { 10000 })
+                    if off < least {
+                        least = off
+                        best = .Some((path.clone(), i))
+                    }
+                }
+                i += 1
+            }
+        }
+        if best.is_some() { return best }
+    }
+    .None
+}
+
+/// A font by file path, family name or generic name (sans, rounded, serif, mono). A weight of 0
+/// keeps the font's own.
+pub fn Fonts.find(mut f: Fonts, name: str, weight: i64, italic: bool) -> u64 needs { FontFiles } fails { FontError } {
+    let key = "$name|$weight|$italic"
+    if f.found.get_cloned_str(key) is .Some(i) { return i }
+    let i = f.find_new(name.trim().clone(), weight, italic)?
+    f.found.insert(key, i)
+    i
+}
+
+priv fn Fonts.find_new(mut f: Fonts, name: str, weight: i64, italic: bool) -> u64 needs { FontFiles } fails { FontError } {
+    // "Futura Bold, Avenir Next, sans" takes the first that is installed.
+    if name.contains(",") {
+        let last = name.clone()
+        for part in name.split(",") {
+            last = part.trim().clone()
+            if (try f.find(last, weight, italic)).ok() is .Some(i) { return i }
+        }
+        return f.find(last, weight, italic)?
+    }
+    if name.contains("/") || is_font_file(name) { return f.open(name, 0, weight)? }
+    let generic = generic_font(plain(name), italic)
+    for path in generic { if (try f.open(path, 0, weight)).ok() is .Some(i) { return i } }
+    if f.match_family(plain(name), weight, italic) is .Some(at) { return f.open(at.0, at.1, weight)? }
+    // "Avenir Next Bold" names a weight too.
+    let words = name.split(" ")
+    if words.len() > 1 {
+        let last = weight_word(words[words.len() - 1])
+        let rest = name[0..name.len() - words[words.len() - 1].len()].trim().clone()
+        if last > 0 { return f.find(rest, if weight > 0 { weight } else { last }, italic)? }
+    }
+    fail FontError { message: "no font named '$name'; run 'fonts' for the list, or give a .ttf, .otf or .ttc path" }
+}
+
+/// Every font family, sorted, with the weights it comes in.
+pub fn Fonts.families(mut f: Fonts) -> Vec<(str, Vec<i64>)> needs { FontFiles } {
+    let out: Vec<(str, Vec<i64>)> = []
+    for path in f.files() {
+        let i: i64 = 0
+        let count: i64 = 1
+        while i < count {
+            let handle = mf.native.Ft.open(mf.native.c_text(path), i)
+            if handle == 0 { break }
+            let info = face_info(handle)
+            mf.native.Ft.close(handle)
+            count = info.count
+            i += 1
+            // A leading dot marks fonts that systems keep for themselves.
+            if info.family.is_empty() || info.family.starts_with(".") { continue }
+            let at = out.len()
+            for k in 0..out.len() { if out[k].0 == info.family { at = k } }
+            if at == out.len() { out.push((info.family.clone(), [])) }
+            if !out[at].1.contains(info.weight) { out[at].1.push(info.weight) }
+        }
+    }
+    for k in 0..out.len() { out[k].1.sort() }
+    out.sort_by { a, b => std.text.cmp(a.0, b.0) }
+    out
+}

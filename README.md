@@ -12,6 +12,16 @@ render, and export videos. This branch is written in
 [Blood](https://github.com/anomalyco/blood) and has no editor. The `main` branch
 has the C++ version with the editor.
 
+An agent can also write a whole video as one Lua script, with scenes, transitions,
+textures, and a generated soundtrack.
+[`examples/opus-intro.lua`](examples/opus-intro.lua) is a 38-second intro made
+that way:
+
+```sh
+meshframe-cli build examples/opus-intro.lua
+meshframe-cli --project examples/opus-intro.mfproj export intro.mp4 wait=true lufs=-14 motionBlur=16
+```
+
 ## Set up
 
 These steps are for macOS with Homebrew and

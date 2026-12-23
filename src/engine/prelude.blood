@@ -8,7 +8,7 @@ namespace mf.engine
 
 priv const PRELUDE: str = r#"
 local yield, getinfo = coroutine.yield, debug.getinfo
-local type, tonumber, tostring, error, select, floor = type, tonumber, tostring, error, select, math.floor
+local type, tonumber, tostring, error, select, floor, min, max = type, tonumber, tostring, error, select, math.floor, math.min, math.max
 local concat, format, gsub, byte = table.concat, string.format, string.gsub, string.byte
 
 local D = {}
@@ -41,6 +41,7 @@ end
 local colors = {}
 local function hexcolor(s)
   local h = s:match('^#?(%x+)$')
+  if h and #h < 5 and #s == #h + 1 then h = h:gsub('%x', '%0%0') end
   if not h or (#h ~= 6 and #h ~= 8) then return false end
   local function part(i) return tonumber(h:sub(i, i + 1), 16) / 255 end
   return {part(1), part(3), part(5), #h == 8 and part(7) or 1}
@@ -50,7 +51,8 @@ local function channel(v, name, i)
   if x == nil then x = rawget(v, i) end
   if type(x) == 'number' then return x end
 end
-local function rgba(v)
+-- A color as four numbers, or nothing. Names are those of the theme.
+local function rgba(v, named)
   local k = type(v)
   if k == 'number' then return v, v, v, 1 end
   if k == 'table' then
@@ -60,6 +62,7 @@ local function rgba(v)
     local c = colors[v]
     if c == nil then c = hexcolor(v); colors[v] = c end
     if c then return c[1], c[2], c[3], c[4] end
+    if D.theme and D.theme[v] and not named then return rgba(D.theme[v], true) end
   end
 end
 
@@ -77,17 +80,18 @@ function base.prop(clip, name)
 end
 function base.measure(text, size, font)
   text = str(text, 1, 'measure', size ~= nil)
-  local wrap, line, outline = 0, 1, 0
+  local wrap, line, outline, weight, tracking = 0, 1, 0, 0, 0
   if type(size) == 'table' then
     local o = size
     local function field(k, d) if o[k] == nil then return d end return num(o[k], -1, 'measure', true) end
     size, wrap, line, outline = field('size', 96), field('wrap', 0), field('lineHeight', 1), field('outline', 0)
+    weight, tracking = field('weight', 0), field('tracking', 0)
     font = o.font
   elseif size == nil then size = 96
   else size = num(size, 2, 'measure') end
   if not (size >= 1) then error('measure: size must be at least 1', 2) end
   local fk = type(font)
-  local r, why = yield(3, text, size, wrap, line, outline, (fk == 'string' or fk == 'number') and tostring(font) or '')
+  local r, why = yield(3, text, size, wrap, line, outline, (fk == 'string' or fk == 'number') and tostring(font) or '', weight, tracking)
   if not r then error('measure: ' .. why, 2) end
   return r
 end
@@ -170,39 +174,450 @@ local function put9(g, op, a, b, c, d, r, gr, bl, al)
   list[n + 6], list[n + 7], list[n + 8], list[n + 9] = r, gr, bl, al
   list.n = n + 9
 end
+-- Drawing in a moved, scaled and turned space. g.__m holds the cosine and sine of the turn times the
+-- scale, the origin, the scale, and the turn in degrees.
+local function map(m, x, y) return m[1] * x - m[2] * y + m[3], m[2] * x + m[1] * y + m[4] end
+local function map_all(m, points)
+  local out = {}
+  for i = 1, #points, 2 do out[i], out[i + 1] = map(m, tonumber(points[i]) or 0, tonumber(points[i + 1]) or 0) end
+  return out
+end
+-- Runs a drawing method on places that are mapped already.
+local function plain(g, f, ...)
+  local m = g.__m
+  g.__m = nil
+  f(g, ...)
+  g.__m = m
+end
+local AT = {scale = 1, turn = 1, from = 1}
+-- Draws what fn draws with its origin at (x, y), scaled and turned around it. from = {x, y} puts
+-- that point of the drawing at (x, y) in place of its origin, as a camera does.
+function canvas.at(g, x, y, o, fn)
+  x, y = num(x, 1, 'at'), num(y, 2, 'at')
+  if fn == nil and type(o) == 'function' then o, fn = {}, o end
+  if type(o) ~= 'table' or type(fn) ~= 'function' then error('write g:at(x, y, {scale = 1.5, turn = 10}, function() ... end)', 2) end
+  for k in pairs(o) do if not AT[k] then error("at has no option '" .. tostring(k) .. "'; use scale, turn, from", 2) end end
+  local s, turn = tonumber(o.scale or 1), tonumber(o.turn or 0)
+  if not s or not turn then error('at needs numbers for scale and turn', 2) end
+  if s <= 0 then return end
+  local old, box = g.__m, g.__clip
+  if old then x, y = map(old, x, y); s = s * old[5]; turn = turn + old[6] end
+  local c, d = s * math.cos(turn * math.pi / 180), s * math.sin(turn * math.pi / 180)
+  local from = o.from
+  if from then
+    local fx, fy = tonumber(from[1] or from.x), tonumber(from[2] or from.y)
+    if not fx or not fy then error('at needs from = {x, y}', 2) end
+    x, y = x - (c * fx - d * fy), y - (d * fx + c * fy)
+  end
+  g.__m = {c, d, x, y, s, turn}
+  fn(g)
+  g.__m, g.__clip = old, box
+end
+-- Cuts what is drawn after it to a box, until g:unclip(). Text is not cut.
+function canvas.clip(g, x, y, w, h)
+  x, y, w, h = num(x, 1, 'clip'), num(y, 2, 'clip'), num(w, 3, 'clip'), num(h, 4, 'clip')
+  local m = g.__m
+  if m then
+    if m[6] % 360 ~= 0 then error('g:clip cannot be turned; call it outside the g:at that turns', 2) end
+    x, y = map(m, x, y)
+    w, h = w * m[5], h * m[5]
+  end
+  g.__clip = {x, y, x + w, y + h}
+end
+function canvas.unclip(g) g.__clip = nil end
+-- A polygon cut to the clip box, one side at a time.
+local function cut(points, box)
+  for side = 1, 4 do
+    local n, out = #points, {}
+    if n < 6 then return nil end
+    local axis, limit, sign = side % 2, box[side], side <= 2 and 1 or -1
+    local px, py = points[n - 1], points[n]
+    local pd = ((axis == 1 and px or py) - limit) * sign
+    for i = 1, n, 2 do
+      local x, y = points[i], points[i + 1]
+      local d = ((axis == 1 and x or y) - limit) * sign
+      if (d >= 0) ~= (pd >= 0) then
+        local k = pd / (pd - d)
+        out[#out + 1], out[#out + 2] = px + (x - px) * k, py + (y - py) * k
+      end
+      if d >= 0 then out[#out + 1], out[#out + 2] = x, y end
+      px, py, pd = x, y, d
+    end
+    points = out
+  end
+  return #points >= 6 and points or nil
+end
+local function poly_cut(g, points, c)
+  local box = g.__clip
+  g.__clip = nil
+  points = cut(points, box)
+  if points then g:poly(points, c) end
+  g.__clip = box
+end
 function canvas.clear(g, c)
   local r, gr, bl, al = color(c, 2, 0)
   put(g, 1, r, gr, bl, al)
 end
 function canvas.rect(g, x, y, w, h, c)
   x, y, w, h = num(x, 1, 'rect'), num(y, 2, 'rect'), num(w, 3, 'rect'), num(h, 4, 'rect')
+  local m = g.__m
+  if m then
+    if m[6] % 360 ~= 0 then
+      local r, gr, bl, al = color(c, 6, 1)
+      return plain(g, canvas.poly, map_all(m, {x, y, x + w, y, x + w, y + h, x, y + h}), {r, gr, bl, al})
+    end
+    x, y = map(m, x, y)
+    w, h = w * m[5], h * m[5]
+  end
+  local box = g.__clip
+  if box then
+    local x1, y1 = min(x + w, box[3]), min(y + h, box[4])
+    x, y = max(x, box[1]), max(y, box[2])
+    w, h = x1 - x, y1 - y
+    if w <= 0 or h <= 0 then return end
+  end
   local r, gr, bl, al = color(c, 6, 1)
   put9(g, 2, x, y, w, h, r, gr, bl, al)
 end
 function canvas.circle(g, x, y, radius, c)
   x, y, radius = num(x, 1, 'circle'), num(y, 2, 'circle'), num(radius, 3, 'circle')
+  local m = g.__m
+  if m then x, y = map(m, x, y); radius = radius * m[5] end
+  local box = g.__clip
+  if box and (x - radius < box[1] or y - radius < box[2] or x + radius > box[3] or y + radius > box[4]) then
+    local pts, n = {}, max(48, min(256, floor(radius * 0.75)))
+    for i = 0, n - 1 do pts[i * 2 + 1], pts[i * 2 + 2] = x + radius * math.cos(i / n * 2 * math.pi), y + radius * math.sin(i / n * 2 * math.pi) end
+    return plain(g, poly_cut, pts, c)
+  end
   local r, gr, bl, al = color(c, 5, 1)
   put(g, 3, x, y, radius, r, gr, bl, al)
 end
 function canvas.line(g, x1, y1, x2, y2, width, c)
   x1, y1, x2, y2 = num(x1, 1, 'line'), num(y1, 2, 'line'), num(x2, 3, 'line'), num(y2, 4, 'line')
   if width == nil then width = 2 else width = num(width, 5, 'line') end
+  local m = g.__m
+  if m then
+    x1, y1 = map(m, x1, y1)
+    x2, y2 = map(m, x2, y2)
+    width = width * m[5]
+  end
+  if g.__clip then
+    local dx, dy = x2 - x1, y2 - y1
+    local k = width / 2 / max(1e-9, math.sqrt(dx * dx + dy * dy))
+    local nx, ny = -dy * k, dx * k
+    return plain(g, poly_cut, {x1 + nx, y1 + ny, x2 + nx, y2 + ny, x2 - nx, y2 - ny, x1 - nx, y1 - ny}, c)
+  end
   local r, gr, bl, al = color(c, 7, 1)
   put(g, 4, x1, y1, x2, y2, width, r, gr, bl, al)
 end
-function canvas.text(g, text, x, y, size, c)
+local TEXT = {font = 1, weight = 1, align = 1, turn = 1, wrap = 1, lineHeight = 1}
+function canvas.text(g, text, x, y, size, c, o)
   text = str(text, 1, 'text', x ~= nil)
   x, y = num(x, 2, 'text'), num(y, 3, 'text')
   if size == nil then size = 48 else size = num(size, 4, 'text') end
   local r, gr, bl, al = color(c, 6, 1)
+  if o ~= nil and type(o) ~= 'table' then bad(6, 'text', 'table like {align = "center"} expected, got ' .. type(o)) end
+  local font, weight, align = '', 0, 0
+  if o then
+    font, weight = tostring(o.font or ''), tonumber(o.weight) or 0
+    align = o.align == 'center' and 0.5 or o.align == 'right' and 1 or 0
+    for k in pairs(o) do if not TEXT[k] then error("text has no option '" .. tostring(k) .. "'; use font, weight, align, turn, wrap, lineHeight", 2) end end
+  end
+  local turn, turned = o and tonumber(o.turn) or 0, o and o.turn ~= nil
+  local m, tx, ty = g.__m, x, y
+  if m then
+    tx, ty = map(m, x, y)
+    turn, turned = turn + m[6], true
+  end
+  local k, a = m and m[5] or 1, turn * math.pi / 180
   local texts = D.texts
-  put(g, 5, #texts + 1, x, y, size, r, gr, bl, al)
-  texts[#texts + 1] = text
+  local function line(s, down)
+    put(g, 5, #texts + 1, tx - math.sin(a) * down * k, ty + math.cos(a) * down * k, size * k, r, gr, bl, al, weight, align, turned and 1 or 0, a)
+    texts[#texts + 1] = s
+    texts[#texts + 1] = font
+  end
+  if not (o and (o.wrap or o.lineHeight)) and not text:find('\n', 1, true) then return line(text, 0) end
+  local b = base.measure(text, {size = size, font = o and o.font, weight = weight, wrap = o and o.wrap or 0, lineHeight = o and o.lineHeight or 1})
+  for i, s in ipairs(b.lines) do line(s, (i - 1) * b.lineHeight) end
+end
+function canvas.rrect(g, x, y, w, h, radius, c)
+  x, y, w, h, radius = num(x, 1, 'rrect'), num(y, 2, 'rrect'), num(w, 3, 'rrect'), num(h, 4, 'rrect'), num(radius, 5, 'rrect')
+  local r, gr, bl, al = color(c, 7, 1)
+  local m = g.__m
+  if m then
+    if m[6] % 360 ~= 0 then
+      local pts, k = {}, max(0, min(radius, w / 2, h / 2))
+      local steps = k > 0 and max(4, floor(k * m[5] * 0.35)) or 0
+      for corner = 0, 3 do
+        local cx, cy = (corner == 0 or corner == 3) and x + w - k or x + k, corner < 2 and y + h - k or y + k
+        for i = 0, steps do
+          local a = (corner + (steps > 0 and i / steps or 0)) * math.pi / 2
+          pts[#pts + 1], pts[#pts + 2] = cx + k * math.cos(a), cy + k * math.sin(a)
+        end
+      end
+      return plain(g, canvas.poly, map_all(m, pts), {r, gr, bl, al})
+    end
+    x, y = map(m, x, y)
+    w, h, radius = w * m[5], h * m[5], radius * m[5]
+  end
+  put(g, 7, x, y, w, h, radius, r, gr, bl, al)
+end
+-- The parts of a line between two shares of its length, cut into dashes. A share is 0 to 1.
+local function pieces(points, closed, from, to, dash, gap, offset)
+  local n, total = #points, 0
+  local xs = {}
+  for i = 1, n do xs[i] = tonumber(points[i]) or 0 end
+  if closed then xs[n + 1], xs[n + 2] = xs[1], xs[2]; n = n + 2 end
+  for i = 3, n, 2 do total = total + math.sqrt((xs[i] - xs[i - 2]) ^ 2 + (xs[i + 1] - xs[i - 1]) ^ 2) end
+  local out, first, last = {}, max(0, from) * total, min(1, to) * total
+  local function piece(a, b)
+    if b - a < 1e-6 then return end
+    local p, at = {}, 0
+    for i = 3, n, 2 do
+      local x1, y1, x2, y2 = xs[i - 2], xs[i - 1], xs[i], xs[i + 1]
+      local d = math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2)
+      if d > 0 and at + d > a and at < b then
+        local u, v = max(0, (a - at) / d), min(1, (b - at) / d)
+        if #p == 0 then p[1], p[2] = x1 + (x2 - x1) * u, y1 + (y2 - y1) * u end
+        p[#p + 1], p[#p + 2] = x1 + (x2 - x1) * v, y1 + (y2 - y1) * v
+      end
+      at = at + d
+    end
+    if #p >= 4 then out[#out + 1] = p end
+  end
+  if dash <= 0 then piece(first, last) return out end
+  local step = max(dash + gap, 1)
+  local s = -(offset % step)
+  while s < last do
+    piece(max(s, first), min(s + dash, last))
+    s = s + step
+  end
+  return out
+end
+local LINE = {closed = 1, dash = 1, gap = 1, offset = 1, from = 1, to = 1}
+-- closed may be a table: {closed = true, dash = 20, gap = 12, offset = 0, from = 0, to = 1}.
+function canvas.polyline(g, points, width, c, closed)
+  if type(points) ~= 'table' then bad(1, 'polyline', 'table expected, got ' .. kindof(points, c ~= nil)) end
+  local n = #points
+  if n < 4 or n % 2 ~= 0 then error('polyline needs a flat list of at least 2 x,y pairs', 2) end
+  if width == nil then width = 2 else width = num(width, 2, 'polyline') end
+  local r, gr, bl, al = color(c, 4, 1)
+  if type(closed) == 'table' then
+    local o = closed
+    for k in pairs(o) do if not LINE[k] then error("a line has no option '" .. tostring(k) .. "'; use closed, dash, gap, offset, from, to", 2) end end
+    closed = o.closed
+    if o.dash or o.from or o.to then
+      local dash = tonumber(o.dash) or 0
+      for _, p in ipairs(pieces(points, closed, tonumber(o.from) or 0, tonumber(o.to) or 1, dash, tonumber(o.gap) or dash, tonumber(o.offset) or 0)) do canvas.polyline(g, p, width, {r, gr, bl, al}) end
+      return
+    end
+  end
+  local m = g.__m
+  if m then points = map_all(m, points); width = width * m[5] end
+  put(g, 10, width, closed and 1 or 0, n)
+  local list = g.__dl
+  local at = list.n
+  for i = 1, n do list[at + i] = tonumber(rawget(points, i)) or 0 end
+  list.n = at + n
+  put(g, r, gr, bl, al)
+end
+-- A smooth line through points; the rest is as for polyline.
+function canvas.curve(g, points, width, c, closed)
+  if type(points) ~= 'table' or #points < 4 or #points % 2 ~= 0 then error('curve needs a flat list of at least 2 x,y pairs', 2) end
+  local n, out = #points / 2, {}
+  local loop = closed == true or type(closed) == 'table' and closed.closed
+  local function at(i)
+    if loop then i = i % n else i = max(0, min(n - 1, i)) end
+    return points[i * 2 + 1], points[i * 2 + 2]
+  end
+  for i = 0, loop and n - 1 or n - 2 do
+    local x0, y0 = at(i - 1)
+    local x1, y1 = at(i)
+    local x2, y2 = at(i + 1)
+    local x3, y3 = at(i + 2)
+    local steps = max(4, min(32, floor((math.abs(x2 - x1) + math.abs(y2 - y1)) / 12)))
+    for k = 0, steps - 1 do
+      local u = k / steps
+      local function mix(a, b, c, d) return 0.5 * (2 * b + (c - a) * u + (2 * a - 5 * b + 4 * c - d) * u * u + (3 * b - a - 3 * c + d) * u * u * u) end
+      out[#out + 1], out[#out + 2] = mix(x0, x1, x2, x3), mix(y0, y1, y2, y3)
+    end
+  end
+  if not loop then out[#out + 1], out[#out + 2] = at(n - 1) end
+  local r, gr, bl, al = color(c, 4, 1)
+  g:polyline(out, width, {r, gr, bl, al}, closed)
+end
+-- An outlined circle, or the part of it between two angles.
+function canvas.ring(g, x, y, radius, width, c, from, to)
+  x, y, radius = num(x, 1, 'ring'), num(y, 2, 'ring'), num(radius, 3, 'ring')
+  if width == nil then width = 2 else width = num(width, 4, 'ring') end
+  local r, gr, bl, al = color(c, 6, 1)
+  g:shade{x = x, y = y, r = radius + width / 2, inner = max(0, radius - width / 2), from = from, to = to, color = {r, gr, bl, al}, texture = 'smooth', shadow = false}
+end
+function canvas.glow(g, x, y, radius, c)
+  x, y, radius = num(x, 1, 'glow'), num(y, 2, 'glow'), num(radius, 3, 'glow')
+  if g.__m then
+    x, y = map(g.__m, x, y)
+    radius = radius * g.__m[5]
+  end
+  local r, gr, bl, al = color(c, 5, 1)
+  put(g, 9, x, y, radius, r, gr, bl, al)
+end
+-- A disc, ring, sector, box or polygon (points = {x1, y1, ...}), shaded from color to color2 along an angle:
+-- g:shade{x=, y=, r=, inner=, from=, to=} or g:shade{x=, y=, w=, h=, turn=}, places being middles and
+-- angles in degrees, clockwise from the right. texture is smooth, grain, dots or lines, size pixels
+-- wide. The shade runs from start to stop, in parts of the shape.
+-- A shadow setting over an earlier one: what it leaves out stays. false or 0 is none.
+local function shadow_over(old, new)
+  if new == nil then return old end
+  if not new or new == 0 then return false end
+  local out = {}
+  if type(old) == 'number' then out.opacity = old elseif type(old) == 'table' then for k, v in pairs(old) do out[k] = v end end
+  if type(new) == 'number' then out.opacity = new elseif type(new) == 'table' then for k, v in pairs(new) do out[k] = v end end
+  return out
+end
+local TEXTURES = {smooth = 0, grain = 1, dots = 2, lines = 3}
+local SHADE = {points = 1, x = 1, y = 1, r = 1, inner = 1, from = 1, to = 1, w = 1, h = 1, turn = 1, color = 1, color2 = 1, angle = 1, start = 1, stop = 1, texture = 1, size = 1, textureAngle = 1, strength = 1, softness = 1, blur = 1, shadow = 1, seed = 1}
+-- Named settings for g:shade. mf.texture('grain', {strength = 0.3}) changes a built-in one, and
+-- mf.texture('paper', {texture = 'grain', size = 3}) adds one. A generator draws with the settings and
+-- the theme of the place in the script that made it, so these tables are replaced and never changed.
+local presets = {}
+local views = {}
+function D.reset_textures() presets, views = {}, {} end
+function D.keep_view(f, theme) views[f] = {presets, theme} end
+function D.textures(list)
+  local old = presets
+  if list then for name, o in pairs(list) do D.texture(name, o) end end
+  return old
+end
+function D.restore_textures(old) presets = old end
+function D.texture(name, o)
+  if o == false and type(name) == 'string' then
+    local all = {}
+    for k, v in pairs(presets) do if k ~= name then all[k] = v end end
+    presets = all
+    return
+  end
+  if type(name) ~= 'string' or type(o) ~= 'table' then error("write mf.texture('name', {texture = 'grain', strength = 0.4})", 3) end
+  if not TEXTURES[name] and not TEXTURES[o.texture] and not (presets[name] and o.texture == nil) then error("texture '" .. name .. "' needs texture = one of smooth, grain, dots, lines", 3) end
+  for k in pairs(o) do if not SHADE[k] then error("a texture has no option '" .. tostring(k) .. "'; use texture, size, strength, softness, textureAngle, angle, start, stop, blur, shadow, seed", 3) end end
+  local all, kept = {}, {}
+  for k, v in pairs(presets) do all[k] = v end
+  for k, v in pairs(presets[name] or {}) do kept[k] = v end
+  for k, v in pairs(o) do if k == 'shadow' then kept[k] = shadow_over(kept[k], v) else kept[k] = v end end
+  if TEXTURES[name] then kept.texture = name end
+  all[name] = kept
+  presets = all
+end
+function canvas.shade(g, o)
+  if type(o) ~= 'table' then bad(1, 'shade', 'table expected, got ' .. kindof(o)) end
+  for k in pairs(o) do if not SHADE[k] then error("shade has no option '" .. tostring(k) .. "'; use x, y, r, inner, from, to, w, h, turn, points, color, color2, angle, start, stop, texture, size, textureAngle, strength, softness, blur, shadow, seed", 2) end end
+  local preset = presets[o.texture or 'grain']
+  local function n(name, d) local v = o[name]; if v == nil and preset then v = preset[name] end; if v == nil then v = d end; v = tonumber(v); if not v then error('shade needs a number for ' .. name, 3) end return v end
+  local points, box = o.points, o.w ~= nil or o.h ~= nil
+  local a, b, mid, half
+  -- Sizes and places on the frame.
+  local m = g.__m
+  local grow, spin = m and m[5] or 1, m and m[6] or 0
+  local px, py
+  if points then
+    if type(points) ~= 'table' or #points < 6 or #points % 2 ~= 0 then error('shade needs points as a flat list of at least 3 x,y pairs', 2) end
+    points = map_all(m or {1, 0, 0, 0}, points)
+    local x0, y0, x1, y1 = 1 / 0, 1 / 0, -1 / 0, -1 / 0
+    for i = 1, #points, 2 do
+      x0, x1 = min(x0, points[i]), max(x1, points[i])
+      y0, y1 = min(y0, points[i + 1]), max(y1, points[i + 1])
+    end
+    px, py = (x0 + x1) / 2, (y0 + y1) / 2
+    a, b, mid, half, box = (x1 - x0) / 2, (y1 - y0) / 2, 0, 4, true
+  elseif box then a, b, mid, half = n('w', o.h) / 2, n('h', o.w) / 2, n('turn', 0), 4
+  else
+    local from, to = n('from', 0), n('to', 360)
+    a, b, mid, half = n('r'), n('inner', 0), (from + to) / 2, math.abs(to - from) / 2 * math.pi / 180
+    if half >= math.pi - 1e-6 then half = 4 end
+  end
+  if not points then
+    px, py = n('x', g.w / 2), n('y', g.h / 2)
+    if m then px, py = map(m, px, py); a, b, mid = a * grow, b * grow, mid + spin end
+  end
+  if a <= 0 or half <= 0 then return end
+  -- A soft copy underneath. shadow is how dark, or {opacity=, x=, y=, blur=, color=}.
+  local v = shadow_over(preset and preset.shadow, o.shadow)
+  if v and v ~= 0 then
+    if type(v) == 'number' then v = {opacity = v} end
+    for k in pairs(v) do if k ~= 'opacity' and k ~= 'x' and k ~= 'y' and k ~= 'blur' and k ~= 'color' then error("a shadow has no option '" .. tostring(k) .. "'; use opacity, x, y, blur, color", 2) end end
+    local r, gr, bl = color(v.color or '#000000', 1, 0)
+    local long = math.min(a, box and b or a)
+    -- The light stays where it is when the shape turns.
+    local dx, dy = v.x and v.x * grow or long * 0.08, v.y and v.y * grow or long * 0.14
+    local under = {color = {r, gr, bl, v.opacity or 0.25}, texture = 'smooth', blur = v.blur and v.blur * grow or long * 0.4, shadow = false}
+    if points then under.points = map_all({1, 0, dx, dy}, points)
+    else
+      under.x, under.y = px + dx, py + dy
+      if box then under.w, under.h, under.turn = a * 2, b * 2, mid
+      else under.r, under.inner, under.from, under.to = a, b, (o.from or 0) + spin, (o.to or 360) + spin end
+    end
+    plain(g, canvas.shade, under)
+  end
+  mid = mid * math.pi / 180
+  local r, gr, bl, al = color(o.color, 1, 1)
+  local r2, g2, b2, a2 = r, gr, bl, 0
+  if o.color2 ~= nil then r2, g2, b2, a2 = color(o.color2, 1, 1) end
+  local turn = (n('angle', 90) + spin) * math.pi / 180
+  local c, s = math.cos(turn), math.sin(turn)
+  local reach = box and math.abs(c) * a + math.abs(s) * b or a
+  if points then
+    reach = 0
+    for i = 1, #points, 2 do reach = max(reach, math.abs((points[i] - px) * c + (points[i + 1] - py) * s)) end
+    reach = max(reach, 1e-6)
+  end
+  local start, stop = n('start', 0), n('stop', 1)
+  local k = 1 / (math.abs(stop - start) < 1e-6 and 1e-6 or stop - start)
+  local texture = TEXTURES[preset and preset.texture or o.texture or (o.color2 == nil and 'smooth' or 'grain')]
+  if not texture then error("shade has no texture '" .. tostring(o.texture) .. "'; use smooth, grain, dots, lines, or one from mf.texture", 2) end
+  if o.color2 == nil then r2, g2, b2, a2 = r, gr, bl, al; texture = 0 end
+  local ta = (n('textureAngle', 45) + spin) * math.pi / 180
+  local cut = g.__clip
+  -- Dots and lines grow with the shape. Grain does not.
+  local size = n('size', texture == 1 and 1.5 or 14) * (texture == 1 and 1 or grow)
+  put(g, points and 12 or 11, px, py, a, b, math.cos(mid), math.sin(mid), half, box and 1 or 0)
+  put(g, cut and cut[1] or -1e6, cut and cut[2] or -1e6, cut and cut[3] or 1e6, cut and cut[4] or 1e6)
+  put(g, r, gr, bl, al, r2, g2, b2, a2)
+  put(g, c / (2 * reach) * k, s / (2 * reach) * k, (0.5 - start) * k, texture, size, math.cos(ta), math.sin(ta), n('seed', 1))
+  put(g, n('strength', texture == 1 and 0.35 or 1), math.max(1, n('softness', 0) * size), math.max(1, n('blur', 0) * grow), 0)
+  if points then
+    put(g, #points)
+    local list = g.__dl
+    for i = 1, #points do list[list.n + i] = points[i] end
+    list.n = list.n + #points
+  end
+end
+-- The box is the whole canvas unless given. The angle is in degrees, or 'radial'.
+function canvas.gradient(g, from, to, angle, x, y, w, h)
+  local r, gr, bl, al = color(from, 2, 0)
+  local r2, g2, b2, a2 = color(to, 3, 0)
+  local radial = angle == 'radial' and 1 or 0
+  if radial == 1 then angle = 0 elseif angle == nil then angle = 90 else angle = num(angle, 3, 'gradient') end
+  local m = g.__m
+  if m and x ~= nil then
+    x, y, w, h = tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h
+    if m[6] % 360 ~= 0 then
+      if radial == 1 then error('a radial gradient cannot be turned; use g:glow', 2) end
+      return g:shade{x = x + w / 2, y = y + h / 2, w = w, h = h, angle = angle, color = {r, gr, bl, al}, color2 = {r2, g2, b2, a2}, texture = 'smooth', shadow = false}
+    end
+    x, y = map(m, x, y)
+    w, h = w * m[5], h * m[5]
+  end
+  put(g, 8, tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h, angle, radial, r, gr, bl, al, r2, g2, b2, a2)
 end
 function canvas.poly(g, points, c)
   if type(points) ~= 'table' then bad(1, 'poly', 'table expected, got ' .. kindof(points, c ~= nil)) end
   local n = #points
   if n < 6 or n % 2 ~= 0 then error('poly needs a flat list of at least 3 x,y pairs', 2) end
+  if g.__m then
+    local r, gr, bl, al = color(c, 3, 1)
+    return plain(g, canvas.poly, map_all(g.__m, points), {r, gr, bl, al})
+  end
+  if g.__clip then return poly_cut(g, points, c) end
   local r, gr, bl, al = color(c, 3, 1)
   put(g, 6, n)
   local list = g.__dl
@@ -217,7 +632,13 @@ function D.generate(f, w, h, t, lt, progress)
   local list, texts = {n = 0}, {}
   D.texts = texts
   local g = setmetatable({__dl = list, w = w, h = h, t = t, lt = lt, progress = progress}, canvas_meta)
-  f(g)
+  local view = views[f]
+  if view then
+    local old, theme = presets, D.theme
+    presets, D.theme, D.drawing = view[1], view[2], true
+    f(g)
+    presets, D.theme, D.drawing = old, theme, false
+  else f(g) end
   g.__dl = nil
   return list, list.n, texts
 end
@@ -225,6 +646,11 @@ end
 -- Runs a synth for a block. Returns interleaved stereo.
 local block = {}
 function D.synthesize(f, t0, rate, frames)
+  if type(f) == 'table' then
+    for i = 1, frames * 2 do block[i] = 0 end
+    f.fill(block, t0, rate, frames)
+    return block
+  end
   for i = 0, frames - 1 do
     local l, r = f(t0 + i / rate)
     l = tonumber(l) or 0
@@ -262,13 +688,16 @@ function mf.generator(name, v)
   if v == nil then error(name .. ' needs a value', 2) end
   if type(v) ~= 'function' then bad(2, 'generator', 'function expected, got ' .. type(v)) end
   declare(out, 'generators', name, v)
+  D.keep_view(v, D.theme)
 end
-function mf.synth(name, v)
+-- With {block = true} the function gets (out, time, rate, n) and adds n stereo samples to
+-- out[1], out[2] and on, which is much faster than one call a sample.
+function mf.synth(name, v, o)
   local out = pending_or()
   name = str(name, 1, 'synth', v ~= nil)
   if v == nil then error(name .. ' needs a value', 2) end
   if type(v) ~= 'function' then bad(2, 'synth', 'function expected, got ' .. type(v)) end
-  declare(out, 'synths', name, v)
+  declare(out, 'synths', name, type(o) == 'table' and o.block and {fill = v} or v)
 end
 
 -- Declarations travel to Blood as JSON, with numbers as text so that inf and nan survive.
@@ -318,7 +747,7 @@ local function object(props)
   return '{' .. concat(parts, ',') .. '}'
 end
 
-local kinds = {media = true, text = true, solid = true, generator = true, synth = true, path = true, group = true}
+local kinds = {media = true, text = true, solid = true, generator = true, synth = true, path = true, group = true, adjustment = true}
 local function read_effect(fx, i)
   if type(fx) == 'string' or type(fx) == 'number' then return tostring(fx), true, {} end
   if type(fx) ~= 'table' then error('effects[' .. i .. '] must be a table like {type = "blur"}', 3) end
@@ -334,12 +763,10 @@ local function read_effect(fx, i)
   if kind == '' then error('effects[' .. i .. '] needs a type', 3) end
   return kind, enabled, props
 end
-function mf.clip(spec)
-  local out = pending_or()
-  if type(spec) ~= 'table' then bad(1, 'clip', 'table expected, got ' .. kindof(spec)) end
-  -- The call site for error messages: the direct caller and the outermost script frame.
+-- The call site for error messages: the direct caller and the outermost script frame. Frames
+-- inside mf do not count.
+local function call_site(level)
   local file, line, outer_file, outer_line = '', 0, '', 0
-  local level = 2
   while true do
     local ar = getinfo(level, 'Sl')
     if not ar then break end
@@ -349,18 +776,28 @@ function mf.clip(spec)
     end
     level = level + 1
   end
-  local track, index, kind, name, source = '', -1, nil, '', ''
+  return file, line, outer_file, outer_line
+end
+D.call_site = call_site
+function mf.clip(spec)
+  local out = pending_or()
+  if type(spec) ~= 'table' then bad(1, 'clip', 'table expected, got ' .. kindof(spec)) end
+  local file, line, outer_file, outer_line = call_site(3)
+  local site = spec.__site
+  if site then file, line, outer_file, outer_line = site[1], site[2], site[3], site[4] end
+  local track, index, kind, name, source, z = '', -1, nil, '', '', nil
   local nums = {start = 0, duration = 1, ['in'] = 0, speed = 1}
   local props, effects = {}, {}
   for k, v in pairs(spec) do
-    if type(k) ~= 'string' then -- skipped
+    if type(k) ~= 'string' or k == '__site' then -- skipped
     elseif k == 'track' then
       if type(v) == 'number' then index = v - 1 else track = str(v, 3, 'clip', true) end
+    elseif k == 'z' then z = num(v, 3, 'clip', true)
     elseif k == 'kind' then
       kind = str(v, 3, 'clip', true)
       if not kinds[kind] then error("unknown clip kind '" .. kind .. "'", 2) end
     elseif k == 'name' then name = str(v, 3, 'clip', true)
-    elseif k == 'media' then source = str(v, 3, 'clip', true)
+    elseif k == 'media' then source = str(type(v) == 'table' and v.name or v, 3, 'clip', true)
     elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
@@ -377,13 +814,55 @@ function mf.clip(spec)
     kind = source ~= '' and 'media' or props.generator and 'generator' or props.synth and 'synth' or props.text and 'text'
       or (props.path or props.shape) and 'path' or 'solid'
   end
+  if not z and track == '' and index < 0 and kind ~= 'synth' then z = 0 end
   local clips = out.clips
   clips[#clips + 1] = concat{
-    '{"track":', quote(track), ',"index":', number(index), ',"kind":"', kind, '","name":', quote(name), ',"media":', quote(source),
+    '{"track":', quote(track), z and ',"z":' .. number(z) or '', ',"index":', number(index), ',"kind":"', kind, '","name":', quote(name), ',"media":', quote(source),
     ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed),
     ',"props":', object(props), ',"effects":[', concat(effects, ','), '],"file":', quote(file), ',"line":', line,
     ',"outerFile":', quote(outer_file), ',"outerLine":', outer_line, '}'}
   return #clips
+end
+
+-- Adds effects to a clip that is declared already.
+function D.add_effects(handle, list)
+  local clips, parts = pending_or().clips, {}
+  for i = 1, #list do
+    local kind, on, p = read_effect(list[i], i)
+    parts[i] = '{"type":' .. quote(kind) .. ',"enabled":' .. tostring(on) .. ',"props":' .. object(p) .. '}'
+  end
+  -- Quotes in texts are escaped, so this is found only after the clip's own effects.
+  local s = clips[handle]
+  local at = s:find('],"file":', 1, true)
+  local more = concat(parts, ',')
+  if more ~= '' and s:sub(at - 1, at - 1) ~= '[' then more = ',' .. more end
+  clips[handle] = s:sub(1, at - 1) .. more .. s:sub(at)
+end
+
+-- Settings for the project, which script.set and build apply.
+function mf.project(o)
+  local out = pending_or()
+  if type(o) ~= 'table' then bad(1, 'project', 'table expected, got ' .. kindof(o)) end
+  for k, v in pairs(o) do
+    if k == 'width' or k == 'height' or k == 'fps' then
+      out.settings[k] = num(v, 1, 'project', true)
+      base[k == 'fps' and 'fps' or k == 'width' and 'w' or 'h'] = v
+      mf[k] = v
+    elseif k == 'background' then
+      local r, g, b, a = rgba(v)
+      if not r then error('project: background is not a color', 2) end
+      out.settings[k] = format('#%02x%02x%02x', floor(r * 255 + 0.5), floor(g * 255 + 0.5), floor(b * 255 + 0.5))
+    else error("project has no setting '" .. tostring(k) .. "'; use width, height, fps, background", 2) end
+  end
+end
+-- Adds a file to the project's media, by a path from the script's folder. Returns what media()
+-- does. The file is read after the script's first run, so that run gets a stand-in.
+function mf.import(path)
+  local out = pending_or()
+  path = str(path, 1, 'import')
+  out.imports[#out.imports + 1] = path
+  local name = path:match('[^/]+$') or path
+  return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, pending = true}
 end
 
 function D.begin_script()
@@ -391,18 +870,32 @@ function D.begin_script()
   fns, compiled = {}, {}
   D.fns = fns
   declared = {signals = {}, generators = {}, synths = {}}
-  pending = {signals = {}, generators = {}, synths = {}, clips = {}}
+  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}}
+  if D.reset_scenes then D.reset_scenes() end
 end
+-- The rest of mf is Lua written with the functions above, plus D for what scripts do not see.
+D.rgba, D.xpcall = rgba, xpcall
+function D.load_library(text) setfenv(assert(loadstring(text, '@mf')), base)(D) end
 function D.end_script()
   local out = pending
   pending = nil
+  local function settings(list)
+    local parts = {}
+    for k, v in pairs(list) do parts[#parts + 1] = quote(k) .. ':' .. (type(v) == 'number' and format('%.17g', v) or quote(v)) end
+    return '{' .. concat(parts, ',') .. '}'
+  end
   local function names(list)
     local parts = {}
     for i, n in ipairs(list) do parts[i] = quote(n) end
     return '[' .. concat(parts, ',') .. ']'
   end
+  local scenes = {}
+  for i, s in ipairs(mf.scenes and mf.scenes() or {}) do
+    scenes[i] = '{"name":' .. quote(tostring(s.name)) .. ',"start":' .. format('%.6f', s.start) .. ',"duration":' .. format('%.6f', s.duration) .. ',"line":' .. s.line .. '}'
+  end
   return '{"signals":' .. names(out.signals) .. ',"generators":' .. names(out.generators) .. ',"synths":' .. names(out.synths)
-    .. ',"clips":[' .. concat(out.clips, ',') .. ']}'
+    .. ',"imports":' .. names(out.imports) .. ',"settings":' .. settings(out.settings)
+    .. ',"scenes":[' .. concat(scenes, ',') .. '],"clips":[' .. concat(out.clips, ',') .. ']}'
 end
 -- Each loader returns a function number, or nil and the reason.
 function D.load_chunk(text, name)
@@ -447,10 +940,10 @@ local m = math
 abs, ceil, floor, sqrt, exp, log = m.abs, m.ceil, m.floor, m.sqrt, m.exp, m.log
 sin, cos, tan, asin, acos, atan, atan2 = m.sin, m.cos, m.tan, m.asin, m.acos, m.atan, m.atan2
 min, max, fmod, pow, pi, huge = m.min, m.max, m.fmod, m.pow, m.pi, m.huge
-function clamp(x, a, b) a = a or 0; b = b or 1; if x < a then return a elseif x > b then return b end return x end
-function lerp(a, b, x) return a + (b - a) * x end
-function smoothstep(a, b, x) x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x) end
-function round(x) return floor(x + 0.5) end
+function clamp(x, a, b) if not x then error('clamp needs a number', 2) end a = a or 0; b = b or 1; if x < a then return a elseif x > b then return b end return x end
+function lerp(a, b, x) if not (a and b and x) then error('lerp needs three numbers: from, to, and how far', 2) end return a + (b - a) * x end
+function smoothstep(a, b, x) if not (a and b and x) then error('smoothstep needs three numbers: from, to, x', 2) end x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x) end
+function round(x) if not x then error('round needs a number', 2) end return floor(x + 0.5) end
 function rgb(r, g, b, a) return {r = r, g = g, b = b, a = a or 1} end
 function gray(v, a) return {r = v, g = v, b = v, a = a or 1} end
 function hsv(h, s, v, a)

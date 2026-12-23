@@ -1,0 +1,865 @@
+/// Lua behind mf.music and mf.sfx: instruments, styles and sound effects.
+namespace mf.engine
+
+const SOUNDS: str = r#"
+-- Music and sound effects. Every note is made once, with real filters and envelopes, and kept. A
+-- synth then adds up the notes that overlap each block, so any time can be played on its own.
+local D = ...
+local K = D.K
+local copy, take, fail, known = K.copy, K.take, K.fail, K.known
+local TAU = 2 * pi
+local kept, kept_size = {}, 0
+local settings, sfx, auto_sound
+local played = {}
+
+---------------------------------------------------------------- building blocks
+
+local seed = 1
+local function white() seed = (seed * 16807) % 2147483647; return seed / 1073741823.5 - 1 end
+-- A band-limited saw step at phase p with increment d.
+local function blep(p, d)
+  if p < d then p = p / d; return p + p - p * p - 1 elseif p > 1 - d then p = (p - 1) / d; return p * p + p + p + 1 end
+  return 0
+end
+-- A state-variable filter over a buffer. cut(i) is in Hz; kind is 'low', 'band' or 'high'.
+local function filter(b, n, rate, cut, q, kind)
+  local s1, s2, k = 0, 0, 1 / q
+  local low, band = kind == 'low', kind == 'band'
+  local g, a1, a2, a3 = 0, 0, 0, 0
+  for i = 1, n do
+    if i % 16 == 1 then
+      g = tan(pi * min(cut(i / rate), rate * 0.45) / rate)
+      a1 = 1 / (1 + g * (g + k)); a2 = g * a1; a3 = g * a2
+    end
+    local v3 = b[i] - s2
+    local v1 = a1 * s1 + a2 * v3
+    local v2 = s2 + a2 * s1 + a3 * v3
+    s1, s2 = 2 * v1 - s1, 2 * v2 - s2
+    b[i] = low and v2 or band and v1 or b[i] - k * v1 - v2
+  end
+end
+local function fill(n, f) local b = table.new and table.new(n, 0) or {}; for i = 1, n do b[i] = f(i) end return b end
+local function shape(x) return x / (1 + abs(x)) end
+local function gate(x, dur, attack, release)
+  if x < attack then return x / attack end
+  if x > dur then return max(0, 1 - (x - dur) / release) end
+  return 1
+end
+-- Detuned saws on two channels.
+local function saws(freq, n, rate, voices, spread, width)
+  local L, R = fill(n, function() return 0 end), fill(n, function() return 0 end)
+  for v = 1, voices do
+    local at = voices > 1 and (v - 1) / (voices - 1) * 2 - 1 or 0
+    local d = freq * 2 ^ (at * spread / 1200) / rate
+    local p = hash(v * 7.7 + freq)
+    local l, r = sqrt(0.5 - at * width * 0.5), sqrt(0.5 + at * width * 0.5)
+    local g = 1 / sqrt(voices)
+    for i = 1, n do
+      p = p + d
+      if p >= 1 then p = p - 1 end
+      local s = (2 * p - 1 - blep(p, d)) * g
+      L[i] = L[i] + s * l
+      R[i] = R[i] + s * r
+    end
+  end
+  return L, R
+end
+
+---------------------------------------------------------------- instruments: (freq, seconds, rate, options) to left, right
+
+local I = {}
+function I.kick(f, dur, rate, o)
+  local n, p = floor(rate * 0.42), 0
+  local deep = o.deep or 46
+  return fill(n, function(i)
+    local x = i / rate
+    p = p + (deep + 190 * exp(-x * 32) + 900 * exp(-x * 300)) / rate
+    return shape((sin(p * TAU) * 2.4 * exp(-x * 6.5) + white() * 0.9 * exp(-x * 900)) * min(1, (n - i) / 400)) * 1.25
+  end)
+end
+-- Shorter, and struck with wood, so that a bass has room under it.
+function I.wood_kick(f, dur, rate)
+  local n, p = floor(rate * 0.34), 0
+  local knock = fill(n, function(i) local x = i / rate; return x < 0.04 and white() * exp(-x * 260) or 0 end)
+  filter(knock, n, rate, function() return 2100 end, 1.1, 'band')
+  return fill(n, function(i)
+    local x = i / rate
+    p = p + (49 + 150 * exp(-x * 34) + 700 * exp(-x * 260)) / rate
+    return shape(sin(p * TAU) * 2.7 * exp(-x * 12.5) * min(1, x / 0.0006) + knock[i] * 2.2 + sin(TAU * 410 * x) * 0.35 * exp(-x * 130)) * min(1, (n - i) / 400) * 1.3
+  end)
+end
+function I.soft_kick(f, dur, rate) return I.kick(f, dur, rate, {deep = 42}) end
+function I.snare(f, dur, rate)
+  local n = floor(rate * 0.32)
+  local b = fill(n, function(i) return white() * exp(-i / rate * 15) end)
+  filter(b, n, rate, function() return 1700 end, 0.7, 'high')
+  return fill(n, function(i) local x = i / rate; return shape(b[i] * 1.6 + sin(TAU * (185 * x + 6 * (1 - exp(-x * 40)))) * exp(-x * 24) * 1.3) end)
+end
+function I.clap(f, dur, rate)
+  local n = floor(rate * 0.36)
+  -- Several hands, heard a little differently by each ear.
+  local function side(shift)
+    local b = fill(n, function(i)
+      local x = i / rate
+      local e = exp(-x * 15) * 0.6
+      for k = 0, 2 do local y = x - k * (0.010 + shift); if y >= 0 then e = max(e, exp(-y * 190)) end end
+      return white() * e
+    end)
+    local low = {}
+    for i = 1, n do low[i] = b[i] end
+    filter(b, n, rate, function() return 1700 + shift * 2e5 end, 1.3, 'band')
+    filter(low, n, rate, function() return 780 end, 1.6, 'band')
+    for i = 1, n do b[i] = b[i] * 1.6 + low[i] * 0.8 * exp(-i / rate * 40) end
+    return b
+  end
+  return side(0), side(0.0016)
+end
+-- A few people a step apart in a room: three bursts, no two alike, and the room after them.
+function I.hands(f, dur, rate, o)
+  local n = floor(rate * 0.3)
+  local take = o.take or 0
+  local function side(k)
+    local size, late = {}, {}
+    for j = 0, 2 do size[j] = 0.65 + 0.35 * hash(take * 5.1 + j * 2.3 + k); late[j] = ({0, 0.011, 0.024})[j + 1] + (hash(take * 3.7 + j + k * 1.9) - 0.5) * 0.003 * min(1, j) end
+    local b = fill(n, function(i)
+      local x = i / rate
+      local e = x > late[2] and 0.34 * exp(-(x - late[2]) * 34) or 0
+      for j = 0, 2 do local y = x - late[j]; if y >= 0 then e = max(e, size[j] * exp(-y * 230)) end end
+      return white() * e
+    end)
+    local low, high = {}, {}
+    for i = 1, n do low[i], high[i] = b[i], b[i] end
+    filter(b, n, rate, function() return 1250 + 260 * hash(take + k * 0.3) end, 1.5, 'band')
+    filter(low, n, rate, function() return 560 end, 1.3, 'band')
+    filter(high, n, rate, function() return 3800 end, 0.8, 'band')
+    for i = 1, n do b[i] = shape(b[i] * 2.6 + low[i] * 1.3 * exp(-i / rate * 45) + high[i] * 0.5) * 1.15 * min(1, (n - i) / 600) end
+    return b
+  end
+  return side(0), side(1)
+end
+local function metal(rate, n, decay, cut)
+  local b = fill(n, function(i) return white() * exp(-i / rate * decay) end)
+  filter(b, n, rate, function() return cut end, 0.9, 'high')
+  return b
+end
+function I.hat(f, dur, rate) return metal(rate, floor(rate * 0.09), 62, 8200) end
+function I.open_hat(f, dur, rate) return metal(rate, floor(rate * 0.34), 11, 7400) end
+function I.shaker(f, dur, rate)
+  local n = floor(rate * 0.12)
+  local b = fill(n, function(i) local x = i / rate; return white() * min(1, x / 0.03) * exp(-x * 30) end)
+  filter(b, n, rate, function() return 6000 end, 1.2, 'band')
+  return b
+end
+function I.crash(f, dur, rate)
+  local n = floor(rate * 2.6)
+  -- Clashing square waves give the ring, and noise the wash.
+  local function side(k)
+    local b = metal(rate, n, 2.1, 4800 + k * 500)
+    local ring = fill(n, function(i)
+      local x, v = i / rate, 0
+      for j = 1, 6 do v = v + ((x * (({263, 400, 421, 474, 587, 845})[j] * (3.1 + k * 0.05)) % 1) < 0.5 and 1 or -1) end
+      return v / 6 * exp(-x * 3.2)
+    end)
+    filter(ring, n, rate, function() return 6200 end, 0.8, 'high')
+    for i = 1, n do b[i] = (b[i] * 0.75 + ring[i] * 0.8) * min(1, (n - i) / 4000) end
+    return b
+  end
+  return side(0), side(1)
+end
+function I.tom(f, dur, rate)
+  local n, p = floor(rate * 0.7), 0
+  return fill(n, function(i) local x = i / rate; p = p + (f + f * 0.9 * exp(-x * 22)) / rate; return shape(sin(p * TAU) * 2 * exp(-x * 5.5) + white() * 0.25 * exp(-x * 60)) end)
+end
+function I.sub(f, dur, rate)
+  local n, p = floor(rate * (dur + 0.08)), 0
+  return fill(n, function(i) p = p + f / rate; return shape(1.5 * sin(p * TAU)) * gate(i / rate, dur, 0.006, 0.08) end)
+end
+function I.bass(f, dur, rate, o)
+  local n = floor(rate * (dur + 0.08))
+  local b = saws(f, n, rate, 3, 9, 0)
+  filter(b, n, rate, function(x) return 110 + (o.cut or 1500) * exp(-x * 9) + 260 end, 1.6, 'low')
+  local p = 0
+  return fill(n, function(i) p = p + f / rate; return shape(b[i] * 2.4 + sin(p * TAU) * 0.9) * gate(i / rate, dur, 0.004, 0.07) end)
+end
+function I.growl(f, dur, rate)
+  local n = floor(rate * (dur + 0.1))
+  local b, r = saws(f, n, rate, 5, 26, 0.5)
+  local function cut(x) return 240 + 900 * (0.5 - 0.5 * cos(x * TAU * 4)) end
+  filter(b, n, rate, cut, 2.6, 'low')
+  filter(r, n, rate, cut, 2.6, 'low')
+  return fill(n, function(i) return shape(b[i] * 3.4) * gate(i / rate, dur, 0.01, 0.09) end), fill(n, function(i) return shape(r[i] * 3.4) * gate(i / rate, dur, 0.01, 0.09) end)
+end
+local function saw_chord(f, dur, rate, voices, spread, width, cut, q, attack, release)
+  local n = floor(rate * (dur + release))
+  local l, r = saws(f, n, rate, voices, spread, width)
+  filter(l, n, rate, cut, q, 'low')
+  filter(r, n, rate, cut, q, 'low')
+  for i = 1, n do local g = gate(i / rate, dur, attack, release); l[i] = l[i] * g; r[i] = r[i] * g end
+  return l, r
+end
+function I.supersaw(f, dur, rate, o)
+  local top = o.cut or 5200
+  return saw_chord(f, dur, rate, 7, 22, 0.95, function(x) return 700 + top * exp(-x * 2.2) end, 0.8, 0.005, 0.16)
+end
+function I.pad(f, dur, rate, o)
+  local top = o.cut or 900
+  return saw_chord(f, dur, rate, 5, 15, 1, function(x) return top * (0.7 + 0.5 * sin(x * 1.1 + f)) end, 0.7, min(0.7, dur * 0.4), 1.1)
+end
+function I.strings(f, dur, rate) return saw_chord(f, dur, rate, 5, 11, 0.9, function(x) return 1500 + 900 * min(1, x) end, 0.6, min(0.35, dur * 0.3), 0.6) end
+function I.pluck(f, dur, rate, o)
+  local top = o.cut or 3600
+  local n = floor(rate * 0.5)
+  local b, r = saws(f, n, rate, 2, 8, 0.7)
+  local function cut(x) return 180 + top * exp(-x * 15) end
+  filter(b, n, rate, cut, 1.5, 'low')
+  filter(r, n, rate, cut, 1.5, 'low')
+  for i = 1, n do local g = exp(-i / rate * 7) * min(1, (n - i) / 800); b[i] = b[i] * g; r[i] = r[i] * g end
+  return b, r
+end
+function I.lead(f, dur, rate)
+  local n = floor(rate * (dur + 0.14))
+  local b, r = saws(f, n, rate, 3, 13, 0.6)
+  local function cut(x) return 1300 + 2600 * exp(-x * 5) end
+  filter(b, n, rate, cut, 1.3, 'low')
+  filter(r, n, rate, cut, 1.3, 'low')
+  for i = 1, n do local g = gate(i / rate, dur, 0.008, 0.13); b[i] = b[i] * g; r[i] = r[i] * g end
+  return b, r
+end
+function I.bell(f, dur, rate, o)
+  local n = floor(rate * 1.9)
+  local bright = o.bright or 1
+  return fill(n, function(i)
+    local x = i / rate
+    local m = sin(TAU * f * 3.5 * x) * 1.7 * bright * exp(-x * 5)
+    return (sin(TAU * f * x + m) * exp(-x * 2.6) + 0.25 * sin(TAU * f * 2.003 * x) * exp(-x * 3.6)) * 0.75 * min(1, x / 0.002) * min(1, (n - i) / 900)
+  end)
+end
+function I.keys(f, dur, rate)
+  local n = floor(rate * (min(dur, 2) + 0.7))
+  local function side(d)
+    return fill(n, function(i)
+      local x = i / rate
+      local m = sin(TAU * f * x) * 0.9 * exp(-x * 2.2) + sin(TAU * f * 14 * x) * 0.16 * exp(-x * 22)
+      return sin(TAU * f * d * x + m) * exp(-x * 1.5) * 0.8 * (1 + 0.12 * sin(TAU * 4.6 * x)) * gate(x, dur, 0.003, 0.4)
+    end)
+  end
+  return side(0.9993), side(1.0007)
+end
+function I.marimba(f, dur, rate)
+  local n = floor(rate * min(0.9, 0.22 + 90 / f))
+  local slow = 4.5 + f / 150
+  -- The mallet's knock on the wood, then the bar's three tuned modes.
+  local knock = fill(n, function(i) local x = i / rate; return x < 0.05 and white() * exp(-x * 210) or 0 end)
+  filter(knock, n, rate, function() return min(3200, 700 + f * 1.8) end, 1.4, 'band')
+  return fill(n, function(i)
+    local x = i / rate
+    local tone = sin(TAU * f * x + 0.25 * sin(TAU * f * x) * exp(-x * 14)) * exp(-x * slow)
+    local over = 0.36 * sin(TAU * f * 3.99 * x) * exp(-x * (24 + f / 90)) + 0.13 * sin(TAU * f * 9.2 * x) * exp(-x * 80)
+    return ((tone + over) * min(1, x / 0.0012) + knock[i] * 1.5) * min(1, (n - i) / 500)
+  end)
+end
+function I.block(f, dur, rate)
+  local n = floor(rate * 0.11)
+  return fill(n, function(i) local x = i / rate; return (sin(TAU * f * x) + 0.5 * sin(TAU * f * 1.51 * x)) * exp(-x * 52) * min(1, x / 0.001) end)
+end
+function I.reed(f, dur, rate, o)
+  local n = floor(rate * (dur + 0.12))
+  f = f * 2 ^ ((o.cents or 0) / 1200)
+  local bright, attack = o.bright or 1, min(o.attack or 0.06, dur * 0.35)
+  local p = hash(f)
+  local breath = fill(n, function() return white() end)
+  filter(breath, n, rate, function() return 2300 end, 1.2, 'band')
+  -- Odd harmonics as in a clarinet, brighter while it is blown harder.
+  return fill(n, function(i)
+    local x = i / rate
+    p = p + f * (1 + 0.003 * sin(TAU * 5 * x) * min(1, x * 3)) / rate
+    local e = gate(x, dur, attack, 0.11)
+    -- The tongue lets go of the reed: a chirp of air, then the tone opens.
+    local s = sin(p * TAU) + 0.1 * sin(2 * p * TAU) + e * (0.6 + 0.4 * min(1, x / 0.12)) * bright * (0.5 * sin(3 * p * TAU) + 0.34 * sin(5 * p * TAU) + 0.2 * sin(7 * p * TAU) + 0.1 * sin(9 * p * TAU))
+    return (shape(s * 1.3) + breath[i] * (0.12 + 0.6 * min(1, x / 0.008) * exp(-x * 34))) * 0.75 * e
+  end)
+end
+function I.upright(f, dur, rate)
+  local n = floor(rate * (min(dur, 1.2) + 0.2))
+  -- A finger pulls the string (noise, and a pitch that settles), and higher harmonics die first.
+  local pull = fill(n, function(i) local x = i / rate; return x < 0.09 and white() * exp(-x * 80) or 0 end)
+  filter(pull, n, rate, function(x) return 1250 - 5000 * min(x, 0.09) end, 1, 'band')
+  local p = 0
+  return fill(n, function(i)
+    local x = i / rate
+    p = p + f * (1 + 0.014 * exp(-x * 38)) / rate
+    local s = 0
+    for k = 1, 6 do s = s + sin(TAU * k * p) * ({0.8, 0.95, 0.72, 0.5, 0.3, 0.2})[k] * exp(-x * (1.2 + k * 1.5)) end
+    return (shape(s * 1.5) + pull[i] * 2.1) * gate(x, dur, 0.003, 0.14)
+  end)
+end
+-- Effects.
+function I.riser(f, dur, rate)
+  local n = floor(rate * dur)
+  local l, r = fill(n, white), fill(n, white)
+  local function cut(x) return 260 * 40 ^ (x / dur) end
+  filter(l, n, rate, cut, 1.8, 'band')
+  filter(r, n, rate, cut, 1.8, 'band')
+  local p = 0
+  for i = 1, n do
+    local v = i / n
+    p = p + 110 * 8 ^ v / rate
+    local tone = (2 * (p % 1) - 1) * 0.2 * v
+    local g = v ^ 2 * min(1, (n - i) / 300)
+    l[i] = (l[i] + tone) * g
+    r[i] = (r[i] + tone) * g
+  end
+  return l, r
+end
+function I.whoosh(f, dur, rate, o)
+  local n = floor(rate * dur)
+  local l, r = fill(n, white), fill(n, white)
+  local mid = o.mid or 0.5
+  local function bell(x) local d = (x / dur - mid) * 2.6; return exp(-d * d * 2.2) end
+  local function cut(x) return 220 + (o.top or 3400) * bell(x) end
+  filter(l, n, rate, cut, 1.2, 'band')
+  filter(r, n, rate, cut, 1.2, 'band')
+  for i = 1, n do
+    local x = i / rate
+    local g, side = bell(x) * 1.7 * min(1, (n - i) / 600) * min(1, i / 600), clamp(x / dur)
+    l[i] = l[i] * g * sqrt(1 - side * 0.8)
+    r[i] = r[i] * g * sqrt(0.2 + side * 0.8)
+  end
+  return l, r
+end
+function I.impact(f, dur, rate)
+  local n = floor(rate * 2.4)
+  local a, b = fill(n, white), fill(n, white)
+  local function cut(x) return 160 + 5200 * exp(-x * 9) end
+  filter(a, n, rate, cut, 0.7, 'low')
+  filter(b, n, rate, cut, 0.7, 'low')
+  local p = 0
+  for i = 1, n do
+    local x = i / rate
+    p = p + (34 + 95 * exp(-x * 9)) / rate
+    local body = sin(p * TAU) * exp(-x * 1.9) * 1.5
+    local g = exp(-x * 4.2) * 1.3
+    local tail = min(1, (n - i) / 2000)
+    a[i] = shape((body + a[i] * g) * 1.5) * tail
+    b[i] = shape((body + b[i] * g) * 1.5) * tail
+  end
+  return a, b
+end
+function I.boom(f, dur, rate)
+  local n, p = floor(rate * 2.8), 0
+  return fill(n, function(i) local x = i / rate; p = p + (30 + 40 * exp(-x * 3)) / rate; return shape(sin(p * TAU) * 2.6 * exp(-x * 1.5)) * min(1, (n - i) / 2000) end)
+end
+function I.braam(f, dur, rate)
+  local n = floor(rate * 2.6)
+  local l, r = saws(f, n, rate, 7, 30, 0.9)
+  local function cut(x) return 180 + 2300 * min(1, x * 14) * exp(-x * 1.5) end
+  filter(l, n, rate, cut, 1.4, 'low')
+  filter(r, n, rate, cut, 1.4, 'low')
+  for i = 1, n do local x = i / rate; local g = exp(-x * 1.1) * min(1, x / 0.02) * min(1, (n - i) / 2000); l[i] = shape(l[i] * 4) * g; r[i] = shape(r[i] * 4) * g end
+  return l, r
+end
+function I.pop(f, dur, rate)
+  local n, p = floor(rate * 0.12), 0
+  return fill(n, function(i) local x = i / rate; p = p + (f * (1 + 1.4 * x / 0.12)) / rate; return sin(p * TAU) * exp(-x * 38) * min(1, x / 0.002) end)
+end
+function I.click(f, dur, rate)
+  local n = floor(rate * 0.05)
+  local b = fill(n, function(i) local x = i / rate; return white() * exp(-x * 420) + 0.5 * sin(TAU * 1900 * x) * exp(-x * 170) + (x > 0.03 and white() * 0.35 * exp(-(x - 0.03) * 500) or 0) end)
+  filter(b, n, rate, function() return 900 end, 0.7, 'high')
+  return b
+end
+function I.key(f, dur, rate)
+  local n = floor(rate * 0.05)
+  local b = fill(n, function(i) local x = i / rate; return white() * exp(-x * 260) end)
+  filter(b, n, rate, function() return f end, 1.4, 'band')
+  return fill(n, function(i) return b[i] * 2.2 + sin(TAU * 170 * i / rate) * exp(-i / rate * 130) * 0.3 end)
+end
+function I.tick(f, dur, rate) local n = floor(rate * 0.03); return fill(n, function(i) local x = i / rate; return sin(TAU * f * x) * exp(-x * 220) end) end
+function I.glitch(f, dur, rate)
+  local n = floor(rate * 0.34)
+  local held, last = 0, -1
+  local function side(k)
+    return fill(n, function(i)
+      local x = i / rate
+      local cell = floor(x * 34)
+      if cell ~= last then last = cell; held = hash(cell * 3.7 + k) end
+      if held < 0.3 then return 0 end
+      local s = held > 0.65 and (floor(x * (300 + 2600 * held)) % 2 * 2 - 1) * 0.5 or white() * 0.7
+      return floor(s * 6) / 6 * (1 - i / n)
+    end)
+  end
+  return side(1), side(2)
+end
+function I.reverse(f, dur, rate)
+  local l, r = I.crash(0, 0, rate)
+  local n = floor(rate * dur)
+  local function back(b) return fill(n, function(i) return (b[floor((n - i) / n * #b * 0.6) + 1] or 0) * (i / n) end) end
+  return back(l), back(r)
+end
+
+local function note(rate, name, freq, dur, o)
+  local key = name .. ':' .. floor(freq * 100) .. ':' .. floor(dur * 1000) .. ':' .. (o.cut or 0) .. ':' .. (o.top or 0) .. ':' .. (o.bright or 0) .. ':' .. (o.take or 0) .. ':' .. (o.cents or 0) .. ':' .. (o.attack or 0) .. ':' .. rate
+  local b = kept[key]
+  if not b then
+    seed = 12345 + floor(freq * 7) % 1000
+    local l, r = I[name](freq, dur, rate, o)
+    b = {l, r or l, #l}
+    if kept_size > 40e6 then kept, kept_size = {}, 0 end
+    kept[key] = b
+    kept_size = kept_size + #l * 2
+  end
+  return b
+end
+
+---------------------------------------------------------------- buses
+
+-- Events: {time, instrument, freq, seconds, gain, pan, options}. Returns a block synth.
+local function player(events, duck, fade_from, fade_to)
+  local cells = {}
+  local ready = 0
+  for _, e in ipairs(events) do
+    -- Long enough for any tail.
+    local from, to = floor(e[1]), floor(e[1] + e[4] + 3)
+    for k = from, to do local c = cells[k]; if not c then c = {}; cells[k] = c end c[#c + 1] = e end
+  end
+  local function mix(out, L, R, first, n, i0, gl, gr)
+    for i = i0, n - 1 do
+      local v = L[first + i]
+      if v == nil then break end
+      out[i * 2 + 1] = out[i * 2 + 1] + v * gl
+      out[i * 2 + 2] = out[i * 2 + 2] + R[first + i] * gr
+    end
+  end
+  local function shape_gain(out, t0, rate, n)
+    for i = 0, n - 1 do
+      local time = t0 + i / rate
+      local g = 1
+      if fade_from and time > fade_from then g = clamp((fade_to - time) / (fade_to - fade_from)); g = g * g end
+      if duck then
+        local k = duck.at[floor(time / duck.step + 1e-6)]
+        if k then local since = time - k; if since >= 0 then g = g * (1 - duck.depth * exp(-since * 9)) end end
+      end
+      out[i * 2 + 1] = out[i * 2 + 1] * g
+      out[i * 2 + 2] = out[i * 2 + 2] * g
+    end
+  end
+  return function(out, t0, rate, n)
+    local last = nil
+    for k = floor(t0), floor(t0 + n / rate) do
+      for _, e in ipairs(cells[k] or {}) do
+        -- An event is in every second it covers, so take it only in the first.
+        if last == nil or e[1] >= last then
+          local at = e[1] - t0
+          local b = at < n / rate and note(rate, e[2], e[3], e[4], e[7]) or nil
+          if b then
+            local shift = floor(at * rate + 0.5)
+            local i0 = max(0, shift)
+            if i0 < n and i0 - shift < b[3] then
+              local pan = e[6]
+              mix(out, b[1], b[2], 1 - shift, n, i0, e[5] * min(1, 1 - pan), e[5] * min(1, 1 + pan))
+            end
+          end
+        end
+      end
+      last = k + 1
+    end
+    if duck or fade_from then shape_gain(out, t0, rate, n) end
+  end
+end
+
+---------------------------------------------------------------- harmony
+
+local NOTES = {c = 0, d = 2, e = 4, f = 5, g = 7, a = 9, b = 11}
+local SCALES = {minor = {0, 2, 3, 5, 7, 8, 10}, major = {0, 2, 4, 5, 7, 9, 11}, dorian = {0, 2, 3, 5, 7, 9, 10}, phrygian = {0, 1, 3, 5, 7, 8, 10}, lydian = {0, 2, 4, 6, 7, 9, 11}, mixolydian = {0, 2, 4, 5, 7, 9, 10}}
+local ROMAN = {i = 1, ii = 2, iii = 3, iv = 4, v = 5, vi = 6, vii = 7}
+local function hz(m) return 440 * 2 ^ ((m - 69) / 12) end
+local function read_key(s)
+  local n, sign, scale = tostring(s):lower():match('^%s*([a-g])([\35b]?)%s*(%a*)')
+  if not n then fail("'" .. tostring(s) .. "' is not a key; write it like 'A minor' or 'F# major'") end
+  if scale == '' then scale = 'minor' end
+  return 48 + NOTES[n] + (sign == '\35' and 1 or sign == 'b' and -1 or 0), known(SCALES, scale, 'scale')
+end
+-- The note `degree` steps up the scale, from 1.
+local function step(root, scale, degree)
+  local d = degree - 1
+  return root + 12 * floor(d / 7) + scale[d % 7 + 1]
+end
+
+---------------------------------------------------------------- styles
+
+-- What plays in each kind of section.
+local STYLES = {
+  minimal = {bpm = 126, chords = 'i VII VI VII', key = 'D dorian', kick = 'wood_kick', chord = 'marimba', duck = 0.3, air = 1.7, sections = {
+    intro = {'marimba'}, verse = {'marimba', 'marimba_high', 'block'}, build = {'marimba', 'marimba_high', 'block', 'clapping', 'reeds', 'shaker', 'tremolo'},
+    drop = {'stab', 'marimba', 'marimba_high', 'block', 'clapping', 'kick', 'hat', 'upright', 'reeds', 'tune'}, ['break'] = {'marimba', 'reeds'}, outro = {'stab', 'marimba', 'upright'}}},
+  hype = {bpm = 128, chords = 'i VI III VII', kick = 'kick', chord = 'supersaw', sections = {
+    intro = {'pad', 'arp', 'boom'}, verse = {'kick', 'hat', 'bass', 'arp', 'pad'}, build = {'pad', 'arp', 'clap', 'roll', 'riser'},
+    drop = {'crash', 'kick', 'clap', 'hat', 'open_hat', 'bass', 'chords', 'arp', 'lead'}, ['break'] = {'pad', 'bell', 'boom'}, outro = {'crash', 'pad', 'arp', 'boom'}}},
+  trap = {bpm = 140, chords = 'i i VI v', kick = 'kick', chord = 'strings', half = true, sections = {
+    intro = {'pad', 'bell'}, verse = {'kick', 'snare', 'hat', 'sub', 'bell'}, build = {'pad', 'roll', 'riser', 'bell'},
+    drop = {'crash', 'kick', 'snare', 'hat', 'sub', 'growl', 'bell', 'chords'}, ['break'] = {'pad', 'bell'}, outro = {'boom', 'pad', 'bell'}}},
+  cinematic = {bpm = 96, chords = 'i VI iv V', kick = 'kick', chord = 'strings', sections = {
+    intro = {'pad', 'boom'}, verse = {'pad', 'strings', 'pulse', 'tom'}, build = {'strings', 'pulse', 'tom', 'riser', 'roll'},
+    drop = {'crash', 'braam', 'tom', 'strings', 'pulse', 'boom', 'sub'}, ['break'] = {'pad', 'bell'}, outro = {'braam', 'pad', 'bell'}}},
+  upbeat = {bpm = 116, chords = 'I V vi IV', key = 'C major', kick = 'kick', chord = 'pluck', sections = {
+    intro = {'keys', 'shaker'}, verse = {'kick', 'keys', 'bass', 'shaker', 'arp'}, build = {'keys', 'clap', 'arp', 'roll', 'riser'},
+    drop = {'crash', 'kick', 'clap', 'hat', 'bass', 'keys', 'arp', 'bell'}, ['break'] = {'keys', 'bell'}, outro = {'keys', 'bell', 'pad'}}},
+  chill = {bpm = 84, chords = 'ii v I vi', key = 'C major', kick = 'soft_kick', chord = 'keys', swing = 0.16, half = true, sections = {
+    intro = {'keys', 'pad'}, verse = {'kick', 'snare', 'hat', 'keys', 'sub'}, build = {'keys', 'hat', 'pad'},
+    drop = {'kick', 'snare', 'hat', 'keys', 'sub', 'bell', 'pad'}, ['break'] = {'keys', 'pad'}, outro = {'keys', 'pad', 'bell'}}},
+  ambient = {bpm = 72, chords = 'I iii IV vi', key = 'D major', kick = 'soft_kick', chord = 'pad', sections = {
+    intro = {'pad'}, verse = {'pad', 'bell'}, build = {'pad', 'strings', 'bell'}, drop = {'pad', 'strings', 'bell', 'sub', 'arp'}, ['break'] = {'pad', 'bell'}, outro = {'pad', 'bell'}}},
+}
+-- Layers: (add, bar start, seconds a beat, chord, context). add(bus, time, instrument, freq, seconds, gain, pan, options)
+local L = {}
+function L.kick(add, at, q, ch, c)
+  if c.style.half then for _, b in ipairs(c.bar % 2 == 0 and {0, 1.75, 2.5} or {0, 0.75, 2.5}) do add('drums', at + b * q, c.style.kick, 0, 0.4, 0.95) end
+  else for b = 0, 3 do add('drums', at + b * q, c.style.kick, 0, 0.4, 0.95) end end
+end
+function L.clap(add, at, q, ch, c) for _, b in ipairs(c.style.half and {2} or {1, 3}) do add('drums', at + b * q, 'clap', 0, 0.3, 0.55) end end
+function L.snare(add, at, q, ch, c) for _, b in ipairs(c.style.half and {2} or {1, 3}) do add('drums', at + b * q, 'snare', 0, 0.3, 0.6) end end
+function L.hat(add, at, q, ch, c)
+  for i = 0, 15 do
+    local late = i % 2 == 1 and (c.style.swing or 0) * q / 2 or 0
+    if not c.style.swing or i % 2 == 0 or hash(i + c.bar * 3) > 0.4 then add('drums', at + i * q / 4 + late, 'hat', 0, 0.08, (c.style.air or 1) * (i % 4 == 2 and 0.3 or 0.17) * (0.8 + 0.4 * hash(i + c.bar * 17)), 0.18 * (i % 2 * 2 - 1)) end
+  end
+  if c.style.half and c.bar % 2 == 1 then for i = 0, 5 do add('drums', at + (3 + i / 6) * q, 'hat', 0, 0.08, 0.12 + 0.03 * i, 0) end end
+end
+function L.open_hat(add, at, q) for b = 0, 3 do add('drums', at + (b + 0.5) * q, 'open_hat', 0, 0.3, 0.24, 0.1) end end
+function L.shaker(add, at, q, ch, c)
+  -- Like a hand: the light shakes come a little late, and no two are the same.
+  for i = 0, 7 do
+    local v = hash(i * 1.7 + c.place * 8)
+    add('drums', at + i * q / 2 + (i % 2 == 0 and i > 0 and 0.006 + 0.008 * v or 0), 'shaker', 0, 0.12, (c.style.air or 1) * (i % 2 == 0 and 0.26 or 0.46) * (0.82 + 0.36 * v), -0.35)
+  end
+end
+function L.tom(add, at, q, ch, c) for i, b in ipairs{0, 0.75, 1.5, 2.5, 3, 3.5} do add('drums', at + b * q, 'tom', ({82, 82, 98, 73, 110, 98})[i], 0.6, i == 1 and 0.75 or 0.5, ({0, -0.3, 0.3, 0, -0.4, 0.4})[i]) end end
+function L.crash(add, at, q, ch, c) if c.first then add('drums', at, 'crash', 0, 2.6, 0.42) end end
+function L.roll(add, at, q, ch, c)
+  local left = c.count - c.bar
+  local n = left <= 1 and 16 or left <= 2 and 8 or 4
+  for i = 0, n - 1 do
+    local v = ((c.bar + i / n) / c.count) ^ 1.4
+    add('drums', at + i * 4 * q / n, 'snare', 0, 0.2, 0.1 + 0.42 * v)
+  end
+end
+function L.riser(add, at, q, ch, c) if c.first then add('sfx', at, 'riser', 0, c.count * 4 * q, 0.5) end end
+function L.boom(add, at, q, ch, c) if c.first then add('sfx', at, 'boom', 0, 2.8, 0.7) end end
+function L.braam(add, at, q, ch, c) if c.bar % 2 == 0 then add('music', at, 'braam', hz(ch.root - 12), 2.4, 0.6) end end
+function L.bass(add, at, q, ch, c)
+  for i = 0, 7 do add('bass', at + i * q / 2, 'bass', hz(ch.root - 12 + (i == 7 and 12 or 0)), q * 0.42, i % 2 == 0 and 0.45 or 0.62) end
+end
+function L.growl(add, at, q, ch, c) if c.bar % 2 == 0 then add('bass', at, 'growl', hz(ch.root - 12), q * 1.6, 0.34) end add('bass', at + 2.5 * q, 'growl', hz(ch.root - 12), q * 0.7, 0.3) end
+function L.sub(add, at, q, ch, c)
+  if c.style.half then add('bass', at, 'sub', hz(ch.root - 24), q * 1.6, 0.8); add('bass', at + 2.5 * q, 'sub', hz(ch.root - 24), q * 1.3, 0.75)
+  else add('bass', at, 'sub', hz(ch.root - 24), q * 3.8, 0.6) end
+end
+function L.pulse(add, at, q, ch, c) for i = 0, 7 do add('bass', at + i * q / 2, 'pluck', hz(ch.root - 12), q * 0.4, i % 4 == 0 and 0.6 or 0.4, 0, {cut = 1400}) end end
+function L.pad(add, at, q, ch, c) for i, n in ipairs(ch.notes) do add('music', at, 'pad', hz(n), 4 * q, 0.27, (i - 2) * 0.3, {cut = 700 + 900 * c.energy}) end end
+function L.strings(add, at, q, ch, c) for i, n in ipairs(ch.notes) do add('music', at, 'strings', hz(n), 4 * q, 0.25, (i - 2) * 0.3) end add('music', at, 'strings', hz(ch.notes[1] + 12), 4 * q, 0.14) end
+function L.chords(add, at, q, ch, c)
+  local name = c.style.chord
+  if name == 'supersaw' then
+    for _, b in ipairs{0, 0.75, 1.5, 2.5, 3.25} do for i, n in ipairs(ch.notes) do add('music', at + b * q, name, hz(n), q * (b == 1.5 and 0.8 or 0.55), 0.2, (i - 2) * 0.15) end end
+  else for i, n in ipairs(ch.notes) do add('music', at, name, hz(n), 3.8 * q, 0.22, (i - 2) * 0.3) end end
+end
+function L.keys(add, at, q, ch, c)
+  local late = (c.style.swing or 0) * q / 2
+  for i, n in ipairs(ch.notes) do
+    add('music', at + (i - 1) * 0.012, 'keys', hz(n), q * 1.7, 0.24, (i - 2.5) * 0.2)
+    add('music', at + 2.5 * q + late + (i - 1) * 0.012, 'keys', hz(n), q * 1.2, 0.18, (i - 2.5) * 0.2)
+  end
+end
+function L.arp(add, at, q, ch, c)
+  local order = {1, 2, 3, 2, 4, 3, 2, 3, 1, 3, 2, 4, 3, 2, 4, 3}
+  for i = 1, 16 do
+    local k = order[i]
+    local n = k > #ch.notes and ch.notes[1] + 12 or ch.notes[k]
+    add('music', at + (i - 1) * q / 4, 'pluck', hz(n + 12), q / 4, (i % 4 == 1 and 0.3 or 0.2), i % 2 == 0 and 0.45 or -0.45, {cut = 900 + 3600 * c.energy * (c.kind == 'build' and (c.bar + i / 16) / c.count + 0.3 or 1)})
+  end
+end
+local MOTIF = {{0, 5, 0.7}, {0.75, 5, 0.7}, {1.5, 7, 0.9}, {2.5, 4, 0.45}, {3, 5, 0.9}}
+local MOTIF2 = {{0, 8, 0.7}, {0.75, 7, 0.7}, {1.5, 5, 0.9}, {2.5, 4, 0.45}, {3, 3, 0.9}}
+function L.lead(add, at, q, ch, c)
+  for _, m in ipairs(c.bar % 2 == 0 and MOTIF or MOTIF2) do add('music', at + m[1] * q, 'lead', hz(step(c.root, c.scale, m[2] + (ch.degree % 7 > 4 and 0 or 0)) + 12), m[3] * q, 0.2, 0.05) end
+end
+function L.bell(add, at, q, ch, c)
+  for i = 0, 3 do
+    local r = hash(c.bar * 5.3 + i * 2.1)
+    if r > 0.3 then add('music', at + (i + (r > 0.7 and 0.5 or 0)) * q, 'bell', hz(ch.notes[floor(r * 97) % #ch.notes + 1] + 24), 1.8, 0.16, r * 1.2 - 0.7, {bright = 0.7}) end
+  end
+end
+-- Patterns 12 steps long over bars of 16, so that voices drift against each other and meet again.
+local PATTERN = {1, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0}
+local function weave(c, shift, f) for i = 0, 15 do local n = c.place * 16 + i; if PATTERN[(n + shift) % 12 + 1] == 1 then f(i, n) end end end
+function L.marimba(add, at, q, ch, c)
+  local walk = {1, 3, 2, 4, 1, 2, 3, 1, 4, 2, 3, 2}
+  weave(c, 0, function(i, n) local k = walk[n % 12 + 1]; local m = k > #ch.notes and ch.notes[1] + 12 or ch.notes[k]; add('music', at + i * q / 4, 'marimba', hz(m), q / 4, n % 12 == 0 and 0.62 or 0.42, -0.4) end)
+end
+function L.marimba_high(add, at, q, ch, c)
+  local walk = {3, 1, 4, 2, 3, 4, 1, 3, 2, 4, 1, 2}
+  weave(c, 5, function(i, n) local k = walk[n % 12 + 1]; local m = k > #ch.notes and ch.notes[1] + 12 or ch.notes[k]; add('music', at + i * q / 4, 'marimba', hz(m + 12), q / 4, n % 12 == 7 and 0.28 or 0.21, 0.45) end)
+end
+function L.clapping(add, at, q, ch, c) weave(c, floor(c.place / 2) % 12, function(i, n)
+  -- The accents in the middle, and the answers from either side.
+  local main = i % 4 == 0
+  add('drums', at + i * q / 4, 'hands', 0, 0.3, main and 1.1 or 0.58, main and 0 or (n % 2 == 0 and 0.45 or -0.45), {take = n % 4})
+end) end
+function L.block(add, at, q, ch, c) weave(c, 3, function(i, n) add('drums', at + i * q / 4, 'block', n % 2 == 0 and 820 or 1090, 0.1, 0.2, -0.3) end) end
+function L.upright(add, at, q, ch, c)
+  local walk = c.bar % 2 == 0 and {{0, 0, 1.3}, {1.5, 0, 0.4}, {2, 7, 0.8}, {3, 12, 0.4}, {3.5, 7, 0.4}} or {{0, 0, 0.7}, {0.75, 12, 0.3}, {1.5, 7, 0.45}, {2.5, 0, 0.4}, {3, 7, 0.35}, {3.5, 12, 0.35}}
+  for i, b in ipairs(walk) do add('bass', at + b[1] * q, 'upright', hz(ch.root - 12 + b[2]), b[3] * q, (i == 1 and 0.8 or 0.66) * (0.86 + 0.28 * hash(i * 3.1 + c.place))) end
+end
+function L.reeds(add, at, q, ch, c) for i, n in ipairs(ch.notes) do for b = 0, 7 do 
+  local v = sin((b + 0.5) / 8 * pi)
+  -- Players do not start together.
+  local late = (({0, 0.013, 0.021, 0.009})[(i + b) % 4 + 1])
+  add('music', at + b * q / 2 + late, 'reed', hz(n), q * 0.4, 0.05 + 0.1 * v, (i - 2) * 0.35, {cents = (i - 2) * 4, attack = 0.02 + 0.025 * hash(b + i * 2.1), bright = 0.45 + 0.75 * v})
+end end end
+-- A melody of chord notes for the reeds, two bars long. line = 2 is another, which climbs.
+function L.tune(add, at, q, ch, c)
+  local line = c.opt.line == 2 and (c.bar % 2 == 0 and {{2, 2, 0.45}, {2.5, 3, 0.45}, {3, 4, 0.9}} or {{0, 5, 0.9}, {1, 4, 0.45}, {1.5, 5, 0.45}, {2, 6, 0.9}, {3, 5, 0.4}}) or c.place % 2 == 0 and {{0, 3, 1.3}, {1.5, 2, 0.9}, {2.5, 3, 0.45}, {3, 4, 0.9}} or {{0, 3, 0.9}, {1, 2, 0.45}, {1.5, 1, 1.4}, {3, 2, 0.45}, {3.5, 3, 0.45}}
+  for _, m in ipairs(line) do
+    local n = ch.notes[(m[2] - 1) % #ch.notes + 1] + 12 * floor((m[2] - 1) / #ch.notes)
+    add('music', at + m[1] * q, 'reed', hz(n + 12), m[3] * q, 0.15, 0.1)
+    add('music', at + m[1] * q, 'marimba', hz(n + 12), q / 4, 0.4, 0.1)
+  end
+end
+-- A mallet roll that grows over a section's last two beats, into the next one.
+function L.tremolo(add, at, q, ch, c)
+  if c.bar ~= c.count - 1 then return end
+  local n = 16
+  for i = 0, n - 1 do
+    local v = (i + 1) / n
+    add('music', at + (2 + i / 8) * q, 'marimba', hz(ch.notes[i % 2 == 0 and 1 or 3] + (v > 0.5 and 12 or 0)), q / 4, 0.05 + 0.4 * v * v, i % 2 == 0 and -0.3 or 0.3)
+  end
+end
+-- A quick run up into the next beat. at = the beats of the section it plays on; the last unless given.
+function L.fill(add, at, q, ch, c)
+  for _, b in ipairs(c.opt.at or {c.count * 4 - 1}) do
+    if floor(b / 4) == c.bar then
+      for i = 0, 3 do
+        local n = ch.notes[i % #ch.notes + 1] + 12 + 12 * floor(i / #ch.notes)
+        add('music', at + (b % 4 + i / 4) * q, 'marimba', hz(n), q / 4, 0.34 + 0.07 * i, 0.35 - 0.2 * i)
+        add('music', at + (b % 4 + i / 4) * q, 'marimba', hz(n + 12), q / 4, 0.16 + 0.04 * i, 0.2 * i - 0.35)
+      end
+    end
+  end
+end
+-- The whole band at once, left to ring, on a section's first beat or the beats in at.
+local function stab(add, at, q, ch, c, beat)
+  -- The kick and bass may be there already.
+  if not c.has('kick', beat) then add('drums', at, c.style.kick, 0, 0.4, 0.95) end
+  add('drums', at, 'crash', 0, 2.6, 0.2)
+  if not (c.has('upright', beat) or c.has('bass', beat) or c.has('sub', beat)) then add('bass', at, 'upright', hz(ch.root - 12), 1.2, 0.85) end
+  for i, n in ipairs(ch.notes) do
+    add('music', at, 'marimba', hz(n), 1, 0.36, (i - 2) * 0.3)
+    add('music', at, 'marimba', hz(n + 12), 1, 0.22, (2 - i) * 0.3)
+    add('music', at, 'reed', hz(n), 0.5, 0.12, (i - 2) * 0.35)
+  end
+end
+function L.stab(add, at, q, ch, c)
+  for _, b in ipairs(c.opt.at or {0}) do if floor(b / 4) == c.bar then stab(add, at + b % 4 * q, q, ch, c, b) end end
+end
+K.layers, K.styles = L, STYLES
+
+local LIFT = {intro = 0.3, verse = 0.6, build = 0.6, drop = 1, ['break'] = 0.35, outro = 0.4}
+-- mf.music{style = 'hype', bpm = 128, key = 'A minor', chords = 'i VI III VII',
+--   sections = {{'intro', 4}, {'build', 4}, {'drop', 8}, {'outro', 4}}, gain = 0}
+-- Sections count bars, and the last goes on to the end. rest = 0.5 silences a section's last half beat. Call it before the scenes, since it sets
+-- the tempo that beats and bars count in.
+function mf.music(o)
+  if type(o) == 'string' then o = {style = o} end
+  o = copy(o or {})
+  local style = known(STYLES, o.style or 'hype', 'music style')
+  o.style = style
+  K.tempo.bpm = o.bpm or style.bpm
+  K.tempo.set = true
+  o.root, o.scale = read_key(o.key or style.key or 'A minor')
+  o.degrees = {}
+  for name in tostring(o.chords or style.chords):gmatch('[%a]+') do o.degrees[#o.degrees + 1] = ROMAN[name:lower()] or fail("'" .. name .. "' is not a chord; write them like 'i VI III VII'") end
+  if #o.degrees == 0 then fail('chords is empty') end
+  for i, s in ipairs(o.sections or {}) do
+    if type(s) ~= 'table' or type(s[1]) ~= 'string' then fail('a section is written {"drop", bars}') end
+    if not s.layers then known(style.sections, s[1], 'section') end
+    for k in pairs(s) do if k ~= 1 and k ~= 2 and k ~= 'layers' and k ~= 'energy' and k ~= 'rest' then fail("a section has no option '" .. tostring(k) .. "'; use layers, rest, energy") end end
+    for _, l in ipairs(s.layers or {}) do
+      if type(l) == 'table' then
+        for k in pairs(l) do if k ~= 1 and k ~= 'from' and k ~= 'at' and k ~= 'line' then fail("a layer has no option '" .. tostring(k) .. "'; use from, at, line") end end
+        if l.at and type(l.at) ~= 'table' then fail('at is a list of beats, such as {0, 2}') end
+        l = l[1]
+      end
+      known(L, l, 'music layer')
+    end
+  end
+  settings = o
+  -- With sections the notes are known now, and scenes can be built around them.
+  local bars = 0
+  for _, s in ipairs(o.sections or {}) do bars = bars + (s[2] or 4) end
+  if bars > 0 then K.compose(o, bars * 240 / K.tempo.bpm) end
+end
+-- One sound at a time: mf.sfx('impact', 3.2, {gain = -3, pan = 0}).
+local SFX = {
+  whoosh = {'whoosh', 0.75, -5, lead = 0.4}, swish = {'whoosh', 0.42, -9, lead = 0.2, top = 5200}, impact = {'impact', 2, -4}, boom = {'boom', 2, -4}, braam = {'braam', 2, -5, freq = 55},
+  riser = {'riser', 2, -8}, reverse = {'reverse', 1.2, -8}, pop = {'pop', 0.1, -9, freq = 520}, click = {'click', 0.05, -6}, tick = {'tick', 0.03, -14, freq = 2400}, glitch = {'glitch', 0.3, -9, lead = 0.14},
+  sparkle = {'bell', 1.5, -12, freq = 1568}, chime = {'bell', 1.5, -9, freq = 784}, crash = {'crash', 2.4, -9}, kick = {'kick', 0.4, -4}, clap = {'clap', 0.3, -7}, key = {'key', 0.05, -12, freq = 2600}, knock = {'block', 0.1, 0, freq = 520},
+}
+function mf.sfx(name, time, o)
+  if name ~= 'typing' and name ~= 'ticks' then known(SFX, name, 'sound') end
+  if type(time) ~= 'number' then fail('mf.sfx needs a time in seconds') end
+  sfx[#sfx + 1] = {name = name, time = time, o = o or {}}
+end
+-- mf.sound(false) stops the sounds that transitions, typing and clicks make by themselves.
+function mf.sound(on) auto_sound = on ~= false end
+function K.reset_sound() settings, sfx, auto_sound, played = nil, {}, true, {} end
+-- The notes a layer of the music plays, in order, as {time, midi, freq, dur, gain}. With sections
+-- they are known from mf.music on. Without, the length of the video decides them, so read them
+-- where things are drawn: in s:draw or in a property function.
+function mf.notes(name)
+  local list = played[name]
+  if not list then known(L, name, 'music layer'); return {} end
+  if not list.sorted then table.sort(list, function(a, b) return a.time < b.time end); list.sorted = true end
+  return list
+end
+-- How long ago a layer last played, and which note it was: local ago, note = mf.last('kick', t)
+function mf.last(name, time)
+  local list = mf.notes(name)
+  local lo, hi = 1, #list
+  if hi == 0 or list[1].time > time then return 1e9, nil, 0 end
+  while lo < hi do local m = floor((lo + hi + 1) / 2); if list[m].time <= time then lo = m else hi = m - 1 end end
+  return time - list[lo].time, list[lo], lo
+end
+-- 1 when a layer plays, falling to 0 in about `length` seconds.
+function mf.hit(name, time, length) local ago = mf.last(name, time or t); return ago > 60 and 0 or exp(-ago * 4 / (length or 0.4)) end
+
+local function db(g) return 10 ^ (g / 20) end
+local SFX_LEVEL = -6
+local function add_sfx(list, s)
+  local o = s.o
+  if s.name == 'typing' then
+    local T, i = o.dur or 1, 0
+    local at = 0
+    while at < T and i < 400 do
+      local e = SFX.key
+      list[#list + 1] = {s.time + at, 'key', 1900 + 300 * floor(hash(i * 1.3 + s.time) * 6), 0.05, db(SFX_LEVEL + e[3] + (o.gain or 0) + 6) * (0.6 + 0.6 * hash(i * 3.1)), 0.3 * hash(i * 7) - 0.15, {}}
+      at = at + 0.045 + 0.05 * hash(i * 2.7 + s.time)
+      i = i + 1
+    end
+    return
+  end
+  if s.name == 'ticks' then
+    local T, n = o.dur or 1, 16
+    for i = 0, n - 1 do list[#list + 1] = {s.time + T * (i / n) ^ 1.8, 'tick', 1900 + i * 60, 0.03, db(SFX_LEVEL - 14 + (o.gain or 0) + 8), 0, {}} end
+    return
+  end
+  local e = SFX[s.name]
+  local length = o.length or e[2]
+  local lead = (o.lead or e.lead or 0) * (length / e[2])
+  if s.name == 'sparkle' then
+    for i, k in ipairs{1, 1.25, 1.5, 2} do list[#list + 1] = {s.time + (i - 1) * 0.055, 'bell', (o.freq or e.freq) * k, 1.5, db(SFX_LEVEL + e[3] + (o.gain or 0)), (i - 2.5) * 0.3, {}} end
+    return
+  end
+  if (s.name == 'riser' or s.name == 'reverse') and o.ends ~= false then lead = length end
+  -- Whooshes are loudest at their time, and risers end at theirs.
+  list[#list + 1] = {max(0, s.time - lead), e[1], (o.freq or e.freq or 100) * (o.pitch or 1), length, db(SFX_LEVEL + e[3] + (o.gain or 0)), o.pan or 0, {top = e.top}}
+end
+
+-- Writes the notes of the first `total` seconds.
+function K.compose(o, total)
+  played = {}
+  local bus = {drums = {}, bass = {}, music = {}, sfx = {}}
+  local kicks = {}
+  local layer = ''
+  if o then
+    local q = 60 / K.tempo.bpm
+    local length = 4 * q
+    local bars = math.ceil(total / length - 1e-6)
+    local sections = o.sections
+    if not sections then
+      local function even(x) return max(1, floor(x / 2 + 0.5) * 2) end
+      if bars < 4 then sections = {{'drop', bars}}
+      else
+        local a, b = even(bars * 0.2), even(bars * 0.15)
+        sections = {{'intro', a}, {'build', b}, {'drop', max(1, bars - a - b - max(1, floor(bars * 0.15)))}, {'outro', bars}}
+      end
+    end
+    local at = 0
+    local level = db((o.gain or 0) - 9.6)
+    local quiet, silent = 1e9, -1
+    local function add(b, time, name, freq, dur, gain, pan, opts)
+      if time > quiet - 0.01 or time < silent - 0.01 then return end
+      if layer == 'kick' then kicks[#kicks + 1] = time end
+      if time < total + 0.01 then
+        local list = played[layer]
+        if not list then list = {}; played[layer] = list end
+        list[#list + 1] = {time = time, freq = freq, midi = freq > 0 and 69 + 12 * log(freq / 440) / log(2) or 0, dur = dur, gain = gain, sound = name}
+      end
+      if time < total + 0.01 then bus[b][#bus[b] + 1] = {time, name, freq, dur, gain * level, pan or 0, opts or {}} end
+    end
+    for i, s in ipairs(sections) do
+      local count = i == #sections and max(s[2] or 0, bars - at) or s[2] or 4
+      local layers = s.layers or o.style.sections[s[1]]
+      quiet = s.rest and (at + count) * length - s.rest * q or 1e9
+      for b = 0, count - 1 do
+        if at + b >= bars then break end
+        local degree = o.degrees[(at + b) % #o.degrees + 1]
+        local ch = {degree = degree, root = step(o.root, o.scale, degree), notes = {}}
+        if ch.root > o.root + 6 then ch.root = ch.root - 12 end
+        for k, d in ipairs{0, 2, 4, 6} do
+          if k < 4 or o.style.chord == 'keys' or o.style.chord == 'pad' then
+            local n = step(o.root, o.scale, degree + d) + 12
+            while n > o.root + 21 do n = n - 12 end
+            ch.notes[#ch.notes + 1] = n
+          end
+        end
+        table.sort(ch.notes)
+        local c = {place = at + b, bar = b, count = count, first = b == 0, style = o.style, energy = s.energy or LIFT[s[1]] or 0.6, kind = s[1], root = o.root, scale = o.scale, opt = {}}
+        function c.has(name, beat)
+          for _, l in ipairs(layers) do
+            if l == name or type(l) == 'table' and l[1] == name and (l.from or 0) <= beat then return true end
+          end
+        end
+        for _, l in ipairs(layers) do
+          c.opt = type(l) == 'table' and l or {}
+          layer = c.opt[1] or l
+          silent = at * length + (c.opt.from or 0) * q
+          L[layer](add, (at + b) * length, q, ch, c)
+        end
+      end
+      at = at + count
+    end
+  end
+  return bus, kicks
+end
+function K.finish_sound(total)
+  if total <= 0 then return end
+  local o = settings
+  local bus, kicks = K.compose(o, total)
+  for _, s in ipairs(sfx) do add_sfx(bus.sfx, s) end
+  if auto_sound then for _, s in ipairs(K.cues()) do add_sfx(bus.sfx, s) end end
+  local duck
+  if #kicks > 0 then
+    table.sort(kicks)
+    duck = {at = {}, step = 60 / K.tempo.bpm / 4, depth = o.duck or o.style.duck or 0.6}
+    local last, k = nil, 1
+    for cell = 0, math.ceil(total / duck.step) + 1 do
+      while kicks[k] and kicks[k] <= (cell + 0.5) * duck.step do last = kicks[k]; k = k + 1 end
+      if last and (cell * duck.step - last) < 1.5 then duck.at[cell] = last end
+    end
+  end
+  local fade = o and (o.fade or 1.2) or nil
+  local function place(name, list, ducked, effects)
+    if #list == 0 then return end
+    local from = fade and name ~= 'sfx' and total - fade or nil
+    mf.synth('mf ' .. name, player(list, ducked and duck or nil, from, total), {block = true})
+    mf.clip{kind = 'synth', synth = 'mf ' .. name, track = 'mf ' .. name, name = name, start = 0, duration = total, effects = effects}
+  end
+  place('drums', bus.drums, false, {{type = 'reverb', size = 0.2, damping = 0.7, mix = 0.05}})
+  place('bass', bus.bass, true)
+  place('music', bus.music, true, {{type = 'highpass', cutoff = 130}, {type = 'reverb', size = 0.72, damping = 0.35, mix = 0.26}})
+  place('sfx', bus.sfx, false, {{type = 'reverb', size = 0.6, damping = 0.4, mix = 0.16}})
+end
+K.sounds = SFX
+mf.styles = function() local out = {}; for k in pairs(STYLES) do out[#out + 1] = k end; table.sort(out); return out end
+D.reset_scenes()
+"#

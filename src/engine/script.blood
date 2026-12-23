@@ -34,6 +34,8 @@ pub struct ScriptEffect {
 pub struct ScriptClip {
     /// A track name, or empty when `index` is used.
     pub track: str
+    /// Its place among the script's own layers, when it names no track.
+    pub z: Option<f64>
     pub index: i64
     pub kind: mf.model.ClipKind
     pub name: str
@@ -51,6 +53,8 @@ pub struct ScriptClip {
     pub outer_line: i64
 }
 
+pub struct ScriptScene { pub name: str, pub start: f64, pub duration: f64, pub line: i64 }
+
 /// What a run of the script declared.
 pub struct ScriptOutput {
     pub signals: Vec<str> = []
@@ -59,6 +63,11 @@ pub struct ScriptOutput {
     pub clips: Vec<ScriptClip> = []
     /// How many clips mf.clip declared.
     pub clip_count: u64 = 0
+    /// What mf.project asked for, and the files mf.import named.
+    pub settings: mf.core.Json = mf.core.Json.Null
+    pub imports: Vec<str> = []
+    /// The scenes of mf.scene: name, start, duration, line.
+    pub scenes: Vec<ScriptScene> = []
     pub error: Option<ScriptError> = .None
     /// File names when the script is made of files.
     pub files: Vec<str> = []
@@ -214,6 +223,13 @@ pub fn read_declarations(mut out: ScriptOutput, text: str) {
     out.signals = read_names(j, "signals")
     out.generators = read_names(j, "generators")
     out.synths = read_names(j, "synths")
+    out.imports = read_names(j, "imports")
+    if j.get("settings") is .Some(s) { out.settings = s.to_owned() }
+    if j.get("scenes") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at(i) is .Some(s) { out.scenes.push(ScriptScene { name: s.text_or("name", ""), start: s.num_or("start", 0.0), duration: s.num_or("duration", 0.0), line: s.int_or("line", 0) }) }
+        }
+    }
     let .Some(clips) = j.get("clips") else { return }
     for i in 0..clips.len() {
         let .Some(c) = clips.at(i) else { continue }
@@ -225,7 +241,7 @@ pub fn read_declarations(mut out: ScriptOutput, text: str) {
             }
         }
         out.clips.push(ScriptClip {
-            track: c.text_or("track", ""), index: spec_num(c, "index").to_i64()
+            track: c.text_or("track", ""), z: if c.has("z") { .Some(spec_num(c, "z")) } else { .None }, index: spec_num(c, "index").to_i64()
             kind: mf.model.parse_clip_kind(c.text_or("kind", "")) ?? .Solid
             name: c.text_or("name", ""), media: c.text_or("media", "")
             start: spec_num(c, "start"), duration: spec_num(c, "duration"), source_in: spec_num(c, "in"), speed: spec_num(c, "speed")
@@ -310,10 +326,36 @@ pub fn lua_api() -> LuaApi {
             ApiEntry { name: "rect", signature: "g:rect(x, y, w, h, color=white)", summary: "Filled rectangle; x, y is the top-left corner" },
             ApiEntry { name: "circle", signature: "g:circle(x, y, r, color=white)", summary: "Filled circle" },
             ApiEntry { name: "line", signature: "g:line(x1, y1, x2, y2, width=2, color=white)", summary: "Line segment" },
-            ApiEntry { name: "text", signature: "g:text(str, x, y, size=48, color=white)", summary: "Text; x, y is the top-left corner" },
+            ApiEntry { name: "text", signature: "g:text(str, x, y, size=48, color=white, {font=, weight=, align=, turn=, wrap=, lineHeight=})", summary: "Text; x, y is the top-left corner, and the middle or right end of the top with align; wrap is a width to break lines at" },
             ApiEntry { name: "poly", signature: "g:poly({x1, y1, x2, y2, x3, y3, ...}, color=white)", summary: "Filled polygon" },
+            ApiEntry { name: "rrect", signature: "g:rrect(x, y, w, h, radius, color=white)", summary: "Rectangle with round corners" },
+            ApiEntry { name: "polyline", signature: "g:polyline({x1, y1, x2, y2, ...}, width=2, color=white, closed=false or {closed=, dash=, gap=, offset=, from=0, to=1})", summary: "Joined line segments, dashed or only between two parts of their length" },
+            ApiEntry { name: "gradient", signature: "g:gradient(from, to, angle=90, x=0, y=0, w=g.w, h=g.h)", summary: "A box filled from one color to another; angle in degrees or 'radial'" },
+            ApiEntry { name: "glow", signature: "g:glow(x, y, r, color=white)", summary: "A soft spot that fades to nothing at r" },
+            ApiEntry { name: "shade", signature: "g:shade{x=, y=, r=, inner=0, from=0, to=360 | w=, h=, turn=0 | points={x1, y1, ...}, color=, color2=, angle=90, start=0, stop=1, texture='grain' or a name from mf.texture, size=, textureAngle=45, strength=0.35, softness=0, blur=0, shadow=0 or {opacity=, x=, y=, blur=, color=}, seed=1}", summary: "A disc, ring, sector, box or polygon shaded between two colors with a texture: smooth, grain, dots or lines; x, y is its middle" },
+            ApiEntry { name: "curve", signature: "g:curve({x1, y1, x2, y2, ...}, width=2, color=white, closed=false or {...})", summary: "A smooth line through points, with the options of polyline" },
+            ApiEntry { name: "ring", signature: "g:ring(x, y, r, width=2, color=white, from=0, to=360)", summary: "An outlined circle or an arc of it" },
+            ApiEntry { name: "at", signature: "g:at(x, y, {scale=1, turn=0, from={0, 0}}, function() ... end)", summary: "Moves, scales and turns what the function draws; from is the point of the drawing that lands on x, y. Calls nest" },
+            ApiEntry { name: "clip", signature: "g:clip(x, y, w, h)", summary: "Cuts the rect, circle, line, poly, and shade calls that follow to a box, until g:unclip()" },
+            ApiEntry { name: "unclip", signature: "g:unclip()", summary: "Ends g:clip" },
         ]
         declarations: [
+            ApiEntry { name: "project", signature: "mf.project{width=, height=, fps=, background=}", summary: "Sets the project's size and rate" },
+            ApiEntry { name: "import", signature: "mf.import(path)", summary: "Adds a file to the project's media, by a path from the script's folder; returns what media() does" },
+            ApiEntry { name: "theme", signature: "mf.theme(name='studio', {bg=, ink=, muted=, accent=, accent2=, accent3=, panel=, heading=, font=, mono=})", summary: "Colors and typefaces for scenes" },
+            ApiEntry { name: "scene", signature: "mf.scene({name=, duration= or beats= or bars=, color=, background=, transition=, camera=, look={}, textures={}}, function(s) ... end)", summary: "Adds a scene after the last one. s has text roles (s:hero, s:title, s:heading, s:body, ...), s:draw, s:rect, s:circle, s:path, s:clip, s:group, s:image, s:code, s:bars, and more" },
+            ApiEntry { name: "music", signature: "mf.music{style=, bpm=, key=, chords=, gain=, fade=, sections={{name, bars, layers=, rest=, energy=}}}", summary: "Writes the soundtrack and sets the tempo; call it before the scenes. A layer is a name or {name, from=beat, at={beats}, line=2}" },
+            ApiEntry { name: "sfx", signature: "mf.sfx(name, time, {gain=, pan=})", summary: "Plays a built-in sound" },
+            ApiEntry { name: "sound", signature: "mf.sound(on)", summary: "mf.sound(false) stops the sounds that transitions and entrances make by themselves" },
+            ApiEntry { name: "look", signature: "mf.look{grain=, vignette=, bloom=, contrast=, saturation=, chromatic=, letterbox=, effects={{type=, ...}}}", summary: "Grades the whole video; a value is a strength or a table of the effect's params. A scene's look goes over it" },
+            ApiEntry { name: "texture", signature: "mf.texture(name, {texture=, size=, strength=, softness=, textureAngle=, angle=, start=, stop=, blur=, shadow=, seed=})", summary: "Changes a texture of g:shade for the scenes that follow, or adds one under a new name. A scene's textures and the options of a shape go over it" },
+            ApiEntry { name: "hit", signature: "mf.hit(layer, time=t, length=0.4)", summary: "1 when a layer of the music plays, falling to 0" },
+            ApiEntry { name: "last", signature: "mf.last(layer, time)", summary: "Seconds since a layer last played, the note, and its number" },
+            ApiEntry { name: "notes", signature: "mf.notes(layer)", summary: "The notes a layer plays: {time, midi, freq, dur, gain}" },
+            ApiEntry { name: "beat", signature: "mf.beat(n=1), mf.bar(n=1)", summary: "Seconds that beats or bars last" },
+            ApiEntry { name: "tween", signature: "mf.tween(time, {{time, value, ease}, ...})", summary: "A value through keys; each ease leads to its key" },
+            ApiEntry { name: "ease", signature: "mf.ease(name, x)", summary: "Applies an ease to x, limited to 0..1" },
+            ApiEntry { name: "color", signature: "mf.color(name)", summary: "A theme color by name" },
             ApiEntry { name: "signal", signature: "mf.signal(name, fn)", summary: "Declares a signal computed per frame" },
             ApiEntry { name: "generator", signature: "mf.generator(name, fn(g))", summary: "Declares a generator; g has w, h, t, lt, progress" },
             ApiEntry { name: "synth", signature: "mf.synth(name, fn(time))", summary: "Declares a synth that returns one sample in -1..1" },

@@ -1,6 +1,8 @@
 // FreeType calls for src/render/font.blood. Faces are opaque handles there.
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
+#include FT_TRUETYPE_TABLES_H
 #include <stdint.h>
 #include <string.h>
 
@@ -10,13 +12,48 @@ static FT_Library library(void) {
     return lib;
 }
 
-void *mf_font_open(const char *path) {
+// Opens one face of a file; collections hold several.
+void *mf_font_open(const char *path, int64_t index) {
     FT_Face face = NULL;
-    return FT_New_Face(library(), path, 0, &face) == 0 ? face : NULL;
+    return FT_New_Face(library(), path, (FT_Long)index, &face) == 0 ? face : NULL;
 }
 
 void mf_font_close(void *face) { FT_Done_Face(face); }
 
+// Returns how many faces the file has, the face's weight (100 to 900), and whether it is italic.
+// Copies its family name, NUL-terminated.
+void mf_font_info(void *face, int64_t *out, uint8_t *family, size_t size) {
+    FT_Face f = face;
+    const TT_OS2 *os2 = FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    int64_t weight = os2 ? os2->usWeightClass : 0;
+    if (weight < 1) weight = f->style_flags & FT_STYLE_FLAG_BOLD ? 700 : 400;
+    out[0] = f->num_faces;
+    out[1] = weight;
+    out[2] = (f->style_flags & FT_STYLE_FLAG_ITALIC) != 0;
+    const char *name = f->family_name ? f->family_name : "";
+    size_t n = strlen(name);
+    if (n >= size) n = size - 1;
+    memcpy(family, name, n);
+    family[n] = 0;
+}
+
+// Sets a variable font's weight axis. Does nothing to other fonts.
+void mf_font_weight(void *face, int64_t weight) {
+    FT_Face f = face;
+    FT_MM_Var *mm = NULL;
+    if (!FT_HAS_MULTIPLE_MASTERS(f) || FT_Get_MM_Var(f, &mm)) return;
+    FT_Fixed at[16];
+    FT_UInt n = mm->num_axis > 16 ? 16 : mm->num_axis;
+    for (FT_UInt i = 0; i < n; ++i) {
+        const FT_Var_Axis *a = &mm->axis[i];
+        at[i] = a->def;
+        if (a->tag != FT_MAKE_TAG('w', 'g', 'h', 't')) continue;
+        FT_Fixed w = (FT_Fixed)(weight * 65536);
+        at[i] = w < a->minimum ? a->minimum : w > a->maximum ? a->maximum : w;
+    }
+    FT_Set_Var_Design_Coordinates(f, n, at);
+    FT_Done_MM_Var(library(), mm);
+}
 // Sets the size in 1/64 pixels and returns ascender, descender and line height, also in 1/64.
 void mf_font_size(void *face, int64_t size, int64_t *out) {
     FT_Face f = face;

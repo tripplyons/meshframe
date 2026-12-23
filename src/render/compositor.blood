@@ -35,7 +35,7 @@ pub struct PixelBox {
 }
 
 @inline
-priv fn unit32(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+fn unit32(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
 
 /// Blends one premultiplied pixel with channels in 0..1 into `d` at byte `i`.
 @inline
@@ -213,7 +213,7 @@ priv fn sample_rows(mut rows: [u8], y_first: i64, w: i64, src: Image, b: Bounds,
 }
 
 @inline
-priv fn add_texel(mut sum: [f32; 4], s: [u8], i: u64, weight: f32) {
+fn add_texel(mut sum: [f32; 4], s: [u8], i: u64, weight: f32) {
     sum[0] += s[i].to_f32() * weight
     sum[1] += s[i + 1].to_f32() * weight
     sum[2] += s[i + 2].to_f32() * weight
@@ -264,10 +264,13 @@ pub enum Tone {
     Tint { r: f32, g: f32, b: f32, amount: f32 }
     Vignette { cx: f32, cy: f32, max: f32, inner: f32, amount: f32 }
     Threshold(f32)
+    /// Noise that changes with `seed`.
+    /// `size` is that of a grain, and `color` how much red, green and blue differ.
+    Grain { amount: f32, seed: u32, size: f32, color: f32 }
 }
 
 @inline
-priv fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
 
 priv fn tone_image(mut img: Image, tone: Tone) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
@@ -327,6 +330,14 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
                     g *= f
                     b *= f
                 }
+                .Grain { amount, seed, size, color } => {
+                    let n = film_grain(x, y, size, seed)
+                    r += n * amount
+                    let m = if color > 0.0 { n + (film_grain(x, y, size, seed + 101) - n) * color } else { n }
+                    let o = if color > 0.0 { n + (film_grain(x, y, size, seed + 202) - n) * color } else { n }
+                    g += m * amount
+                    b += o * amount
+                }
                 .Threshold(level) => {
                     let v: f32 = if luma(r, g, b) >= level { 1.0 } else { 0.0 }
                     r = v
@@ -344,7 +355,7 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
 /// How much of each pixel an effect keeps.
 pub enum Cover {
     Crop { l: f64, r: f64, t: f64, b: f64 }
-    Mask { cx: f64, cy: f64, hw: f64, hh: f64, feather: f64, ellipse: bool, outside: bool }
+    Mask { cx: f64, cy: f64, hw: f64, hh: f64, radius: f64, feather: f64, ellipse: bool, outside: bool }
 }
 
 priv fn overlap(i: i64, lo: f64, hi: f64) -> f32 {
@@ -355,7 +366,7 @@ priv fn overlap(i: i64, lo: f64, hi: f64) -> f32 {
 priv fn cover_at(c: Cover, x: i64, y: i64) -> f32 {
     match c {
         .Crop { l, r, t, b } => overlap(x, l, r) * overlap(y, t, b)
-        .Mask { cx, cy, hw, hh, feather, ellipse, outside } => {
+        .Mask { cx, cy, hw, hh, radius, feather, ellipse, outside } => {
             let px = x.to_f64() + 0.5 - cx
             let py = y.to_f64() + 0.5 - cy
             let d: f64 = 0.0
@@ -365,9 +376,9 @@ priv fn cover_at(c: Cover, x: i64, y: i64) -> f32 {
                 let ry = std.f64.max(hh, 1e-6)
                 d = (std.f64.hypot(px / rx, py / ry) - 1.0) * std.f64.min(rx, ry)
             } else {
-                let qx = px.abs() - hw
-                let qy = py.abs() - hh
-                d = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.f64.min(std.f64.max(qx, qy), 0.0)
+                let qx = px.abs() - hw + radius
+                let qy = py.abs() - hh + radius
+                d = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.f64.min(std.f64.max(qx, qy), 0.0) - radius
             }
             let k = mf.core.clamp(0.5 - d / feather, 0.0, 1.0).to_f32()
             if outside { 1.0 - k } else { k }
@@ -479,7 +490,7 @@ priv fn blur_cols(src: Image, mut dst: Image, r: i64) needs { std.tasks.Tasks } 
 priv fn box_radius(radius: f64) -> i64 { mf.core.lround(mf.core.clamp(radius / 2.0, 0.0, 16384.0)) }
 
 /// Three box passes each way, which approximate a gaussian with sigma near radius / 2.
-priv fn blur(mut img: Image, r: i64) needs { std.tasks.Tasks } {
+fn blur(mut img: Image, r: i64) needs { std.tasks.Tasks } {
     if r < 1 || img.is_empty() { return }
     let tmp = Image.new(img.w, img.h)
     for _ in 0..3u64 {
@@ -499,8 +510,12 @@ priv fn shift_into(mut out: Image, src: Image, dx: i64, dy: i64) needs { std.tas
 }
 
 /// Pixels an effect draws past the clip's edges, so the layer can be padded first.
-pub fn effect_margin(kind: str, p: mf.core.Params, unit: f64) -> i64 {
-    if kind != "drop_shadow" { return 0 }
+pub fn effect_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> i64 {
+    if kind == "glow" { return (1.5 * std.f64.max(0.0, p.num("radius", 40.0)) * unit).ceil().to_i64() + 1 }
+    if kind != "drop_shadow" {
+        let reach = warp_margin(kind, p, unit, w, h)
+        return if reach > 0.0 { reach.ceil().to_i64() + 1 } else { 0 }
+    }
     let offset = std.f64.max(p.num("x", 6.0).abs(), p.num("y", 6.0).abs())
     ((offset + 1.5 * std.f64.max(0.0, p.num("blur", 8.0))) * unit).ceil().to_i64() + 1
 }
@@ -523,6 +538,8 @@ pub enum EffectStep {
     Cover(Cover)
     Blur(i64)
     Shadow(Shadow)
+    Bloom(Bloom)
+    Warp(Warp)
 }
 
 /// Reads an effect's settings. `unit` converts project pixels to image pixels. Crop, mask and
@@ -582,9 +599,19 @@ pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -
             cy: by + bh / 2.0 + p.num("y", 0.0) * unit
             hw: std.f64.max(0.0, p.num("width", 400.0)) * unit / 2.0
             hh: std.f64.max(0.0, p.num("height", 300.0)) * unit / 2.0
+            radius: mf.core.clamp(p.num("radius", 0.0), 0.0, std.f64.min(p.num("width", 400.0), p.num("height", 300.0)) / 2.0) * unit
             feather: std.f64.max(1.0, p.num("feather", 0.0) * unit)
             ellipse: p.text("shape") == "ellipse", outside: p.text("keep") == "outside"
         })
+    } else if kind == "grain" {
+        let amount = p.num("amount", 0.05).to_f32()
+        let seed = (p.num("moment", 0.0) + p.num("seed", 0.0) * 7919.0).to_u32()
+        if amount != 0.0 { return .Tone(.Grain { amount, seed, size: (p.num("size", 1.0) * unit).to_f32(), color: mf.core.clamp(p.num("color", 0.0), 0.0, 1.0).to_f32() }) }
+    } else if kind == "glow" {
+        let gain = std.f64.max(0.0, p.num("intensity", 0.8)).to_f32()
+        if gain > 0.0 { return .Bloom(Bloom { threshold: p.num("threshold", 0.0).to_f32(), blur: std.num.max(1, box_radius(p.num("radius", 40.0) * unit)), gain }) }
+    } else if read_warp(kind, p, unit, content) is .Some(w) {
+        return .Warp(w)
     }
     .Nothing
 }
@@ -597,6 +624,8 @@ pub fn apply_effect(mut img: Image, step: EffectStep) needs { std.tasks.Tasks } 
         .Cover(c) => cover_image(mut img, c)
         .Blur(r) => blur(mut img, r)
         .Shadow(s) => drop_shadow(mut img, s)
+        .Bloom(b) => bloom_image(mut img, b)
+        .Warp(w) => warp_image(mut img, w)
     }
 }
 

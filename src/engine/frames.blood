@@ -86,12 +86,14 @@ pub struct FrameRenderer {
     layers: Vec<CachedLayer>
     /// The background is not drawn yet: an opaque first layer may cover it.
     fill_pending: bool
+    /// The group whose clips are being drawn onto a canvas of its own.
+    stage: Option<u64>
     background: mf.core.Color
     gpu: mf.render.Gpu
 }
 
 pub fn FrameRenderer.new() -> FrameRenderer {
-    FrameRenderer { layers: [], fill_pending: false, background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
+    FrameRenderer { layers: [], fill_pending: false, stage: .None, background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
 }
 
 /// Forgets every kept layer.
@@ -159,40 +161,59 @@ priv fn pose_of(mut e: Evaluator, clip: u64) -> Option<Pose> needs { mf.native.M
 
 priv fn gray(v: f32) -> mf.core.Color { mf.core.Color { r: v, g: v, b: v, a: 1.0 } }
 
+/// The paint a clip's fill properties describe, over a box in image pixels.
+priv fn paint_of(mut e: Evaluator, clip: u64, first: str, second: str, x: f64, y: f64, w: f64, h: f64) -> mf.render.Paint needs { mf.native.Machine } {
+    let kind = e.text(clip, "gradient")
+    let from = e.color(clip, first, gray(1.0))
+    if kind != "linear" && kind != "radial" { return mf.render.flat(from) }
+    mf.render.paint_over(kind, from, e.color(clip, second, gray(0.0)), e.num(clip, "gradientAngle", 90.0), x, y, w, h)
+}
+
 /// A text clip's lines with their alignment, over an outline when it has one. `unit` converts
 /// project pixels to image pixels.
-priv fn draw_text_clip(mut e: Evaluator, clip: u64, unit: f64) -> Option<mf.render.Image> needs { mf.native.Machine } {
-    let path = e.text(clip, "font")
-    let face: Option<u64> = .None
-    if !path.is_empty() {
-        face = (try e.fonts.load(path)).ok()
-        if face.is_none() { e.report_runtime_error("clip:$clip", "cannot load font $path") }
+priv fn draw_text_clip(mut e: Evaluator, clip: u64, unit: f64) -> Option<(mf.render.Image, i64)> needs { mf.native.Machine } {
+    let found = try e.fonts.find(e.text(clip, "font"), e.num(clip, "weight", 0.0).to_i64(), e.num(clip, "italic", 0.0) >= 0.5)
+    let key = "clip:$clip:font"
+    let face: Option<u64> = match move found {
+        .Ok(i) => {
+            e.clear_runtime_error(key)
+            .Some(i)
+        }
+        .Err(why) => {
+            e.report_runtime_error(key, why.message)
+            e.fonts.sans()
+        }
     }
-    if face.is_none() { face = e.fonts.sans() }
     let font = face?
     let layout = mf.render.TextLayout {
         px: (e.num(clip, "size", 96.0) * unit).to_f32(), wrap: (std.f64.max(0.0, e.num(clip, "wrap", 0.0)) * unit).to_f32()
         line_spacing: e.num(clip, "lineHeight", 1.0).to_f32(), outline: (std.f64.max(0.0, e.num(clip, "outline", 0.0)) * unit).to_f32()
+        tracking: (e.num(clip, "tracking", 0.0) * unit).to_f32()
     }
     if layout.px < 1.0 { return .None }
     let text = e.text(clip, "text")
+    let highlight = e.color(clip, "highlight", mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+    if highlight.a > 0.0 { text = mf.render.mark_highlights(text) }
     let b = mf.render.layout_text(mut e.fonts, font, text, layout)
     if b.lines.is_empty() { return .None }
-    let align = e.text(clip, "align")
-    let color = e.color(clip, "color", gray(1.0))
-    let img = mf.render.Image.new(b.w, b.h)
-    for i in 0..b.lines.len() {
-        let room = b.w.to_f32() - 2.0 * b.margin - b.widths[i]
-        let x = b.margin + if align == "left" { 0.0 } else if align == "right" { room } else { room / 2.0 }
-        mf.render.draw_text(mut img, mut e.fonts, font, b.lines[i], x, b.margin + b.line_height * i.to_f32(), layout.px, color)
+    let reveal = mf.render.Reveal {
+        amount: e.num(clip, "reveal", 1.0).to_f32(), by: mf.render.parse_reveal_by(e.text(clip, "revealBy"))
+        style: mf.render.parse_reveal_style(e.text(clip, "revealStyle")), overlap: e.num(clip, "revealOverlap", 0.7).to_f32()
     }
+    if reveal.amount <= 0.0 { return .None }
+    // Some fonts have letters that pass their own ascender or descender.
+    let bleed = std.num.max(mf.render.reveal_bleed(reveal, layout.px), (layout.px * 0.2).ceil().to_i64())
+    let paint = paint_of(mut e, clip, "color", "color2", bleed.to_f64(), bleed.to_f64(), b.w.to_f64(), b.h.to_f64())
+    let style = mf.render.BlockStyle { paint, highlight: mf.render.flat(highlight), align: e.text(clip, "align"), reveal }
+    let img = mf.render.Image.new(b.w + 2 * bleed, b.h + 2 * bleed)
+    mf.render.draw_block(mut img, mut e.fonts, font, b, layout, style, bleed, bleed)
     if layout.outline > 0.0 {
         let under = mf.render.outline_of(img, layout.outline, e.color(clip, "outlineColor", gray(0.0)))
         let at = mf.render.Placement { cx: under.w.to_f64() / 2.0, cy: under.h.to_f64() / 2.0 }
         mf.render.draw_layer(mut under, img, at, 1.0, .Normal)
-        return .Some(under)
+        return .Some((under, bleed + (under.w - img.w) / 2))
     }
-    .Some(img)
+    .Some((img, bleed))
 }
 
 /// Draws a path clip into an image that covers only its bounds. None when it has no points.
@@ -212,7 +233,8 @@ priv fn draw_path_clip(mut e: Evaluator, clip: u64, unit: f64) -> Option<Layer> 
     } else if shape == "path" {
         mf.render.VectorPath { contours: [] }
     } else {
-        mf.render.shape_path(shape, width, height)?
+        let sides = mf.core.clamp(e.num(clip, "sides", 5.0), 3.0, 64.0).to_i64()
+        mf.render.shape_path(shape, width, height, std.f64.max(0.0, e.num(clip, "cornerRadius", 0.0)), sides, e.num(clip, "innerRadius", 0.45))?
     }
     let morph = e.num(clip, "morph", 0.0)
     let trim_start = e.num(clip, "trimStart", 0.0)
@@ -239,8 +261,9 @@ priv fn draw_path_clip(mut e: Evaluator, clip: u64, unit: f64) -> Option<Layer> 
     let cx = (x0 + x1) / 2.0
     let cy = (y0 + y1) / 2.0
     let style = mf.render.PathStyle {
-        fill: e.color(clip, "fill", gray(1.0)), stroke: e.color(clip, "stroke", gray(1.0)), stroke_width: stroke, trim_start, trim_end
+        fill: mf.render.flat(gray(1.0)), stroke: e.color(clip, "stroke", gray(1.0)), stroke_width: stroke, trim_start, trim_end
         fill_rule: e.text(clip, "fillRule"), linecap: e.text(clip, "strokeLinecap"), linejoin: e.text(clip, "strokeLinejoin"), miter_limit: miter
+        dash: std.f64.max(0.0, e.num(clip, "dash", 0.0)), gap: std.f64.max(0.0, e.num(clip, "gap", 0.0)), dash_offset: e.num(clip, "dashOffset", 0.0)
     }
     let reach = if style.linejoin == "miter" { miter } else { 1.0 }
     if style.linecap == "square" { reach = std.f64.max(reach, std.f64.sqrt(2.0)) }
@@ -256,6 +279,9 @@ priv fn draw_path_clip(mut e: Evaluator, clip: u64, unit: f64) -> Option<Layer> 
         }
     }
     let image = mf.render.Image.new(std.num.max(1, w.to_i64()), std.num.max(1, h.to_i64()))
+    let bw = (x1 - x0) * unit
+    let bh = (y1 - y0) * unit
+    style.fill = paint_of(mut e, clip, "fill", "fill2", (image.w.to_f64() - bw) / 2.0, (image.h.to_f64() - bh) / 2.0, bw, bh)
     mf.render.draw_path(mut image, path, unit, style)?
     let dw = image.w.to_f64()
     let dh = image.h.to_f64()
@@ -275,13 +301,36 @@ priv fn fit_size(fit: str, m: mf.model.MediaSource, w: i64, h: i64, unit: f64) -
     (m.width.to_f64() * sx, m.height.to_f64() * sy)
 }
 
+/// How many times larger than its own size to draw text and shapes, so that they stay sharp when
+/// the clip or its parents scale them. In steps, so an animated scale redraws them only a few times.
+priv fn FrameRenderer.detail_of(r: FrameRenderer, mut e: Evaluator, c: Subject) -> f64 needs { mf.native.Machine } {
+    let scripted = c.kind is .Generator
+    if !(c.kind is .Text) && !(c.kind is .Path) && !scripted { return 1.0 }
+    let scale: f64 = 1.0
+    let at: Option<u64> = .Some(c.id)
+    while at is .Some(cur) {
+        scale *= e.num(cur, "scale", 1.0).abs()
+        at = e.parent_of(cur)
+        if at == r.stage { at = .None }
+    }
+    // A generator draws a whole frame, so it gets more pixels only when it would look soft.
+    if scripted { return if scale <= 1.25 { 1.0 } else if scale <= 1.55 { 1.5 } else { 2.0 } }
+    for step in [0.25f64, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0] { if scale <= step * 1.02 { return step } }
+    8.0
+}
+
+/// The largest detail at which a layer drawn at `size` pixels stays within limits.
+priv fn fit_detail(detail: f64, size: f64) -> f64 {
+    if size * detail <= 6000.0 { detail } else { std.f64.max(std.f64.min(detail, 1.0), (6000.0 / std.f64.max(1.0, size) * 4.0).floor() / 4.0) }
+}
+
 /// Everything a clip's own pixels depend on, so equal keys mean equal images. None for clips that
 /// are drawn again every frame: a generator can read anything in its script.
-priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, w: i64, h: i64, t: f64, on_gpu: bool) -> Option<std.bytes.Bytes> needs { mf.native.Machine } {
+priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool) -> Option<std.bytes.Bytes> needs { mf.native.Machine } {
     if c.kind is .Generator { return .None }
     let key = std.bytes.Bytes.new()
     key.push_byte(if on_gpu { 1 } else { 0 })
-    for v in [unit, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
+    for v in [unit, detail, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
     if c.kind is .Media {
         // A video picks its frame from the clock; a still does not.
         let i = e.project.media_index(c.media)?
@@ -293,6 +342,10 @@ priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, w: i64, h: i64, t: f6
     for fx in c.effects {
         key.push_str(fx.1)
         key.push_byte(31)
+        if moves_by_itself(fx.1) {
+            let p = e.effect_params(fx.0, fx.1, .Video)
+            key.push_u64_le(std.f64.to_bits(moment_of(e, p)))
+        }
         e.append_props(fx.0, [], mut key)
     }
     .Some(key)
@@ -326,7 +379,7 @@ priv fn FrameRenderer.keep(mut r: FrameRenderer, clip: u64, move key: std.bytes.
 }
 
 /// A clip's own pixels, or what they will be drawn from. The layer always has its size.
-priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t: f64, unit: f64, w: i64, h: i64) -> (Source, Layer) needs { mf.native.Machine } {
+priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t: f64, unit: f64, detail: f64, w: i64, h: i64) -> (Source, Layer) needs { mf.native.Machine } {
     let layer = Layer.empty()
     match c.kind {
         .Media => {
@@ -344,22 +397,35 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
             layer.h = cache.image(f).h
             (.Media(f), layer)
         }
-        .Text => match draw_text_clip(mut e, c.id, unit) {
-            .Some(image) => {
-                let dw = image.w.to_f64()
-                let dh = image.h.to_f64()
-                (.Drawn, Layer { w: image.w, h: image.h, image, display_w: dw, display_h: dh })
+        .Text => match draw_text_clip(mut e, c.id, unit * detail) {
+            .Some(drawn) => {
+                let image = drawn.0
+                let dw = image.w.to_f64() / detail
+                let dh = image.h.to_f64() / detail
+                let pin = e.text(c.id, "pin")
+                let half = dw / 2.0 - drawn.1.to_f64() / detail
+                let offset_x = if pin == "left" { half } else if pin == "right" { 0.0 - half } else { 0.0 }
+                (.Drawn, Layer { w: image.w, h: image.h, image, offset_x, display_w: dw, display_h: dh })
             }
             .None => (.Nothing, layer)
         }
-        .Solid => (.Solid(e.color(c.id, "color", gray(0.5))), Layer { w, h, image: mf.render.Image.new(0, 0), display_w: w.to_f64(), display_h: h.to_f64() })
+        .Solid => {
+            let sw = e.project.settings.width.to_f64()
+            let sh = e.project.settings.height.to_f64()
+            let paint = paint_of(mut e, c.id, "color", "color2", 0.0, 0.0, sw, sh)
+            let source: Source = if paint.kind is .Flat { .Solid(paint.from) } else { .Commands([.Shade { x: 0.0, y: 0.0, w: sw.to_f32(), h: sh.to_f32(), paint }]) }
+            (source, Layer { w, h, image: mf.render.Image.new(0, 0), display_w: w.to_f64(), display_h: h.to_f64() })
+        }
         .Generator => {
             let key = "clip:${c.id}"
             let drawn = try e.draw_generator(c.id)
             match move drawn {
                 .Ok(list) => {
                     e.clear_runtime_error(key)
-                    (.Commands(list), Layer { w, h, image: mf.render.Image.new(0, 0), display_w: w.to_f64(), display_h: h.to_f64() })
+                    let sharp = fit_detail(detail, std.num.max(w, h).to_f64())
+                    let lw = (w.to_f64() * sharp).round().to_i64()
+                    let lh = (h.to_f64() * sharp).round().to_i64()
+                    (.Commands(list), Layer { w: lw, h: lh, image: mf.render.Image.new(0, 0), display_w: w.to_f64(), display_h: h.to_f64() })
                 }
                 .Err(why) => {
                     e.report_runtime_error(key, why.message)
@@ -369,12 +435,20 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
         }
         .Path => {
             let key = "clip:${c.id}:path"
-            let drawn = try draw_path_clip(mut e, c.id, unit)
+            let sharp = fit_detail(detail, std.f64.max(e.num(c.id, "width", 0.0), e.num(c.id, "height", 0.0)) * unit)
+            let drawn = try draw_path_clip(mut e, c.id, unit * sharp)
             match move drawn {
                 .Ok(found) => {
                     e.clear_runtime_error(key)
                     match move found {
-                        .Some(l) => (.Drawn, l)
+                        .Some(l) => {
+                            let out = l
+                            out.offset_x /= sharp
+                            out.offset_y /= sharp
+                            out.display_w /= sharp
+                            out.display_h /= sharp
+                            (.Drawn, out)
+                        }
                         .None => (.Nothing, layer)
                     }
                 }
@@ -385,7 +459,7 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
             }
         }
         .Synth => (.Nothing, layer)
-        .Group => (.Nothing, layer)
+        .Group | .Adjustment => (.Nothing, layer)
     }
 }
 
@@ -393,6 +467,15 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
 priv struct EffectPlan {
     margin: i64
     steps: Vec<mf.render.EffectStep>
+}
+
+/// Effects that change from frame to frame with settings that do not.
+priv fn moves_by_itself(kind: str) -> bool { kind == "grain" || kind == "glitch" }
+
+/// Which of its pictures such an effect is at. `speed` is how many it shows each second.
+priv fn moment_of(e: Evaluator, p: mf.core.Params) -> f64 {
+    let rate = mf.core.clamp(p.num("speed", 60.0), 0.0, e.project.settings.fps)
+    std.f64.max(0.0, (e.time * rate + 1e-6).floor()) % 1000003.0
 }
 
 /// Reads a clip's effects, finding the room that those that draw past its edges need.
@@ -404,7 +487,8 @@ priv fn plan_effects(mut e: Evaluator, c: Subject, layer: Layer, unit: f64) -> E
     let params: Vec<mf.core.Params> = []
     for fx in c.effects {
         let p = e.effect_params(fx.0, fx.1, .Video)
-        margin += mf.render.effect_margin(fx.1, p, scale)
+        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(e, p))) }
+        margin += mf.render.effect_margin(fx.1, p, scale, layer.w.to_f64(), layer.h.to_f64())
         if is_path && fx.1 == "blur" {
             let radius = p.num("radius", 4.0)
             let extent = std.f64.max(0.0, radius) * scale * 2.0
@@ -462,12 +546,13 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
             }
         }
         .Commands(cmds) => {
-            let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(cmds, unit.to_f32(), layer.w, layer.h) } else { .None }
+            let zoom = (unit * layer.w.to_f64() / layer.display_w).to_f32()
+            let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(cmds, zoom, layer.w, layer.h) } else { .None }
             if shapes is .Some(list) {
                 made = r.gpu.rasterize(list, layer.w, layer.h)
             } else {
                 layer.image = mf.render.Image.new(layer.w, layer.h)
-                mf.render.draw_list(mut layer.image, mut e.fonts, cmds, unit.to_f32())
+                mf.render.draw_list(mut layer.image, mut e.fonts, cmds, zoom)
             }
         }
     }
@@ -504,10 +589,18 @@ priv fn FrameRenderer.subject(e: Evaluator, id: u64) -> Option<Subject> {
 /// Draws a clip with its effects and placement. The frame is `dst` less the padding on each side.
 priv fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool, pad_x: i64, pad_y: i64) needs { mf.native.Machine } {
     let .Some(c) = FrameRenderer.subject(e, id) else { return }
-    if c.kind is .Group { return }
     let w = dst.w - 2 * pad_x
     let h = dst.h - 2 * pad_y
-    let key = layer_key(mut e, c, unit, w, h, t, dst.surface.is_some())
+    if c.kind is .Group {
+        if !c.effects.is_empty() { r.draw_stage(mut e, mut cache, mut dst, c, w, h, t, unit, use_blend) }
+        return
+    }
+    if c.kind is .Adjustment {
+        if use_blend { r.adjust(mut e, mut dst, c, unit) }
+        return
+    }
+    let detail = r.detail_of(mut e, c)
+    let key = layer_key(mut e, c, unit, detail, w, h, t, dst.surface.is_some())
     let source: Source = .Nothing
     let layer = Layer.empty()
     let kept = false
@@ -522,7 +615,7 @@ priv fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cach
         }
     }
     if !kept {
-        let made = content(mut e, mut cache, c, t, unit, w, h)
+        let made = content(mut e, mut cache, c, t, unit, detail, w, h)
         layer = made.1
         if made.0 is .Nothing { return }
         if layer.w <= 0 || layer.h <= 0 { return }
@@ -570,6 +663,7 @@ priv fn FrameRenderer.place(mut r: FrameRenderer, mut e: Evaluator, cache: mf.me
         rotation += pose.rotation
         opacity *= pose.opacity
         at = e.parent_of(cur)
+        if at == r.stage { at = .None }
     }
     let blend: mf.render.Blend = if use_blend { mf.render.parse_blend(e.text(id, "blend")) } else { .Normal }
     let place = mf.render.Placement {
@@ -620,6 +714,98 @@ priv fn FrameRenderer.place(mut r: FrameRenderer, mut e: Evaluator, cache: mf.me
     }
 }
 
+/// Draws a group with effects: its clips go onto a canvas of the frame's size, which then takes the
+/// effects and the group's placement as one layer.
+priv fn FrameRenderer.draw_stage(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, c: Subject, w: i64, h: i64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let on_gpu = dst.surface.is_some()
+    let outer = r.stage
+    let waiting = r.fill_pending
+    r.stage = .Some(c.id)
+    r.fill_pending = false
+    let canvas = r.canvas(w, h, on_gpu)
+    r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
+    r.stage = outer
+    r.fill_pending = waiting
+    let layer = Layer { w, h, image: canvas.image, surface: canvas.surface, display_w: w.to_f64(), display_h: h.to_f64() }
+    let planned = try plan_effects(mut e, c, layer, unit)
+    let .Ok(plan) = planned else { return }
+    r.run_steps(mut layer, plan)
+    r.place(mut e, cache, mut dst, c.id, unit, use_blend, .Drawn, .None, layer)
+    if layer.surface is .Some(s) { r.gpu.retire(s) }
+}
+
+/// Runs effects on a layer that has its pixels, giving it the room they need.
+priv fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: EffectPlan) needs { mf.native.Machine } {
+    if layer.surface is .Some(s) {
+        let made = r.gpu.pad(s, plan.margin)
+        if made is .Some(p) { made = .Some(r.gpu.apply_effects(p, plan.steps)) }
+        layer.surface = made
+    } else {
+        layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
+        for step in plan.steps { mf.render.apply_effect(mut layer.image, step) }
+    }
+    layer.w += 2 * plan.margin
+    layer.h += 2 * plan.margin
+    layer.display_w = layer.w.to_f64()
+    layer.display_h = layer.h.to_f64()
+}
+
+/// Runs an adjustment clip's effects on everything drawn so far.
+priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut dst: Canvas, c: Subject, unit: f64) needs { mf.native.Machine } {
+    if c.effects.is_empty() { return }
+    let opacity = 1.0
+    let at: Option<u64> = .Some(c.id)
+    while at is .Some(cur) {
+        opacity *= mf.core.clamp(e.num(cur, "opacity", 1.0), 0.0, 1.0)
+        at = e.parent_of(cur)
+        if at == r.stage { at = .None }
+    }
+    if opacity <= 0.0 { return }
+    r.finish_background(mut dst.image)
+    let place = mf.render.Placement { cx: dst.w.to_f64() / 2.0, cy: dst.h.to_f64() / 2.0 }
+    // Pixels past the frame's edges are not known, so the layer gets no margin.
+    let steps: Vec<mf.render.EffectStep> = []
+    let box = mf.render.PixelBox { w: dst.w, h: dst.h }
+    for fx in c.effects {
+        let p = e.effect_params(fx.0, fx.1, .Video)
+        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(e, p))) }
+        steps.push(mf.render.effect_step(fx.1, p, unit, box))
+    }
+    let blend = mf.render.parse_blend(e.text(c.id, "blend"))
+    if dst.surface is .Some(on) {
+        let .Some(copy) = r.gpu.clear(dst.w, dst.h) else { return }
+        r.gpu.draw_layer(copy, on, place, 1.0, .Normal)
+        let made = r.gpu.apply_effects(copy, steps)
+        r.gpu.draw_layer(on, made, place, opacity.to_f32(), blend)
+        r.gpu.retire(made)
+        return
+    }
+    let copy = dst.image.clone()
+    for step in steps { mf.render.apply_effect(mut copy, step) }
+    mf.render.draw_layer(mut dst.image, copy, place, opacity.to_f32(), blend)
+}
+
+/// The nearest group above a clip that has effects, and so a canvas of its own.
+priv fn stage_of(e: Evaluator, clip: u64) -> Option<u64> {
+    let at = e.parent_of(clip)
+    while at is .Some(id) {
+        if e.project.clip_index(id) is .Some(i) {
+            for fx in e.project.clips[i].video_effects { if fx.enabled && e.project.clips[i].kind is .Group { return at } }
+        }
+        at = e.parent_of(id)
+    }
+    .None
+}
+
+/// Whether a group or adjustment has an effect that only the CPU runs.
+priv fn needs_cpu(e: Evaluator) -> bool {
+    for c in e.project.clips {
+        if !(c.kind is .Group) && !(c.kind is .Adjustment) { continue }
+        for fx in c.video_effects { if fx.enabled && fx.kind == "threshold" { return true } }
+    }
+    false
+}
+
 /// A clear canvas.
 priv fn FrameRenderer.canvas(mut r: FrameRenderer, w: i64, h: i64, on_gpu: bool) -> Canvas needs { mf.native.Machine } {
     if on_gpu { return Canvas { w, h, image: mf.render.Image.new(0, 0), surface: r.gpu.clear(w, h) } }
@@ -646,6 +832,8 @@ priv fn visible_clips(e: Evaluator, track: u64, t: f64) -> Vec<u64> {
     for c in e.project.clips { if c.track == track && e.clip_visible_at(c.id, t) { found.push((c.start, c.id)) } }
     found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
     let out: Vec<u64> = []
+    // The script's own tracks stack clips in the order it made them.
+    if track >= mf.model.SCRIPT_ID_BASE { found.sort_by { a, b => if a.1 < b.1 { .Less } else { .Greater } } }
     for f in found { out.push(f.1) }
     out
 }
@@ -665,7 +853,7 @@ pub fn FrameRenderer.prepare(mut r: FrameRenderer, w: i64, h: i64) needs { mf.na
 /// Starts one of a run of frames. The GPU may draw it while the caller does something else. Frames
 /// finish in the order they began.
 pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, t: f64, w: i64, h: i64) -> PendingFrame needs { mf.native.Machine } {
-    if mf.render.gpu_worthwhile(w, h) && r.gpu.begin() {
+    if mf.render.gpu_worthwhile(w, h) && !needs_cpu(e) && r.gpu.begin() {
         let c = r.compose(mut e, mut cache, t, w, h, true)
         if r.gpu.submit(c.surface) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), t, w, h } }
         // Kept layers may hold pixels that were never drawn.
@@ -697,11 +885,23 @@ priv fn FrameRenderer.compose(mut r: FrameRenderer, mut e: Evaluator, mut cache:
     r.background = e.project.settings.background
     r.fill_pending = !on_gpu
     if canvas.surface is .Some(s) { r.gpu.fill(s, mf.render.color_bytes(r.background)) }
+    r.stage = .None
+    r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
+    r.finish_background(mut canvas.image)
+    e.refresh_outputs()
+    canvas
+}
+
+/// Draws the visible clips that belong on the current stage, track by track.
+priv fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut canvas: Canvas, t: f64, unit: f64) needs { mf.native.Machine } {
+    let w = canvas.w
+    let h = canvas.h
+    let on_gpu = canvas.surface.is_some()
     for k in 0..e.project.tracks.len() {
         if !(e.project.tracks[k].kind is .Video) || e.project.tracks[k].hidden { continue }
         let done: Vec<u64> = []
         for id in visible_clips(e, e.project.tracks[k].id, t) {
-            if done.contains(id) { continue }
+            if done.contains(id) || stage_of(e, id) != r.stage { continue }
             let active: Option<u64> = .None
             for win in e.windows_of(id) { if t >= win.start && t < win.end { active = e.project.transition_index(win.transition) } }
             let .Some(i) = active else {
@@ -738,9 +938,6 @@ priv fn FrameRenderer.compose(mut r: FrameRenderer, mut e: Evaluator, mut cache:
             done.push(b)
         }
     }
-    r.finish_background(mut canvas.image)
-    e.refresh_outputs()
-    canvas
 }
 
 priv fn FrameRenderer.finish_background(mut r: FrameRenderer, mut canvas: mf.render.Image) {

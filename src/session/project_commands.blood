@@ -212,8 +212,8 @@ priv fn api_json(list: Vec<mf.engine.ApiEntry>) -> mf.core.Json {
     .List([obj([("name", text(e.name)), ("signature", text(e.signature)), ("summary", text(e.summary))]) for e in list])
 }
 
-priv const CLIP_ROWS: [(mf.model.ClipKind, mf.model.TrackKind); 7] = [
-    (.Text, .Video), (.Solid, .Video), (.Path, .Video), (.Generator, .Video), (.Media, .Video), (.Media, .Audio), (.Synth, .Audio),
+priv const CLIP_ROWS: [(mf.model.ClipKind, mf.model.TrackKind); 9] = [
+    (.Text, .Video), (.Solid, .Video), (.Path, .Video), (.Generator, .Video), (.Media, .Video), (.Group, .Video), (.Adjustment, .Video), (.Media, .Audio), (.Synth, .Audio),
 ]
 
 /// Everything a client needs to name things correctly, from the tables the engine itself uses.
@@ -250,4 +250,73 @@ fn schema(a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
         fail bad("unknown section '$section'")
     }
     j
+}
+
+/// Plain text for a `schema` result, or for one section of it: a line for each name.
+pub fn schema_text(r: mf.core.Json) -> str {
+    if r is .Object(sections) {
+        let out = ""
+        for i in 0..sections.keys.len() {
+            if i > 0 { out.push("\n") }
+            out.push("${sections.keys[i]}:\n${schema_text(sections.values[i])}")
+        }
+        return out
+    }
+    let .List(rows) = r else { return "${r.dump()}\n" }
+    let names: Vec<str> = [r.as_text() ?? "" for r in rows if r.is_text()]
+    if names.len() == rows.len() { return "  ${std.text.join(names, " ")}\n" }
+    let shared = shared_props(rows)
+    let out = ""
+    if !shared.is_empty() { out.push("  every video clip but adjustment: ${props_text(rows[0], "props", shared, true)}\n") }
+    for row in rows {
+        if row.has("signature") { out.push("  ${row.text_or("signature", "")}\n      ${row.text_or("summary", "")}\n") }
+        else if row.has("params") { out.push("  ${row.text_or("type", "")}: ${props_text(row, "params", [], false)}\n") }
+        else { out.push("  ${row.text_or("kind", "")} (${row.text_or("track", "")}): ${props_text(row, "props", shared, false)}\n") }
+    }
+    out
+}
+
+/// The first clip's properties that all other video clips have too, apart from adjustments.
+priv fn shared_props(rows: Vec<mf.core.Json>) -> Vec<str> {
+    let shared: Vec<str> = []
+    if rows.is_empty() || !rows[0].has("kind") { return shared }
+    let .Some(.List(first)) = rows[0].get("props") else { return shared }
+    for p in first {
+        let name = p.text_or("name", "")
+        let everywhere = true
+        for row in rows {
+            if row.text_or("track", "") != "video" || row.text_or("kind", "") == "adjustment" { continue }
+            if !has_prop(row, name) { everywhere = false }
+        }
+        if everywhere { shared.push(name) }
+    }
+    shared
+}
+
+priv fn has_prop(row: mf.core.Json, name: str) -> bool {
+    let .Some(.List(props)) = row.get("props") else { return false }
+    for p in props { if p.text_or("name", "") == name { return true } }
+    false
+}
+
+/// `name=default` for each property, with its choices or its range. `only` keeps the `shared`
+/// ones; otherwise they are left out, unless the row lacks some of them.
+priv fn props_text(row: mf.core.Json, key: str, shared: Vec<str>, only: bool) -> str {
+    let .Some(.List(props)) = row.get(key) else { return "" }
+    let leave_out = !only && !shared.is_empty()
+    for name in shared { if !has_prop(row, name) { leave_out = false } }
+    let parts: Vec<str> = []
+    for p in props {
+        let name = p.text_or("name", "")
+        let common = shared.contains(name)
+        if (only && !common) || (leave_out && common) { continue }
+        let s = "$name=${if p.get("default") is .Some(d) { d.dump() } else { "" }}"
+        if p.get("choices") is .Some(.List(choices)) { s.push(" (${std.text.join([c.as_text() ?? "" for c in choices], "|")})") }
+        let most = p.num_or("max", 0.0)
+        let unit = p.text_or("unit", "")
+        if p.has("max") && most < 1000.0 { s.push(" (${mf.core.shortest(p.num_or("min", 0.0))}..${mf.core.shortest(most)}${if unit.is_empty() { "" } else { " $unit" }})") }
+        else if !unit.is_empty() { s.push(" ($unit)") }
+        parts.push(s)
+    }
+    std.text.join(parts, ", ")
 }

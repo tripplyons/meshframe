@@ -19,10 +19,12 @@ pub struct FontMetrics {
 
 pub struct Face {
     pub path: str
+    priv index: i64
+    priv weight: i64
     priv handle: u64
     priv size: i64
     priv metrics: Map<i64, FontMetrics>
-    priv glyphs: Map<u64, Glyph>
+    glyphs: Map<u64, Glyph>
 }
 
 /// Every font opened so far. A font is known by its index here and stays open.
@@ -30,19 +32,27 @@ pub struct Fonts {
     pub faces: Vec<Face>
     priv sans: Option<u64>
     priv looked: bool
+    /// What names were found to be, and the system's font files once listed.
+    priv found: Map<str, u64>
+    priv files: Option<Vec<str>>
 }
 
 pub struct FontError { pub message: str }
 
-pub fn Fonts.new() -> Fonts { Fonts { faces: [], sans: .None, looked: false } }
+pub fn Fonts.new() -> Fonts { Fonts { faces: [], sans: .None, looked: false, found: Map.new(), files: .None } }
 
-pub fn Fonts.load(mut f: Fonts, path: str) -> u64 needs { mf.native.Ft } fails { FontError } {
+pub fn Fonts.load(mut f: Fonts, path: str) -> u64 needs { mf.native.Ft } fails { FontError } { f.open(path, 0, 0)? }
+
+/// One face of a font file at a weight; 0 keeps the font's own weight, and so do fonts whose
+/// weight is fixed.
+fn Fonts.open(mut f: Fonts, path: str, index: i64, weight: i64) -> u64 needs { mf.native.Ft } fails { FontError } {
     for i in 0..f.faces.len() {
-        if f.faces[i].path == path { return i }
+        if f.faces[i].path == path && f.faces[i].index == index && f.faces[i].weight == weight { return i }
     }
-    let handle = mf.native.Ft.open(mf.native.c_text(path))
+    let handle = mf.native.Ft.open(mf.native.c_text(path), index)
     if handle == 0 { fail FontError { message: "cannot load font $path" } }
-    f.faces.push(Face { path: path.clone(), handle, size: 0, metrics: Map.new(), glyphs: Map.new() })
+    if weight > 0 { mf.native.Ft.weight(handle, weight) }
+    f.faces.push(Face { path: path.clone(), index, weight, handle, size: 0, metrics: Map.new(), glyphs: Map.new() })
     f.faces.len() - 1
 }
 
@@ -60,7 +70,7 @@ pub fn Fonts.sans(mut f: Fonts) -> Option<u64> needs { mf.native.Ft } {
 }
 
 /// Sizes are cached in quarter pixels.
-priv fn size_key(px: f32) -> i64 { mf.core.lround(px.to_f64() * 4.0) }
+fn size_key(px: f32) -> i64 { mf.core.lround(px.to_f64() * 4.0) }
 
 priv fn Fonts.set_size(mut f: Fonts, face: u64, key: i64) needs { mf.native.Ft } {
     if f.faces[face].size == key { return }
@@ -79,7 +89,7 @@ pub fn Fonts.metrics(mut f: Fonts, face: u64, px: f32) -> FontMetrics needs { mf
 }
 
 /// Makes sure a glyph is cached and returns its key.
-priv fn Fonts.glyph_key(mut f: Fonts, face: u64, cp: u32, size: i64) -> u64 needs { mf.native.Ft } {
+fn Fonts.glyph_key(mut f: Fonts, face: u64, cp: u32, size: i64) -> u64 needs { mf.native.Ft } {
     let key = (size.to_u64() << 32) | cp.to_u64()
     if f.faces[face].glyphs.contains(key) { return key }
     f.set_size(face, size)
@@ -94,20 +104,30 @@ priv fn Fonts.glyph_key(mut f: Fonts, face: u64, cp: u32, size: i64) -> u64 need
     key
 }
 
-/// Width of one line of text.
-pub fn Fonts.measure(mut f: Fonts, face: u64, text: str, px: f32) -> f32 needs { mf.native.Ft } {
+/// Turns the highlight color on and off in text. It takes no room and draws nothing. A private
+/// code point, so no real text holds it.
+pub const HIGHLIGHT: u32 = 0xE000
+
+/// `text` with each *phrase* between highlight marks instead of asterisks.
+pub fn mark_highlights(text: str) -> str { text.replace("*", "\u{E000}") }
+
+/// Width of one line of text, with `tracking` more pixels between letters.
+pub fn Fonts.measure(mut f: Fonts, face: u64, text: str, px: f32, tracking: f32 = 0.0) -> f32 needs { mf.native.Ft } {
     let size = size_key(px)
     let w: f32 = 0.0
+    let count: u64 = 0
     for cp in text.chars() {
+        if cp == HIGHLIGHT { continue }
         let key = f.glyph_key(face, cp, size)
         if f.faces[face].glyphs.get_view(key) is .Some(g) { w += g.advance }
+        count += 1
     }
-    w
+    if count > 1 { std.f32.max(0.0, w + tracking * (count - 1).to_f32()) } else { w }
 }
 
 /// Adds coverage of a straight-alpha color to one pixel.
 @inline
-priv fn cover_pixel(mut d: [u8], i: u64, c: mf.core.Color, cov: f32) {
+fn cover_pixel(mut d: [u8], i: u64, c: mf.core.Color, cov: f32) {
     let sa = c.a * cov
     let inv = 1.0 - sa
     let k = sa * 255.0
@@ -153,6 +173,8 @@ pub struct TextLayout {
     pub line_spacing: f32 = 1.0
     /// Outline width, which widens the margin.
     pub outline: f32 = 0.0
+    /// More room between letters, or less when negative.
+    pub tracking: f32 = 0.0
 }
 
 /// Text split into lines, as text clips draw it.
@@ -196,7 +218,7 @@ pub fn layout_text(mut f: Fonts, face: u64, text: str, layout: TextLayout) -> Te
         let line: str = ""
         for word in split_words(paras[i]) {
             let next = if line.is_empty() { word.clone() } else { "$line $word" }
-            if !line.is_empty() && f.measure(face, next, px) > layout.wrap {
+            if !line.is_empty() && f.measure(face, next, px, layout.tracking) > layout.wrap {
                 b.lines.push(line)
                 line = word.clone()
             } else {
@@ -211,7 +233,7 @@ pub fn layout_text(mut f: Fonts, face: u64, text: str, layout: TextLayout) -> Te
     b.margin = 1.0 + std.f32.max(0.0, layout.outline)
     let width: f32 = 0.0
     for l in b.lines {
-        let w = f.measure(face, l, px)
+        let w = f.measure(face, l, px, layout.tracking)
         b.widths.push(w)
         width = std.f32.max(width, w)
     }

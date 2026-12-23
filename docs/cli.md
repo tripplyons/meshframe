@@ -7,7 +7,8 @@ saved after each change:
 ```sh
 meshframe-cli help                           # every command; needs no project
 meshframe-cli help clip.add                  # its arguments (--json for JSON)
-meshframe-cli schema                         # clip props, effects, eases, Lua API
+meshframe-cli schema                         # clip props, effects, eases, Lua API (--json for JSON)
+meshframe-cli fonts                          # typefaces and weights
 export MESHFRAME_PROJECT=demo.mfproj
 meshframe-cli clip.add text V2 0 4 title 'props={"text":"Hello"}'
 meshframe-cli effect.add title drop_shadow
@@ -15,6 +16,24 @@ meshframe-cli prop.expr title y "sin(t * 2) * 20"
 meshframe-cli sheet frames.png count=12          # contact sheet
 meshframe-cli clip.remove title ripple=true       # pull later clips left
 ```
+
+## Videos from a script
+
+`build` runs a Lua file as a project's script, lists its scenes, reports errors
+by line, checks the result, and draws a sheet with frames of every scene. The
+project is saved beside the script:
+
+```sh
+meshframe-cli build video.lua                        # video.mfproj and video-sheet.png
+meshframe-cli build video.lua scene=intro frames=8   # one scene, closer
+meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14 motionBlur=16
+```
+
+`motionBlur` averages that many moments within half of each frame, and never
+across a cut. `shutter` is that part of the frame, 0.5 unless given.
+[`examples/opus-intro.lua`](../examples/opus-intro.lua) is a complete video with
+music. [The scene reference](../skills/meshframe/references/scenes.md) lists the
+elements, transitions, and sounds that scripts have.
 
 ## Sessions
 

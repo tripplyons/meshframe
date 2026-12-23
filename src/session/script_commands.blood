@@ -83,7 +83,7 @@ fn Session.script_get(mut s: Session) -> mf.core.Json needs { mf.native.Machine 
     j
 }
 
-priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { mf.model.EditError } {
+fn read_source(path: str) -> str needs { std.sys.Fs } fails { mf.model.EditError } {
     let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bad("cannot read $path") }
     std.text.from_utf8_lossy(bytes)
 }
@@ -119,15 +119,45 @@ priv fn Session.read_scripts(s: Session, v: mf.core.Json, cwd: str) -> str needs
     mf.engine.bundle_script_files(files)
 }
 
+/// Sets the script, then does what its mf.project and mf.import calls ask for. Paths start from
+/// `folder`. All of it is one undo step.
+fn Session.use_script(mut s: Session, source: str, folder: str) needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.begin()
+    s.project.set_script(source)
+    s.commit("edit script")
+    s.sync()
+    let settings = s.evaluator.script.settings.clone()
+    let before = s.project.settings
+    if settings.len() > 0 {
+        let next = mf.model.settings_from_json(settings, before)?
+        s.project.set_settings(next)?
+    }
+    let wanted = s.evaluator.script.imports.clone()
+    let missing: Vec<str> = []
+    let added = false
+    for path in wanted {
+        let full = tidy_path(if path.starts_with("/") { path.clone() } else { std.path.join(folder, path) })
+        if s.project.media_named(file_name(full)).is_some() { continue }
+        if !exists(full) {
+            missing.push(path.clone())
+            continue
+        }
+        let _ = s.project.add_media(probe(full)?)?
+        added = true
+    }
+    if s.project.settings != before || added {
+        s.changed("script setup")
+        s.sync()
+    }
+    if !missing.is_empty() { fail bad("mf.import: no file at ${missing[0]} (paths start from $folder)") }
+}
+
 fn Session.script_set(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     if a.len() != 1 { fail bad("give exactly one of source, file, or files") }
     let source = if a.has("file") { read_source(arg_text(a, "file"))? }
         else if a.get("files") is .Some(v) { s.read_scripts(v, cwd)? }
         else { arg_text(a, "source") }
-    s.begin()
-    s.project.set_script(source)
-    s.commit("edit script")
-    s.sync()
+    s.use_script(source, if a.has("file") { std.path.parent(absolute_path(arg_text(a, "file"))) ?? "" } else { cwd.clone() })?
     let out = s.evaluator.script
     let j = script_json(out)
     if !out.files.is_empty() { j.set("files", texts(out.files)) }

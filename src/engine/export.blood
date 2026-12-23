@@ -16,13 +16,18 @@ pub struct ExportOptions {
     /// Loudness to aim for in LUFS, and the peak limit in dBFS used with it.
     pub lufs: Option<f64> = .None
     pub peak: f64 = -1.0
+    /// Moments each frame averages over half its time, as a camera's shutter does. 1 is a sharp frame.
+    pub motion_blur: i64 = 1
+    /// The part of a frame's time that motion blur covers.
+    pub shutter: f64 = 0.5
 }
 
 pub struct ExportError { pub message: str }
 
 /// A frame on its way, with the audio that plays until it ends.
 priv struct NextFrame {
-    frame: PendingFrame
+    /// More than one with motion blur.
+    frames: Vec<PendingFrame>
     audio: Vec<f32>
 }
 
@@ -127,7 +132,10 @@ priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machi
     match stage {
         .Mp4(m) => {
             mf.native.Av.mp4_close(m.handle)
-            while (try m.ahead.remove(0)).ok() is .Some(f) { j.renderer.discard(f.frame) }
+            while (try m.ahead.remove(0)).ok() is .Some(f) {
+                let next = f
+                while (try next.frames.remove(0)).ok() is .Some(one) { j.renderer.discard(one) }
+            }
             wrote = true
         }
         .Wav { total: _, done: _ } => { wrote = true }
@@ -303,7 +311,17 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs 
     m.next += 1
     let fps = e.project.settings.fps
     let rate = e.project.settings.sample_rate.to_f64()
-    let frame = j.renderer.begin(mut e, mut j.cache, j.start_at + n.to_f64() / fps, m.w, m.h)
+    let frames: Vec<PendingFrame> = []
+    let moments = std.num.max(1, j.options.motion_blur)
+    let from = j.start_at + n.to_f64() / fps
+    // The shutter closes early at a cut, so that no frame holds both sides of it.
+    let open = j.options.shutter / fps
+    if moments > 1 {
+        for c in e.project.clips {
+            for edge in [c.start, c.end()] { if edge > from + 1e-9 && edge < from + open { open = edge - from } }
+        }
+    }
+    for i in 0..moments { frames.push(j.renderer.begin(mut e, mut j.cache, from + open * i.to_f64() / moments.to_f64(), m.w, m.h)) }
     let total = (m.frames.to_f64() / fps * rate).round().to_i64()
     let until = std.num.min(total, ((n + 1).to_f64() / fps * rate).round().to_i64())
     let audio: Vec<f32> = []
@@ -314,7 +332,7 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs 
         audio.append_copy(buf)
         m.audio_done += len
     }
-    m.ahead.push(NextFrame { frame, audio })
+    m.ahead.push(NextFrame { frames, audio })
 }
 
 /// Encodes a frame and its audio. Returns an error message, or an empty string.
@@ -330,6 +348,24 @@ priv fn encode(handle: u64, chunk: i64, index: i64, image: mf.render.Image, audi
     ""
 }
 
+/// The mean of a frame's moments.
+priv fn ExportJob.expose(mut j: ExportJob, mut e: Evaluator, move frames: Vec<PendingFrame>) -> mf.render.Image needs { mf.native.Machine } {
+    let count = frames.len()
+    let list = frames
+    let sum: Vec<u16> = []
+    loop {
+        let .Ok(one) = try list.remove(0) else { return mf.render.Image.new(0, 0) }
+        let image = j.renderer.finish(mut e, mut j.cache, one)
+        if count == 1 { return image }
+        if sum.is_empty() { sum = Vec.filled(image.px.len(), 0) }
+        mf.render.add_exposure(mut sum, image)
+        if list.is_empty() {
+            mf.render.develop(sum, count, mut image)
+            return image
+        }
+    }
+}
+
 /// Encodes one frame while later ones render. Returns whether more remain.
 priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) -> bool needs { mf.native.Machine } fails { ExportError } {
     if m.ahead.is_empty() { j.produce(mut e, mut m) }
@@ -337,8 +373,8 @@ priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) -> 
     let index = m.index
     let handle = m.handle
     let chunk = m.chunk
-    let image = j.renderer.finish(mut e, mut j.cache, now.frame)
     let audio = now.audio
+    let image = j.expose(mut e, now.frames)
     let error: str = scope {
         let task = fork { encode(handle, chunk, index, image, audio) }
         while m.next < m.frames && m.ahead.len() < AHEAD { j.produce(mut e, mut m) }

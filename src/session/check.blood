@@ -21,7 +21,7 @@ priv struct Finding {
     samples: Vec<u64>
 }
 
-priv struct CheckOptions {
+struct CheckOptions {
     /// Seconds between sampled frames.
     step: f64
     lufs: f64
@@ -30,6 +30,8 @@ priv struct CheckOptions {
     /// Issues to leave out: "KIND", or "KIND:GLOB" where GLOB matches the clip name, media name or
     /// media path the issue names. KIND may be * for any kind.
     ignore: Vec<str>
+    /// Issues of one kind to list.
+    most: i64
 }
 
 priv const LUFS_TOLERANCE: f64 = 2.0
@@ -104,6 +106,7 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
     let o = CheckOptions {
         step: a.num_or("step", 0.5), lufs: a.num_or("lufs", -14.0), true_peak: a.num_or("truePeak", -1.0),
         ignore: if a.get("ignore") is .Some(v) { name_list(v, "ignore")? } else { [] },
+        most: a.int_or("most", 8),
     }
     if o.step <= 0.0 { fail bad("step must be positive") }
     s.check_project(o)
@@ -111,7 +114,7 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
 
 /// Returns `{"issues", "samples", "errors", "warnings", "ignored"}`. Each issue has severity, kind,
 /// start, end, a message, and the clip or media it concerns when there is one.
-priv fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs { mf.native.Machine } {
+fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs { mf.native.Machine } {
     s.sync()
     let p = s.evaluator.project.clone()
     let issues: Vec<Issue> = []
@@ -121,6 +124,7 @@ priv fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json n
     find_gaps(p, mut issues)
     s.check_media(p, mut issues)
     find_hidden(p, mut issues)
+    find_brief_text(p, mut issues)
     let times = sample_times(p, o.step)
     s.check_frames(p, times, mut issues)
     s.check_sound(p, o, mut issues)
@@ -132,12 +136,21 @@ priv fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json n
     let errors: i64 = 0
     let warnings: i64 = 0
     let skipped: i64 = 0
+    let more: i64 = 0
+    let kinds: Vec<str> = []
     for i in issues {
         let name = if i.clip != 0 { clip_label(p, i.clip) } else { "" }
         let ignored = false
         for rule in o.ignore { if i.ignored_by(rule, name) { ignored = true } }
         if ignored {
             skipped += 1
+            continue
+        }
+        let same: i64 = 0
+        for k in kinds { if k == i.kind { same += 1 } }
+        kinds.push(i.kind.clone())
+        if same >= o.most {
+            more += 1
             continue
         }
         let j = obj([
@@ -161,6 +174,7 @@ priv fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json n
         ("errors", .Int(errors)),
         ("warnings", .Int(warnings)),
         ("ignored", .Int(skipped)),
+        ("more", .Int(more)),
     ])
 }
 
@@ -255,6 +269,8 @@ priv fn sample_times(p: mf.model.Project, step: f64) -> Vec<f64> {
     }
     for c in p.clips {
         if !on_visible_video_track(p, c) { continue }
+        // A script has many clips, and they start and end together in scenes.
+        if c.id >= mf.model.SCRIPT_ID_BASE { continue }
         all.push(snap(c.start, fps))
         all.push(snap(c.end() - 1.0 / fps, fps))
     }
@@ -299,13 +315,94 @@ priv struct ShownText {
     label: str
 }
 
-/// Black frames, expression errors, and text that is cut off, near the edge or overlapping.
+/// How opaque a clip is with its parents, and how much they scale it.
+priv fn Session.presence(mut s: Session, clip: u64) -> (f64, f64) needs { mf.native.Machine } {
+    let opacity = 1.0
+    let scale = 1.0
+    let at: Option<u64> = .Some(clip)
+    while at is .Some(id) {
+        opacity *= mf.core.clamp(s.evaluator.num(id, "opacity", 1.0), 0.0, 1.0)
+        scale *= s.evaluator.num(id, "scale", 1.0).abs()
+        at = s.evaluator.parent_of(id)
+    }
+    (opacity * s.evaluator.color(clip, "color", mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }).a.to_f64(), scale)
+}
+
+/// Whether a clip stays put after `t`. Text on its way in or out may cross edges and other text.
+priv fn Session.at_rest(mut s: Session, clip: u64, t: f64, was: ClipBounds) -> bool needs { mf.native.Machine } {
+    let .Some(b) = s.measure_clip(clip, t + 0.15, 0.25) else { return false }
+    (b.left - was.left).abs() < 5.0 && (b.top - was.top).abs() < 5.0 && (b.right - was.right).abs() < 5.0
+}
+
+/// The share of pixels that differ clearly between two small frames.
+priv fn moved(a: mf.render.Image, b: mf.render.Image) -> f64 {
+    if a.px.len() != b.px.len() { return 1.0 }
+    let count: i64 = 0
+    let i: u64 = 0
+    while i + 3 < a.px.len() {
+        let d = (a.px[i].to_i64() - b.px[i].to_i64()).abs() + (a.px[i + 1].to_i64() - b.px[i + 1].to_i64()).abs() + (a.px[i + 2].to_i64() - b.px[i + 2].to_i64()).abs()
+        if d > 30 { count += 1 }
+        i += 4
+    }
+    count.to_f64() * 4.0 / a.px.len().to_f64()
+}
+
+/// Seconds without motion that look like a mistake.
+priv const STILL_SECONDS: f64 = 2.5
+/// Letters smaller than this part of the frame's shorter side are hard to read.
+priv const SMALL_TEXT: f64 = 0.018
+/// Two texts on screen together for less than this are part of a transition.
+priv const TRANSITION_SECONDS: f64 = 0.6
+
+/// Text that is not on screen long enough to read.
+priv fn find_brief_text(p: mf.model.Project, mut issues: Vec<Issue>) {
+    for c in p.clips {
+        if c.kind != .Text || !on_visible_video_track(p, c) { continue }
+        let said = match c.props.get("text") {
+            .Some(.Constant(.Text(x))) => x.clone()
+            _ => ""
+        }
+        let quoted = quote_text(said)
+        let words = said.split_whitespace().len().to_f64()
+        let needed = 0.35 + 0.2 * words
+        if words < 3.0 || c.duration >= needed { continue }
+        // The same words right before or after, in another color or place, count toward the time.
+        let shown = c.duration
+        for o in p.clips {
+            if o.id == c.id || o.kind != .Text { continue }
+            if (o.end() - c.start).abs() > 0.05 && (o.start - c.end()).abs() > 0.05 { continue }
+            if o.props.get("text") is .Some(.Constant(.Text(x))) { if x == said { shown += o.duration } }
+        }
+        if shown >= needed { continue }
+        let message = "text \"$quoted\" is on screen for ${mf.core.fixed(c.duration, 1)} s; ${words.to_i64()} words need about ${mf.core.fixed(needed, 1)} s"
+        issues.push(Issue { severity: "warning", kind: "brief-text", start: c.start, end: c.end(), clip: c.id, message })
+    }
+}
+
+/// Black or still frames, expression errors, and text that is small, cut off, near the edge or
+/// overlapping.
 priv fn Session.check_frames(mut s: Session, p: mf.model.Project, times: Vec<f64>, mut issues: Vec<Issue>) needs { mf.native.Machine } {
     let small_h = scaled(160, p.settings.height, p.settings.width)
+    let least = std.num.min(p.settings.width, p.settings.height).to_f64() * SMALL_TEXT
     let found: Vec<Finding> = []
+    let last: Option<mf.render.Image> = .None
+    let still_from: f64 = 0.0
     for i in 0..times.len() {
         let t = times[i]
-        if brightest(s.render_frame(t, 160, small_h)) < 8 { hit(mut found, "black", i, warning("black", 0, "the frame is black")) }
+        let small = s.render_frame(t, 160, small_h)
+        if brightest(small) < 8 { hit(mut found, "black", i, warning("black", 0, "the frame is black")) }
+        let same = if last is .Some(before) { moved(before, small) < 0.0005 } else { false }
+        if !same || i + 1 == times.len() {
+            let until = if same { t } else if i > 0 { times[i - 1] } else { t }
+            if until - still_from >= STILL_SECONDS {
+                let note = warning("still", 0, "nothing moves for ${mf.core.fixed(until - still_from, 1)} s; add camera motion, idle movement or a new element")
+                note.start = still_from
+                note.end = until
+                issues.push(note)
+            }
+            still_from = t
+        }
+        last = .Some(small)
         for e in s.evaluator.errors() {
             let clip: u64 = if e.key.starts_with("clip:") { leading_id(e.key[5..]) } else { 0 }
             hit(mut found, "error:${e.key}${e.message}", i, Issue { severity: "error", kind: "expression", clip, message: "${e.key}: ${e.message}" })
@@ -313,19 +410,29 @@ priv fn Session.check_frames(mut s: Session, p: mf.model.Project, times: Vec<f64
         let shown: Vec<ShownText> = []
         for c in p.clips {
             if c.kind != .Text || !on_visible_video_track(p, c) || !s.evaluator.clip_visible_at(c.id, t) { continue }
-            let .Some(b) = s.measure_clip(c.id, t, 0.25) else { continue }
+            s.evaluator.set_time(t)
+            let presence = s.presence(c.id)
+            if presence.0 < 0.5 { continue }
             let label = "text \"${quote_text(s.evaluator.text(c.id, "text"))}\" (${clip_label(p, c.id)})"
-            if b.in_frame < 0.999 {
+            let px = s.evaluator.num(c.id, "size", 96.0) * presence.1
+            let .Some(b) = s.measure_clip(c.id, t, 0.25) else { continue }
+            if px < least && s.at_rest(c.id, t, b) { hit(mut found, "small-text:${c.id}", i, warning("small-text", c.id, "$label is ${mf.core.fixed(px, 0)} px tall; keep text at ${mf.core.fixed(least.ceil(), 0)} px or more")) }
+            if b.in_frame < 0.97 {
                 let message = "$label is ${mf.core.fixed((1.0 - b.in_frame) * 100.0, 0)}% outside the frame"
-                hit(mut found, "off-frame:${c.id}", i, warning("off-frame", c.id, message))
-            } else if !b.title_safe(p.settings) {
-                hit(mut found, "title-safe:${c.id}", i, warning("title-safe", c.id, "$label is outside the title-safe area"))
+                if s.at_rest(c.id, t, b) { hit(mut found, "off-frame:${c.id}", i, warning("off-frame", c.id, message)) }
+            } else if px < p.settings.height.to_f64() * 0.5 && !b.clear_of_edges(p.settings, 0.025) &&
+                // Letters half the frame high or more are a picture, not something to read near the edge.
+                 s.at_rest(c.id, t, b) {
+                hit(mut found, "title-safe:${c.id}", i, warning("title-safe", c.id, "$label is very close to the edge of the frame"))
             }
             shown.push(ShownText { clip: c.id, bounds: b, label })
         }
         for x in 0..shown.len() {
             for y in x + 1..shown.len() {
-                if !overlap(shown[x].bounds, shown[y].bounds) { continue }
+                // Clips that share the screen only for a moment are one scene giving way to the next.
+                if shared_seconds(p, shown[x].clip, shown[y].clip) < TRANSITION_SECONDS { continue }
+                if overlap(shown[x].bounds, shown[y].bounds) < 0.12 { continue }
+                if !s.at_rest(shown[x].clip, t, shown[x].bounds) || !s.at_rest(shown[y].clip, t, shown[y].bounds) { continue }
                 let message = "${shown[x].label} overlaps ${shown[y].label}"
                 hit(mut found, "text-overlap:${shown[x].clip}:${shown[y].clip}", i, warning("text-overlap", shown[x].clip, message))
             }
@@ -334,17 +441,11 @@ priv fn Session.check_frames(mut s: Session, p: mf.model.Project, times: Vec<f64
     found.sort_by { x, y => std.text.cmp(x.key, y.key) }
     let frame = 1.0 / p.settings.fps
     for f in found {
-        // Consecutive samples are one issue.
-        let k: u64 = 0
-        while k < f.samples.len() {
-            let first = k
-            while k + 1 < f.samples.len() && f.samples[k + 1] == f.samples[k] + 1 { k += 1 }
-            let issue = f.issue.clone()
-            issue.start = times[f.samples[first]]
-            issue.end = times[f.samples[k]] + frame
-            issues.push(issue)
-            k += 1
-        }
+        // Every time it happens is one issue, from the first to the last.
+        let issue = f.issue.clone()
+        issue.start = times[f.samples[0]]
+        issue.end = times[f.samples[f.samples.len() - 1]] + frame
+        issues.push(issue)
     }
 }
 
@@ -356,8 +457,20 @@ priv fn leading_id(s: str) -> u64 {
     (try std.num.parse_u64(digits)).ok() ?? 0
 }
 
-fn overlap(a: ClipBounds, b: ClipBounds) -> bool {
-    std.f64.min(a.right, b.right) > std.f64.max(a.left, b.left) && std.f64.min(a.bottom, b.bottom) > std.f64.max(a.top, b.top)
+/// How long two clips are both on the timeline.
+priv fn shared_seconds(p: mf.model.Project, a: u64, b: u64) -> f64 {
+    let .Some(i) = p.clip_index(a) else { return 0.0 }
+    let .Some(j) = p.clip_index(b) else { return 0.0 }
+    std.f64.min(p.clips[i].end(), p.clips[j].end()) - std.f64.max(p.clips[i].start, p.clips[j].start)
+}
+
+/// The part of the smaller box that the other one covers.
+fn overlap(a: ClipBounds, b: ClipBounds) -> f64 {
+    let w = std.f64.min(a.right, b.right) - std.f64.max(a.left, b.left)
+    let h = std.f64.min(a.bottom, b.bottom) - std.f64.max(a.top, b.top)
+    if w <= 0.0 || h <= 0.0 { return 0.0 }
+    let least = std.f64.min((a.right - a.left) * (a.bottom - a.top), (b.right - b.left) * (b.bottom - b.top))
+    if least <= 0.0 { 0.0 } else { w * h / least }
 }
 
 /// Clipping, loudness and peaks of the mix.
@@ -367,10 +480,20 @@ priv fn Session.check_sound(mut s: Session, p: mf.model.Project, o: CheckOptions
     for c in p.clips {
         if p.track_index(c.track) is .Some(i) && p.tracks[i].kind == .Audio && !p.tracks[i].muted { audible = true }
     }
-    if !audible || end <= 0.0 { return }
+    if end <= 0.0 { return }
+    if !audible {
+        let silent = warning("silent", 0, "the video has no sound; mf.music and mf.sfx make some, or add an audio file")
+        silent.end = end
+        issues.push(silent)
+        return
+    }
     let a = s.analyze_mix(0.0, end, mf.audio.AnalysisOptions { step: std.f64.max(end, 1.0) })
-    for r in a.clipping {
-        issues.push(Issue { severity: "error", kind: "clipping", start: r.start, end: r.end, message: "${r.samples} samples clip at full scale" })
+    if !a.clipping.is_empty() {
+        let total: i64 = 0
+        for r in a.clipping { total += r.samples }
+        let from = a.clipping[0].start
+        let to = a.clipping[a.clipping.len() - 1].end
+        issues.push(Issue { severity: "error", kind: "clipping", start: from, end: to, message: "$total samples clip at full scale; lower the gain, or export with lufs=${mf.core.fixed(o.lufs, 0)}" })
     }
     if a.integrated is .Some(lufs) && (lufs - o.lufs).abs() > LUFS_TOLERANCE {
         let i = warning("loudness", 0, "integrated loudness is ${mf.core.fixed(lufs, 1)} LUFS; the target is ${mf.core.fixed(o.lufs, 0)} ±${mf.core.fixed(LUFS_TOLERANCE, 0)}")

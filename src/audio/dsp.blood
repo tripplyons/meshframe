@@ -46,6 +46,9 @@ pub fn default_rnnoise_model() -> str needs { std.sys.Fs, std.sys.Env } {
 
 priv struct FilterFx { q: Biquad, set: bool, a: f64, b: f64, c: f64 }
 priv struct DelayFx { line: Vec<f32>, pos: u64 }
+/// A Schroeder reverb: parallel damped combs into allpasses, for each side.
+priv struct ReverbFx { combs: Vec<Comb>, allpasses: Vec<Comb>, before: Vec<f32>, pos: u64 }
+priv struct Comb { line: Vec<f32>, pos: u64, low: f32 }
 priv struct DenoiseFx {
     graph: u64
     model: str
@@ -61,6 +64,7 @@ priv enum FxState {
     HighPass(FilterFx)
     Eq(FilterFx)
     Delay(DelayFx)
+    Reverb(ReverbFx)
     Compressor(f64)
     Limiter(Limiter)
     Denoise(DenoiseFx)
@@ -81,6 +85,7 @@ priv fn fresh_state(kind: str, rate: i64) -> Option<FxState> {
     if kind == "highpass" { return .Some(.HighPass(filter)) }
     if kind == "eq" { return .Some(.Eq(filter)) }
     if kind == "delay" { return .Some(.Delay(DelayFx { line: Vec.filled((rate * 4 + 2).to_u64(), 0.0), pos: 0 })) }
+    if kind == "reverb" { return .Some(.Reverb(fresh_reverb(rate))) }
     if kind == "compressor" { return .Some(.Compressor(0.0)) }
     if kind == "limiter" { return .Some(.Limiter(Limiter { rate: rate.to_f64() })) }
     if kind == "denoise" { return .Some(.Denoise(DenoiseFx { graph: 0, model: "", mix: 1.0, ready: [], error: "" })) }
@@ -187,6 +192,11 @@ pub fn AudioFx.run(mut fx: AudioFx, mut s: [f32], p: mf.core.Params) -> str need
             run_delay(mut d, mut s, p, rate)
             .Delay(d)
         }
+        .Reverb(old) => {
+            let r = old
+            run_reverb(mut r, mut s, p, rate)
+            .Reverb(r)
+        }
         .Compressor(reduction) => .Compressor(run_compressor(reduction, mut s, p, rate))
         .Limiter(old) => {
             let l = old
@@ -217,6 +227,68 @@ priv fn run_delay(mut d: DelayFx, mut s: [f32], p: mf.core.Params, rate: f64) {
             s[i * 2 + c] = dry + (wet - dry) * mix
         }
         d.pos = (d.pos + 1) % len
+    }
+}
+
+/// Delay lengths in samples at 44.1 kHz, from Freeverb. The right side's are a little longer.
+priv const COMBS: [i64; 8] = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617]
+priv const ALLPASSES: [i64; 4] = [556, 441, 341, 225]
+priv const SIDE_SPREAD: i64 = 23
+
+priv fn fresh_reverb(rate: i64) -> ReverbFx {
+    let r = ReverbFx { combs: [], allpasses: [], before: Vec.filled((rate / 2).to_u64() * 2, 0.0), pos: 0 }
+    for side in 0..2i64 {
+        for n in COMBS { r.combs.push(Comb { line: Vec.filled(((n + side * SIDE_SPREAD) * rate / 44100).to_u64(), 0.0), pos: 0, low: 0.0 }) }
+        for n in ALLPASSES { r.allpasses.push(Comb { line: Vec.filled(((n + side * SIDE_SPREAD) * rate / 44100).to_u64(), 0.0), pos: 0, low: 0.0 }) }
+    }
+    r
+}
+
+priv fn run_reverb(mut r: ReverbFx, mut s: [f32], p: mf.core.Params, rate: f64) {
+    let feedback = (0.7 + 0.28 * mf.core.clamp(p.num("size", 0.6), 0.0, 1.0)).to_f32()
+    let damp = (0.7 * mf.core.clamp(p.num("damping", 0.4), 0.0, 1.0)).to_f32()
+    let mix = mf.core.clamp(p.num("mix", 0.25), 0.0, 1.0).to_f32()
+    let frames = s.len() / 2
+    let len = r.before.len() / 2
+    let back = std.num.clamp((p.num("predelay", 0.015) * rate).to_i64(), 1, (len - 1).to_i64()).to_u64()
+    let input: Vec<f32> = Vec.filled(frames, 0.0)
+    for i in 0..frames {
+        let rd = (r.pos + len - back) % len
+        input[i] = (r.before[rd * 2] + r.before[rd * 2 + 1]) * 0.03
+        r.before[r.pos * 2] = s[i * 2]
+        r.before[r.pos * 2 + 1] = s[i * 2 + 1]
+        r.pos = (r.pos + 1) % len
+    }
+    for side in 0..2u64 {
+        let wet: Vec<f32> = Vec.filled(frames, 0.0)
+        for k in side * 8..side * 8 + 8 {
+            let size = r.combs[k].line.len()
+            let pos = r.combs[k].pos
+            let low = r.combs[k].low
+            for i in 0..frames {
+                let out = r.combs[k].line[pos]
+                low = out * (1.0 - damp) + low * damp
+                r.combs[k].line[pos] = input[i] + low * feedback
+                wet[i] += out
+                pos += 1
+                if pos == size { pos = 0 }
+            }
+            r.combs[k].pos = pos
+            r.combs[k].low = low
+        }
+        for k in side * 4..side * 4 + 4 {
+            let size = r.allpasses[k].line.len()
+            let pos = r.allpasses[k].pos
+            for i in 0..frames {
+                let held = r.allpasses[k].line[pos]
+                r.allpasses[k].line[pos] = wet[i] + held * 0.5
+                wet[i] = held - wet[i]
+                pos += 1
+                if pos == size { pos = 0 }
+            }
+            r.allpasses[k].pos = pos
+        }
+        for i in 0..frames { s[i * 2 + side] += (wet[i] * 3.0 - s[i * 2 + side]) * mix }
     }
 }
 

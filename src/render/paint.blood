@@ -1,0 +1,117 @@
+/// Paints: one color, or a gradient between two.
+namespace mf.render
+
+@derive(Copy, Eq)
+pub enum PaintKind { Flat, Linear, Radial }
+
+/// A color for each point. Linear runs along (ux, uy) from `at`; radial runs out from (ux, uy).
+@derive(Copy)
+pub struct Paint {
+    pub kind: PaintKind = .Flat
+    pub from: mf.core.Color
+    pub to: mf.core.Color = mf.core.Color {}
+    pub ux: f32 = 0.0
+    pub uy: f32 = 0.0
+    pub at: f32 = 0.0
+    /// One over the radius.
+    pub inv: f32 = 0.0
+}
+
+pub fn flat(c: mf.core.Color) -> Paint { Paint { from: c } }
+
+/// The paint that properties name, for a box of w x h with its corner at (x, y). An angle of 0 runs
+/// left to right and 90 top to bottom, corner to corner as in CSS.
+pub fn paint_over(kind: str, from: mf.core.Color, to: mf.core.Color, angle: f64, x: f64, y: f64, w: f64, h: f64) -> Paint {
+    if kind == "radial" {
+        return Paint { kind: .Radial, from, to, ux: (x + w / 2.0).to_f32(), uy: (y + h / 2.0).to_f32(), inv: (2.0 / std.f64.max(1e-6, std.f64.max(w, h))).to_f32() }
+    }
+    if kind != "linear" { return flat(from) }
+    let a = angle * std.f64.PI / 180.0
+    let cs = a.cos()
+    let sn = a.sin()
+    let length = std.f64.max(1e-6, (w * cs).abs() + (h * sn).abs())
+    let ux = cs / length
+    let uy = sn / length
+    Paint { kind: .Linear, from, to, ux: ux.to_f32(), uy: uy.to_f32(), at: (0.5 - (x + w / 2.0) * ux - (y + h / 2.0) * uy).to_f32() }
+}
+
+/// A paint with its coordinates multiplied by `s`.
+pub fn Paint.scaled(p: Paint, s: f32) -> Paint {
+    match p.kind {
+        .Flat => p
+        .Linear => Paint { ux: p.ux / s, uy: p.uy / s, ..p }
+        .Radial => Paint { ux: p.ux * s, uy: p.uy * s, inv: p.inv / s, ..p }
+    }
+}
+
+pub fn Paint.visible(p: Paint) -> bool { p.from.a > 0.0 || (!(p.kind is .Flat) && p.to.a > 0.0) }
+
+@inline
+priv fn mix32(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// The color at a point.
+@inline
+pub fn Paint.color(p: Paint, x: f32, y: f32) -> mf.core.Color {
+    let t: f32 = match p.kind {
+        .Flat => return p.from
+        .Linear => x * p.ux + y * p.uy + p.at
+        .Radial => ((x - p.ux) * (x - p.ux) + (y - p.uy) * (y - p.uy)).sqrt() * p.inv
+    }
+    let k = unit32(t)
+    mf.core.Color { r: mix32(p.from.r, p.to.r, k), g: mix32(p.from.g, p.to.g, k), b: mix32(p.from.b, p.to.b, k), a: mix32(p.from.a, p.to.a, k) }
+}
+
+/// Noise of half a level each way, which hides the steps in a smooth gradient.
+@inline
+fn dither(x: i64, y: i64) -> f32 {
+    let a = x.to_f32() * 0.06711056 + y.to_f32() * 0.00583715
+    let b = 52.982918 * (a - a.floor())
+    b - b.floor() - 0.5
+}
+
+/// Fills a rectangle of whole pixels, blending over what is there.
+@overflow(wrap)
+pub fn paint_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, p: Paint) {
+    let .Some(b) = touched(x, y, x + w, y + h, dst.w, dst.h) else { return }
+    for py in b.y0..b.y1 {
+        let i = dst.at(b.x0, py)
+        for px in b.x0..b.x1 {
+            let c = p.color(px.to_f32() + 0.5, py.to_f32() + 0.5)
+            let inv = 1.0 - c.a
+            let k = c.a * 255.0
+            let n = dither(px, py)
+            dst.px[i] = to_byte(c.r * k + dst.px[i].to_f32() * inv + n)
+            dst.px[i + 1] = to_byte(c.g * k + dst.px[i + 1].to_f32() * inv + n)
+            dst.px[i + 2] = to_byte(c.b * k + dst.px[i + 2].to_f32() * inv + n)
+            dst.px[i + 3] = to_byte(k + dst.px[i + 3].to_f32() * inv)
+            i += 4
+        }
+    }
+}
+
+/// A soft round light: full at its middle and gone at `r`.
+@overflow(wrap)
+pub fn paint_glow(mut dst: Image, x: f32, y: f32, r: f32, c: mf.core.Color) {
+    if !(r > 0.0) || !(c.a > 0.0) { return }
+    let .Some(b) = touched(x - r, y - r, x + r, y + r, dst.w, dst.h) else { return }
+    let inv_r = 1.0 / (r * r)
+    for py in b.y0..b.y1 {
+        let dy = py.to_f32() + 0.5 - y
+        let i = dst.at(b.x0, py)
+        for px in b.x0..b.x1 {
+            let dx = px.to_f32() + 0.5 - x
+            let q = 1.0 - (dx * dx + dy * dy) * inv_r
+            if q > 0.0 {
+                let a = c.a * q * q * q
+                let inv = 1.0 - a
+                let k = a * 255.0
+                let n = dither(px, py)
+                dst.px[i] = to_byte(c.r * k + dst.px[i].to_f32() * inv + n)
+                dst.px[i + 1] = to_byte(c.g * k + dst.px[i + 1].to_f32() * inv + n)
+                dst.px[i + 2] = to_byte(c.b * k + dst.px[i + 2].to_f32() * inv + n)
+                dst.px[i + 3] = to_byte(k + dst.px[i + 3].to_f32() * inv + n)
+            }
+            i += 4
+        }
+    }
+}

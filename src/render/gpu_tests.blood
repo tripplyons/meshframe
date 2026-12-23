@@ -94,6 +94,117 @@ test "effects match between the GPU and the CPU" {
     }
 }
 
+/// Every video effect with its default settings changed a little, so that none of them does nothing.
+test "every video effect matches between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let src = stripes(200, 140)
+        for spec in mf.model.effect_specs(.Video) {
+            let choices: Vec<str> = [""]
+            for v in spec.props { if v.name == "pattern" { choices = [c.clone() for c in v.choices] } }
+            for choice in choices {
+                let p = mf.core.Params.new()
+                for v in spec.props { p.set(v.name, v.def.clone()) }
+                let settings: Vec<(str, f64)> = [("amount", 0.4), ("size", 9.0), ("angle", 25.0), ("progress", 0.45), ("moment", 3.0), ("x", 12.0), ("y", 20.0), ("length", 30.0), ("softness", 0.3), ("seed", 3.0), ("color", 0.5), ("strength", 0.7)]
+                for v in settings { if p.get(v.0) is .Number(_) { p.set(v.0, .Number(v.1)) } }
+                if spec.kind == "chromatic" || spec.kind == "glitch" || spec.kind == "wave" { p.set("amount", .Number(14.0)) }
+                if choice != "" { p.set("pattern", .Text(choice.clone())) }
+                let step = effect_step(spec.kind, p, 1.0, PixelBox { w: 200, h: 140 })
+                if !g.begin() { return }
+                if !g.supports(step) { assert spec.kind == "threshold"; continue }
+                let on = g.upload(src)
+                let cpu = src.clone()
+                apply_effect(mut cpu, step)
+                if on is .Some(s) { on = .Some(g.apply_effects(s, [step])) }
+                let gpu = read(mut g, on)
+                // A pixel on the edge of a pattern may round either way, so a few may differ by more.
+                let far: i64 = 0
+                for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 4 { far += 1 } }
+                assert "${spec.kind} $choice ${far * 200 <= cpu.px.len().to_i64()} $far" == "${spec.kind} $choice true $far"
+            }
+        }
+    }
+}
+
+test "textured figures and gradients match between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let red = mf.core.Color { r: 1.0, g: 0.2, b: 0.1 }
+        let blue = mf.core.Color { r: 0.1, g: 0.2, b: 0.9, a: 0.7 }
+        let cmds: Vec<DrawCmd> = [
+            .Clear(mf.core.Color { r: 0.9, g: 0.9, b: 0.8 })
+            .Shade { x: 10.0, y: 8.0, w: 200.0, h: 90.0, paint: paint_over("linear", red, blue, 30.0, 10.0, 8.0, 200.0, 90.0) }
+            .Round { x: 230.5, y: 20.5, w: 120.0, h: 60.0, r: 18.0, color: blue }
+            .Glow { x: 300.0, y: 200.0, r: 80.0, color: blue }
+        ]
+        for texture in [0.0f32, 1.0, 2.0, 3.0] {
+            let y = 40.0 + texture * 65.0
+            // A sector of a ring, then a turned box.
+            cmds.push(.Figure(Figure { p: [450.0, y, 30.0, 12.0, 0.8, 0.6, 1.9, 0.0, 0.0, 0.0, 800.0, 300.0, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 1.0, 0.016, 0.0, 0.5, texture, 4.0, 0.7071, 0.7071, 7.0, 0.8, 1.0, 1.0, 0.0] }))
+            cmds.push(.Figure(Figure { p: [600.0, y, 60.0, 20.0, 0.98, 0.2, 3.15, 1.0, 0.0, 0.0, 640.0, 300.0, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 0.5, 0.008, 0.0, 0.5, texture, 5.0, 0.866, 0.5, 9.0, 0.6, 2.5, 14.0, 0.0] }))
+        }
+        let fonts = Fonts.new()
+        let cpu = Image.new(1280, 300)
+        draw_list(mut cpu, mut fonts, cmds, 1.0)
+        if !g.begin() { return }
+        let .Some(list) = gpu_shapes(cmds, 1.0, 1280, 300) else { assert false }
+        let drawn = g.rasterize(list, 1280, 300)
+        let gpu = read(mut g, drawn)
+        let far: i64 = 0
+        for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 3 { far += 1 } }
+        assert far * 1000 <= cpu.px.len().to_i64()
+        // The box is cut at x = 640.
+        assert cpu.px[cpu.at(650, 40)] == cpu.px[cpu.at(790, 290)]
+    }
+}
+
+test "a textured polygon covers what a box does, and turned text what straight text does" {
+    provide { mf.native.Ft, mf.native.Metal } {
+        let p: [f32; 32] = [100.0, 60.0, 50.0, 30.0, 1.0, 0.0, 4.0, 1.0, -1e6, -1e6, 1e6, 1e6, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 1.0, 0.01, 0.0, 0.5, 1.0, 1.5, 0.7071, 0.7071, 7.0, 0.35, 1.0, 1.0, 0.0]
+        let fonts = Fonts.new()
+        let corners: Vec<f32> = [50.0, 30.0, 150.0, 30.0, 150.0, 90.0, 50.0, 90.0]
+        // The same with a hard and with a soft edge.
+        for blur in [1.0f32, 20.0] {
+            p[30] = blur
+            let a = Image.new(200, 120)
+            let b = Image.new(200, 120)
+            draw_list(mut a, mut fonts, [.Figure(Figure { p })], 1.0)
+            draw_list(mut b, mut fonts, [.Textured { points: corners.clone(), figure: Figure { p } }], 1.0)
+            let far: i64 = 0
+            for i in 0..a.px.len() { far = std.num.max(far, (a.px[i].to_i64() - b.px[i].to_i64()).abs()) }
+            assert far <= if blur > 1.0 { 24 } else { 2 }
+            assert b.px[b.at(100, 60) + 3] == 255 && b.px[b.at(5, 5) + 3] == 0
+        }
+        // Half a turn around the middle, so what was drawn at the top left ends at the bottom right.
+        let ink = mf.core.Color { r: 1.0, g: 1.0, b: 1.0 }
+        let up = Image.new(200, 120)
+        let down = Image.new(200, 120)
+        draw_list(mut up, mut fonts, [.Text { text: "Turn", x: 40.0, y: 30.0, size: 40.0, color: ink, face: .None, align: 0.0, turn: .Some(0.0) }], 1.0)
+        draw_list(mut down, mut fonts, [.Text { text: "Turn", x: 160.0, y: 90.0, size: 40.0, color: ink, face: .None, align: 0.0, turn: .Some(std.f32.PI) }], 1.0)
+        let inked: i64 = 0
+        let off: i64 = 0
+        for y in 0..120i64 {
+            for x in 0..200i64 {
+                let v = up.px[up.at(x, y) + 3].to_i64()
+                if v > 128 { inked += 1 }
+                if (v - down.px[down.at(199 - x, 119 - y) + 3].to_i64()).abs() > 3 { off += 1 }
+            }
+        }
+        assert inked > 300 && off == 0
+    }
+}
+
+test "motion blur is the mean of its moments" {
+    provide { std.tasks.PoolTasks } {
+        let sum: Vec<u16> = Vec.filled(40 * 30 * 4, 0)
+        for v in [0u8, 100, 255, 255] { add_exposure(mut sum, solid_image(40, 30, [v, 10, 0, 255])) }
+        let out = Image.new(40, 30)
+        develop(sum, 4, mut out)
+        let i = out.at(39, 29)
+        assert out.px[i] == 153 && out.px[i + 1] == 10 && out.px[i + 2] == 0 && out.px[i + 3] == 255
+    }
+}
+
 test "transitions and shapes match between the GPU and the CPU" {
     provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem } {
         let g = Gpu.new()
@@ -126,7 +237,7 @@ test "transitions and shapes match between the GPU and the CPU" {
         let .Some(list) = shapes else { assert false }
         let drawn = g.rasterize(list, 1280, 300)
         assert furthest(read(mut g, drawn), cpu) <= 1
-        assert gpu_shapes([.Text { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red }], 1.0, 1280, 300) is .None
+        assert gpu_shapes([.Text { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red, face: .None, align: 0.0, turn: .None }], 1.0, 1280, 300) is .None
     }
 }
 

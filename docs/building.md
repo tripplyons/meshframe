@@ -79,6 +79,12 @@ The C++ version, which includes the editor, is on the `main` branch. Both read
 and write the same `.mfproj` files and accept the same commands, except that
 this one has no editor and no `ui.*` commands. Also:
 
+- This one has more: scenes, music, and sounds in scripts, `build` and `fonts`,
+  text reveals, tracking and gradients, more video effects, reverb, group
+  effects, and `motionBlur`. The C++ version opens projects that use them, but
+  leaves those effects out, and a script that uses `mf.scene` or the like stops
+  with an error there.
+- `schema` prints text here. Add `--json` for JSON.
 - `sig.NAME`, `prop()`, and `measure()` do not work inside a callback that
   LuaJIT itself calls, such as a `table.sort` comparison or a `string.gsub`
   replacement function. Read the value before the call.

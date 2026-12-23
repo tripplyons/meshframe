@@ -1,0 +1,348 @@
+# Scenes, elements, music, and drawing
+
+Everything here is available in a script run by `meshframe-cli build FILE.lua` or `script.set`.
+Unknown names and options are errors that list the valid ones.
+
+- Places are pixels from the middle of the frame (or of the enclosing group), `y` down. Inside
+  `s:draw`, they are from the top left.
+- Times are seconds from the start of the scene (or group). `s:beat(n)` and `s:bar(n)` convert.
+- A color is a theme name (`'accent'`), `'#rrggbb'`, `'#rrggbbaa'`, or `rgb()`, `hsv()`, `gray()`.
+- Any number can be a function, called each frame. It reads `t`, the project's time.
+
+## Contents
+
+[Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
+[Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
+[Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
+[Sounds](#sounds) · [Helpers](#helpers)
+
+## Project and theme
+
+```lua
+mf.project{width = 1920, height = 1080, fps = 30}   -- 1080 x 1920 for vertical video
+mf.theme('studio', {accent = '#ff4b1f', heading = 'Futura Bold, Avenir Next, sans'})
+mf.look{contrast = 1.05, grain = {amount = 0.03, size = 1.5}}
+mf.texture('grain', {strength = 0.3, shadow = 0.3})   -- for g:shade in all scenes below; see Overrides
+```
+
+Themes: `studio` (default), `programme`, `depot`, `atlas`, `nocturne`, `orchard`, `mono`,
+`blackout`. Treat them as starting points and change them: `bg`, `ink` (text), `muted`, `accent`,
+`accent2`, `accent3`, `panel`, `heading` (typeface of headlines), `font` (other text), `mono`.
+
+A typeface is a name with an optional weight, then fallbacks: `'Helvetica Neue Bold, Arial Bold,
+sans'`. `meshframe-cli fonts` lists families and weights.
+
+`mf.look` grades the whole video, all off by default: `grain`, `vignette`, `bloom`, `chromatic`,
+`contrast`, `saturation`, `letterbox`. A value is a strength, or a table of that effect's settings
+(`schema videoEffects`). For `contrast` and `saturation`, 1 changes nothing and 0 is gray. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
+
+### Overrides
+
+A setting for the whole video is only a default. The closest one wins, and it changes only what it names:
+
+```lua
+mf.texture('grain', {strength = 0.3, shadow = {opacity = 0.3, y = 20}})        -- from here on
+mf.scene({name = 'archive', bars = 2, textures = {grain = {strength = 0.8}},   -- this scene only
+  look = {saturation = 0, grain = false}}, function(s)
+  s:draw(function(g)
+    g:shade{x = 300, y = 300, r = 90, color = 'accent', color2 = 'ink'}        -- the scene's grain
+    g:shade{x = 600, y = 300, r = 90, color = 'accent', color2 = 'ink', strength = 0.1, shadow = {opacity = 0.6}}   -- keeps y = 20
+    g:shade{x = 900, y = 300, r = 90, color = 'accent', color2 = 'ink', shadow = false}
+  end)
+end)
+```
+
+- `mf.theme` and `mf.texture` hold for the scenes after them, so call them again to change the rest.
+  `mf.texture('grain', false)` goes back to the built-in settings.
+- `mf.look` is for the whole video. A scene's `look` goes over it and moves with the scene through
+  transitions; `look = false` turns it off there. Scene looks do not grade `mf.clip` layers outside scenes.
+- To use two styles side by side, name them: `mf.texture('rough', {texture = 'grain', strength = 0.8})`,
+  then `texture = 'rough'` on the shapes that want it.
+
+## Scenes
+
+```lua
+mf.scene({name = 'intro', bars = 2, color = 'accent', transition = 'push', camera = false}, function(s) ... end)
+```
+
+| Option | Meaning |
+| --- | --- |
+| `duration`, `beats`, `bars` | One of them is required |
+| `name` | For the list, the sheet, and `build scene=NAME` |
+| `color` | Fills the frame and picks text colors that read on it |
+| `background` | See [Backgrounds](#backgrounds); a flat field unless given |
+| `transition` | How it takes over from the scene before. A cut unless given |
+| `camera` | `false` for still. By default it moves in by 4%. `{push = 0.1}`, `{from = {zoom = 1.3, x = 200}, to = {zoom = 1}}`, or keys `{{0, zoom = 1.2}, {0.5, zoom = 1, ease = 'ease-out-expo'}}`. Fields: `x`, `y`, `zoom`, `rotation`, `dolly` |
+| `focus` | `{z = 0, amount = 14}` blurs what is at other depths |
+| `textures`, `look` | Settings for this scene over the video's; see [Overrides](#overrides) |
+
+A transition is a name, or a table: `transition = {'push', dir = 'up', duration = 0.6, sound = false}`.
+All take `duration`, `ease`, `sound` (a name from [Sounds](#sounds), or `false`), and `gain`.
+
+| Transition | Its own options |
+| --- | --- |
+| `cut`, `fade` | |
+| `push`; `whip` | `dir` = `left`, `right`, `up`, `down`; `whip` also `blur`, `amount` |
+| `zoom`, `dissolve` | `amount` |
+| `wipe` | `dir`, `bands` = `false` for a plain edge |
+| `iris` | `x`, `y` from the middle, `softness`, `ring`, `amount` |
+| `dip`, `flash` | `color`; `flash` also `amount` |
+| `pixel`, `glitch` | `amount`, `size` |
+| `blinds`, `dots` | `size` in pixels, `angle`, `softness` 0 to 1, `spread` (how unevenly it crosses the frame) |
+| `tiles` | `size`, `softness`, `spread`, `seed` |
+| `clock`, a hand that sweeps round | `angle` it starts at, `softness` |
+| `torn`, a ragged paper edge | `size`, `angle`, `softness`, `seed` |
+| `grain`, a fine soft dissolve | `size`, `angle`, `softness`, `spread`, `seed` |
+
+Pick one that moves like what the scene is about, and cut most of the rest. Most make a sound;
+`mf.sound(false)` stops all sounds that you did not ask for.
+
+In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:shake(at, amount, length)`,
+`s:flash(at, color, length)`, `s:sfx(name, at, {gain = -3})`.
+
+## Options of every element
+
+| Option | Meaning |
+| --- | --- |
+| `x`, `y`, `scale`, `rotation`, `opacity` | Number or function. Rotation is in degrees |
+| `at` | When it appears |
+| `hold` or `out` | How long it stays, or when it goes. To the end of the scene unless given |
+| `enter`, `exit` | `'none'`, `'fade'`, `'up'`, `'down'`, `'left'`, `'right'`, `'pop'`, `'spring'`, `'grow'`, `'zoom'`, `'far'`, `'slam'`, `'drop'`, `'spin'`, `'swing'`, `'blur'`, `'draw'` (strokes). With a length: `{'grow', time = 0.3}` |
+| `z` | Depth, from -900 (near) up. Shifts and scales with the camera |
+| `float`, `pulse`, `sway`, `spin` | Constant motion. Use sparingly |
+| `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
+| `effects` | A list such as `{{type = 'blur', radius = 8}}`; see `meshframe-cli schema videoEffects`. `{type = 'halftone', tone = 'dark', size = 12}` prints a picture as dots; `stipple` gives fades and soft edges a fine grain |
+| `blend` | `normal`, `add`, `multiply`, `screen` |
+| `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
+
+Later elements draw over earlier ones.
+
+```lua
+s:group({x = 300, at = 1, enter = 'up'}, function(g) g:rect{w = 400, h = 200} g:heading('Moves as one') end)
+```
+
+## Text
+
+```lua
+s:hero('Tidepool', {size = 330, align = 'left', x = -860, color = 'accent', enter = {'mask', by = 'letter', time = 0.8}})
+```
+
+Roles: `hero` (210 px), `title` (128), `heading` (76), `subtitle` (46), `body` (36), `label` (28),
+`kicker` (40), `quote` (70), `number` (200), `mono` (32). Sizes are for a 1080 px frame and scale with
+it. `s:text(str, {role = 'title'})` is the same thing.
+
+- `size`, `weight`, `italic`, `font`, `tracking` (pixels), `lineHeight`, `color`, `color2` (gradient).
+- `align = 'left'` puts the left edge at `x`; `'right'` the right edge.
+- `fit`: headlines shrink to about 90% of the frame's width. `fit = 0.6` for another share, `fit =
+  false` to let them run off. `wrap = 900` breaks lines at a width.
+- `enter` also takes text reveals: `'rise'`, `'drop'`, `'mask'`, `'fade'`, `'slide'`, `'pop'`, `'flip'`,
+  `'type'`, with `by = 'letter'`, `'word'`, or `'line'`.
+- `*stars*` around words color them with `highlight` (default `accent`).
+- The text can be a function: `s:number(function() return round(100 * sig.level) end)`.
+- `s:stack({{'title', 'One'}, {'body', 'Two', gap = 40}}, {x = -860, align = 'left', gap = 26, stagger = 0.18})`
+  puts lines in a column by their real heights.
+- `measure('words', {size = 90, font = '...', tracking = -3}).width` gives sizes before you place things.
+
+## Shapes and drawing
+
+```lua
+s:rect{w = 600, h = 300, x = 0, y = 0, fill = 'accent', radius = 0}
+s:circle{r = 120, fill = 'accent2', enter = 'grow'}
+s:shape('star', {w = 200, h = 200, sides = 7, innerRadius = 0.5})        -- also triangle, polygon, ellipse
+s:path('M -200 0 C -100 -150 100 150 200 0', {stroke = 'ink', strokeWidth = 12, enter = 'draw'})
+s:line{from = {-300, 0}, to = {300, 0}, thickness = 6}
+s:arrow{from = {-300, 0}, to = {300, 0}, curve = 0.2}   -- curve: part of its length
+s:clip{shape = 'ellipse', width = f, height = f, fill = '#ff4b1f', strokeWidth = 0}   -- any clip property
+```
+
+To grow a shape by a lot, animate `width` and `height` rather than `scale`, so that edges stay sharp.
+
+`s:draw` is the most useful element. It draws the whole frame again for each frame, and is quick
+for hundreds of shapes:
+
+```lua
+s:draw(function(g, u)          -- u: seconds since it appeared
+  for i, n in ipairs(mf.notes('marimba')) do
+    if n.time > g.t then break end
+    g:circle(100 + i * 60, g.cy - (n.midi - 65) * 14, 24 * mf.ease('ease-out-expo', (g.t - n.time) / 0.3), mf.color('accent'))
+  end
+end, {at = 0})
+```
+
+| Call | |
+| --- | --- |
+| `g.w`, `g.h`, `g.cx`, `g.cy`, `g.t`, `g.lt`, `g.progress` | Size, middle, project time, own time, 0 to 1 |
+| `g:clear(color)` | |
+| `g:rect(x, y, w, h, color)`, `g:rrect(x, y, w, h, radius, color)` | From the top-left corner |
+| `g:circle(x, y, r, color)` | |
+| `g:ring(x, y, r, width, color, from, to)` | An outlined circle, or an arc of it |
+| `g:line(x1, y1, x2, y2, width, color)` | |
+| `g:polyline({x1, y1, ...}, width, color, closed)`, `g:curve(...)` | Straight or smooth through the points. The last value may be `{closed, dash, gap, offset, from, to}`; animate `to` from 0 to 1 to draw the line |
+| `g:poly({x1, y1, ...}, color)` | A filled polygon |
+| `g:gradient(from, to, angle or 'radial', x, y, w, h)`, `g:glow(x, y, r, color)` | |
+| `g:shade{x, y, r, inner, from, to, ...}` | A disc, ring, or sector with a print texture; see below |
+| `g:shade{x, y, w, h, turn, ...}` | The same for a box, from its middle |
+| `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
+| `g:text(str, x, y, size, color, {font, weight, align, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width |
+| `g:at(x, y, {scale, turn, from}, function() ... end)` | Moves, scales, and turns a whole drawing; see below |
+| `g:clip(x, y, w, h)`, `g:unclip()` | Cuts `rect`, `circle`, `line`, `poly`, and `shade` to a box |
+
+Colors here can be theme names as well. `build` does not look for overlaps inside `s:draw`, so check
+those on the sheet.
+
+`g:at` draws a thing around its own middle and puts it anywhere. Calls nest. With `from`, the point of
+the drawing that lands at `x, y`, it is a camera over a drawing larger than the frame. Do that instead
+of moving the `s:draw` layer, which ends at the edges of the frame:
+
+```lua
+local function note(g, label)
+  g:shade{x = 0, y = 0, w = 300, h = 200, color = '#ffd9e6', color2 = '#ff9fc0', shadow = 0.3}
+  g:text(label, -125, -75, 34, 'ink', {wrap = 250})
+end
+s:draw(function(g, u)
+  local k = mf.ease('ease-in-out-expo', u / 1.5)
+  g:at(g.cx, g.cy, {from = {lerp(0, 2400, k), 0}, scale = lerp(1, 1.6, k)}, function()
+    for i = 0, 3 do g:at(i * 800, 0, {turn = i * 7 - 10}, function() note(g, 'Note ' .. i) end) end
+  end)
+end)
+```
+
+`g:shade` goes from `color` to `color2` along `angle` (90 is down) through a texture, so flat shapes
+look printed and not like a computer's gradient:
+
+```lua
+g:shade{x = 400, y = 400, r = 200, inner = 80, from = -90, to = 90,   -- a half ring; angles in degrees
+  color = '#ff4b1f', color2 = '#b81f00', texture = 'grain', angle = 60, start = 0.3, stop = 1.1}
+g:shade{x = 1200, y = 400, w = 500, h = 300, color = '#a8d2ff', color2 = '#5b97ea', texture = 'lines', size = 14}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `texture` | `grain` (default), `dots`, `lines`, `smooth`, or a name from `mf.texture` |
+| `size` | Of a grain (1.5 px), or from one dot or line to the next (14 px) |
+| `strength` | 0 is a smooth shade, 1 the full texture. Grain is 0.35, dots and lines 1 |
+| `softness` | Of the edges of dots and lines, 0 to 1 |
+| `angle`, `start`, `stop` | Direction of the shade, and where it begins and ends as parts of the shape |
+| `textureAngle` | Turns dots and lines |
+| `blur` | How wide the edge of the shape is, in pixels |
+| `shadow` | A strength such as 0.3, or `{opacity, x, y, blur, color}`. It fits the shape's size |
+| `seed` | Another pattern of grain |
+
+Without `color2` it is one flat color. Set these once at the top of the script, and [override](#overrides) them for a scene or a shape:
+
+```lua
+mf.texture('grain', {strength = 0.3, size = 1.5, angle = 60, shadow = 0.3})   -- changes a built-in one
+mf.texture('newsprint', {texture = 'dots', size = 8, softness = 0.3, textureAngle = 20})   -- adds one
+```
+
+Grain is fine and has every strength between none and full. Keep it near the default: above a size
+of 3 or a strength of 0.6 it looks like a low resolution.
+
+Functions here run compiled and have no time limit. `sig`, `mf.color`, and all of [Helpers](#helpers)
+work inside them.
+
+## Pictures
+
+```lua
+mf.import('shots/app.png')                    -- a path from the script's folder
+s:image('app.png', {w = 1200, h = 700, fit = 'cover', radius = 0, enter = 'up'})
+s:video('clip.mp4', {w = 1920})
+```
+
+Real screenshots, photos, and recordings beat drawn imitations. Ask for them if they would help.
+
+## Ready-made elements
+
+Useful, and easy to overuse. Each takes the options above too.
+
+```lua
+s:code([[local x = 1]], {title = 'app.lua', size = 40, cps = 70, focus = {3, 4}, focusAt = 2, numbers = true})
+s:terminal({'$ npm test', '42 passed'}, {w = 1100, size = 36, cps = 26, pause = 0.3})
+s:window({w = 1100, h = 680, title = 'Notes'}, function(w) ... end)
+s:browser({url = 'example.com'}, function(w) ... end)     s:phone({}, function(p) ... end)
+s:cursor{{0, 300, 200}, {0.8, 40, -20, 'click'}, {1.6, 200, 90}}      -- {time, x, y, 'click'}
+s:counter(98, {from = 0, prefix = '', suffix = '%', decimals = 0, time = 1.4})
+s:bars({12, 40, 95}, {labels = {'A', 'B', 'C'}, w = 900, h = 420, suffix = 'x', best = 3, horizontal = false})
+s:line_chart({3, 5, 4, 9, 14}, {w = 900, h = 400, time = 1.6, labels = {...}})
+s:ring(0.87, {size = 280, label = 'Coverage'})             s:progress(0.6, {w = 800})
+s:icon('check', {size = 90, color = 'accent'})             -- or an SVG path with grid = its size
+s:card({w = 460, h = 300, title = 'Fast', text = '...'})   s:pill('New', {fill = 'accent'})
+s:lower_third('Ada Lovelace', 'Mathematician')             s:marquee('WORDS', {rows = 5, strength = 0.07})
+s:mesh('sphere', {size = 640, morph = {{2, 'torus'}}})     -- wireframes: sphere, torus, cube, knot, plane, helix
+s:equalizer{w = 900}   s:ripple{x = 0, y = 0, at = 1}   s:burst{at = 1}   s:confetti{at = 1}
+```
+
+Icons: `check` `x` `plus` `minus` `play` `pause` `right` `left` `up` `down` `star` `heart` `bolt` `sparkle` `code` `terminal`
+`film` `music` `layers` `clock` `search` `user` `lock` `globe` `chart` `trend` `cursor` `folder` `download` `eye`
+`message` `cube` `rocket` `brain` `image` `mic` `settings` `send` `wave` `gift`.
+
+## Backgrounds
+
+`background = 'halftone'`, a list to layer them, or `s:background('stripes', {colors = {'accent', 'bg'},
+speed = 0.5, strength = 0.8})`. Flat and graphic: `solid` (default), `halftone`, `stripes`, `dots`, `grid`,
+`waves`. Atmospheric, and quick to look generic: `gradient`, `aurora`, `spotlight`, `horizon`,
+`stars`, `rays`, `particles`, `tunnel`.
+
+## Music
+
+```lua
+mf.music{style = 'minimal', bpm = 126, key = 'D dorian', chords = 'i VII VI VII', gain = 0, fade = 1.2,
+  sections = {{'intro', 2}, {'build', 2}, {'drop', 4}, {'break', 1, layers = {'marimba'}}, {'outro', 2}}}
+```
+
+Call it before the scenes, since it sets the tempo. The number is bars, and the last section goes on
+to the end. Make sections change where scenes do. Without `sections`, an arc is made to fit.
+
+| Style | BPM | Sound |
+| --- | --- | --- |
+| `minimal` | 126 | Marimbas, claps, upright bass, reeds, in patterns that drift against each other |
+| `hype` | 128 | Four on the floor, wide synth chords, lead |
+| `trap` | 140 | Half-time drums, sub bass, bells |
+| `cinematic` | 96 | Strings, toms, low brass hits |
+| `upbeat` | 116 | Keys, claps, major key |
+| `chill` | 84 | Electric keys, swung soft drums |
+| `ambient` | 72 | Pads and bells |
+
+A section also takes `rest = beats`, which silences its end so that the next one hits harder, and
+`energy` from 0 to 1. A layer can be a table: `{'kick', from = 2}` joins two beats into the section,
+`{'stab', at = {0, 2}}` and `{'fill', at = {1}}` play on those beats, and `{'tune', line = 2}` is
+another melody. A drop that starts with a hit, an answer, and a second hit beats one that just starts:
+
+```lua
+{'drop', 4, layers = {{'stab', at = {0, 2}}, {'fill', at = {1}}, 'hat', {'kick', from = 2}, {'upright', from = 2}, {'marimba', from = 2}}}
+```
+
+Section names: `intro`, `verse`, `build`, `drop`, `break`, `outro`, or any name with its own
+`layers`. Layers, usable in any style: `kick clap snare hat open_hat shaker tom crash roll clapping
+block` (drums), `bass sub growl pulse upright` (bass), `pad strings chords keys arp lead bell marimba
+marimba_high reeds tune` (notes), `tremolo` (a roll over a section's last two beats), `stab` (the
+whole band, once, on a section's first beat), `fill` (a quick run up, on its last beat), `riser boom braam` (effects).
+
+To follow the music:
+
+- `mf.hit(layer, time, length)`: 1 when the layer plays, falling to 0 within about `length` (0.4) seconds.
+- `mf.last(layer, time)`: seconds since its last note, that note, and its number.
+- `mf.notes(layer)`: all of them as `{time, midi, freq, dur, gain}`. With `sections`, they are known as
+  soon as `mf.music` has run; otherwise only while drawing.
+- `mf.pulse(time)`: 1 on each beat, falling to 0.
+
+A layer that a section leaves out does not play there, so `mf.hit` stays 0.
+
+## Sounds
+
+`mf.sfx('impact', 3.2, {gain = -3, pan = 0})` in project time, or `s:sfx('impact', at)` in the scene's:
+`whoosh`, `swish`, `impact`, `boom`, `braam`, `riser`, `reverse`, `pop`, `click`, `tick`, `ticks`, `key`,
+`typing`, `glitch`, `sparkle`, `chime`, `crash`, `kick`, `clap`, `knock` (soft wood). A `riser` lasts 2 seconds, so start it 2
+seconds before its hit. For recorded sound, import a file and place it with
+`mf.clip{media = 'voice.wav', track = 'A1', start = 0, duration = 12}`.
+
+## Helpers
+
+- `mf.ease('ease-out-expo', x)`: eases 0 to 1. `mf.spring(x, bounce)`.
+- `mf.tween(u, {{0, 80}, {0.6, 330, 'ease-out-expo'}, {4, 330}})`: a value through keys; each ease leads
+  to its key.
+- `mf.mix(a, b, x)`, `mf.alpha(color, a)`, `mf.color('accent')`, `mf.contrast(a, b)`.
+- `mf.spread(n, gap)`: `n` evenly spaced centers. `mf.grid(cols, rows, w, h)`: cells as `{x, y, col, row}`.
+- `mf.beat(n)`, `mf.bar(n)`, `mf.duration()`, `mf.scenes()`.
+- `lerp`, `clamp`, `smoothstep`, `round`, `hash(n)` (the same random number each time), `noise(x)`.
+- `mf.signal('name', fn)` then `sig.name`, for a value that several things share.

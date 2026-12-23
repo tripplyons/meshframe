@@ -1,0 +1,155 @@
+/// `build`: one command from a script to something to look at.
+namespace mf.session
+
+fn Session.list_fonts(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } {
+    let want = lower(a.text_or("name", ""))
+    let out = std.bytes.Bytes.new()
+    if want.is_empty() { out.push_str("sans, rounded, serif, mono: the system's own, in every weight from 100 to 900\n") }
+    for f in s.evaluator.fonts.families() {
+        if !want.is_empty() && !lower(f.0).contains(want) { continue }
+        // Fonts for one script of many, which would bury the rest.
+        if want.is_empty() && f.0.starts_with("Noto ") { continue }
+        out.push_str(f.0)
+        out.push_str(": ")
+        for i in 0..f.1.len() {
+            if i > 0 { out.push_str(", ") }
+            out.push_str("${f.1[i]}")
+        }
+        out.push_byte('\n')
+    }
+    text(std.text.from_utf8_lossy(out).trim_end().clone())
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(if s.byte(i) >= 'A' && s.byte(i) <= 'Z' { s.byte(i) + 32 } else { s.byte(i) }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Part of the timeline that gets a row of the sheet.
+priv struct Row { name: str, start: f64, duration: f64, line: i64 }
+
+/// The scenes of mf.scene, or else even parts of the video.
+priv fn rows_of(s: Session) -> Vec<Row> {
+    let scenes = s.evaluator.script.scenes
+    if !scenes.is_empty() { return [Row { name: x.name.clone(), start: x.start, duration: x.duration, line: x.line } for x in scenes] }
+    let total = s.evaluator.project.duration()
+    let count = mf.core.clamp((total / 4.0).round(), 1.0, 12.0)
+    let out: Vec<Row> = []
+    for i in 0..count.to_i64() { out.push(Row { name: "", start: total * i.to_f64() / count, duration: total / count, line: 0 }) }
+    out
+}
+
+priv fn pad_left(s: str, n: u64) -> str { if s.len() >= n { s.clone() } else { "${" ".repeat(n - s.len())}$s" } }
+
+priv fn error_line(e: mf.core.Json) -> str {
+    let line = e.int_or("line", 0)
+    let file = e.text_or("file", "")
+    let at = if line > 0 { if file.is_empty() { "line $line: " } else { "$file:$line: " } } else { "" }
+    "$at${e.text_or("message", "")}"
+}
+
+/// Runs a script file and draws its scenes. The reply's "report" says it all in a few lines.
+fn Session.build(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let path = absolute_path(arg_text(a, "file"))
+    let folder = std.path.parent(path) ?? cwd.clone()
+    s.use_script(read_source(path)?, folder)?
+    let errors: Vec<str> = []
+    let first = s.errors_at(0.0)
+    add_errors(mut errors, first)
+    let script_failed = s.evaluator.script.error.is_some()
+    let st = s.evaluator.project.settings
+    let duration = s.evaluator.project.duration()
+    let rows = rows_of(s)
+    let scenes = mf.core.Json.list()
+    let sound = false
+    for c in s.evaluator.project.clips { if c.kind is .Synth { sound = true } else if s.evaluator.project.track_index(c.track) is .Some(i) { if s.evaluator.project.tracks[i].kind == .Audio { sound = true } } }
+    let report = std.bytes.Bytes.new()
+    report.push_str("${mf.core.fixed(duration, 2)} s at ${st.width}x${st.height}, ${mf.core.fixed(st.fps, 0)} fps, ${s.evaluator.project.clips.len()} clips, ${if sound { "with sound" } else { "no sound" }}\n")
+    for i in 0..rows.len() {
+        let r = rows[i]
+        scenes.push(obj([("name", text(r.name)), ("start", micros(r.start)), ("duration", micros(r.duration)), ("line", .Int(r.line))]))
+        if r.name.is_empty() { continue }
+        report.push_str("  ${pad_left("${i + 1}", 2)}  ${pad_left(mf.core.fixed(r.start, 2), 6)} s  ${pad_left(mf.core.fixed(r.duration, 2), 5)} s long  ${r.name} (line ${r.line})\n")
+    }
+    let j = obj([("project", text(s.path)), ("duration", micros(duration)), ("scenes", scenes)])
+    if duration > 0.0 {
+        let sheet = s.draw_rows(a, path, rows, mut errors)?
+        report.push_str("sheet: $sheet\n")
+        j.put_text("sheet", sheet)
+    }
+    if !script_failed && duration > 0.0 && a.bool_or("check", true) {
+        let found = s.check_project(CheckOptions { step: std.f64.max(0.5, duration / 120.0), lufs: -14.0, true_peak: -1.0, ignore: [], most: 5 })
+        if found.get("issues") is .Some(list) {
+            if list.len() > 0 { report.push_str("to look at:\n") }
+            for k in 0..list.len() {
+                let .Some(x) = list.at(k) else { continue }
+                if x.text_or("kind", "") == "expression" || x.text_or("kind", "") == "script" {
+                    if errors.is_empty() { errors.push(x.text_or("message", "")) }
+                    continue
+                }
+                report.push_str("  ${pad_left(mf.core.fixed(x.num_or("start", 0.0), 2), 6)} s  ${x.text_or("kind", "")}: ${x.text_or("message", "")}\n")
+            }
+            let more = found.int_or("more", 0)
+            if more > 0 { report.push_str("  and $more more; run check for all\n") }
+        }
+        j.set("check", found)
+    }
+    let list = mf.core.Json.list()
+    if !errors.is_empty() { report.push_str("ERRORS:\n") }
+    for i in 0..errors.len() {
+        list.push(text(errors[i]))
+        if i < 12 { report.push_str("  ${errors[i]}\n") }
+        if i == 12 { report.push_str("  and ${errors.len() - 12} more\n") }
+    }
+    j.set("errors", list)
+    j.put_text("report", std.text.from_utf8_lossy(report))
+    j
+}
+
+priv fn add_errors(mut out: Vec<str>, found: mf.core.Json) {
+    for i in 0..found.len() {
+        let .Some(e) = found.at(i) else { continue }
+        let line = error_line(e)
+        if !out.contains(line) { out.push(line) }
+    }
+}
+
+/// A sheet with a row for each scene. Returns its path.
+priv fn Session.draw_rows(mut s: Session, a: mf.core.Json, script: str, rows: Vec<Row>, mut errors: Vec<str>) -> str needs { mf.native.Machine } fails { mf.model.EditError } {
+    let st = s.evaluator.project.settings
+    let per = std.num.clamp(a.int_or("frames", 3), 1, 24)
+    let w = a.int_or("width", 480)
+    if w < 16 || w > 4096 { fail bad("width must be 16 to 4096") }
+    let h = scaled(w, st.height, st.width)
+    let only: Option<u64> = .None
+    if a.get("scene") is .Some(v) {
+        let want = match v { .Text(n) => n.clone(), .Int(n) => "$n", .Num(n) => "${n.to_i64()}", _ => "" }
+        for i in 0..rows.len() { if rows[i].name == want || "${i + 1}" == want { only = .Some(i) } }
+        if only.is_none() { fail bad("no scene '$want'") }
+        if !a.has("frames") { per = 12 }
+    }
+    let columns = if only.is_some() { std.num.min(per, 4) } else { per }
+    let cells: Vec<mf.render.SheetCell> = []
+    for i in 0..rows.len() {
+        if only is .Some(k) && k != i { continue }
+        let r = rows[i]
+        for k in 0..per {
+            // From soon after the scene appears to just before it leaves.
+            let part = if per == 1 { 0.6 } else { 0.12 + 0.8 * k.to_f64() / (per - 1).to_f64() }
+            let t = snap(r.start + r.duration * part, st.fps)
+            cells.push(mf.render.SheetCell { frame: s.render_frame(t, w, h), label: "${mf.core.fixed(t, 2)} s  ${r.name}" })
+            add_errors(mut errors, s.errors_at(t))
+        }
+    }
+    let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
+    let out = if a.has("sheet") { absolute_path(arg_text(a, "sheet")) } else { "${without_extension(script)}-sheet.png" }
+    write_png(out, sheet.0)?
+    out
+}
+
+/// A path less its file extension.
+pub fn without_extension(path: str) -> str {
+    let ext = extension(path)
+    if ext.is_empty() { path.clone() } else { path[0..path.len() - ext.len()].clone() }
+}

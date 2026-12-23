@@ -1,0 +1,424 @@
+/// Effects that move pixels: each output pixel reads the layer somewhere else.
+namespace mf.render
+
+@derive(Copy, Eq)
+pub enum WarpKind {
+    /// Red and blue pull apart by (p0, p1).
+    Split
+    /// The mean of p2 samples along (p0, p1).
+    Streak
+    /// The mean of p3 samples toward (p0, p1), reaching p2 of the way.
+    Zoom
+    /// Bands p2 high jump sideways by up to p0, for moment p1.
+    Glitch
+    /// Squares p0 wide.
+    Mosaic
+    /// Rows sway by p0, over p1 pixels, at phase p2.
+    Wave
+    /// p0 to p8 are the inverse of a projection around the middle.
+    Tilt
+    /// Shows part of the layer. p0 is the pattern, p1 how much shows, p2 its size, p3 and p4 its
+    /// direction, p5 and p6 the middle, and p7 one over the layer's length in that direction. p8 is
+    /// how many pixels wide its edges are, or how hard each grain comes in, p9 how much later the far side starts, p10 the seed.
+    Matte
+    /// Dots p0 apart, on lines turned by the angle with cosine p1 and sine p2, as large as the
+    /// layer is opaque, or, with p3 set, as it is dark. Then p4 to p6 are the ink. p7 is how many
+    /// pixels wide the edges are, p8 how much of the layer they replace.
+    Halftone
+    /// Grain p0 wide and p1 strong where the layer is partly clear, from seed p2.
+    Stipple
+}
+
+priv const PATTERNS: [str; 6] = ["blinds", "dots", "tiles", "clock", "torn", "grain"]
+
+pub struct Warp {
+    pub kind: WarpKind
+    pub p: [f32; 12]
+}
+
+priv fn warp(kind: WarpKind, first: [f32; 9], a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0) -> Warp {
+    let p: [f32; 12] = [0.0; 12]
+    for i in 0..9u64 { p[i] = first[i] }
+    p[9] = a
+    p[10] = b
+    p[11] = c
+    Warp { kind, p }
+}
+
+/// The projection of a layer turned `x` and `y` degrees, seen from `depth` pixels away. Maps layer
+/// points around the middle to (X, Y, W).
+priv fn tilt_matrix(x: f64, y: f64, depth: f64) -> [f64; 9] {
+    let rx = mf.core.clamp(x, -80.0, 80.0) * std.f64.PI / 180.0
+    let ry = mf.core.clamp(y, -80.0, 80.0) * std.f64.PI / 180.0
+    let sx = rx.sin()
+    let cx = rx.cos()
+    let sy = ry.sin()
+    let cy = ry.cos()
+    [cy * depth, 0.0, 0.0, sy * sx * depth, cx * depth, 0.0, 0.0 - sy * cx, sx, depth]
+}
+
+priv fn inverse3(m: [f64; 9]) -> [f64; 9] {
+    [
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+    ]
+}
+
+priv fn tilt_depth(p: mf.core.Params, w: f64, h: f64) -> f64 { mf.core.clamp(p.num("depth", 1.5), 0.6, 20.0) * std.f64.max(w, h) }
+
+/// Pixels a warp draws past a w x h layer's edges.
+pub fn warp_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> f64 {
+    match kind {
+        "chromatic" => p.num("amount", 6.0).abs() * unit
+        "motion_blur" => p.num("length", 40.0).abs() * unit / 2.0
+        "zoom_blur" => 0.0
+        "glitch" => p.num("amount", 40.0).abs() * unit * 1.25
+        "wave" => p.num("amount", 10.0).abs() * unit
+        "tilt" => {
+            let m = tilt_matrix(p.num("x", 0.0), p.num("y", 20.0), tilt_depth(p, w, h))
+            let out: f64 = 0.0
+            for sx in [-0.5f64, 0.5] {
+                for sy in [-0.5f64, 0.5] {
+                    let q = std.f64.max(1e-3, m[6] * sx * w + m[7] * sy * h + m[8])
+                    let px = (m[0] * sx * w + m[1] * sy * h) / q
+                    let py = (m[3] * sx * w + m[4] * sy * h) / q
+                    out = std.f64.max(out, std.f64.max(px.abs() - w / 2.0, py.abs() - h / 2.0))
+                }
+            }
+            std.f64.min(out, std.f64.max(w, h))
+        }
+        _ => 0.0
+    }
+}
+
+/// Reads a warp's settings. Its middle is that of `content`. None when it changes nothing.
+pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> Option<Warp> {
+    let bw = content.w.to_f64()
+    let bh = content.h.to_f64()
+    let cx = (content.x.to_f64() + bw / 2.0).to_f32()
+    let cy = (content.y.to_f64() + bh / 2.0).to_f32()
+    if kind == "chromatic" {
+        let amount = p.num("amount", 6.0) * unit
+        if amount == 0.0 { return .None }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        return .Some(warp(.Split, [(amount * a.cos()).to_f32(), (amount * a.sin()).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "motion_blur" {
+        let length = p.num("length", 40.0) * unit
+        if length.abs() < 0.5 { return .None }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        let n = mf.core.clamp((length.abs() / 2.0).ceil(), 4.0, 48.0)
+        return .Some(warp(.Streak, [(length * a.cos()).to_f32(), (length * a.sin()).to_f32(), n.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "zoom_blur" {
+        let amount = mf.core.clamp(p.num("amount", 0.2), -0.95, 0.95)
+        if amount == 0.0 { return .None }
+        let n = mf.core.clamp((amount.abs() * std.f64.max(bw, bh) / 8.0).ceil(), 6.0, 48.0)
+        let x = cx + (p.num("x", 0.0) * unit).to_f32()
+        let y = cy + (p.num("y", 0.0) * unit).to_f32()
+        return .Some(warp(.Zoom, [x, y, amount.to_f32(), n.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "glitch" {
+        let amount = p.num("amount", 40.0) * unit
+        if amount == 0.0 { return .None }
+        let band = std.f64.max(1.0, (p.num("band", 24.0) * unit).round())
+        return .Some(warp(.Glitch, [amount.to_f32(), p.num("moment", 0.0).to_f32(), band.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "pixelate" {
+        let size = p.num("size", 16.0) * unit
+        if size < 1.5 { return .None }
+        return .Some(warp(.Mosaic, [size.to_f32(), cx, cy, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "matte" {
+        let progress = mf.core.clamp(p.num("progress", 1.0), 0.0, 1.0)
+        if progress >= 1.0 { return .None }
+        let name = p.text("pattern")
+        let pattern: f32 = 0.0
+        for i in 0..PATTERNS.len() { if PATTERNS[i] == name { pattern = i.to_f32() } }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        let long = std.f64.max(1.0, (bw * a.cos()).abs() + (bh * a.sin()).abs())
+        let size = std.f64.max(1.0, p.num("size", 120.0) * unit)
+        let edge = std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * if name == "clock" { 1000.0 } else { size })
+        if name == "grain" { edge = 3.0 - 2.7 * mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) }
+        return .Some(warp(.Matte, [pattern, progress.to_f32(), size.to_f32(), a.cos().to_f32(), a.sin().to_f32(), cx, cy, (1.0 / long).to_f32(), edge.to_f32()], mf.core.clamp(p.num("spread", 0.7), 0.0, 10.0).to_f32(), p.num("seed", 0.0).to_f32()))
+    }
+    if kind == "halftone" {
+        let a = p.num("angle", 45.0) * std.f64.PI / 180.0
+        let ink = p.color("color", mf.core.Color.gray(0.0))
+        let dark: f32 = if p.text("tone") == "dark" { 1.0 } else { 0.0 }
+        return .Some(warp(.Halftone, [std.f64.max(2.0, p.num("size", 14.0) * unit).to_f32(), a.cos().to_f32(), a.sin().to_f32(), dark, ink.r, ink.g, ink.b, std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * p.num("size", 14.0) * unit).to_f32(), mf.core.clamp(p.num("strength", 1.0), 0.0, 1.0).to_f32()]))
+    }
+    if kind == "stipple" { return .Some(warp(.Stipple, [std.f64.max(1.0, p.num("size", 1.5) * unit).to_f32(), p.num("strength", 0.35).to_f32(), p.num("seed", 0.0).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) }
+    if kind == "wave" {
+        let amount = p.num("amount", 10.0) * unit
+        if amount == 0.0 { return .None }
+        let length = std.f64.max(1.0, p.num("length", 200.0) * unit)
+        return .Some(warp(.Wave, [amount.to_f32(), length.to_f32(), p.num("phase", 0.0).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "tilt" {
+        let x = p.num("x", 0.0)
+        let y = p.num("y", 20.0)
+        if x == 0.0 && y == 0.0 { return .None }
+        let m = inverse3(tilt_matrix(x, y, tilt_depth(p, bw, bh)))
+        // Dividing by the last item keeps the numbers small enough for f32.
+        let out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for i in 0..9u64 { out[i] = (m[i] / m[8]).to_f32() }
+        return .Some(warp(.Tilt, out))
+    }
+    .None
+}
+
+/// Repeatable noise in 0..1.
+@inline
+@overflow(wrap)
+fn hash01(x: u32, y: u32, z: u32) -> f32 {
+    let n: u32 = x * 374761393 + y * 668265263 + z * 1442695041
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    (n & 65535).to_f32() / 65535.0
+}
+
+/// Film grain from -1 to 1.
+@inline
+fn film_grain(x: i64, y: i64, size: f32, seed: u32) -> f32 {
+    if size > 1.0 { return (fine_grain(x.to_f32() + 0.5, y.to_f32() + 0.5, size, seed) - 0.5) * 3.0 }
+    hash01(x.to_u32(), y.to_u32(), seed) * 2.0 - 1.0
+}
+
+/// The layer at a point, in 0..255, clear outside.
+@inline
+@overflow(wrap)
+priv fn read_at(s: Image, x: f32, y: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let u = x - 0.5
+    let v = y - 0.5
+    if !(u > -1.0 && v > -1.0 && u < s.w.to_f32() && v < s.h.to_f32()) { return out }
+    let fx = u.floor()
+    let fy = v.floor()
+    let a = u - fx
+    let b = v - fy
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let left = ix >= 0
+    let right = ix + 1 < s.w
+    if iy >= 0 {
+        if left { add_texel(mut out, s.px, s.at(ix, iy), (1.0 - a) * (1.0 - b)) }
+        if right { add_texel(mut out, s.px, s.at(ix + 1, iy), a * (1.0 - b)) }
+    }
+    if iy + 1 < s.h {
+        if left { add_texel(mut out, s.px, s.at(ix, iy + 1), (1.0 - a) * b) }
+        if right { add_texel(mut out, s.px, s.at(ix + 1, iy + 1), a * b) }
+    }
+    out
+}
+
+/// Red from one place, blue from another, green and the most opaque alpha from the middle.
+@inline
+priv fn split_at(s: Image, x: f32, y: f32, dx: f32, dy: f32) -> [f32; 4] {
+    let m = read_at(s, x, y)
+    let r = read_at(s, x - dx, y - dy)
+    let b = read_at(s, x + dx, y + dy)
+    [r[0], m[1], b[2], std.f32.max(m[3], std.f32.max(r[3], b[3]))]
+}
+
+/// Noise in 0..1 that changes smoothly.
+@overflow(wrap)
+fn soft_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let a = fx * fx * (3.0 - 2.0 * fx)
+    let b = fy * fy * (3.0 - 2.0 * fy)
+    let ix = cell_word(x)
+    let iy = cell_word(y)
+    let top = hash01(ix, iy, seed) * (1.0 - a) + hash01(ix + 1, iy, seed) * a
+    let low = hash01(ix, iy + 1, seed) * (1.0 - a) + hash01(ix + 1, iy + 1, seed) * a
+    top * (1.0 - b) + low * b
+}
+
+@inline
+priv fn part(x: f32) -> f32 { x - x.floor() }
+
+/// How much of a pixel a matte shows.
+priv fn matte_at(p: [f32; 12], x: f32, y: f32) -> f32 {
+    let dx = x - p[5]
+    let dy = y - p[6]
+    let size = p[2]
+    let edge = p[8]
+    let seed = p[10].to_u32() * 64
+    let along = dx * p[3] + dy * p[4]
+    let across = dy * p[3] - dx * p[4]
+    // How far a part is that waits for `late`, from 0 to 1, of the spread.
+    let u = p[1] * (1.0 + p[9])
+    if p[0] == 0.0 {
+        let v = along / size
+        let k = unit32(u - p[9] * unit32((v.floor() + 0.5) * size * p[7] + 0.5))
+        return unit32((k * (size + edge) - part(v) * size) / edge)
+    }
+    if p[0] == 1.0 {
+        let v = along / size
+        let k = unit32(u - p[9] * unit32((v.floor() + 0.5) * size * p[7] + 0.5))
+        return unit32((k * (0.7072 * size + edge) - std.f32.hypot(part(v) - 0.5, part(across / size) - 0.5) * size) / edge)
+    }
+    if p[0] == 2.0 {
+        let vx = dx / size
+        let vy = dy / size
+        let k = unit32(u - p[9] * hash01(cell_word(vx), cell_word(vy), 3 + seed))
+        return unit32((k * (0.5 * size + edge) - std.f32.max((part(vx) - 0.5).abs(), (part(vy) - 0.5).abs()) * size) / edge)
+    }
+    if p[0] == 3.0 {
+        let round = std.f32.max(1.0, std.f32.hypot(dx, dy) * 6.2831855)
+        let around = part(std.f32.atan2(along, 0.0 - across) / 6.2831855)
+        return unit32((p[1] * (round + edge) - around * round) / edge)
+    }
+    let s = along * p[7] + 0.5
+    if p[0] == 4.0 {
+        // The edge is one line, so it leaves no crumbs.
+        let rough = (soft_noise(across / size, 0.5, 11 + seed) - 0.5) + 0.45 * (soft_noise(across / size * 4.0, 0.5, 12 + seed) - 0.5) + 0.14 * (soft_noise(across / size * 13.0, 0.5, 13 + seed) - 0.5) + 0.05 * (soft_noise(across / size * 41.0, 0.5, 14 + seed) - 0.5)
+        let reach = (size * 1.7 + edge) * p[7]
+        return unit32(((p[1] * (1.0 + 2.0 * reach) - reach - s) / p[7] + rough * size * 2.0) / edge + 0.5)
+    }
+    // Every point fades in, those with the lightest grain first.
+    let k = unit32(u - p[9] * s)
+    unit32((k * (1.0 + 1.0 / edge) - fine_grain(dx, dy, size, 5 + seed)) * edge)
+}
+
+/// The pixel itself, in 0..255.
+@inline
+@overflow(wrap)
+priv fn texel(s: Image, x: i64, y: i64) -> [f32; 4] {
+    let i = s.at(x, y)
+    [s.px[i].to_f32(), s.px[i + 1].to_f32(), s.px[i + 2].to_f32(), s.px[i + 3].to_f32()]
+}
+
+@overflow(wrap)
+priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
+    let p = w.p
+    let x = px.to_f32() + 0.5
+    let y = py.to_f32() + 0.5
+    match w.kind {
+        .Split => split_at(s, x, y, p[0], p[1])
+        .Streak | .Zoom => {
+            let streak = w.kind is .Streak
+            let n = if streak { p[2] } else { p[3] }
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let i: f32 = 0.0
+            while i < n {
+                let t = i / (n - 1.0)
+                let v = if streak {
+                    read_at(s, x + p[0] * (t - 0.5), y + p[1] * (t - 0.5))
+                } else {
+                    let k = 1.0 - p[2] * t
+                    read_at(s, p[0] + (x - p[0]) * k, p[1] + (y - p[1]) * k)
+                }
+                for c in 0..4u64 { sum[c] += v[c] }
+                i += 1.0
+            }
+            [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]
+        }
+        .Glitch => {
+            let row = (py.to_f32() / p[2]).floor().to_u32()
+            let moment = p[1].to_u32()
+            let on = hash01(row, moment, 1) < 0.45
+            let dx = if on { (hash01(row, moment, 2) * 2.0 - 1.0) * p[0] } else { 0.0 }
+            split_at(s, x - dx, y, p[0] * 0.2, 0.0)
+        }
+        .Mosaic => read_at(s, p[1] + (((x - p[1]) / p[0]).floor() + 0.5) * p[0], p[2] + (((y - p[2]) / p[0]).floor() + 0.5) * p[0])
+        .Wave => read_at(s, x - p[0] * ((y / p[1] + p[2]) * 6.2831855).sin(), y)
+        .Matte => {
+            let k = matte_at(p, x, y)
+            if k <= 0.0 { return [0.0, 0.0, 0.0, 0.0] }
+            let v = texel(s, px, py)
+            [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
+        }
+        .Halftone => {
+            let u = (x * p[1] + y * p[2]) / p[0]
+            let v = (y * p[1] - x * p[2]) / p[0]
+            let mu = (u.floor() + 0.5) * p[0]
+            let mv = (v.floor() + 0.5) * p[0]
+            // Cells that start past the edge take the edge's color.
+            let c = read_at(s, clamp32(mu * p[1] - mv * p[2], 0.5, s.w.to_f32() - 0.5), clamp32(mu * p[2] + mv * p[1], 0.5, s.h.to_f32() - 0.5))
+            let t = c[3] / 255.0
+            let a = std.f32.max(c[3], 0.001)
+            let ink: [f32; 3] = [c[0] / a, c[1] / a, c[2] / a]
+            if p[3] != 0.0 {
+                t *= 1.0 - unit32(luma(ink[0], ink[1], ink[2]))
+                ink = [p[4], p[5], p[6]]
+            }
+            let k = unit32((t * 0.75 - std.f32.hypot(part(u) - 0.5, part(v) - 0.5)) * p[0] / p[7] + 0.5) * unit32(t * p[0]) * 255.0 * p[8]
+            let old = texel(s, px, py)
+            let rest = 1.0 - p[8]
+            [ink[0] * k + old[0] * rest, ink[1] * k + old[1] * rest, ink[2] * k + old[2] * rest, k + old[3] * rest]
+        }
+        .Stipple => {
+            let v = texel(s, px, py)
+            let k = grained(v[3] / 255.0, x, y, p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
+            [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
+        }
+        .Tilt => {
+            let dx = x - s.w.to_f32() / 2.0
+            let dy = y - s.h.to_f32() / 2.0
+            let q = p[6] * dx + p[7] * dy + p[8]
+            if !(q > 0.0001) { return [0.0, 0.0, 0.0, 0.0] }
+            read_at(s, (p[0] * dx + p[1] * dy + p[2]) / q + s.w.to_f32() / 2.0, (p[3] * dx + p[4] * dy + p[5]) / q + s.h.to_f32() / 2.0)
+        }
+    }
+}
+
+fn warp_image(mut img: Image, w: Warp) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let out = Image.new(img.w, img.h)
+    let width = img.w
+    let chunk = row_chunk(width, img.h)
+    let chunk_rows = chunk.to_i64() / (width * 4)
+    let src: view Image = img
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (width * 4)
+        let i: u64 = 0
+        for r in 0..count {
+            for x in 0..width {
+                let v = warp_pixel(src, w, x, ci.to_i64() * chunk_rows + r)
+                for c in 0..4u64 { rows[i + c] = to_byte(v[c]) }
+                i += 4
+            }
+        }
+    })
+    img = out
+}
+
+/// Light that spills from pixels brighter than `threshold`.
+@derive(Copy)
+pub struct Bloom {
+    pub threshold: f32
+    pub blur: i64
+    pub gain: f32
+}
+
+@overflow(wrap)
+fn bloom_image(mut img: Image, b: Bloom) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let light = Image.new(img.w, img.h)
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        let a = img.px[i + 3].to_f32()
+        if a > 0.0 {
+            let l = luma(img.px[i].to_f32(), img.px[i + 1].to_f32(), img.px[i + 2].to_f32()) / a
+            let k = if b.threshold <= 0.0 { 1.0 } else { unit32((l - b.threshold) / (1.001 - b.threshold)) }
+            for c in 0..4u64 { light.px[i + c] = to_byte(img.px[i + c].to_f32() * k) }
+        }
+        i += 4
+    }
+    blur(mut light, b.blur)
+    let width = img.w
+    let chunk = row_chunk(width, img.h)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let at = ci * chunk
+        let k: u64 = 0
+        while k + 3 < rows.len() {
+            for c in 0..3u64 { rows[k + c] = to_byte(rows[k + c].to_f32() + light.px[at + k + c].to_f32() * b.gain) }
+            let a = rows[k + 3].to_f32()
+            rows[k + 3] = to_byte(a + (1.0 - a / 255.0) * unit32(light.px[at + k + 3].to_f32() * b.gain * 0.6 / 255.0) * 255.0)
+            k += 4
+        }
+    })
+}

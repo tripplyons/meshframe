@@ -88,9 +88,15 @@ priv const RECT: u64 = 10
 priv const CONVEX: u64 = 11
 priv const SHADOW_MASK: u64 = 12
 priv const SHADOW_COMPOSITE: u64 = 13
-priv const KERNELS: [str; 14] = [
+priv const SHADE: u64 = 14
+priv const GLOW: u64 = 15
+priv const BLOOM_LIGHT: u64 = 16
+priv const BLOOM_ADD: u64 = 17
+priv const WARP: u64 = 18
+priv const FIGURE: u64 = 19
+priv const KERNELS: [str; 20] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
-    "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite",
+    "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figure",
 ]
 
 // Metal itself.
@@ -368,6 +374,7 @@ pub fn Gpu.supports(mut g: Gpu, step: EffectStep) -> bool needs { mf.native.Meta
         .Tone(.Threshold(_)) => return false
         .Blur(r) => r
         .Shadow(s) => s.blur
+        .Bloom(b) => b.blur
         _ => 0
     }
     r <= MAX_PLAIN_BOX || g.row_blur(r).is_some()
@@ -396,6 +403,8 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surf
         match step {
             .Blur(r) => { at = g.blur(at, r) }
             .Shadow(d) => { at = g.shadow(at, d) }
+            .Bloom(b) => { at = g.bloom(at, b) }
+            .Warp(w) => { at = g.warp(at, w) }
             _ => {}
         }
     }
@@ -418,15 +427,16 @@ priv fn tone_words(t: Tone) -> Vec<u32> {
         .Tint { r, g, b, amount } => [4, bits(amount), 0, 0, 0, 0, 0, 0, 0, bits(r), bits(g), bits(b), 0]
         .Vignette { cx, cy, max, inner, amount } => [5, bits(amount), bits(inner), bits(max), 0, bits(cx), bits(cy), 0, 0, 0, 0, 0, 0]
         .Threshold(level) => [6, bits(level), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        .Grain { amount, seed, size, color } => [9, bits(amount), seed, bits(size), bits(color), 0, 0, 0, 0, 0, 0, 0, 0]
     }
 }
 
 priv fn cover_words(c: Cover) -> Vec<u32> {
     match c {
         .Crop { l, r, t, b } => [7, real(l), real(r), real(t), real(b), 0, 0, 0, 0, 0, 0, 0, 0]
-        .Mask { cx, cy, hw, hh, feather, ellipse, outside } => [
-            8, real(cx), real(cy), real(hw), real(hh), real(feather), real(if ellipse { 1.0 } else { 0.0 }), real(if outside { 1.0 } else { 0.0 })
-            0, 0, 0, 0, 0,
+        .Mask { cx, cy, hw, hh, radius, feather, ellipse, outside } => [
+            8, real(cx), real(cy), real(hw), real(hh), real(feather), real(if ellipse { 1.0 } else { 0.0 }), real(if outside { 1.0 } else { 0.0 }), real(radius)
+            0, 0, 0, 0,
         ]
     }
 }
@@ -479,10 +489,41 @@ priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow) -> Surface needs { mf.nati
     s
 }
 
+priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom) -> Surface needs { mf.native.Metal } {
+    let p: Vec<u32> = [word(s.w), word(s.h), 0, 0, bits(b.threshold), bits(b.gain), 0, 0]
+    let .Some(light) = g.scratch(s.w, s.h) else { return s }
+    g.run(BLOOM_LIGHT, [s, light], [p.clone()], (s.w, s.h), .None)
+    light = g.blur(light, b.blur)
+    g.run(BLOOM_ADD, [s, light], [p], (s.w, s.h), .None)
+    g.retire(light)
+    s
+}
+
+priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch(s.w, s.h) else { return s }
+    let kind: u32 = match w.kind {
+        .Split => 0
+        .Streak => 1
+        .Zoom => 2
+        .Glitch => 3
+        .Mosaic => 4
+        .Wave => 5
+        .Tilt => 6
+        .Matte => 7
+        .Halftone => 8
+        .Stipple => 9
+    }
+    let p: Vec<u32> = [word(s.w), word(s.h), kind, 0]
+    for i in 0..12u64 { p.push(bits(w.p[i])) }
+    g.run(WARP, [s, out], [p], (s.w, s.h), .None)
+    g.retire(s)
+    out
+}
+
 // Generators.
 
 /// The pixels a rectangle touches, or nothing: x0, y0, x1, y1.
-priv fn touched(left: f32, top: f32, right: f32, bottom: f32, w: i64, h: i64) -> Option<Bounds> {
+fn touched(left: f32, top: f32, right: f32, bottom: f32, w: i64, h: i64) -> Option<Bounds> {
     if !left.is_finite() || !right.is_finite() || !top.is_finite() || !bottom.is_finite() || left >= right || top >= bottom { return .None }
     let fw = w.to_f32()
     let fh = h.to_f32()
@@ -498,6 +539,32 @@ pub enum GpuShape {
     Clear([u8; 4])
     Box { at: Bounds, edges: [f32; 4], color: mf.core.Color }
     Convex { at: Bounds, points: Vec<Vec2>, color: mf.core.Color }
+    Shade { at: Bounds, paint: Paint }
+    Glow { at: Bounds, x: f32, y: f32, r: f32, color: mf.core.Color }
+    Figure { at: Bounds, figure: Figure }
+}
+
+/// Whether a polygon turns one way only, once around.
+priv fn is_convex(pts: Vec<Vec2>) -> bool {
+    let n = pts.len()
+    let turned: f32 = 0.0
+    let side: f32 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let c = pts[(i + 2) % n]
+        let ux = b.x - a.x
+        let uy = b.y - a.y
+        let vx = c.x - b.x
+        let vy = c.y - b.y
+        let cross = ux * vy - uy * vx
+        if cross != 0.0 {
+            if side != 0.0 && (cross > 0.0) != (side > 0.0) { return false }
+            side = cross
+        }
+        turned += std.f32.atan2(cross, ux * vx + uy * vy)
+    }
+    turned.abs() < 6.5
 }
 
 /// A generator's commands for the GPU. None when one needs the CPU, or when there are so many small
@@ -531,7 +598,39 @@ pub fn gpu_shapes(cmds: Vec<DrawCmd>, s: f32, w: i64, h: i64) -> Option<Vec<GpuS
                 points = line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s)
                 tint = color
             }
-            _ => return .None
+            .Round { x, y, w: rw, h: rh, r, color } => {
+                points = round_points(x * s, y * s, rw * s, rh * s, r * s)
+                tint = color
+            }
+            .Poly { points: flat_points, color } => {
+                for i in 0..flat_points.len() / 2 { points.push(Vec2 { x: flat_points[i * 2] * s, y: flat_points[i * 2 + 1] * s }) }
+                if !is_convex(points) { return .None }
+                tint = color
+            }
+            .Shade { x, y, w: rw, h: rh, paint } => {
+                if touched(x * s, y * s, (x + rw) * s, (y + rh) * s, w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 3
+                    out.push(.Shade { at, paint: paint.scaled(s) })
+                }
+                continue
+            }
+            .Glow { x, y, r, color } => {
+                if !(color.a > 0.0) || !(r > 0.0) { continue }
+                if touched((x - r) * s, (y - r) * s, (x + r) * s, (y + r) * s, w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 2
+                    out.push(.Glow { at, x: x * s, y: y * s, r: r * s, color })
+                }
+                continue
+            }
+            .Figure(f) => {
+                let figure = f.scaled(s)
+                if figure.bounds(w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 6
+                    out.push(.Figure { at, figure })
+                }
+                continue
+            }
+            .Text { .. } | .Stroke { .. } | .Textured { .. } => return .None
         }
         if !(tint.a > 0.0) || points.len() < 3 { continue }
         let lo = points[0]
@@ -575,6 +674,27 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
                 g.run(RECT, [dst], [p], (at.x1 - at.x0, at.y1 - at.y0), .None)
             }
             .Convex { at, points, color: c } => g.convex(dst, at, points, c)
+            .Shade { at, paint: p } => {
+                let kind: u32 = match p.kind {
+                    .Flat => 0
+                    .Linear => 1
+                    .Radial => 2
+                }
+                let words: Vec<u32> = [
+                    word(w), word(h), word(at.x0), word(at.y0), bits(p.from.r), bits(p.from.g), bits(p.from.b), bits(p.from.a), bits(p.to.r), bits(p.to.g), bits(p.to.b), bits(p.to.a),
+                    bits(p.ux), bits(p.uy), bits(p.at), bits(p.inv), kind, 0, 0, 0,
+                ]
+                g.run(SHADE, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Glow { at, x, y, r, color: c } => {
+                let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0), bits(x), bits(y), bits(1.0 / (r * r)), 0, bits(c.r), bits(c.g), bits(c.b), bits(c.a)]
+                g.run(GLOW, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Figure { at, figure } => {
+                let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0)]
+                for v in figure.p { words.push(bits(v)) }
+                g.run(FIGURE, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
         }
     }
     .Some(dst)

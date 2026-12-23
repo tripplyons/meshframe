@@ -1,0 +1,310 @@
+# Sessions, commands, and the project model
+
+Read this to edit an existing project clip by clip, to share a project with another client, or to
+look up a command. To make a new video, write a script instead: see [SKILL.md](../SKILL.md).
+
+## Sessions
+
+- `meshframe-cli sessions` lists running sessions with their pid, project
+  path, and dirty state. With one session, the CLI connects to it
+  automatically. With several, pass `--session PID`.
+- Without `--project`, `--session`, or `--socket`, the CLI picks a target in
+  this order: the file in `$MESHFRAME_PROJECT`, the one running session, then
+  the one `.mfproj` file in the working directory. Set `MESHFRAME_PROJECT`
+  once per task instead of passing `--project` to every call.
+- Start a session and use it for the whole task: `meshframe-cli serve FILE.mfproj`. It returns once the session is
+  ready and prints its pid and socket. Then run `meshframe-cli --project
+  FILE.mfproj CMD` as usual. While a session has FILE open, `--project FILE`
+  sends commands to it, so separate calls share one undo history. The session
+  saves FILE after each change. When you finish, stop it with
+  `meshframe-cli --project FILE.mfproj quit`. It also stops by itself after
+  30 minutes without requests (`--idle-timeout SEC` before `serve` changes
+  this). Running `serve` on a file that is already open prints that session.
+- Without a running session, `--project FILE` runs a one-off session: the file is created if missing and saved after the command
+  (`--no-save` prevents this, and always works on a private copy).
+
+Without `serve`, each invocation is a new session, so `undo` cannot
+reach changes from an earlier invocation. You can also send many requests
+through one process with `-`:
+
+```sh
+meshframe-cli --project demo.mfproj - <<'EOF'
+clip.add text V2 0 4 title 'props={"text":"Hello"}'
+prop.key title opacity 0 0
+undo
+EOF
+```
+
+Each stdin line is either words, split like a shell command line, or a JSON
+request `{"cmd": "...", "args": {...}, "id": ...}`. Lines starting with `#`
+are comments. Each reply is printed as one JSON line: `{"ok":true,"result":...}`
+or `{"ok":false,"error":"..."}`, plus the `id` you sent.
+
+Use `--batch -` to make a group of edits atomic. The CLI sends all stdin
+lines as one `batch` request. They become one undo step, and if any command
+fails, none of them take effect. The reply holds each command's result in
+order, or an error naming the command that failed. A batch cannot run
+`undo`, `redo`, `new`, `open`, `save`, `export`, `export.cancel`, `play`,
+`pause`, `toggle`, `media.transcribe`, `timeline.transcribe`, or `wait`. Refer to clips made in the same batch by
+name.
+
+```sh
+meshframe-cli --project demo.mfproj --batch - <<'EOF'
+clip.add solid V1 0 4 bg
+clip.add text V2 0 4 title 'props={"text":"Hello"}'
+prop.key title opacity 0 0
+EOF
+```
+
+Over the socket or in JSON, send `{"cmd": "batch", "args": {"commands":
+[...], "label": "..."}}`, where each item is a command line or a request
+object.
+
+## Calling commands
+
+```sh
+meshframe-cli COMMAND ARG... [name=value...]
+meshframe-cli help              # every command with its usage line
+meshframe-cli help clip.add     # one command's arguments
+```
+
+`help` and `schema` need no session or project. `help` prints text: each
+argument with its type and description. Add `--json` for the same as JSON.
+
+- Arguments are positional in usage order, or `name=value` in any order.
+- Values are parsed as JSON when they look like JSON. Otherwise they are
+  strings. Quote JSON objects for the shell: `'props={"text":"Hi","size":64}'`.
+- Clips, tracks, and other targets accept an id or a name. Names must be
+  unique. Use ids after splitting a clip, because both halves keep the name.
+- Times and durations are in seconds: `2.5` or `2.5s`. They also accept
+  frames at the project frame rate (`90f`), timecode (`00:00:03:12`,
+  HH:MM:SS:FF), clock time (`1:15.5` or `1:02:03.5`), markers (`@chorus`,
+  `@chorus+2f`, `@chorus-0:01`), and clip edges (`bg.start`, `bg.end`,
+  `bg.end+1s`, where `bg` is a clip name or id). Replies always use seconds.
+  Keyframe times are clip-local, measured from the clip's start; a marker or
+  clip edge given as a keyframe time still means that point on the timeline.
+- On success, a string result prints raw and an object prints as JSON. With
+  `--json`, the full reply is printed. On failure, `error: MESSAGE` goes to
+  stderr. Exit status: 0 for success, 1 when the command fails, 2 for usage
+  or connection errors.
+- Relative paths resolve against your working directory, not the session's.
+
+## Inspect, edit, verify
+
+1. Inspect: `status`, then `show` (tracks and clips) or `show clips`. Read
+   `help` and `schema` output instead of guessing argument or property names.
+2. Edit with the commands below. Commands that set expressions or the script
+   return `errors`. Check that it is empty.
+3. Verify what you made:
+   - `sheet out.png` renders a contact sheet: a grid of frames, each labeled
+     with its timecode and any marker on that frame. Read the image to check
+     motion, cuts, and timing in one look. By default it shows 12 frames
+     across the project. `clip=NAME` limits it to one clip, `start` and `end`
+     set the range, `count=N` or `every=15f` set the sampling, and `width`
+     and `columns` set the layout. The reply lists each cell's time.
+   - `frame out.png TIME [WIDTH]` renders one frame to PNG. Read the image.
+   - `clip.bounds CLIP TIME` shows where a video clip actually draws: the box
+     of covered pixels after effects (`left`, `top`, `right`, `bottom` from
+     the frame's top-left), its `center` in clip `x`, `y` terms, `inFrame`
+     (the fraction of covered pixels inside the frame), the frame edges it
+     `crosses`, and whether it is `titleSafe` (inside the central 90%). To
+     center a clip, subtract `center` from its `x` and `y`. A fully
+     transparent clip reports `visible: false`, so pick a time after any
+     fade-in.
+   - `text.measure TEXT [size] [font]` gives a text clip's block size before
+     scale and rotation, so you can choose a size that fits.
+   - `clip.get CLIP TIME` shows evaluated values. `prop.get TARGET NAME TIME`
+     shows one property's definition and value.
+   - `audio.analyze` measures the mix, since you cannot listen to it:
+     integrated loudness (`integratedLufs`, BS.1770), loudness range (needs
+     3 s), true and sample peak, RMS, silent ranges (below `silence=-50`
+     dBFS for 0.3 s), clipping ranges (samples at full scale, which clip on
+     export), and loudness per `step` (default 0.5 s). Use `clip=NAME` or
+     `start` and `end` for part of the mix, or `media=NAME` to measure an
+     imported file before you place it (times are then source times).
+     `waveform=PATH` also draws a PNG with silence shaded, clipping in red,
+     and markers labeled. Values in dB are null for silence. Common targets:
+     about -14 LUFS for online video, true peak below -1 dBTP.
+   - `levels` shows audio meters at the current time. `errors` lists script,
+     expression, and render errors at the current frame.
+4. Run `check` before you hand the work back or export. It lists issues,
+   each with `severity` (`error` or `warning`), `kind`, `start` and `end`,
+   the clip it concerns, and a message: script errors and errors at any
+   sampled time (`script`, `expression`), gaps with no video, clips past the
+   end of their media, missing and unused media, clips hidden under an opaque
+   full-frame clip, black frames, text off the frame or close to its edge,
+   overlapping text, clipping, and loudness or true peak off target
+   (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
+   and at clip edges. Fix errors; judge warnings against what the user asked
+   for (a fade to black is intentional).
+5. Run `export out.mp4 wait=true` if the user wants a video. Changes are
+   already saved.
+
+## Model
+
+`meshframe-cli schema` lists every clip kind with its properties (type,
+default, range, unit, choices), every video and audio effect with its
+parameters, transition types, eases, blend modes, and the Lua API. It comes
+from the same specs the commands use, so read it instead of guessing names.
+`schema SECTION` shows one part, for example `schema clips` or `schema lua`.
+
+- **Project**: settings (`width`, `height`, `fps`, `sampleRate`,
+  `background`), tracks, media, clips, transitions, signals, a master audio
+  effect chain, and one Lua script.
+- **Tracks**: the default project has V3, V2, V1 (top to bottom) and A2, A1.
+  Higher video tracks draw over lower ones. Track kinds: `video` or `audio`.
+- **Clips** have a kind, track, start, duration, properties, and effect
+  chains. Video tracks hold `text`, `solid`, `generator` (drawn by a script
+  generator), `path`, `group`, and `media` clips. Audio tracks hold `synth` (a script synth)
+  and `media` clips.
+  - `media` clips are placed with `clip.media`. `media.import` names media by
+    file name, extension included (`clip.mp4`). Video and audio stay linked as
+    a pair until `clip.unlink`. Use `clip.speed` to change playback speed.
+  - Project files store each media path relative to the project file, plus
+    its absolute path. On open, the relative path wins if the file is there,
+    so a folder holding a project and its media can move as a whole; a
+    project file moved alone still finds media by the absolute path.
+  - Image files (PNG, JPEG, and others FFmpeg reads) import as `image`
+    media. `clip.media` places them as a 5-second video clip; change the
+    length with `clip.trim`. They show the same picture throughout.
+  - `fit` sizes a media clip before `scale`: `contain` (default) fits the
+    whole picture inside the frame, `cover` fills the frame and crops the
+    overflow, `stretch` fills it exactly, and `none` keeps one source pixel
+    per project pixel.
+  - Text clips: `align` (`left`, `center`, `right`) places shorter lines in
+    the block. `wrap` breaks lines at spaces to fit a width in pixels (0
+    for none). `lineHeight` multiplies the line spacing. `outline` (pixels)
+    and `outlineColor` draw a border around the glyphs. `text.measure` takes
+    the same `wrap`, `lineHeight`, and `outline` and returns the lines.
+  - Video clips share `x`, `y` (pixels from the frame center; +y is down),
+    `scale`, `rotation` (degrees), `opacity`, and `blend`. Audio clips share
+    `gain` (dB) and `pan`.
+  - `anchorX` and `anchorY` (pixels from the clip's center) name the point
+    that `scale` and `rotation` keep in place. They do not move the clip at
+    scale 1 and rotation 0, so `anchorX=200 scale=1.2` zooms in on a point
+    200 px right of center.
+  - `parent` names another video clip, by name or as `#id`. The child's `x`,
+    `y`, `scale`, `rotation`, and `opacity` then apply inside the parent's:
+    it moves, scales, turns, and fades with the parent. A `group` clip draws
+    nothing and exists to be a parent. A child still shows only during its
+    own time range. `errors` reports a missing or ambiguous parent and
+    parent cycles.
+- **Effects** run in chain order. Audio effects can also go on `master`.
+  Video effects work on any video clip, including text and images.
+  `drop_shadow` draws a blurred, offset copy of the clip's shape behind it.
+  `crop` removes edges as fractions of the clip (`left=0.1`). `mask` keeps
+  the `inside` or `outside` of a `rectangle` or `ellipse` with a `feather`;
+  its `x` and `y` are pixels from the clip's center, so it moves with the
+  clip.
+  Effect parameters are properties, so they can be keyed or driven by
+  expressions too.
+- **Transitions** blend clip A into clip B over a window centered on B's
+  start. The transition's curve maps progress to mix.
+- **Signals** are named project values, constant or expression, read as
+  `sig.NAME`.
+- **Markers** are named timeline times. Names use letters, digits, and `_`
+  and are unique. Add markers for beats, sections, and cue points, then
+  place clips and keys at `@name` and read `marker.NAME` in expressions and
+  the script. Moving a marker updates everything that reads it through
+  `marker.NAME`; clips placed with `@name` keep their time. A marker with a
+  `title` starts a chapter: MP4 exports carry the chapters, and `chapters`
+  lists them as YouTube description lines.
+- **Eases** shape keyframe segments and transition curves. A key's ease
+  shapes the segment that starts at that key.
+- Colors are `#rrggbb` or `#rrggbbaa`. In Lua, use `rgb()`, `gray()`, or `hsv()`.
+
+## Commands
+
+Run `meshframe-cli help NAME` for exact arguments.
+
+| Area | Commands |
+| --- | --- |
+| Files | `new`, `open PATH`, `save [PATH]`, `status`, `show [WHAT]`, `schema [SECTION]`, `quit` |
+| Project | `settings [width] [height] [fps] [sampleRate] [background]` |
+| Tracks | `track.add KIND [NAME]`, `track.ensure TRACKS [order]`, `track.set TRACK [name] [muted] [hidden] [locked] [gain] [limit]`, `track.loudness TRACK LUFS [peak] [start] [end]`, `track.move TRACK INDEX`, `track.remove TRACK` |
+| Media | `media.import PATH`, `media.list`, `media.refresh [force]`, `media.inspect MEDIA [sheet] [count] [threshold]`, `media.speech MEDIA [start] [end] [pad] [min] [threshold] [place] [track] [audioTrack]`, `media.transcribe MEDIA [model] [language] [force] [start] [end] [prompt]`, `transcript.get MEDIA [start] [end] [words]`, `transcript.find TEXT [media]`, `timeline.transcribe [tracks] [start] [end] [prompt] [model] [language]`, `timeline.transcript [start] [end] [words]`, `captions PATH [replace] [lineLength]`, `media.remove MEDIA` |
+| Clips | `clip.bounds CLIP [TIME]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
+| Paths | `path.import PATH TRACK START DURATION [NAME]` |
+| Properties | `prop.set TARGET NAME VALUE`, `prop.key TARGET NAME TIME VALUE [EASE]`, `prop.unkey TARGET NAME TIME`, `prop.expr TARGET NAME EXPR`, `prop.get TARGET NAME [TIME]` |
+| Effects | `effect.add TARGET TYPE [INDEX]`, `effect.enable EFFECT [ENABLED]`, `effect.move EFFECT DELTA`, `effect.remove EFFECT` |
+| Transitions | `transition.add A B [TYPE] [DURATION]`, `transition.set TR [TYPE] [DURATION]`, `transition.curve TR CURVE`, `transition.remove TR` |
+| Markers | `marker.add [NAME] [TIME] [title]`, `marker.move MARKER TIME`, `marker.rename MARKER NAME`, `marker.title MARKER TITLE`, `marker.remove MARKER`, `show markers`, `chapters [PATH]` |
+| Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors` |
+| Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
+| History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
+| Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak] [motionBlur] [shutter]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
+
+Notes:
+
+- `prop.*` targets are clips, effects (by id), or transitions (by id).
+  `prop.set` replaces keys or an expression with a constant.
+- Linked media clips move, trim, split, change speed, and delete together.
+  Pass `linked=false` to edit one side only. Speed changes keep the clips'
+  timeline bounds and source offsets.
+- Ripple edits keep the timeline packed. `clip.remove CLIP ripple=true`
+  pulls later clips left by the removed time. `clip.trim ... ripple=true`
+  shifts later clips by the change in end time. `insert=true` on `clip.add`
+  or `clip.media` pushes later clips right, and splits a clip that spans the
+  start on the same track. `close-gaps` removes time where no track has a
+  clip. A ripple shifts clips that start at or after the edit point on every
+  track, and markers there too. It fails when a clip on a locked track would
+  shift, or when another clip starts inside removed time.
+- To place clips end to end, start each at the previous one's edge:
+  `clip.add solid V1 intro.end 3 bg`.
+- `transition.curve` takes an ease name or a JSON key list such as
+  `'[{"t":0,"v":0},{"t":1,"v":1,"interp":"linear"}]'`.
+- `export` writes MP4 (H.264 and AAC) or, for a `.wav` path, audio only. It
+  runs in the background. Use `wait=true` to reply when it finishes, or poll
+  `export.status`. `crf` is 0 to 51, and lower means higher quality. On macOS
+  it sets VideoToolbox's constant quality, so the default of 18 gives files
+  about 1.5 times as large as x264 would at the same quality. Titled markers
+  in the exported range become MP4 chapters. `width=1280` alone keeps
+  the video's shape and makes a quick preview. `motionBlur=16` averages 16
+  moments within half of each frame, as a camera would, and takes a few times
+  as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes.
+- `chapters [PATH]` lists the chapters as `M:SS Title` lines for a YouTube
+  description, writes them to PATH when given, and reports `problems` that
+  keep YouTube from showing them: the first must start at 0:00, there must
+  be at least three, and each must last at least 10 seconds.
+- `export` covers the whole timeline by default, script clips included.
+  `lufs=-14` sets a loudness target: a first pass measures the mix, then a
+  static gain reaches the target and a peak limiter holds `peak` (default
+  -1 dBFS). This is not a moment-to-moment normalizer, so the mix keeps its
+  dynamics. `export.status` reports `measuredLufs` and the `gain` applied.
+- `track.ensure V1:video,Titles:video,A1:audio,Music:audio` adds the listed
+  tracks that are missing and puts them at the bottom in that order. A name
+  without `:KIND` must already exist. It makes no undo step when nothing
+  changes, so build scripts can call it every time.
+- `check ignore=unused-media:whoosh*.wav,gap` leaves out issues by kind, or
+  by kind and a glob on the clip name, media name, or media path
+  (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`.
+- Each change raises the `revision` in `status`. `diff SINCE` lists the
+  objects added, removed, and changed since that revision, with the old and
+  new value of each changed field, and the label and source of each revision
+  in between. The session keeps the last 200 revisions.
+- `wait [since] [timeout]` replies when the revision passes `since` (default:
+  the current one), with the same diff. After `timeout` seconds (default 30)
+  it replies with `timedOut: true`. Use it to see what another
+  client changes: read `revision` from `status`, then call `wait` in a loop with the
+  last reply's `revision`.
+
+## Example: a short title sequence
+
+`examples/demo.sh` builds a complete project this way and exports it. A
+smaller version:
+
+```sh
+P="--project title.mfproj"
+meshframe-cli $P settings width=1280 height=720 fps=30
+meshframe-cli $P clip.add solid V1 0 5 bg 'props={"color":"#101820"}'
+meshframe-cli $P clip.add text V2 0.5 4 title 'props={"text":"Hello","size":120}'
+meshframe-cli $P prop.key title opacity 0 0
+meshframe-cli $P prop.key title opacity 0.6 1 ease-out
+meshframe-cli $P prop.expr title y "sin(t * 2) * 10"
+meshframe-cli $P effect.add title vignette
+meshframe-cli $P sheet check.png       # look at it
+meshframe-cli $P export title.mp4 wait=true
+```
+
+In zsh, `$P` does not split into words, so spell the option out or use bash.

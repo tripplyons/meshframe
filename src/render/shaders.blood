@@ -205,11 +205,49 @@ kernel void transpose_image(device const uchar4* src [[buffer(0)]], device uchar
             dst[(output.y + j) * size.y + output.x] = tile[tid.x][tid.y + j];
 }
 
+// Repeatable noise in 0..1.
+float hash01(uint x, uint y, uint z) {
+    uint n = x * 374761393u + y * 668265263u + z * 1442695041u;
+    n = (n ^ (n >> 13)) * 1274126177u;
+    n = n ^ (n >> 16);
+    return float(n & 65535u) / 65535.0f;
+}
+// Noise in 0..1 that changes smoothly.
+float softNoise(float2 q, uint seed) {
+    float2 base = floor(q), f = q - base;
+    f = f * f * (3 - 2 * f);
+    uint x = uint(int(base.x)), y = uint(int(base.y));
+    return mix(mix(hash01(x, y, seed), hash01(x + 1, y, seed), f.x), mix(hash01(x, y + 1, seed), hash01(x + 1, y + 1, seed), f.x), f.y);
+}
+// See figure.blood.
+float fineGrain(float2 q, float size, uint seed) {
+    float2 turned = float2(q.x * 0.8f + q.y * 0.6f, q.y * 0.8f - q.x * 0.6f) / size;
+    float2 other = float2(q.x * 0.9f - q.y * 0.43589f, q.y * 0.9f + q.x * 0.43589f) / size;
+    return 0.42f * softNoise(other, seed) + 0.33f * softNoise(turned * 1.7f, seed + 1) + 0.25f * hash01(uint(int(floor(q.x))), uint(int(floor(q.y))), seed + 2);
+}
+// Film grain from -1 to 1.
+float filmGrain(float2 at, uint2 xy, float size, uint seed) {
+    return size > 1 ? (fineGrain(at, size, seed) - 0.5f) * 3 : hash01(xy.x, xy.y, seed) * 2 - 1;
+}
+float grained(float t, float2 q, float size, float strength, uint seed) {
+    if (t <= 0 || t >= 1) return t;
+    return clamp(t + (fineGrain(q, size, seed) - 0.5f) * strength * 8 * t * (1 - t), 0.0f, 1.0f);
+}
+
 __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, constant EffectParams& p) {
     uchar4 result = raw;
     uint type = p.sizes.z;
     float2 pos = float2(xy) + 0.5f;
-    if (type >= 7) {
+    if (type == 9) {
+        if (raw.a != 0) {
+            float a = float(raw.a) / 255.0f;
+            uint seed = as_type<uint>(p.p0.y);
+            float n = filmGrain(pos, xy, p.p0.z, seed);
+            float3 noise = p.p0.w > 0 ? mix(float3(n), float3(n, filmGrain(pos, xy, p.p0.z, seed + 101), filmGrain(pos, xy, p.p0.z, seed + 202)), p.p0.w) : float3(n);
+            float3 c = float3(raw.rgb) / 255.0f / a + noise * p.p0.x;
+            result = pack(float4(clamp(c, 0.0f, 1.0f) * a, a));
+        }
+    } else if (type >= 7) {
         float k;
         if (type == 7) {
             float x = clamp(min(p.p0.y, float(xy.x) + 1) - max(p.p0.x, float(xy.x)), 0.0f, 1.0f);
@@ -222,8 +260,8 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
                 float2 radius = max(p.p0.zw, 1e-6f);
                 d = (length(point / radius) - 1) * min(radius.x, radius.y);
             } else {
-                float2 q = abs(point) - p.p0.zw;
-                d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f);
+                float2 q = abs(point) - p.p0.zw + p.p1.w;
+                d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - p.p1.w;
             }
             k = clamp(0.5f - d / p.p1.x, 0.0f, 1.0f);
             if (p.p1.z != 0) k = 1 - k;
@@ -333,6 +371,224 @@ kernel void raster_convex(device uchar4* dst [[buffer(0)]], constant ConvexParam
     float alpha = p.color.a * cov;
     float4 source = float4(p.color.rgb * p.color.a, p.color.a) * cov * 255.0f;
     dst[index] = uchar4(min(255.0f, source + float4(dst[index]) * (1.0f - alpha) + 0.5f));
+}
+
+// Noise of half a level each way, which hides the steps in a smooth gradient.
+float dither(uint2 pos) {
+    float a = float(pos.x) * 0.06711056f + float(pos.y) * 0.00583715f;
+    float b = 52.982918f * (a - floor(a));
+    return b - floor(b) - 0.5f;
+}
+
+struct ShadeParams {
+    uint4 sizes;
+    float4 from;
+    float4 to;
+    float4 line;
+    uint4 kind;
+};
+kernel void raster_shade(device uchar4* dst [[buffer(0)]], constant ShadeParams& p [[buffer(1)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    uint2 pos = xy + p.sizes.zw;
+    float2 at = float2(pos) + 0.5f;
+    float t = p.kind.x == 1 ? dot(at, p.line.xy) + p.line.z : p.kind.x == 2 ? distance(at, p.line.xy) * p.line.w : 0;
+    float4 c = mix(p.from, p.to, clamp(t, 0.0f, 1.0f));
+    uint index = pos.y * p.sizes.x + pos.x;
+    float4 v = float4(c.rgb * c.a, c.a) * 255.0f + float4(dst[index]) * (1.0f - c.a);
+    dst[index] = uchar4(clamp(v + float4(float3(dither(pos)), 0) + 0.5f, 0.0f, 255.0f));
+}
+
+struct GlowParams {
+    uint4 sizes;
+    float4 circle;
+    float4 color;
+};
+kernel void raster_glow(device uchar4* dst [[buffer(0)]], constant GlowParams& p [[buffer(1)]],
+                        uint2 xy [[thread_position_in_grid]]) {
+    uint2 pos = xy + p.sizes.zw;
+    float2 d = float2(pos) + 0.5f - p.circle.xy;
+    float q = 1.0f - dot(d, d) * p.circle.z;
+    if (q <= 0) return;
+    float a = p.color.a * q * q * q;
+    uint index = pos.y * p.sizes.x + pos.x;
+    float4 v = float4(p.color.rgb * a, a) * 255.0f + float4(dst[index]) * (1.0f - a);
+    dst[index] = uchar4(clamp(v + dither(pos) + 0.5f, 0.0f, 255.0f));
+}
+
+// See figure.blood for what each number is.
+float textureAt(float kind, float t, float2 d, float size, float2 turn, uint seed, float strength, float edge) {
+    if (kind < 0.5f) return t;
+    if (kind < 1.5f) return grained(t, d, size, strength, seed);
+    float k;
+    float u = dot(d, turn) / size;
+    if (kind > 2.5f) k = (t - abs(u - floor(u) - 0.5f) * 2) * size * 0.5f;
+    else {
+        float v = (d.y * turn.x - d.x * turn.y) / size;
+        k = (t * 0.75f - length(float2(u - floor(u), v - floor(v)) - 0.5f)) * size;
+    }
+    return mix(t, clamp(k / edge + 0.5f, 0.0f, 1.0f) * clamp(t * size, 0.0f, 1.0f), strength);
+}
+struct FigureParams {
+    uint4 sizes;
+    float p[32];
+};
+kernel void raster_figure(device uchar4* dst [[buffer(0)]], constant FigureParams& f [[buffer(1)]],
+                          uint2 xy [[thread_position_in_grid]]) {
+    constant float* p = f.p;
+    uint2 pos = xy + f.sizes.zw;
+    float2 at = float2(pos) + 0.5f, d = at - float2(p[0], p[1]);
+    float2 q = float2(d.x * p[4] + d.y * p[5], abs(d.y * p[4] - d.x * p[5]));
+    float away;
+    if (p[7] != 0) {
+        float round = p[30] > 1 ? min(p[30] * 0.5f, min(p[2], p[3])) : 0.0f;
+        float2 a = float2(abs(q.x) - p[2], q.y - p[3]) + round;
+        away = length(max(a, 0.0f)) + min(max(a.x, a.y), 0.0f) - round;
+    } else {
+        float rho = length(d);
+        away = max(rho - p[2], p[3] > 0 ? p[3] - rho : -1.0f);
+        if (p[6] < 3.14159f) away = max(away, q.y * cos(p[6]) - q.x * sin(p[6]));
+    }
+    float cut = max(max(p[8] - at.x, at.x - p[10]), max(p[9] - at.y, at.y - p[11]));
+    float cov = clamp(0.5f - away / p[30], 0.0f, 1.0f);
+    if (p[30] > 1) cov = cov * cov * (3 - 2 * cov);
+    cov *= clamp(0.5f - cut, 0.0f, 1.0f);
+    if (cov <= 0) return;
+    float k = textureAt(p[23], clamp(d.x * p[20] + d.y * p[21] + p[22], 0.0f, 1.0f), d, p[24], float2(p[25], p[26]), uint(p[27]), p[28], p[29]);
+    float4 from = float4(float3(p[12], p[13], p[14]) * p[15], p[15]), to = float4(float3(p[16], p[17], p[18]) * p[19], p[19]);
+    float4 c = mix(from, to, k) * cov;
+    uint index = pos.y * f.sizes.x + pos.x;
+    float n = p[23] < 1.5f ? dither(pos) : 0.0f;
+    dst[index] = uchar4(clamp(c * 255.0f + float4(dst[index]) * (1.0f - c.a) + float4(float3(n), 0) + 0.5f, 0.0f, 255.0f));
+}
+
+struct BloomParams {
+    uint4 sizes;
+    float4 props;
+};
+kernel void bloom_light(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                        constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.sizes.x + xy.x;
+    float4 c = float4(src[index]);
+    if (c.a == 0) {
+        dst[index] = 0;
+        return;
+    }
+    float l = dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)) / c.a;
+    float k = p.props.x <= 0 ? 1.0f : clamp((l - p.props.x) / (1.001f - p.props.x), 0.0f, 1.0f);
+    dst[index] = uchar4(clamp(c * k + 0.5f, 0.0f, 255.0f));
+}
+kernel void bloom_add(device uchar4* img [[buffer(0)]], device const uchar4* light [[buffer(1)]],
+                      constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.sizes.x + xy.x;
+    float4 c = float4(img[index]), l = float4(light[index]) * p.props.y;
+    float a = c.a + (1.0f - c.a / 255.0f) * clamp(l.a * 0.6f / 255.0f, 0.0f, 1.0f) * 255.0f;
+    img[index] = uchar4(clamp(float4(c.rgb + l.rgb, a) + 0.5f, 0.0f, 255.0f));
+}
+
+struct WarpParams {
+    uint4 sizes;
+    float p[12];
+};
+float4 readAt(device const uchar4* src, constant uint4& sizes, float2 at) {
+    float2 uv = at - 0.5f;
+    if (!(uv.x > -1 && uv.y > -1 && uv.x < float(sizes.x) && uv.y < float(sizes.y))) return 0;
+    int2 base = int2(floor(uv));
+    float2 f = uv - float2(base);
+    float4 t[4];
+    for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+        int sx = base.x + dx, sy = base.y + dy;
+        bool inside = sx >= 0 && sy >= 0 && sx < int(sizes.x) && sy < int(sizes.y);
+        t[dy * 2 + dx] = inside ? float4(src[sy * int(sizes.x) + sx]) : float4(0);
+    }
+    return mix(mix(t[0], t[1], f.x), mix(t[2], t[3], f.x), f.y);
+}
+float4 splitAt(device const uchar4* src, constant uint4& sizes, float2 at, float2 d) {
+    float4 m = readAt(src, sizes, at), r = readAt(src, sizes, at - d), b = readAt(src, sizes, at + d);
+    return float4(r.r, m.g, b.b, max(m.a, max(r.a, b.a)));
+}
+// How much of a pixel a matte shows. See warp.blood for what each number is.
+float matteAt(constant float* p, float2 at) {
+    float2 d = at - float2(p[5], p[6]), turn = float2(p[3], p[4]);
+    float size = p[2], edge = p[8], along = dot(d, turn), s = along * p[7] + 0.5f, u = p[1] * (1 + p[9]);
+    uint seed = uint(p[10]) * 64;
+    int kind = int(p[0]);
+    if (kind == 0) {
+        float v = along / size, k = clamp(u - p[9] * clamp((floor(v) + 0.5f) * size * p[7] + 0.5f, 0.0f, 1.0f), 0.0f, 1.0f);
+        return clamp((k * (size + edge) - (v - floor(v)) * size) / edge, 0.0f, 1.0f);
+    }
+    if (kind == 1) {
+        float2 v = float2(along, d.y * turn.x - d.x * turn.y) / size;
+        float k = clamp(u - p[9] * clamp((floor(v.x) + 0.5f) * size * p[7] + 0.5f, 0.0f, 1.0f), 0.0f, 1.0f);
+        return clamp((k * (0.7072f * size + edge) - length(v - floor(v) - 0.5f) * size) / edge, 0.0f, 1.0f);
+    }
+    if (kind == 2) {
+        float2 v = d / size, cell = floor(v), in = abs(v - cell - 0.5f);
+        float k = clamp(u - p[9] * hash01(uint(int(cell.x)), uint(int(cell.y)), 3 + seed), 0.0f, 1.0f);
+        return clamp((k * (0.5f * size + edge) - max(in.x, in.y) * size) / edge, 0.0f, 1.0f);
+    }
+    if (kind == 3) {
+        float round = max(1.0f, length(d) * 6.2831855f), around = atan2(dot(d, turn), d.x * turn.y - d.y * turn.x) / 6.2831855f;
+        return clamp((p[1] * (round + edge) - (around - floor(around)) * round) / edge, 0.0f, 1.0f);
+    }
+    float across = d.y * turn.x - d.x * turn.y;
+    if (kind == 4) {
+        float rough = (softNoise(float2(across / size, 0.5f), 11 + seed) - 0.5f) + 0.45f * (softNoise(float2(across / size * 4, 0.5f), 12 + seed) - 0.5f)
+                    + 0.14f * (softNoise(float2(across / size * 13, 0.5f), 13 + seed) - 0.5f) + 0.05f * (softNoise(float2(across / size * 41, 0.5f), 14 + seed) - 0.5f);
+        float reach = (size * 1.7f + edge) * p[7];
+        return clamp(((p[1] * (1 + 2 * reach) - reach - s) / p[7] + rough * size * 2) / edge + 0.5f, 0.0f, 1.0f);
+    }
+    float k = clamp(u - p[9] * s, 0.0f, 1.0f);
+    return clamp((k * (1 + 1 / edge) - fineGrain(d, size, 5 + seed)) * edge, 0.0f, 1.0f);
+}
+kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                       constant WarpParams& w [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    constant float* p = w.p;
+    float2 at = float2(xy) + 0.5f;
+    float4 c = 0;
+    uint kind = w.sizes.z;
+    if (kind == 0) {
+        c = splitAt(src, w.sizes, at, float2(p[0], p[1]));
+    } else if (kind <= 2) {
+        float n = kind == 1 ? p[2] : p[3];
+        for (float i = 0; i < n; i += 1) {
+            float t = i / (n - 1);
+            c += kind == 1 ? readAt(src, w.sizes, at + float2(p[0], p[1]) * (t - 0.5f))
+                           : readAt(src, w.sizes, float2(p[0], p[1]) + (at - float2(p[0], p[1])) * (1 - p[2] * t));
+        }
+        c /= n;
+    } else if (kind == 3) {
+        uint row = uint(floor(float(xy.y) / p[2])), moment = uint(p[1]);
+        float dx = hash01(row, moment, 1) < 0.45f ? (hash01(row, moment, 2) * 2 - 1) * p[0] : 0.0f;
+        c = splitAt(src, w.sizes, at - float2(dx, 0), float2(p[0] * 0.2f, 0));
+    } else if (kind == 4) {
+        c = readAt(src, w.sizes, float2(p[1], p[2]) + (floor((at - float2(p[1], p[2])) / p[0]) + 0.5f) * p[0]);
+    } else if (kind == 5) {
+        c = readAt(src, w.sizes, float2(at.x - p[0] * sin((at.y / p[1] + p[2]) * 6.2831855f), at.y));
+    } else if (kind == 7) {
+        c = float4(src[xy.y * w.sizes.x + xy.x]) * matteAt(p, at);
+    } else if (kind == 8) {
+        float2 turn = float2(p[1], p[2]), d = float2(dot(at, turn), at.y * turn.x - at.x * turn.y) / p[0];
+        float2 mid = (floor(d) + 0.5f) * p[0];
+        float4 v = readAt(src, w.sizes, clamp(float2(mid.x * turn.x - mid.y * turn.y, mid.x * turn.y + mid.y * turn.x), 0.5f, float2(w.sizes.xy) - 0.5f));
+        float t = v.a / 255.0f, tall = max(v.a, 0.001f);
+        float3 ink = v.rgb / tall;
+        if (p[3] != 0) {
+            t *= 1 - clamp(dot(ink, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+            ink = float3(p[4], p[5], p[6]);
+        }
+        float cov = clamp((t * 0.75f - length(d - floor(d) - 0.5f)) * p[0] / p[7] + 0.5f, 0.0f, 1.0f) * clamp(t * p[0], 0.0f, 1.0f);
+        c = mix(float4(src[xy.y * w.sizes.x + xy.x]), float4(ink, 1) * cov * 255.0f, p[8]);
+    } else if (kind == 9) {
+        float4 v = float4(src[xy.y * w.sizes.x + xy.x]);
+        c = v * (grained(v.a / 255.0f, at, p[0], p[1], 7 + uint(p[2]) * 64) * 255.0f / max(v.a, 0.001f));
+    } else {
+        float2 half_size = float2(w.sizes.xy) / 2, d = at - half_size;
+        float q = p[6] * d.x + p[7] * d.y + p[8];
+        if (q > 0.0001f) {
+            c = readAt(src, w.sizes, float2(p[0] * d.x + p[1] * d.y + p[2], p[3] * d.x + p[4] * d.y + p[5]) / q + half_size);
+        }
+    }
+    dst[xy.y * w.sizes.x + xy.x] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
 }
 
 struct ShadowParams {

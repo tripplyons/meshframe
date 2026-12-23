@@ -1,0 +1,263 @@
+/// Draws a laid-out block of text: aligned, painted, and arriving a letter, word or line at a time.
+namespace mf.render
+
+@derive(Copy, Eq)
+pub enum RevealBy { Letter, Word, Line }
+
+/// How each part arrives.
+@derive(Copy, Eq)
+pub enum RevealStyle {
+    /// Fades in while moving up into place, or down.
+    Rise
+    Drop
+    /// Slides up from behind the bottom of its line.
+    Mask
+    Fade
+    /// Moves in from the left.
+    Slide
+    /// Grows past its size and settles.
+    Pop
+    /// Unfolds from a flat line.
+    Flip
+    /// Appears whole, as if typed.
+    Type
+}
+
+pub fn parse_reveal_by(s: str) -> RevealBy { if s == "word" { .Word } else if s == "line" { .Line } else { .Letter } }
+
+pub fn parse_reveal_style(s: str) -> RevealStyle {
+    match s {
+        "drop" => .Drop
+        "mask" => .Mask
+        "fade" => .Fade
+        "slide" => .Slide
+        "pop" => .Pop
+        "flip" => .Flip
+        "type" => .Type
+        _ => .Rise
+    }
+}
+
+@derive(Copy)
+pub struct Reveal {
+    /// 0 is hidden and 1 is all there.
+    pub amount: f32 = 1.0
+    pub by: RevealBy = .Letter
+    pub style: RevealStyle = .Rise
+    /// How much of one part's arrival the next one shares: 0 is one after another, 1 all at once.
+    pub overlap: f32 = 0.7
+}
+
+pub struct BlockStyle {
+    pub paint: Paint
+    /// For text between highlight marks.
+    pub highlight: Paint
+    pub align: str = "center"
+    pub reveal: Reveal = Reveal {}
+}
+
+/// Pixels a block needs around it while its parts are on the way.
+pub fn reveal_bleed(r: Reveal, px: f32) -> i64 {
+    if r.amount >= 1.0 { return 0 }
+    match r.style {
+        .Rise | .Drop | .Slide | .Pop | .Flip => px.ceil().to_i64()
+        _ => 0
+    }
+}
+
+@derive(Copy)
+priv struct Placed {
+    key: u64
+    pen: f32
+    advance: f32
+    base: i64
+    /// The bottom of its line.
+    floor: f32
+    part: u64
+    lit: bool
+}
+
+/// Where one part is on its way in.
+@derive(Copy)
+priv struct Pose2 {
+    dx: f32 = 0.0
+    dy: f32 = 0.0
+    sx: f32 = 1.0
+    sy: f32 = 1.0
+    alpha: f32 = 1.0
+}
+
+priv fn ease_out(p: f32) -> f32 {
+    let u = 1.0 - p
+    1.0 - u * u * u * u
+}
+
+/// Overshoots by about a tenth and settles.
+priv fn ease_back(p: f32) -> f32 {
+    let u = p - 1.0
+    1.0 + 2.70158 * u * u * u + 1.70158 * u * u
+}
+
+priv fn arrival(r: Reveal, part: u64, count: u64, px: f32) -> Pose2 {
+    let amount = unit32(r.amount)
+    if amount >= 1.0 { return Pose2 {} }
+    if r.style is .Type { return Pose2 { alpha: if amount * count.to_f32() > part.to_f32() { 1.0 } else { 0.0 } } }
+    let gap = 1.0 - unit32(r.overlap)
+    let length = 1.0 / (1.0 + (count - 1).to_f32() * gap)
+    let p = unit32((amount - part.to_f32() * gap * length) / length)
+    let e = ease_out(p)
+    let alpha = unit32(p * 1.8)
+    match r.style {
+        .Rise => Pose2 { dy: 0.7 * px * (1.0 - e), alpha }
+        .Drop => Pose2 { dy: -0.7 * px * (1.0 - e), alpha }
+        .Mask => Pose2 { dy: 1.25 * px * (1.0 - e), alpha: if p > 0.0 { 1.0 } else { 0.0 } }
+        .Slide => Pose2 { dx: -0.6 * px * (1.0 - e), alpha }
+        .Pop => {
+            let k = std.f32.max(0.0, ease_back(p))
+            Pose2 { sx: k, sy: k, alpha: unit32(p * 3.0) }
+        }
+        .Flip => Pose2 { sy: std.f32.max(0.0, ease_back(p)), alpha: unit32(p * 3.0) }
+        _ => Pose2 { alpha: e }
+    }
+}
+
+@inline
+priv fn Glyph.at(g: Glyph, x: i64, y: i64) -> f32 {
+    if x < 0 || y < 0 || x >= g.w || y >= g.h { 0.0 } else { g.alpha[(y * g.w + x).to_u64()].to_f32() }
+}
+
+/// Coverage of a glyph at a point of its bitmap, blending the four nearest pixels.
+@inline
+priv fn glyph_sample(g: Glyph, u: f32, v: f32) -> f32 {
+    let fu = u.floor()
+    let fv = v.floor()
+    let x = fu.to_i64()
+    let y = fv.to_i64()
+    let a = u - fu
+    let b = v - fv
+    let upper = g.at(x, y) * (1.0 - a) + g.at(x + 1, y) * a
+    let lower = g.at(x, y + 1) * (1.0 - a) + g.at(x + 1, y + 1) * a
+    (upper * (1.0 - b) + lower * b) / 255.0
+}
+
+/// Draws a block with its top-left corner, margin included, at (left, top).
+pub fn draw_block(mut dst: Image, mut f: Fonts, face: u64, b: TextBlock, layout: TextLayout, style: BlockStyle, left: i64, top: i64) needs { mf.native.Ft } {
+    let size = size_key(layout.px)
+    let ascent = f.metrics(face, layout.px).ascent
+    let placed: Vec<Placed> = []
+    // The middle of each part, which it grows from.
+    let edges: Vec<(f32, f32)> = []
+    let by = style.reveal.by
+    let lit = false
+    for i in 0..b.lines.len() {
+        let room = b.w.to_f32() - 2.0 * b.margin - b.widths[i]
+        let pen = left.to_f32() + b.margin + (if style.align == "left" { 0.0 } else if style.align == "right" { room } else { room / 2.0 })
+        let y = top.to_f32() + b.margin + b.line_height * i.to_f32()
+        let base = mf.core.lround((y + ascent).to_f64())
+        let fresh = true
+        for cp in b.lines[i].chars() {
+            if cp == HIGHLIGHT {
+                lit = !lit
+                continue
+            }
+            let key = f.glyph_key(face, cp, size)
+            let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
+            let blank = g.w == 0
+            if !blank {
+                if fresh || by is .Letter { edges.push((pen, pen)) }
+                fresh = false
+                let part = edges.len() - 1
+                edges[part].1 = pen + g.advance
+                placed.push(Placed { key, pen, advance: g.advance, base, floor: y + ascent * 1.28, part, lit })
+            } else if by is .Word {
+                fresh = true
+            }
+            pen += g.advance + layout.tracking
+        }
+    }
+    let count = edges.len()
+    for p in placed {
+        let pose = arrival(style.reveal, p.part, count, layout.px)
+        if pose.alpha <= 0.0 || pose.sx <= 0.0 || pose.sy <= 0.0 { continue }
+        let .Some(g) = f.faces[face].glyphs.get_view(p.key) else { continue }
+        let paint = if p.lit { style.highlight } else { style.paint }
+        let gx = mf.core.lround(p.pen.to_f64()) + g.left
+        let gy = p.base - g.top
+        let still = pose.dx == 0.0 && pose.dy == 0.0 && pose.sx == 1.0 && pose.sy == 1.0
+        if still {
+            stamp_glyph(mut dst, g, gx, gy, paint, pose.alpha)
+            continue
+        }
+        let cx = (edges[p.part].0 + edges[p.part].1) / 2.0
+        let cy = p.base.to_f32() - 0.36 * layout.px
+        let floor = if style.reveal.style is .Mask { p.floor } else { std.f32.INFINITY }
+        move_glyph(mut dst, g, gx, gy, paint, pose, cx, cy, floor)
+    }
+}
+
+@overflow(wrap)
+priv fn stamp_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32) {
+    for row in 0..g.h {
+        let y = gy + row
+        if y < 0 || y >= dst.h { continue }
+        for col in 0..g.w {
+            let x = gx + col
+            if x < 0 || x >= dst.w { continue }
+            let a = g.alpha[(row * g.w + col).to_u64()]
+            if a == 0 { continue }
+            cover_pixel(mut dst.px, ((y * dst.w + x) * 4).to_u64(), paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a.to_f32() / 255.0 * alpha)
+        }
+    }
+}
+
+/// Draws one line of text turned around (x, y), its top-left corner unless `align` moves it left.
+fn draw_turned_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, align: f32, turn: f32, c: mf.core.Color) needs { mf.native.Ft } {
+    if !(px > 0.0) || !(c.a > 0.0) { return }
+    // Glyphs come in sizes of quarter pixels. The rest is a scale, so that text grows smoothly.
+    let size = std.num.max(1, size_key(px))
+    let exact = size.to_f32() / 4.0
+    let k = px / exact
+    let base = f.metrics(face, exact).ascent
+    let co = turn.cos()
+    let si = turn.sin()
+    let pen = if align > 0.0 { 0.0 - f.measure(face, text, exact) * align } else { 0.0 }
+    for cp in text.chars() {
+        let key = f.glyph_key(face, cp, size)
+        let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
+        let gx = pen + g.left.to_f32()
+        let gy = base - g.top.to_f32()
+        pen += g.advance
+        let hw = g.w.to_f32() * k / 2.0
+        let hh = g.h.to_f32() * k / 2.0
+        let mx = (gx * k + hw) * co - (gy * k + hh) * si + x
+        let my = (gx * k + hw) * si + (gy * k + hh) * co + y
+        let rx = co.abs() * hw + si.abs() * hh + 1.0
+        let ry = si.abs() * hw + co.abs() * hh + 1.0
+        let .Some(b) = touched(mx - rx, my - ry, mx + rx, my + ry, dst.w, dst.h) else { continue }
+        for py in b.y0..b.y1 {
+            for qx in b.x0..b.x1 {
+                let dx = qx.to_f32() + 0.5 - x
+                let dy = py.to_f32() + 0.5 - y
+                let a = glyph_sample(g, (dx * co + dy * si) / k - gx - 0.5, (dy * co - dx * si) / k - gy - 0.5)
+                if a > 0.002 { cover_pixel(mut dst.px, ((py * dst.w + qx) * 4).to_u64(), c, a) }
+            }
+        }
+    }
+}
+
+/// Draws a glyph scaled around (cx, cy) and then moved, hiding what falls below `floor`.
+priv fn move_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, pose: Pose2, cx: f32, cy: f32, floor: f32) {
+    let x0 = cx + (gx.to_f32() - cx) * pose.sx + pose.dx
+    let y0 = cy + (gy.to_f32() - cy) * pose.sy + pose.dy
+    let bounds = touched(x0 - 1.0, y0 - 1.0, x0 + g.w.to_f32() * pose.sx + 1.0, std.f32.min(floor, y0 + g.h.to_f32() * pose.sy + 1.0), dst.w, dst.h)
+    let .Some(b) = bounds else { return }
+    for y in b.y0..b.y1 {
+        let cut = unit32(floor - y.to_f32())
+        for x in b.x0..b.x1 {
+            let u = (x.to_f32() + 0.5 - x0) / pose.sx - 0.5
+            let v = (y.to_f32() + 0.5 - y0) / pose.sy - 0.5
+            let a = glyph_sample(g, u, v) * pose.alpha * cut
+            if a > 0.002 { cover_pixel(mut dst.px, ((y * dst.w + x) * 4).to_u64(), paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a) }
+        }
+    }
+}

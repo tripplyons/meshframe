@@ -1,0 +1,1958 @@
+/// The part of `mf` that is written in Lua on top of `mf.clip`. It gives scripts scenes, a
+/// camera, transitions, styled text, cards, charts, mockups, music and sound effects, so a script
+/// says what a video shows and not how each part moves.
+namespace mf.engine
+
+const SCENES: str = r#"
+-- Scenes, elements, camera, transitions and backgrounds on top of mf.clip.
+local D = ...
+local rgba = D.rgba
+local K = {}
+D.K = K
+local concat, sort, format = table.concat, table.sort, string.format
+
+-- Errors name the line of the user's script.
+local function fail(msg)
+  local file, line = D.call_site(2)
+  if line > 0 then error(file .. ':' .. line .. ': ' .. msg, 0) end
+  error(msg, 0)
+end
+K.fail = fail
+local function known(list, name, what)
+  local v = list[name]
+  if v ~= nil then return v end
+  local names = {}
+  for k in pairs(list) do names[#names + 1] = tostring(k) end
+  sort(names)
+  fail('unknown ' .. what .. " '" .. tostring(name) .. "'; use one of " .. concat(names, ', '))
+end
+K.known = known
+local function copy(a, b)
+  local out = {}
+  if a then for k, v in pairs(a) do out[k] = v end end
+  if b then for k, v in pairs(b) do out[k] = v end end
+  return out
+end
+K.copy = copy
+-- Takes an option out of a table, so that what is left are clip properties.
+local function take(o, k, d)
+  local v = o[k]
+  o[k] = nil
+  if v == nil then return d end
+  return v
+end
+K.take = take
+
+---------------------------------------------------------------- numbers and colors
+
+-- A spring from 0 to 1: it passes 1 and settles. More bounce swings more.
+function mf.spring(x, bounce)
+  if x <= 0 then return 0 elseif x >= 1 then return 1 end
+  local b = bounce or 0.4
+  local damp = 4 + 8 * (1 - b)
+  return 1 - exp(-damp * x) * cos(x * pi * 2 * (1 + 1.5 * b)) * (1 - x * x)
+end
+local function curve(name, u)
+  if u <= 0 then return 0 elseif u >= 1 then return 1 end
+  if type(name) == 'function' then return name(u) end
+  if name == 'spring' then return mf.spring(u) end
+  if name == 'bounce' then
+    local n, d = 7.5625, 2.75
+    if u < 1 / d then return n * u * u
+    elseif u < 2 / d then u = u - 1.5 / d; return n * u * u + 0.75
+    elseif u < 2.5 / d then u = u - 2.25 / d; return n * u * u + 0.9375 end
+    u = u - 2.625 / d
+    return n * u * u + 0.984375
+  end
+  return ease(name, u)
+end
+mf.ease = curve
+-- mf.tween(time, {{0, 0}, {1, 100, 'ease-out-expo'}, {3, 40}}): each key's ease leads into it.
+function mf.tween(time, keys)
+  local n = #keys
+  if time <= keys[1][1] then return keys[1][2] end
+  for i = 2, n do
+    local a, b = keys[i - 1], keys[i]
+    if time < b[1] then
+      local u = curve(b[3] or 'ease-in-out-cubic', (time - a[1]) / (b[1] - a[1]))
+      return a[2] + (b[2] - a[2]) * u
+    end
+  end
+  return keys[n][2]
+end
+
+local function rgba_of(c)
+  local r, g, b, a = rgba(c)
+  if not r then fail("'" .. tostring(c) .. "' is not a color") end
+  return r, g, b, a
+end
+function mf.alpha(c, a)
+  local r, g, b, a0 = rgba_of(c)
+  return rgb(r, g, b, a0 * a)
+end
+function mf.mix(a, b, x)
+  local r, g, bl, al = rgba_of(a)
+  local r2, g2, b2, a2 = rgba_of(b)
+  return rgb(r + (r2 - r) * x, g + (g2 - g) * x, bl + (b2 - bl) * x, al + (a2 - al) * x)
+end
+local alpha, mix = mf.alpha, mf.mix
+local function luma(c) local r, g, b = rgba_of(c); return 0.2126 * r + 0.7152 * g + 0.0722 * b end
+
+-- Named settings for g:shade{texture = name}.
+function mf.texture(name, o) D.texture(name, o) end
+
+---------------------------------------------------------------- themes
+
+-- Each is a few flat inks and a typeface with a voice. `fields` are full-frame colors to cut between.
+local THEMES = {
+  studio = {bg = '#e6e7e8', bg2 = '#d6d8da', ink = '#121212', muted = '#5c6064', accent = '#e2231a', accent2 = '#1b3a8c', accent3 = '#f0b400', panel = '#ffffff',
+    heading = 'Helvetica Neue Bold, Arial Bold, sans', fields = {'#e6e7e8', '#e2231a', '#121212', '#f0b400'}},
+  programme = {bg = '#f6a6c1', bg2 = '#f6a6c1', ink = '#0b1f17', muted = '#7c3f55', accent = '#e8321f', accent2 = '#0a5c3e', accent3 = '#f7e463', panel = '#fbd3df',
+    heading = 'Superclarendon Black, Rockwell Bold, serif', font = 'Avenir Next, sans', fields = {'#f6a6c1', '#0a5c3e', '#e8321f', '#f7e463'}},
+  depot = {bg = '#f2b91d', bg2 = '#e0a80f', ink = '#17150f', muted = '#6b5410', accent = '#c81d3a', accent2 = '#0e5e63', accent3 = '#fff3d1', panel = '#ffd85c',
+    heading = 'DIN Condensed Bold, Avenir Next Condensed Heavy, sans', font = 'DIN Alternate Bold, Avenir Next, sans', fields = {'#f2b91d', '#17150f', '#0e5e63', '#c81d3a'}},
+  atlas = {bg = '#d5e2d8', bg2 = '#c3d4c8', ink = '#1c2b36', muted = '#546873', accent = '#c4412a', accent2 = '#23705f', accent3 = '#dd9f2e', panel = '#eef4ef',
+    heading = 'Gill Sans Bold, Futura Bold, sans', font = 'Gill Sans, Avenir Next, sans', fields = {'#d5e2d8', '#23705f', '#1c2b36', '#dd9f2e'}},
+  nocturne = {bg = '#14283c', bg2 = '#0e1d2d', ink = '#f3e7cf', muted = '#93a5b1', accent = '#f09d3a', accent2 = '#d9482b', accent3 = '#8fb9c6', panel = '#1f3a54',
+    heading = 'Bodoni 72 Bold, Didot Bold, serif', font = 'Avenir Next, sans', fields = {'#14283c', '#d9482b', '#f09d3a', '#8fb9c6'}},
+  orchard = {bg = '#ef6a35', bg2 = '#e05a26', ink = '#2a0e1f', muted = '#7d2c1d', accent = '#ffe3c9', accent2 = '#7a1f3d', accent3 = '#f9c846', panel = '#f98b5c',
+    heading = 'Futura Bold, Avenir Next Heavy, sans', font = 'Futura Medium, Avenir Next, sans', fields = {'#ef6a35', '#7a1f3d', '#ffe3c9', '#2a0e1f'}},
+  mono = {bg = '#ffffff', bg2 = '#ececec', ink = '#000000', muted = '#6a6a6a', accent = '#000000', accent2 = '#8c8c8c', accent3 = '#c9c9c9', panel = '#f1f1f1',
+    heading = 'Helvetica Neue Bold, Arial Bold, sans', fields = {'#ffffff', '#000000'}},
+  blackout = {bg = '#000000', bg2 = '#000000', ink = '#ffffff', muted = '#9a9a9a', accent = '#ffffff', accent2 = '#8c8c8c', accent3 = '#4a4a4a', panel = '#1c1c1c',
+    heading = 'Helvetica Neue Bold, Arial Bold, sans', fields = {'#000000', '#ffffff'}},
+}
+local theme
+-- mf.theme('nocturne'), or with changes: mf.theme('nocturne', {accent = '#ff0055', heading = 'Futura Bold'})
+function mf.theme(name, changes)
+  if name == nil then return theme end
+  if type(name) == 'table' then changes, name = name, take(name, 'name', name[1]) or 'studio' end
+  theme = copy(known(THEMES, name, 'theme'), changes)
+  theme.name = name
+  theme.font = theme.font or 'sans'
+  theme.heading = theme.heading or theme.font
+  theme.mono = type(theme.mono) == 'string' and theme.mono or 'mono'
+  theme.light = luma(theme.bg) > 0.5
+  theme.line = theme.line or alpha(theme.ink, theme.light and 0.12 or 0.16)
+  D.theme = theme
+  mf.project{background = theme.bg}
+  return theme
+end
+-- A color by theme name, such as 'accent', or any color.
+local function paint(c, d)
+  if c == nil then c = d end
+  if not theme then mf.theme('studio') end
+  local theme = D.drawing and D.theme or theme
+  if type(c) == 'string' and theme[c] and c ~= 'font' and c ~= 'mono' and c ~= 'name' then return theme[c] end
+  return c
+end
+K.paint = paint
+function mf.color(c) return paint(c) end
+
+-- How far apart two colors are, from 1 to 21, as in WCAG.
+local function contrast(a, b)
+  local function lum(c)
+    local function f(v) if v <= 0.03928 then return v / 12.92 end return ((v + 0.055) / 1.055) ^ 2.4 end
+    local r, g, bl = rgba_of(c)
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(bl)
+  end
+  local x, y = lum(a) + 0.05, lum(b) + 0.05
+  return x > y and x / y or y / x
+end
+mf.contrast = contrast
+-- `c`, moved towards the ink until it reads on `back`.
+function K.readable(c, back, least)
+  for i = 0, 10 do
+    local v = mix(c, theme.ink, i / 10)
+    if contrast(v, back) >= (least or 4) then return v end
+  end
+  return theme.ink
+end
+-- The theme as it is on a field of another color: the ink and paper that read best there.
+local function on_field(c)
+  local field = paint(c)
+  local best, most = nil, 0
+  for _, name in ipairs{'ink', 'bg', 'accent3', 'panel'} do
+    local v = contrast(theme[name], field)
+    if name == 'ink' and v >= 4.5 then best = theme.ink break end
+    if v > most then best, most = theme[name], v end
+  end
+  if contrast(best, field) < 4.5 then best = contrast('#ffffff', field) > contrast('#000000', field) and '#ffffff' or '#000000' end
+  local t = copy(theme, {bg = field, bg2 = field, ink = best, muted = mix(best, field, 0.25)})
+  if contrast(theme.accent, field) < 1.6 then t.accent = theme.accent3 end
+  t.light = luma(field) > 0.5
+  t.line = alpha(best, 0.2)
+  return t
+end
+
+---------------------------------------------------------------- tempo
+
+local tempo = {bpm = 120, beats = 4, set = false}
+K.tempo = tempo
+-- The time of a beat or bar, counted from 0.
+function mf.beat(n) return (n or 1) * 60 / tempo.bpm end
+function mf.bar(n) return (n or 1) * tempo.beats * 60 / tempo.bpm end
+-- 1 on each beat, falling to 0 before the next. every = 2 takes every second beat.
+function mf.pulse(time, every, sharp)
+  local x = time / (60 / tempo.bpm * (every or 1)) + 1e-6
+  return (1 - (x - floor(x))) ^ (sharp or 4)
+end
+
+---------------------------------------------------------------- state
+
+local scenes, current, cursor, generators, look, unit, sized
+local cues
+function D.reset_scenes()
+  D.reset_textures()
+  theme, D.theme = nil, nil
+  scenes, current, cursor, generators, look, cues = {}, nil, 0, 0, nil, {}
+  tempo.bpm, tempo.beats, tempo.set = 120, 4, false
+  sized = false
+  if K.reset_sound then K.reset_sound() end
+end
+local function setup()
+  if not theme then mf.theme('studio') end
+  unit = min(mf.width, mf.height) / 1080
+end
+K.cue = function(name, time, o) if #cues < 4000 then cues[#cues + 1] = {name = name, time = time, o = o or {}, auto = true} end end
+K.cues = function() return cues end
+local function generator(fn)
+  generators = generators + 1
+  local name = 'mf ' .. generators
+  mf.generator(name, fn)
+  D.keep_view(fn, theme)
+  return name
+end
+K.generator = generator
+
+---------------------------------------------------------------- entrances and exits
+
+local MOVES = {
+  none = {T = 0},
+  fade = {T = 0.5},
+  up = {dy = 80, blur = 4, T = 0.7},
+  down = {dy = -80, blur = 4, T = 0.7},
+  left = {dx = 160, blur = 6, T = 0.7},
+  right = {dx = -160, blur = 6, T = 0.7},
+  pop = {scale = 0.3, ease = 'ease-out-back', T = 0.5, fade = 0.3, sound = 'pop'},
+  spring = {scale = 0.2, ease = 'spring', T = 1.0, fade = 0.15, sound = 'pop'},
+  grow = {scale = 0, T = 0.8, fade = 0.1},
+  zoom = {scale = 1.6, blur = 18, T = 0.7},
+  far = {scale = 0.5, blur = 14, T = 0.9},
+  slam = {scale = 3.2, ease = 'ease-in-cubic', T = 0.22, fade = 0.5, blur = 10, sound = 'impact', shake = 14},
+  drop = {dy = -520, ease = 'bounce', T = 1.0, fade = 0.15},
+  spin = {rot = -140, scale = 0.2, ease = 'ease-out-back', T = 0.8, fade = 0.3},
+  swing = {rot = -14, dy = -60, ease = 'spring', T = 1.1, fade = 0.3},
+  blur = {blur = 40, T = 0.8, fade = 0.8},
+  draw = {T = 1.1, draw = true, ease = 'ease-in-out-cubic', fade = 0.05},
+}
+local REVEALS = {rise = 1, drop = 1, mask = 1, fade = 1, slide = 1, pop = 1, flip = 1, type = 1}
+local function read_move(v, time, what)
+  if v == nil or v == false then return nil end
+  local o = {}
+  if type(v) == 'table' then o, v = v, v[1] or v.type end
+  local m = copy(known(MOVES, v, what), o)
+  m.name = v
+  m.T = m.time or time or m.T
+  return m
+end
+
+---------------------------------------------------------------- elements
+
+-- Functions of one property, folded to a constant when none is needed.
+local Mod = {}
+Mod.__index = Mod
+local function modifier(base, d)
+  if base == nil then base = d end
+  return setmetatable({base = base, n = 0}, Mod)
+end
+function Mod.add(m, f) m.n = m.n + 1; m[m.n] = {f, false} end
+function Mod.mul(m, f) m.n = m.n + 1; m[m.n] = {f, true} end
+function Mod.done(m)
+  local base, n = m.base, m.n
+  if n == 0 then return base end
+  local dynamic = type(base) == 'function'
+  if type(base) == 'table' or type(base) == 'string' then fail('an element takes a number or a function here') end
+  return function()
+    local v = base
+    if dynamic then v = base() or 0 end
+    for i = 1, n do
+      local s = m[i]
+      if s[2] then v = v * s[1]() else v = v + s[1]() end
+    end
+    return v
+  end
+end
+
+local B = {}
+local builder_meta = {__index = B}
+K.B = B
+
+local function push(b, spec)
+  local a, l, oa, ol = D.call_site(2)
+  spec.__site = {a, l, oa, ol}
+  local s = b.scene
+  s.items[#s.items + 1] = spec
+  return spec
+end
+K.push = push
+
+local function option_effects(o, spec)
+  local fx = {}
+  local given = take(o, 'effects')
+  if given then for i = 1, #given do fx[#fx + 1] = given[i] end end
+  local glow = take(o, 'glow')
+  if glow then
+    if glow == true then glow = 0.8 end
+    fx[#fx + 1] = type(glow) == 'table' and copy({type = 'glow', radius = 40 * unit}, glow) or {type = 'glow', intensity = glow, radius = 40 * unit}
+  end
+  local shadow = take(o, 'shadow')
+  if shadow then
+    if shadow == true then shadow = 0.5 end
+    local usual = {type = 'drop_shadow', opacity = 0.5, x = 0, y = 18 * unit, blur = 36 * unit}
+    fx[#fx + 1] = copy(usual, type(shadow) == 'table' and shadow or {opacity = shadow})
+  end
+  local tilt = take(o, 'tilt')
+  if tilt then fx[#fx + 1] = {type = 'tilt', x = tilt.x or tilt[1] or 0, y = tilt.y or tilt[2] or 0, depth = tilt.depth} end
+  return fx
+end
+
+-- Places a clip. `spec` holds its own properties, and `o` the options of every element:
+-- x y z scale rotation opacity, at out, enter exit, float pulse sway, glow shadow tilt, effects.
+local function element(b, spec, o)
+  if type(o) ~= 'table' then fail('options must be a table like {x = 0, at = 1}') end
+  o = copy(o)
+  local at = take(o, 'at', b.at or 0)
+  local out = take(o, 'out')
+  local hold = take(o, 'hold')
+  if hold then out = at + hold end
+  local enter = read_move(take(o, 'enter'), take(o, 'enterTime'), 'enter')
+  local exit = read_move(take(o, 'exit'), take(o, 'exitTime', 0.4), 'exit')
+  local start = b.start + at
+  local stop = out and b.start + out or b.stop
+  if exit and not stop then stop = b.scene.finish end
+  if stop and stop <= start then
+    fail(format('this element is gone before it appears: at = %g, but it ends %g s after its scene or group starts', at, stop - b.start))
+  end
+  local early = at <= 0 and not enter and b.early
+  local x, y = modifier(take(o, 'x'), 0), modifier(take(o, 'y'), 0)
+  local size, turn = modifier(take(o, 'scale'), 1), modifier(take(o, 'rotation'), 0)
+  local seen = modifier(take(o, 'opacity'), 1)
+  local fx = option_effects(o)
+  local sound = take(o, 'sound')
+  if enter then
+    local T, kind = enter.T, enter.ease or 'ease-out-expo'
+    local function u() return curve(kind, (t - start) / T) end
+    if T > 0 then
+      if enter.dx then x:add(function() return enter.dx * unit * (1 - u()) end) end
+      if enter.dy then y:add(function() return enter.dy * unit * (1 - u()) end) end
+      if enter.scale then size:mul(function() return enter.scale + (1 - enter.scale) * u() end) end
+      if enter.rot then turn:add(function() return enter.rot * (1 - u()) end) end
+      if enter.draw and (spec.shape or spec.path) and not spec.trimEnd and not o.trimEnd then spec.trimEnd = u end
+      local fade = T * (enter.fade or 0.6)
+      seen:mul(function() return clamp((t - start) / fade) end)
+      if enter.blur then fx[#fx + 1] = {type = 'blur', radius = function() return enter.blur * unit * (1 - u()) end} end
+    end
+    if sound == nil then sound = enter.sound end
+    if sound then K.cue(sound, start + (enter.name == 'slam' and T or 0), {gain = enter.name == 'slam' and 0 or -8}) end
+    if enter.shake then b.scene.shakes[#b.scene.shakes + 1] = {start + T, enter.shake * unit, 0.4} end
+  elseif sound then K.cue(sound, start, {}) end
+  if exit then
+    local T, kind = exit.T, 'ease-in-cubic'
+    local function u() return curve(kind, (t - (stop - T)) / T) end
+    if exit.dx then x:add(function() return -exit.dx * unit * u() end) end
+    if exit.dy then y:add(function() return -exit.dy * unit * u() end) end
+    if exit.scale then size:mul(function() return 1 + (exit.scale - 1) * u() end) end
+    if exit.rot then turn:add(function() return -exit.rot * u() end) end
+    seen:mul(function() return 1 - u() end)
+    if exit.blur then fx[#fx + 1] = {type = 'blur', radius = function() return exit.blur * unit * u() end} end
+  end
+  local float = take(o, 'float')
+  if float then
+    if float == true then float = 10 end
+    local seed = #b.scene.items * 0.37
+    y:add(function() return float * unit * sin((t + seed * 3) * 1.5) end)
+    turn:add(function() return float * 0.06 * sin((t + seed * 5) * 1.1) end)
+  end
+  local pulse = take(o, 'pulse')
+  if pulse then
+    if pulse == true then pulse = 0.05 end
+    size:mul(function() return 1 + pulse * mf.pulse(t) end)
+  end
+  local sway = take(o, 'sway')
+  if sway then turn:add(function() return (sway == true and 3 or sway) * sin(t * 1.8) end) end
+  local turning = take(o, 'spin')
+  if turning then turn:add(function() return turning * (t - start) end) end
+  local z = take(o, 'z')
+  if z and z ~= 0 and b.camera_pose then
+    -- Nearer things (z < 0) are larger and move more. The camera's group already has the pose of
+    -- z = 0, so this only adds the difference.
+    local pose = b.camera_pose
+    if z <= -900 then fail('z must stay above -900: the camera is at -1000') end
+    local bx, by, bs = x, y, size
+    local fx0, fy0, fs0 = bx:done(), by:done(), bs:done()
+    local function ratio(c) return (1000 - c.dolly) / max(60, 1000 + z - c.dolly) end
+    local function get(f) if type(f) == 'function' then return f() end return f end
+    x, y, size = modifier(0), modifier(0), modifier(1)
+    x:add(function() local c = pose(); return c.x + (get(fx0) - c.x) * ratio(c) end)
+    y:add(function() local c = pose(); return c.y + (get(fy0) - c.y) * ratio(c) end)
+    size:mul(function() return get(fs0) * ratio(pose()) end)
+    seen:mul(function() local d = 1000 + z - pose().dolly; return clamp((d - 60) / 120) end)
+    local focus = b.scene.focus
+    if focus then
+      fx[#fx + 1] = {type = 'blur', radius = function()
+        local at_z = get(focus.z or 0)
+        return min(60, abs(z - at_z) / 1000 * (focus.amount or 14)) * unit
+      end}
+    end
+  end
+  for k, v in pairs(o) do spec[k] = v end
+  spec.x, spec.y, spec.scale, spec.rotation, spec.opacity = x:done(), y:done(), size:done(), turn:done(), seen:done()
+  if #fx > 0 then spec.effects = fx end
+  if spec.parent == nil then spec.parent = b.holder end
+  spec.start, spec.stop, spec.early = start, stop, early
+  return push(b, spec)
+end
+K.element = element
+
+local function child(b, group, start, stop, more)
+  local c = {scene = b.scene, holder = group, start = start, stop = stop, w = b.w, h = b.h, early = group.early, inner = true}
+  return setmetatable(copy(c, more), builder_meta)
+end
+K.child = child
+
+-- A set of elements that move as one. Times and places inside start from the group's.
+function B.group(b, o, fn)
+  if type(o) == 'function' then o, fn = {}, o end
+  o = copy(o)
+  local w, h = take(o, 'w', b.w), take(o, 'h', b.h)
+  local g = element(b, {kind = 'group'}, o)
+  g.width_, g.height_ = w, h
+  if fn then fn(child(b, g, g.start, g.stop, {w = w, h = h})) end
+  return g
+end
+
+-- Any clip, with the element options: s:clip{shape = 'star', width = 90, at = 1, enter = 'pop'}
+function B.clip(b, o) return element(b, {}, o) end
+function B.shape(b, shape, o)
+  if type(shape) == 'table' then o, shape = shape, shape.shape or 'rectangle' end
+  o = copy(o)
+  o.shape = nil
+  local w, h = take(o, 'w'), take(o, 'h')
+  local spec = {shape = shape, width = w or o.width, height = h or w or o.height or o.width, fill = paint(take(o, 'fill') or take(o, 'color'), 'accent'), strokeWidth = o.strokeWidth or 0}
+  local second = take(o, 'fill2') or take(o, 'color2')
+  if second then spec.fill2 = paint(second); spec.gradient = o.gradient or 'linear' end
+  if o.stroke then spec.stroke = paint(take(o, 'stroke')); spec.strokeWidth = o.strokeWidth or 2 * unit end
+  spec.cornerRadius = take(o, 'radius')
+  return element(b, spec, o)
+end
+function B.rect(b, o) return B.shape(b, 'rectangle', o) end
+function B.circle(b, o)
+  o = copy(o)
+  local r = take(o, 'r') or take(o, 'radius')
+  if r then o.w, o.h = r * 2, r * 2 end
+  return B.shape(b, 'ellipse', o)
+end
+function B.path(b, d, o)
+  o = copy(o)
+  local color = take(o, 'color')
+  local spec = {path = d, shape = 'path', fill = paint(take(o, 'fill'), '#00000000'), stroke = paint(take(o, 'stroke') or color, 'accent'), strokeWidth = take(o, 'strokeWidth') or take(o, 'thickness') or 4 * unit}
+  return element(b, spec, o)
+end
+-- A line or arrow from one point to another. curve bends it, in parts of its length.
+local function link(b, o, head)
+  o = copy({enter = 'draw'}, o)
+  local a, z = take(o, 'from'), take(o, 'to')
+  if not (type(a) == 'table' and type(z) == 'table') then fail('give from = {x, y} and to = {x, y}') end
+  local x1, y1, x2, y2 = a.x or a[1], a.y or a[2], z.x or z[1], z.y or z[2]
+  local bend = take(o, 'curve', 0)
+  local dx, dy = x2 - x1, y2 - y1
+  local mx, my = (x1 + x2) / 2 - dy * bend, (y1 + y2) / 2 + dx * bend
+  local width = take(o, 'thickness') or take(o, 'strokeWidth') or 5 * unit
+  local color = paint(take(o, 'color'), 'ink')
+  local path = format('M %.2f %.2f Q %.2f %.2f %.2f %.2f', x1, y1, mx, my, x2, y2)
+  local line = B.path(b, path, copy(o, {color = color, strokeWidth = width}))
+  if head then
+    local angle = atan2(y2 - my, x2 - mx)
+    local s = take(o, 'head') or width * 4
+    local function at(d, a2) return x2 + cos(angle + a2) * d, y2 + sin(angle + a2) * d end
+    local ax, ay = at(s, pi * 0.82)
+    local cx, cy = at(s, -pi * 0.82)
+    local enter = o.enter and read_move(o.enter, o.enterTime, 'enter')
+    B.path(b, format('M %.2f %.2f L %.2f %.2f L %.2f %.2f', ax, ay, x2, y2, cx, cy),
+      copy(o, {color = color, strokeWidth = width, at = (o.at or b.at or 0) + (enter and enter.T * 0.75 or 0), enterTime = 0.3, trimEnd = nil}))
+  end
+  return line
+end
+function B.line(b, o) return link(b, o, false) end
+function B.arrow(b, o) return link(b, o, true) end
+
+-- Draws with a canvas each frame: s:draw(function(g, u) ... end, {at = 1}). u is seconds since the
+-- element appeared. g.cx and g.cy are the canvas's middle.
+function B.draw(b, fn, o)
+  if type(fn) == 'table' then fn, o = o, fn end
+  o = copy(o)
+  local start = b.start + (o.at or b.at or 0)
+  local name = generator(function(g)
+    g.cx, g.cy = g.w / 2, g.h / 2
+    fn(g, g.t - start)
+  end)
+  return element(b, {generator = name}, o)
+end
+
+---------------------------------------------------------------- media
+
+function B.image(b, m, o)
+  o = copy(o)
+  if type(m) == 'string' then m = media(m) or fail("no media named '" .. m .. "'; add it with mf.import(path)") end
+  local w, h = take(o, 'w'), take(o, 'h')
+  local radius = take(o, 'radius')
+  local fit = o.fit or 'cover'
+  -- A media clip fills the frame, so size comes from its scale, and a mask cuts its box.
+  local ratio = m.width / m.height
+  local fw, fh = mf.width, mf.height
+  local shown_w, shown_h
+  if fit == 'cover' then
+    if ratio > fw / fh then shown_h = fh; shown_w = fh * ratio else shown_w = fw; shown_h = fw / ratio end
+  else
+    if ratio > fw / fh then shown_w = fw; shown_h = fw / ratio else shown_h = fh; shown_w = fh * ratio end
+  end
+  if not w and not h then w = fw; h = fh elseif not h then h = w / ratio elseif not w then w = h * ratio end
+  local k = fit == 'cover' and max(w / shown_w, h / shown_h) or min(w / shown_w, h / shown_h)
+  local spec = {media = m, fit = fit}
+  local fx = {}
+  if radius or w < shown_w * k - 1 or h < shown_h * k - 1 then
+    fx[1] = {type = 'mask', width = w / k, height = h / k, radius = (radius or 0) / k}
+  end
+  local given = o.effects
+  if given then for i = 1, #given do fx[#fx + 1] = given[i] end end
+  o.effects = fx
+  local size = o.scale or 1
+  if type(size) == 'function' then o.scale = function() return size() * k end else o.scale = size * k end
+  local e = element(b, spec, o)
+  e.width_, e.height_ = w, h
+  return e
+end
+B.video = B.image
+
+---------------------------------------------------------------- text
+
+local ROLES = {
+  hero = {size = 210, weight = 900, tracking = -6, heading = true, by = 'letter', style = 'rise', fit = 0.9, lineHeight = 0.95},
+  title = {size = 128, weight = 800, tracking = -3, heading = true, by = 'letter', style = 'rise', fit = 0.88, lineHeight = 1.0},
+  heading = {size = 76, weight = 700, tracking = -1.5, heading = true, by = 'word', style = 'rise', fit = 0.88, lineHeight = 1.05},
+  subtitle = {size = 46, weight = 500, color = 'muted', by = 'word', style = 'fade', fit = 0.8, lineHeight = 1.25},
+  body = {size = 36, weight = 400, by = 'word', style = 'fade', lineHeight = 1.35},
+  label = {size = 28, weight = 600, color = 'muted', by = 'letter', style = 'fade'},
+  kicker = {size = 40, weight = 700, color = 'accent', by = 'word', style = 'fade'},
+  quote = {size = 70, weight = 500, italic = 1, font = 'serif', by = 'word', style = 'fade', fit = 0.8, lineHeight = 1.2},
+  number = {size = 200, weight = 800, tracking = -4, heading = true, by = 'letter', style = 'rise'},
+  mono = {size = 32, weight = 500, mono = true, by = 'letter', style = 'type'},
+}
+local function plain(s) return (s:gsub('%*(.-)%*', '%1')) end
+-- A font such as 'Futura Bold, sans' has its weight in its name.
+local function names_weight(font)
+  local first = font:match('^[^,]*'):lower()
+  for _, w in ipairs{'thin', 'light', 'regular', 'medium', 'bold', 'heavy', 'black'} do if first:find('%f[%a]%a*' .. w .. '$') then return true end end
+end
+local function text_style(b, role, o)
+  local r = role
+  local font = o.font or r.font or (r.mono and theme.mono) or (r.heading and theme.heading) or theme.font
+  local style = {
+    size = o.size or r.size * unit, weight = o.weight or (names_weight(font) or not o.font and r.heading and theme.heading ~= theme.font) and 0 or r.weight, italic = o.italic or r.italic,
+    font = font,
+    tracking = o.tracking or (r.tracking or 0) * unit * ((o.size or r.size * unit) / (r.size * unit)), lineHeight = o.lineHeight or r.lineHeight or 1, wrap = o.wrap,
+  }
+  return style
+end
+local function measured(text, style)
+  return measure(plain(text), {size = style.size, weight = style.weight, font = style.font, tracking = style.tracking, lineHeight = style.lineHeight, wrap = style.wrap or 0})
+end
+local function fitted(text, role, o, b)
+  local style = text_style(b, role, o)
+  local limit = o.fit
+  if limit == nil then limit = role.fit end
+  if limit and limit ~= true then limit = limit <= 2 and limit * b.w or limit else limit = limit and b.w * 0.9 end
+  local box = measured(text, style)
+  if limit and box.width > limit then
+    local k = limit / box.width
+    style.size, style.tracking = style.size * k, style.tracking * k
+    if style.wrap then style.wrap = nil end
+    box = measured(text, style)
+  end
+  return style, box
+end
+
+local function letters(s, by)
+  if by == 'letter' then return #s:gsub('[\128-\191]', '') end
+  if by == 'line' then return select(2, s:gsub('\n', '\n')) + 1 end
+  return select(2, s:gsub('%S+', '%0'))
+end
+
+-- s:text('Words with a *highlight*', {role = 'title', ...})
+function B.text(b, str, o)
+  o = copy(o)
+  local role = take(o, 'role', 'body')
+  local r = known(ROLES, role, 'text role')
+  local moving = type(str) == 'function'
+  if not moving then str = tostring(str) end
+  if r.upper and not moving then str = str:upper() end
+  local style, box = nil, {width = 0, height = 0}
+  if moving then style = text_style(b, r, o) else style, box = fitted(str, r, o, b) end
+  o.fit, o.size, o.weight, o.italic, o.font, o.tracking, o.lineHeight, o.wrap = nil, nil, nil, nil, nil, nil, nil, nil
+  local spec = copy(style, {text = str, color = paint(take(o, 'color'), r.color or 'ink')})
+  local second = take(o, 'color2')
+  if second then spec.color2 = paint(second); spec.gradient = take(o, 'gradient', 'linear') end
+  spec.highlight = paint(take(o, 'highlight'), 'accent')
+  local align = o.align
+  if align and align ~= 'center' and not o.pin then o.pin = align end
+  local enter, by = o.enter, take(o, 'by') or r.by
+  local style_name = type(enter) == 'table' and (enter[1] or enter.type) or enter
+  if enter == nil then style_name = r.style end
+  if moving and REVEALS[style_name] then o.enter = MOVES[style_name] and enter and style_name or 'fade'
+  elseif REVEALS[style_name] then
+    o.enter = nil
+    if type(enter) == 'table' and enter.by then by = enter.by end
+    local start = b.start + (o.at or b.at or 0)
+    local n = letters(plain(str), by)
+    local T = type(enter) == 'table' and enter.time or o.enterTime
+    if not T then
+      if style_name == 'type' then T = n / 28 else T = 0.55 + min(0.9, n * (by == 'letter' and 0.022 or 0.08)) end
+    end
+    o.enterTime = nil
+    spec.revealStyle, spec.revealBy = style_name, by
+    spec.revealOverlap = style_name == 'type' and 0 or 0.8
+    spec.reveal = function() return clamp((t - start) / T) end
+    spec.late = true
+    if style_name == 'type' then K.cue('typing', start, {dur = T, gain = -10}) end
+  end
+  local late = take(spec, 'late')
+  local e = element(b, spec, o)
+  -- Text that appears letter by letter has nothing to show before its scene.
+  if late then e.early = false end
+  e.width_, e.height_, e.size_ = box.width, box.height, style.size
+  return e
+end
+for name in pairs(ROLES) do
+  B[name] = function(b, str, o) return B.text(b, str, copy({role = name}, o)) end
+end
+
+-- Lines of text and other things in a column, spaced by their real heights:
+-- s:stack({{'kicker', 'NEW'}, {'title', 'Big *news*'}, {'subtitle', 'More'}}, {x, y, align, gap, at, stagger})
+-- An item is {role, text, options...}, or {height = 80, function(b, y, at) ... end}.
+function B.stack(b, items, o)
+  o = copy(o)
+  local gap, stagger = take(o, 'gap', 26 * unit), take(o, 'stagger', 0.18)
+  local x, y, at = take(o, 'x', 0), take(o, 'y', 0), take(o, 'at', b.at or 0)
+  local width = take(o, 'width')
+  local tall, sizes = 0, {}
+  for i, item in ipairs(items) do
+    local h
+    if type(item[1]) == 'function' then h = item.height or fail('a function in a stack needs height = pixels')
+    else
+      local r = known(ROLES, item[1], 'text role')
+      local opts = copy(o, item)
+      if width and not opts.wrap and not opts.fit then if r.fit then opts.fit = width else opts.wrap = width end end
+      item = copy(item, {fit = opts.fit, wrap = opts.wrap})
+      items[i] = item
+      local text = tostring(item[2])
+      local _, box = fitted(r.upper and text:upper() or text, r, opts, b)
+      h = box.height
+    end
+    sizes[i] = h
+    tall = tall + h + (i > 1 and (item.gap or gap) or 0)
+  end
+  local top = o.valign == 'top' and y or y - tall / 2
+  o.valign = nil
+  local made = {width_ = 0, height_ = tall, top_ = top}
+  for i, item in ipairs(items) do
+    if i > 1 then top = top + (item.gap or gap) end
+    local mid, when = top + sizes[i] / 2, item.at or at + (i - 1) * stagger
+    if type(item[1]) == 'function' then item[1](b, mid, when)
+    else
+      local opts = copy(o, item)
+      opts[1], opts[2], opts.gap = nil, nil, nil
+      opts.x, opts.y, opts.at = (item.x or 0) + x, mid + (item.y or 0), when
+      made[i] = B[item[1]](b, item[2], opts)
+    end
+    top = top + sizes[i]
+  end
+  return made
+end
+
+-- Evenly spaced centers: for i, x in ipairs(mf.spread(3, 520)) do ... end
+function mf.spread(n, gap, middle)
+  local out = {}
+  for i = 1, n do out[i] = (middle or 0) + (i - (n + 1) / 2) * gap end
+  return out
+end
+-- Centers of a grid's cells, as a list of {x, y, col, row}.
+function mf.grid(cols, rows, gap_x, gap_y)
+  local out = {}
+  for r = 1, rows do for c = 1, cols do
+    out[#out + 1] = {(c - (cols + 1) / 2) * gap_x, (r - (rows + 1) / 2) * (gap_y or gap_x), c, r}
+  end end
+  return out
+end
+
+---------------------------------------------------------------- backgrounds
+
+local function palette(o)
+  return {paint(o.colors and o.colors[1], 'accent'), paint(o.colors and o.colors[2], 'accent2'), paint(o.colors and o.colors[3], 'accent3')}
+end
+-- Each gets (canvas, scene seconds, options, colors, strength).
+local BACKDROPS = {}
+function BACKDROPS.gradient(g, u, o)
+  g:gradient(paint(o.from, 'bg'), paint(o.to, 'bg2'), o.angle or 70 + 12 * sin(u * 0.3))
+end
+function BACKDROPS.solid(g, u, o) g:clear(paint(o.color, 'bg')) end
+-- Dots of one ink that grow across the frame, as in print.
+function BACKDROPS.halftone(g, u, o, c, k)
+  local gap, color = (o.gap or 34) * unit, paint(o.ink, 'accent')
+  local a = (o.angle or 60) * pi / 180
+  local row = 0
+  for y = -gap, g.h + gap, gap * 0.866 do
+    row = row + 1
+    for x = -gap + (row % 2) * gap / 2, g.w + gap, gap do
+      local d = ((x - g.cx) * cos(a) + (y - g.cy) * sin(a)) / (g.w * 0.62) + 0.35 + 0.1 * sin(u * 0.9 + x / g.w * 3)
+      local r = gap * 0.62 * clamp(d, 0, 1) * k
+      if r > 0.6 then g:circle(x, y, r, color) end
+    end
+  end
+end
+function BACKDROPS.stripes(g, u, o, c, k)
+  local gap, color = (o.gap or 120) * unit, paint(o.ink, 'accent')
+  local lean, shift = g.h * (o.lean or 0.5), (u * (o.speed or 40) * unit) % gap
+  for x = -lean - gap * 2 + shift, g.w + gap, gap do g:poly({x, g.h, x + gap / 2, g.h, x + gap / 2 + lean, 0, x + lean, 0}, alpha(color, k)) end
+end
+function BACKDROPS.aurora(g, u, o, c, k)
+  local big = max(g.w, g.h)
+  for i = 1, 6 do
+    local a, b = hash(i * 3.1), hash(i * 7.7)
+    local x = g.w * (0.5 + 0.55 * sin(u * (0.12 + 0.1 * a) + i * 2.1))
+    local y = g.h * (0.5 + 0.6 * cos(u * (0.1 + 0.12 * b) + i * 1.3))
+    g:glow(x, y, big * (0.32 + 0.22 * a), alpha(c[(i - 1) % 3 + 1], (theme.light and 0.22 or 0.34) * k * (0.8 + 0.2 * sin(u + i))))
+  end
+end
+function BACKDROPS.spotlight(g, u, o, c, k)
+  local big = max(g.w, g.h)
+  g:glow(g.w * (0.5 + (o.x or 0)), g.h * (0.5 + (o.y or 0)), big * (0.52 + 0.02 * sin(u)), alpha(c[1], 0.5 * k))
+  g:glow(g.w * (0.5 + (o.x or 0)), g.h * (0.5 + (o.y or 0)), big * 0.25, alpha(c[2], 0.35 * k))
+end
+function BACKDROPS.grid(g, u, o, c, k)
+  local gap = (o.gap or 90) * unit
+  local shift = (u * (o.speed or 14) * unit) % gap
+  for x = g.cx % gap - gap, g.w + gap, gap do
+    local d = 1 - min(1, abs(x - g.cx) / (g.w * 0.62))
+    if d > 0 then g:line(x, 0, x, g.h, 1.5 * unit, alpha(theme.ink, 0.13 * k * d)) end
+  end
+  for y = shift - gap, g.h + gap, gap do
+    local d = 1 - min(1, abs(y - g.cy) / (g.h * 0.72))
+    if d > 0 then g:line(0, y, g.w, y, 1.5 * unit, alpha(theme.ink, 0.13 * k * d)) end
+  end
+end
+-- A floor of light running to the horizon.
+function BACKDROPS.horizon(g, u, o, c, k)
+  local hy = g.h * (o.y or 0.62)
+  local deep = g.h - hy
+  g:glow(g.cx, hy, g.w * 0.5, alpha(c[2], 0.5 * k))
+  g:glow(g.cx, hy, g.w * 0.22, alpha(c[1], 0.7 * k))
+  g:gradient(alpha(theme.bg2, 0.2), theme.bg2, 90, 0, hy, g.w, deep)
+  for i = -16, 16 do
+    local d = 1 - abs(i) / 17
+    g:line(g.cx + i * 34 * unit, hy, g.cx + i * g.w * 0.17, g.h, 2 * unit, alpha(c[1], 0.55 * k * d))
+  end
+  local move = (u * (o.speed or 0.9)) % 1
+  for i = 0, 15 do
+    local z = (i + 1 - move)
+    local y = hy + deep / z * 0.92
+    if y < g.h + 4 then g:line(0, y, g.w, y, (1 + 2.5 / z) * unit, alpha(c[1], k * min(0.8, 1.6 / z))) end
+  end
+  g:line(0, hy, g.w, hy, 2.5 * unit, alpha(c[3], 0.8 * k))
+end
+function BACKDROPS.dots(g, u, o, c, k)
+  local gap = (o.gap or 64) * unit
+  for y = g.cy % gap, g.h, gap do for x = g.cx % gap, g.w, gap do
+    local d = sqrt((x - g.cx) ^ 2 + (y - g.cy) ^ 2) / (420 * unit)
+    local v = 0.5 + 0.5 * sin(d * 3 - u * 1.8)
+    g:circle(x, y, (1.4 + 3 * v * v) * unit, alpha(v > 0.6 and c[1] or theme.ink, (0.12 + 0.5 * v * v) * k))
+  end end
+end
+-- Stars that fly past. speed = 0 leaves them still.
+function BACKDROPS.stars(g, u, o, c, k)
+  local n, speed = o.count or 220, o.speed or 0.12
+  if type(speed) == 'function' then speed = speed() end
+  for i = 1, n do
+    local a = hash(i) * 2 * pi
+    local far = (hash(i * 1.7) - u * speed) % 1
+    local r = (0.06 + hash(i * 2.3) * 0.9) * 0.16 / (far + 0.06)
+    local x, y = g.cx + cos(a) * r * g.w, g.cy + sin(a) * r * g.w
+    if x > -20 and x < g.w + 20 and y > -20 and y < g.h + 20 then
+      local near = 1 - far
+      local color = alpha(i % 7 == 0 and c[1] or i % 11 == 0 and c[3] or theme.ink, k * min(1, near * near * 1.2) * min(1, far * 8))
+      local streak = speed * 0.5 * near
+      if speed > 0.35 then
+        g:line(x, y, x + (x - g.cx) * streak * 0.25, y + (y - g.cy) * streak * 0.25, (0.8 + 2.4 * near * near) * unit, color)
+      else g:circle(x, y, (0.7 + 2.4 * near * near) * unit, color) end
+    end
+  end
+end
+function BACKDROPS.rays(g, u, o, c, k)
+  local n, big = o.count or 14, g.w + g.h
+  local cx, cy = g.cx + (o.x or 0), g.cy + (o.y or 0)
+  for i = 1, n do
+    local a = i / n * 2 * pi + u * (o.speed or 0.12)
+    local half = pi / n * (0.45 + 0.2 * sin(u * 0.8 + i * 2))
+    g:poly({cx, cy, cx + cos(a - half) * big, cy + sin(a - half) * big, cx + cos(a + half) * big, cy + sin(a + half) * big}, alpha(c[i % 2 + 1], 0.14 * k))
+  end
+  g:glow(cx, cy, g.w * 0.4, alpha(c[1], 0.35 * k))
+end
+function BACKDROPS.particles(g, u, o, c, k)
+  for i = 1, o.count or 60 do
+    local a, b, d = hash(i * 1.3), hash(i * 2.9), hash(i * 5.1)
+    local x = ((a + 0.02 * sin(u * 0.6 + i)) % 1) * g.w * 1.1 - g.w * 0.05
+    local y = ((b - u * (0.02 + 0.05 * d)) % 1) * g.h * 1.1 - g.h * 0.05
+    local blink = 0.5 + 0.5 * sin(u * (1 + d) + i * 1.9)
+    if d > 0.82 then g:glow(x, y, (26 + 50 * a) * unit, alpha(c[i % 3 + 1], 0.45 * k * blink))
+    else g:circle(x, y, (1 + 3 * d) * unit, alpha(d > 0.5 and c[i % 3 + 1] or theme.ink, (0.15 + 0.5 * blink) * k)) end
+  end
+end
+function BACKDROPS.waves(g, u, o, c, k)
+  for i = 1, o.count or 7 do
+    local pts, n = {}, 48
+    for j = 0, n do
+      local x = j / n
+      pts[#pts + 1] = x * g.w
+      pts[#pts + 1] = g.h * (o.y or 0.62) + (i - 4) * 26 * unit + (70 + 12 * i) * unit * sin(x * (4 + i * 0.35) + u * (0.5 + 0.08 * i) + i * 0.6) * (0.4 + 0.6 * sin(x * pi))
+    end
+    g:polyline(pts, 2.5 * unit, alpha(c[i % 3 + 1], (0.2 + 0.07 * i) * k))
+  end
+end
+function BACKDROPS.tunnel(g, u, o, c, k)
+  local n = 14
+  for i = n, 1, -1 do
+    local z = ((i - u * (o.speed or 1.2)) % n) + 0.25
+    local s = 0.55 / z
+    local w, h, a = g.w * s * 1.6, g.h * s * 1.6, min(1, (n - z) / 6) * min(1, z * 1.5) * k
+    if w < g.w * 3 then
+      local x0, y0, x1, y1 = g.cx - w / 2, g.cy - h / 2, g.cx + w / 2, g.cy + h / 2
+      g:polyline({x0, y0, x1, y0, x1, y1, x0, y1}, (1.5 + 5 * s) * unit, alpha(c[floor(i) % 3 + 1], 0.75 * a), true)
+    end
+  end
+  g:glow(g.cx, g.cy, g.w * 0.25, alpha(c[1], 0.4 * k))
+end
+
+-- s:background('aurora'), s:background{'aurora', 'grid', 'particles'}, or with options:
+-- s:background('stars', {speed = 0.4, strength = 0.8, colors = {'accent', '#fff'}})
+function B.background(b, names, o)
+  if type(names) == 'string' then names = {names} end
+  o = copy(o or {})
+  local shared = {}
+  for k, v in pairs(names) do if type(k) == 'string' then shared[k] = v end end
+  local layers = {}
+  for i, name in ipairs(names) do layers[i] = known(BACKDROPS, name, 'background') end
+  local options = copy(shared, o)
+  local colors, k = palette(options), options.strength or 1
+  local start = b.scene.start
+  local full = names[1] == 'solid' or names[1] == 'gradient'
+  local mine = theme
+  local name = generator(function(g)
+    theme = mine
+    g.cx, g.cy = g.w / 2, g.h / 2
+    if not full then g:clear(paint(options.color, 'bg')) end
+    local u = g.t - start + 10
+    for i = 1, #layers do layers[i](g, u, options, colors, k) end
+  end)
+  local pose = b.camera_pose
+  local spec = {generator = name, parent = b.scene.stage or false, start = b.scene.start, early = true}
+  if pose then
+    spec.scale = function() return max(1.02, 1.1 + (pose().zoom - 1) * 0.25) end
+    spec.x = function() return -clamp(pose().x * 0.12, -mf.width * 0.04, mf.width * 0.04) end
+    spec.y = function() return -clamp(pose().y * 0.12, -mf.height * 0.04, mf.height * 0.04) end
+  end
+  b.scene.backed = true
+  return push(b, spec)
+end
+
+---------------------------------------------------------------- transitions
+
+local WHIPS = {left = {-1, 0}, right = {1, 0}, up = {0, -1}, down = {0, 1}}
+-- Each fills `a` (the outgoing scene) and `z` (the incoming one) with functions of u, 0 to 1.
+local CUTS = {}
+function CUTS.cut() end
+function CUTS.fade(a, z, o) z.opacity = function(u) return ease(o.ease or 'ease-in-out', u) end end
+function CUTS.whip(a, z, o)
+  local d = known(WHIPS, o.dir or 'left', 'direction')
+  local function p(u) return ease(o.ease or 'ease-in-out-expo', u) end
+  local function speed(u) return clamp((p(min(1, u + 0.04)) - p(max(0, u - 0.04))) * 1.4) end
+  local angle = d[1] ~= 0 and 0 or 90
+  a.x, a.y = function(u) return d[1] * mf.width * p(u) end, function(u) return d[2] * mf.height * p(u) end
+  z.x, z.y = function(u) return -d[1] * mf.width * (1 - p(u)) end, function(u) return -d[2] * mf.height * (1 - p(u)) end
+  if o.blur ~= false then
+    a.fx = {{'motion_blur', 'length', function(u) return 420 * unit * o.amount * speed(u) end, {angle = angle}}}
+    z.fx = a.fx
+  end
+end
+function CUTS.push(a, z, o) CUTS.whip(a, z, copy(o, {blur = false})) end
+function CUTS.zoom(a, z, o)
+  a.scale = function(u) return 1 + 2.2 * o.amount * ease('ease-in-cubic', clamp(u / 0.55)) end
+  a.opacity = function(u) return 1 - smoothstep(0.35, 0.55, u) end
+  a.fx = {{'zoom_blur', 'amount', function(u) return min(0.9, 0.45 * o.amount) * clamp(u / 0.5) end}}
+  -- Only the camera shrinks: the background must keep covering the frame.
+  z.zoom = function(u) return 0.45 + 0.55 * ease('ease-out-expo', clamp((u - 0.35) / 0.65)) end
+  z.opacity = function(u) return smoothstep(0.35, 0.55, u) end
+  z.fx = {{'zoom_blur', 'amount', function(u) return min(0.9, 0.3 * o.amount) * (1 - clamp((u - 0.35) / 0.5)) end}}
+end
+function CUTS.dissolve(a, z, o)
+  a.fx = {{'blur', 'radius', function(u) return 40 * unit * o.amount * u end}}
+  z.fx = {{'blur', 'radius', function(u) return 40 * unit * o.amount * (1 - u) end}}
+  z.opacity = function(u) return smoothstep(0.1, 0.9, u) end
+end
+function CUTS.glitch(a, z, o)
+  local function k(u) return max(0, 1 - abs(u - 0.5) * 2) end
+  z.opacity = function(u) return u >= 0.5 and 1 or 0 end
+  a.fx = {{'glitch', 'amount', function(u) return 180 * unit * o.amount * k(u) end, {band = o.size or 40 * unit}}, {'chromatic', 'amount', function(u) return 14 * unit * o.amount * k(u) end}}
+  z.fx = a.fx
+end
+function CUTS.pixel(a, z, o)
+  local function k(u) return 1 + (o.size or 90 * unit) * o.amount * max(0, 1 - abs(u - 0.5) * 2) ^ 1.5 end
+  z.opacity = function(u) return u >= 0.5 and 1 or 0 end
+  a.fx = {{'pixelate', 'size', k}}
+  z.fx = a.fx
+end
+function CUTS.flash(a, z, o)
+  z.opacity = function(u) return u >= 0.5 and 1 or 0 end
+  o.cover = {color = paint(o.color, '#ffffff'), opacity = function(u) return min(1, o.amount) * (u < 0.5 and 0.6 * (u * 2) ^ 4 or (1 - (u - 0.5) * 2) ^ 2) end}
+end
+function CUTS.dip(a, z, o)
+  z.opacity = function(u) return u >= 0.5 and 1 or 0 end
+  o.cover = {color = paint(o.color, 'bg2'), opacity = function(u) return smoothstep(0, 0.45, u) * (1 - smoothstep(0.55, 1, u)) end}
+end
+function CUTS.iris(a, z, o)
+  local big = 2 * sqrt((mf.width / 2 + abs(o.x or 0)) ^ 2 + (mf.height / 2 + abs(o.y or 0)) ^ 2) + 60
+  local function d(u) return big * ease(o.ease or 'ease-in-out-cubic', u) end
+  z.fx = {{'mask', 'width', d, {shape = 'ellipse', height = d, feather = max(2, (o.softness or 0) * 600 * unit), x = o.x or 0, y = o.y or 0}}}
+  if o.ring ~= false then o.ring = d end
+  a.scale = function(u) return 1 + 0.08 * o.amount * u end
+end
+-- Bands of the theme's colors sweep across, and the new scene follows them.
+function CUTS.wipe(a, z, o)
+  local d = known(WHIPS, o.dir or 'left', 'direction')
+  local side, W = d[1] ~= 0, d[1] ~= 0 and mf.width or mf.height
+  local function p(u) return ease(o.ease or 'ease-in-out-cubic', clamp((u - 0.16) / 0.84)) end
+  local sign = side and d[1] or d[2]
+  local function place(u) return -sign * W * (1 - p(u)) / 2 end
+  local spec = {feather = 1}
+  if side then spec.height = mf.height + 8; spec.x = nil else spec.width = mf.width + 8 end
+  spec[side and 'x' or 'y'] = place
+  z.fx = {{'mask', side and 'width' or 'height', function(u) return W * p(u) end, spec}}
+  if o.bands ~= false then o.bands = {side = side, sign = sign, W = W} end
+end
+
+-- The new scene shows through a pattern that grows: slats, dots, squares, a clock's hand, a torn
+-- edge, or grains. angle is the direction it travels in.
+local SPREAD = {blinds = 0.6, dots = 1, tiles = 0.7, clock = 0, torn = 0, grain = 1}
+for name, size in pairs{blinds = 160, dots = 90, tiles = 270, clock = 1, torn = 260, grain = 1.8} do
+  CUTS[name] = function(a, z, o)
+    local kind = o.ease or 'ease-in-out-cubic'
+    z.fx = {{'matte', 'progress', function(u) return ease(kind, u) end, {pattern = name, size = (o.size or size * unit), angle = o.angle or name == 'clock' and -90 or 0,
+      softness = o.softness or name == 'grain' and 0.85 or 0, spread = o.spread or SPREAD[name], seed = o.seed or 0}}}
+  end
+end
+
+local SOUNDS = {blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
+local LENGTHS = {blinds = 0.6, dots = 0.7, tiles = 0.6, clock = 0.6, torn = 0.5, grain = 0.6, fade = 0.5, whip = 0.55, push = 0.7, zoom = 0.7, dissolve = 0.7, glitch = 0.4, pixel = 0.5, flash = 0.6, dip = 0.8, iris = 0.8, wipe = 0.8}
+
+-- What each takes besides duration, ease, sound, and gain.
+local TAKES = {fade = '', whip = 'dir blur amount', push = 'dir', zoom = 'amount', dissolve = 'amount', glitch = 'amount size', pixel = 'amount size', flash = 'color amount', dip = 'color',
+  iris = 'x y softness ring amount', wipe = 'dir bands', clock = 'angle softness', blinds = 'size angle softness spread', dots = 'size angle softness spread', torn = 'size angle softness seed',
+  tiles = 'size softness spread seed', grain = 'size angle softness spread seed'}
+local function read_cut(v)
+  if v == nil or v == 'cut' or v == false then return nil end
+  local o = {}
+  if type(v) == 'table' then o, v = copy(v), v[1] or v.type end
+  o.kind = v
+  known(CUTS, v, 'transition')
+  if v == 'cut' then return nil end
+  local takes = 'duration ease sound gain ' .. TAKES[v]
+  for k in pairs(o) do
+    if k ~= 1 and k ~= 'type' and k ~= 'kind' and k ~= 'time' and not (' ' .. takes .. ' '):find(' ' .. tostring(k) .. ' ', 1, true) then
+      fail("the transition '" .. v .. "' has no option '" .. tostring(k) .. "'; use " .. takes:gsub('%s+$', ''):gsub(' ', ', '))
+    end
+  end
+  if o.ease ~= nil and type(o.ease) == 'string' then curve(o.ease, 0.5) end
+  o.duration = o.duration or o.time or LENGTHS[v] or 0.6
+  o.amount = o.amount or 1
+  o.a, o.z = {}, {}
+  CUTS[v](o.a, o.z, o)
+  return o
+end
+
+---------------------------------------------------------------- scenes
+
+local function camera_of(s, c)
+  if c == false then
+    local still = {x = 0, y = 0, zoom = 1, rotation = 0, dolly = 0}
+    return function() return still end
+  end
+  if c == nil or c == true then c = {push = 0.04} end
+  local keys
+  if type(c) == 'function' then keys = c
+  elseif #c > 0 then keys = c
+  else
+    local to = c.to or {}
+    local from = c.from or {}
+    local p = c.push or (not c.to and not c.from and 0.05) or 0
+    keys = {copy({0, zoom = 1}, from), copy({s.duration, zoom = 1 + p, ease = c.ease or 'ease-in-out'}, to)}
+    if c.from or c.to then keys[2].zoom = to.zoom or (from.zoom or 1) end
+  end
+  if type(keys) == 'table' then sort(keys, function(a, b) return (a[1] or a.at or 0) < (b[1] or b.at or 0) end) end
+  local FIELDS = {'x', 'y', 'zoom', 'rotation', 'dolly'}
+  local START = {x = 0, y = 0, zoom = 1, rotation = 0, dolly = 0}
+  local pose, when = {}, nil
+  local drift = (c.drift == true and 1 or c.drift or 0) * unit
+  return function()
+    local now = t
+    if when == now then return pose end
+    when = now
+    local u = now - s.start
+    if type(keys) == 'function' then
+      local k = keys(u) or {}
+      for _, f in ipairs(FIELDS) do pose[f] = k[f] or START[f] end
+    else
+      for _, f in ipairs(FIELDS) do
+        -- A key that leaves a field out does not touch it.
+        local before, after, bt, at2, how = nil, nil, nil, nil, nil
+        for i = 1, #keys do
+          local k = keys[i]
+          if k[f] ~= nil then
+            local kt = k[1] or k.at or 0
+            if kt <= u then before, bt = k[f], kt
+            elseif not after then after, at2, how = k[f], kt, k.ease end
+          end
+        end
+        if before == nil then before, bt = after or START[f], -1e9; after = nil end
+        if after then pose[f] = before + (after - before) * curve(how or 'ease-in-out-cubic', (u - bt) / (at2 - bt))
+        else pose[f] = before end
+      end
+    end
+    if drift > 0 then
+      pose.x = pose.x + drift * 6 * noise(u * 0.35 + 3)
+      pose.y = pose.y + drift * 6 * noise(u * 0.3 + 71)
+      pose.rotation = pose.rotation + drift / unit * 0.15 * noise(u * 0.25 + 17)
+    end
+    for i = 1, #s.shakes do
+      local k = s.shakes[i]
+      local since = now - k[1]
+      if since >= 0 and since < k[3] then
+        local fade = (1 - since / k[3]) ^ 2 * k[2]
+        pose.x = pose.x + fade * noise(since * 28 + i * 9)
+        pose.y = pose.y + fade * noise(since * 31 + i * 13 + 50)
+        pose.rotation = pose.rotation + fade / unit * 0.05 * noise(since * 25 + i * 5)
+      end
+    end
+    return pose
+  end
+end
+
+local flush, read_look
+local SCENE = {duration = 1, beats = 1, bars = 1, name = 1, color = 1, background = 1, transition = 1, camera = 1, focus = 1, look = 1, textures = 1}
+-- mf.scene({duration = 4, transition = 'zoom', background = 'aurora', camera = {...}}, function(s) ... end)
+-- Scenes play back to back. duration is in seconds; beats or bars count in the music's tempo.
+function mf.scene(o, fn)
+  if type(o) == 'function' then o, fn = fn or {}, o end
+  if type(o) ~= 'table' or type(fn) ~= 'function' then fail('mf.scene takes a table and a function: mf.scene({duration = 4}, function(s) ... end)') end
+  setup()
+  for k in pairs(o) do if not SCENE[k] then fail("a scene has no option '" .. tostring(k) .. "'; use duration, beats, bars, name, color, background, transition, camera, focus, look, textures") end end
+  local length = o.duration or o.bars and mf.bar(o.bars) or o.beats and mf.beat(o.beats)
+  if not length then fail('a scene needs duration = seconds, beats = n, or bars = n') end
+  if length <= 0 then fail('a scene needs a duration above 0') end
+  local s = {line = 0, start = cursor, duration = length, finish = cursor + length, items = {}, shakes = {}, name = o.name or 'scene ' .. #scenes + 1, focus = o.focus}
+  if s.focus == true then s.focus = {} end
+  if o.look ~= nil then s.look = read_look(o.look, 'a scene\'s look') end
+  if o.textures ~= nil and type(o.textures) ~= 'table' then fail("textures is a table: textures = {grain = {strength = 0.6}}") end
+  local file, line = D.call_site(2)
+  s.site = {file, line, file, line}
+  cursor = s.finish
+  local before = scenes[#scenes]
+  if before then
+    s.enter = read_cut(o.transition)
+    if s.enter then
+      s.enter.duration = min(s.enter.duration, before.duration, s.duration)
+      before.leave = s.enter
+      if s.enter.sound ~= false then
+        local sound = s.enter.sound or SOUNDS[s.enter.kind]
+        if sound then K.cue(sound, s.start, {gain = (s.enter.gain or 0) - 3}) end
+      end
+    end
+    flush(before)
+  elseif o.transition and o.transition ~= 'cut' then
+    -- The first scene has nothing before it, so its transition starts from the background.
+    s.enter = read_cut(o.transition)
+    s.enter.first = true
+  end
+  scenes[#scenes + 1] = s
+  current = s
+  local pose = camera_of(s, o.camera)
+  s.pose = pose
+  -- The stage takes the transition's effects, and the camera's group holds the elements.
+  local b = setmetatable({scene = s, start = s.start, w = mf.width, h = mf.height, early = true, camera_pose = pose, duration = length, unit = unit, theme = theme}, builder_meta)
+  s.stage = {kind = 'group', start = s.start, early = true, name = s.name, __site = s.site}
+  local function zoom(c)
+    local k = c.zoom * 1000 / (1000 - c.dolly)
+    for i = 1, #s.zooms do k = k * s.zooms[i]() end
+    return k
+  end
+  s.zooms = {}
+  s.camera = {
+    kind = 'group', start = s.start, early = true, parent = s.stage, name = s.name .. ' camera', __site = s.site,
+    x = function() local c = pose(); local k = zoom(c); local a = c.rotation * pi / 180; return -(c.x * cos(a) - c.y * sin(a)) * k end,
+    y = function() local c = pose(); local k = zoom(c); local a = c.rotation * pi / 180; return -(c.x * sin(a) + c.y * cos(a)) * k end,
+    scale = function() return zoom(pose()) end,
+    rotation = function() return pose().rotation end,
+  }
+  s.items[1], s.items[2] = s.stage, s.camera
+  b.holder = s.camera
+  local back = o.background
+  -- color = 'accent2' floods the scene, and the ink changes to one that reads on it.
+  local base = theme
+  local fine, textures = pcall(D.textures, o.textures)
+  if not fine then fail((tostring(textures):gsub('^[^:]*:%d+: ', ''))) end
+  if o.color then theme = on_field(o.color); b.theme = theme end
+  if back == nil and mf.default_background ~= nil then back = mf.default_background end
+  if back == nil then back = 'solid' end
+  if back then
+    if type(back) == 'table' and type(back[1]) == 'table' then for _, x in ipairs(back) do B.background(b, x) end
+    else B.background(b, back) end
+  end
+  b.finish = s.finish
+  -- An error inside mf names the line of the script that called it.
+  local ok, why = D.xpcall(function() fn(b) end, function(m)
+    m = tostring(m)
+    if m:sub(1, 3) ~= 'mf:' then return m end
+    local file, line = D.call_site(3)
+    return line > 0 and file .. ':' .. line .. ': ' .. m:gsub('^mf:%d+: ', '') or m
+  end)
+  theme = base
+  D.restore_textures(textures)
+  if not ok then error(why, 0) end
+  return s
+end
+-- The scene's beats, as seconds from its start.
+function B.beat(b, n) return mf.beat(n) end
+function B.bar(b, n) return mf.bar(n) end
+-- Shakes the camera at a time in the scene.
+function B.shake(b, at, amount, length)
+  local s = b.scene
+  s.shakes[#s.shakes + 1] = {b.start + (at or 0), (amount or 16) * unit, length or 0.5}
+end
+function B.flash(b, at, color, length)
+  local start, T = b.start + (at or 0), length or 0.45
+  return push(b, {kind = 'solid', color = paint(color, '#ffffff'), parent = b.scene.stage, start = start, stop = start + T, opacity = function() return 0.85 * (1 - clamp((t - start) / T)) ^ 2 end, blend = 'screen'})
+end
+function B.sfx(b, name, at, o) mf.sfx(name, b.start + (at or 0), o) end
+
+-- Time functions for one side of a transition.
+local function side(cut, part, start)
+  local T = cut.duration
+  local function u() return clamp((t - (start - T / 2)) / T) end
+  return part, u
+end
+flush = function(s)
+  if s.flushed then return end
+  s.flushed = true
+  local head = s.enter and not s.enter.first and s.enter.duration / 2 or 0
+  local tail = s.leave and s.leave.duration / 2 or 0
+  local from, to = max(0, s.start - head), s.finish + tail
+  local stage = s.stage
+  local parts = {}
+  if s.enter then
+    if s.enter.first then
+      local T = s.enter.duration
+      parts[#parts + 1] = {s.enter.z, function() return clamp(0.5 + (t - s.start) / T * 0.5) end}
+    else parts[#parts + 1] = {side(s.enter, s.enter.z, s.start)} end
+  end
+  if s.leave then parts[#parts + 1] = {side(s.leave, s.leave.a, s.finish)} end
+  local mods = {x = modifier(0), y = modifier(0), scale = modifier(1), opacity = modifier(1)}
+  local fx = {}
+  for _, p in ipairs(parts) do
+    local part, u = p[1], p[2]
+    if part.x then mods.x:add(function() return part.x(u()) end) end
+    if part.y then mods.y:add(function() return part.y(u()) end) end
+    if part.scale then mods.scale:mul(function() return part.scale(u()) end) end
+    if part.zoom then s.zooms[#s.zooms + 1] = function() return part.zoom(u()) end end
+    if part.opacity then mods.opacity:mul(function() return part.opacity(u()) end) end
+    for _, f in ipairs(part.fx or {}) do
+      local e = {type = f[1], [f[2]] = function() return f[3](u()) end}
+      for k, v in pairs(f[4] or {}) do if type(v) == 'function' then e[k] = function() return v(u()) end else e[k] = v end end
+      fx[#fx + 1] = e
+    end
+  end
+  for k, m in pairs(mods) do stage[k] = m:done() end
+  -- A fading scene must fade as one picture, so it needs a canvas even without effects.
+  if #fx == 0 and mods.opacity.n > 0 then fx[1] = {type = 'brightness_contrast'} end
+  if #fx > 0 then stage.effects = fx end
+  for _, item in ipairs(s.items) do
+    local start = item.early and from or item.start
+    local stop = item.stop or to
+    local spec = {}
+    for k, v in pairs(item) do
+      if k ~= 'early' and k ~= 'stop' and not (k == 'parent' and not v) and not (type(k) == 'string' and k:sub(-1) == '_' and k ~= '__site') then spec[k] = v end
+    end
+    if type(spec.parent) == 'table' then
+      if not spec.parent.handle_ then fail('this element\'s parent belongs to another scene') end
+      spec.parent = spec.parent.handle_
+    end
+    spec.start, spec.duration = start, max(1e-3, stop - start)
+    item.handle_ = mf.clip(spec)
+  end
+  -- What a transition draws over both scenes.
+  local cut = s.enter
+  if cut and not cut.first then
+    local start, T = s.start - cut.duration / 2, cut.duration
+    local function u() return clamp((t - start) / T) end
+    if cut.cover then
+      mf.clip{kind = 'solid', color = cut.cover.color, start = max(0, start), duration = T, opacity = function() return cut.cover.opacity(u()) end, __site = s.site}
+    end
+    if cut.ring then
+      mf.clip{shape = 'ellipse', x = cut.x, y = cut.y, width = function() return cut.ring(u()) end, height = function() return cut.ring(u()) end, fill = '#00000000', stroke = theme.accent,
+        strokeWidth = function() return 26 * unit * (1 - u()) end, start = max(0, start), duration = T, __site = s.site}
+    end
+    if cut.bands then
+      local e = cut.bands
+      for i = 1, 3 do
+        local lag = (3 - i) * 0.07
+        local function edge(d) return ease('ease-in-out-cubic', clamp((u() - 0.16 + 0.05 + d) / 0.84)) end
+        local thick = e.W * 0.12
+        local function place() return -e.sign * (e.W / 2 - (e.W + thick) * edge(0.02 + 0.045 * i) + thick * 0.5) end
+        mf.clip{shape = 'rectangle', width = e.side and thick or mf.width + 8, height = e.side and mf.height + 8 or thick, x = e.side and place or 0, y = e.side and 0 or place,
+          fill = paint(({'accent', 'accent2', 'accent3'})[4 - i]), strokeWidth = 0, start = max(0, start), duration = T, __site = s.site}
+      end
+    end
+  end
+end
+
+---------------------------------------------------------------- finish
+
+-- A grade over the whole video, all off unless given. Each is one number, or a table of the effect's
+-- settings: mf.look{grain = 0.05} or mf.look{grain = {amount = 0.05, size = 2, speed = 12}}. effects
+-- adds any others, in order.
+local GRADES = {{'bloom', 'glow', 'intensity', {radius = 60, threshold = 0.65}}, {'chromatic', 'chromatic', 'amount'}, {'contrast', 'brightness_contrast', 'contrast'},
+  {'saturation', 'saturation', 'amount'}, {'vignette', 'vignette', 'amount', {softness = 0.7}}, {'grain', 'grain', 'amount'}}
+-- A scene's own look changes what it names: mf.scene({look = {saturation = 0, grain = false}}, ...).
+-- look = false is none at all.
+read_look = function(o, where)
+  if o == false then return false end
+  if type(o) ~= 'table' then fail(where .. ' is a table, such as {grain = 0.03}, or false') end
+  local ok = {effects = true, letterbox = where == 'mf.look' or nil}
+  for _, g in ipairs(GRADES) do ok[g[1]] = true end
+  for k in pairs(o) do if not ok[k] then fail(where .. " has no option '" .. tostring(k) .. "'; use grain, vignette, bloom, chromatic, contrast, saturation, " .. (ok.letterbox and 'letterbox, ' or '') .. 'effects') end end
+  return copy(o)
+end
+function mf.look(o) look = read_look(o or {}, 'mf.look') or {} end
+-- The effects of the video's look with a scene's over it.
+local function grade(over)
+  local fx = {}
+  if over == false then return fx end
+  local base = look or {}
+  over = over or {}
+  for _, g in ipairs(GRADES) do
+    local v, w = base[g[1]], over[g[1]]
+    if w ~= nil and v and w then
+      v = copy(type(v) == 'table' and v or {[g[3]] = v}, type(w) == 'table' and w or {[g[3]] = w})
+    elseif w ~= nil then v = w end
+    -- 0 is off, but for contrast and saturation 1 changes nothing and 0 is gray.
+    if v and (v ~= 0 or g[1] == 'contrast' or g[1] == 'saturation') then
+      local e = copy({type = g[2]}, g[4])
+      if g[2] == 'glow' then e.radius = e.radius * unit end
+      if type(v) == 'table' then e = copy(e, v) else e[g[3]] = v end
+      fx[#fx + 1] = e
+    end
+  end
+  for _, e in ipairs(over.effects or base.effects or {}) do fx[#fx + 1] = e end
+  return fx
+end
+function mf.duration() return cursor end
+function mf.scenes()
+  local out = {}
+  for i, s in ipairs(scenes) do out[i] = {name = s.name, line = s.site[2], start = s.start, duration = s.duration, finish = s.finish} end
+  return out
+end
+function mf.finish_()
+  local last = scenes[#scenes]
+  if last then flush(last) end
+  local total = cursor
+  if last then
+    local l = look or {}
+    local own = false
+    for _, s in ipairs(scenes) do own = own or s.look ~= nil end
+    -- With looks of their own, scenes carry them through their transitions.
+    if own then for _, s in ipairs(scenes) do D.add_effects(s.stage.handle_, grade(s.look)) end end
+    local fx = own and {} or grade()
+    if #fx > 0 then mf.clip{kind = 'adjustment', name = 'look', z = 1000, start = 0, duration = total, effects = fx} end
+    if l.letterbox then
+      local bar = (mf.height - mf.width / (l.letterbox == true and 2.39 or l.letterbox)) / 2
+      if bar > 0 then for _, k in ipairs{-1, 1} do
+        mf.clip{shape = 'rectangle', width = mf.width + 4, height = bar, y = k * (mf.height - bar) / 2, fill = '#000000', strokeWidth = 0, z = 1001, start = 0, duration = total}
+      end end
+    end
+  end
+  if K.finish_sound then K.finish_sound(total) end
+end
+mf.themes = function() local out = {}; for k in pairs(THEMES) do out[#out + 1] = k end; sort(out); return out end
+K.names = {transitions = CUTS, backgrounds = BACKDROPS, moves = MOVES, roles = ROLES, themes = THEMES}
+K.unit = function() return unit end
+K.theme = function() return theme end
+K.ready = setup
+D.reset_scenes()
+"#
+
+const SCENE_PARTS: str = r#"
+-- Larger elements built from the basic ones: cards, charts, code, mockups, icons, cursors, bursts.
+local D = ...
+local K = D.K
+local B, element, copy, take, fail, known, paint, generator = K.B, K.element, K.copy, K.take, K.fail, K.known, K.paint, K.generator
+local alpha, mix, curve = mf.alpha, mf.mix, mf.ease
+local concat = table.concat
+local CLEAR = '#00000000'
+
+---------------------------------------------------------------- icons
+
+-- Drawn on a grid from -12 to 12, as lines unless the name is in SOLID.
+local ICONS = {
+  check = 'M -9 0 L -3 6 L 9 -6', x = 'M -7 -7 L 7 7 M 7 -7 L -7 7', plus = 'M 0 -9 L 0 9 M -9 0 L 9 0', minus = 'M -9 0 L 9 0',
+  play = 'M -6 -9 L 9 0 L -6 9 Z', pause = 'M -5 -8 L -5 8 M 5 -8 L 5 8',
+  right = 'M -9 0 L 9 0 M 3 -6 L 9 0 L 3 6', left = 'M 9 0 L -9 0 M -3 -6 L -9 0 L -3 6', up = 'M 0 9 L 0 -9 M -6 -3 L 0 -9 L 6 -3', down = 'M 0 -9 L 0 9 M -6 3 L 0 9 L 6 3',
+  star = 'M 0 -10 L 3 -3.4 L 10 -3 L 4.6 1.6 L 6.4 8.8 L 0 4.8 L -6.4 8.8 L -4.6 1.6 L -10 -3 L -3 -3.4 Z',
+  heart = 'M 0 9 C -14 0 -10 -9 -5 -9 C -2 -9 0 -6.5 0 -5 C 0 -6.5 2 -9 5 -9 C 10 -9 14 0 0 9 Z',
+  bolt = 'M 2 -11 L -8 2 L -1 2 L -2 11 L 8 -2 L 1 -2 Z',
+  sparkle = 'M 0 -11 C 1 -3 3 -1 11 0 C 3 1 1 3 0 11 C -1 3 -3 1 -11 0 C -3 -1 -1 -3 0 -11 Z',
+  code = 'M -5 -7 L -11 0 L -5 7 M 5 -7 L 11 0 L 5 7', terminal = 'M -9 -6 L -3 0 L -9 6 M 1 7 L 9 7',
+  film = 'M -10 -8 L 10 -8 L 10 8 L -10 8 Z M -5 -8 L -5 8 M 5 -8 L 5 8 M -10 0 L 10 0',
+  music = 'M -4 7 L -4 -8 L 8 -10 L 8 5 M -4 7 A 3 3 0 1 1 -4 6.9 M 8 5 A 3 3 0 1 1 8 4.9',
+  layers = 'M 0 -10 L 11 -4 L 0 2 L -11 -4 Z M -11 1 L 0 7 L 11 1 M -11 5.5 L 0 11.5 L 11 5.5',
+  clock = 'M 0 -10 A 10 10 0 1 1 -0.01 -10 M 0 -5 L 0 0 L 4 3', search = 'M -2 -9 A 7 7 0 1 1 -2.01 -9 M 3.2 3.2 L 10 10',
+  user = 'M 0 -10 A 4.5 4.5 0 1 1 -0.01 -10 M -9 10 C -9 3 -5 2 0 2 C 5 2 9 3 9 10', lock = 'M -7 -1 L 7 -1 L 7 10 L -7 10 Z M -4 -1 L -4 -5 C -4 -11 4 -11 4 -5 L 4 -1',
+  globe = 'M 0 -10 A 10 10 0 1 1 -0.01 -10 M -10 0 L 10 0 M 0 -10 C 6 -5 6 5 0 10 C -6 5 -6 -5 0 -10', chart = 'M -10 10 L 10 10 M -7 6 L -7 0 M 0 6 L 0 -9 M 7 6 L 7 -4',
+  trend = 'M -10 7 L -3 0 L 2 4 L 10 -6 M 4 -6 L 10 -6 L 10 0', cursor = 'M -6 -9 L -6 7 L -2 3.4 L 1 10 L 4 8.7 L 1 2.2 L 6.5 2 Z',
+  folder = 'M -10 -7 L -3 -7 L 0 -4 L 10 -4 L 10 8 L -10 8 Z', download = 'M 0 -10 L 0 3 M -5 -2 L 0 3 L 5 -2 M -9 9 L 9 9', eye = 'M -11 0 C -6 -8 6 -8 11 0 C 6 8 -6 8 -11 0 Z M 0 -3 A 3 3 0 1 1 -0.01 -3',
+  message = 'M -10 -8 L 10 -8 L 10 5 L -2 5 L -7 10 L -7 5 L -10 5 Z', cube = 'M 0 -11 L 10 -5.5 L 10 5.5 L 0 11 L -10 5.5 L -10 -5.5 Z M -10 -5.5 L 0 0 L 10 -5.5 M 0 0 L 0 11',
+  rocket = 'M 0 -11 C 6 -6 6 2 4 6 L -4 6 C -6 2 -6 -6 0 -11 Z M -4 1 L -9 7 L -4 6 M 4 1 L 9 7 L 4 6 M 0 -4 A 1.6 1.6 0 1 1 -0.01 -4 M -2 8 L 0 11 L 2 8',
+  brain = 'M 0 -9 C -4 -12 -8 -8 -7 -5 C -11 -4 -11 1 -8 3 C -9 7 -4 10 0 8 M 0 -9 C 4 -12 8 -8 7 -5 C 11 -4 11 1 8 3 C 9 7 4 10 0 8 M 0 -9 L 0 8',
+  image = 'M -10 -8 L 10 -8 L 10 8 L -10 8 Z M -10 5 L -3 -2 L 3 4 L 6 1 L 10 5 M 5 -5 A 1.5 1.5 0 1 1 4.99 -5', mic = 'M -3.5 -6 C -3.5 -12 3.5 -12 3.5 -6 L 3.5 0 C 3.5 5 -3.5 5 -3.5 0 Z M -7 0 C -7 9 7 9 7 0 M 0 7 L 0 11',
+  settings = 'M -10 -6 L 2 -6 M 8 -6 L 10 -6 M -10 6 L -8 6 M -2 6 L 10 6 M 5 -9 A 3 3 0 1 1 4.99 -9 M -5 3 A 3 3 0 1 1 -5.01 3', send = 'M 11 -10 L -11 -2 L -2 2 L 2 11 Z M 11 -10 L -2 2',
+  wave = 'M -11 0 L -8 0 L -5 -8 L -1 9 L 3 -6 L 6 3 L 8 0 L 11 0', gift = 'M -9 -3 L 9 -3 L 9 10 L -9 10 Z M -11 -7 L 11 -7 L 11 -3 L -11 -3 Z M 0 -7 L 0 10 M 0 -7 C -8 -14 -7 -7 0 -7 C 7 -7 8 -14 0 -7',
+}
+local SOLID = {play = true, star = true, heart = true, bolt = true, sparkle = true, cursor = true}
+-- s:icon('rocket', {size = 90, color = 'accent'}). Any SVG path works too, with grid = its size.
+function B.icon(b, name, o)
+  o = copy(o)
+  local d = name:find('[%s,]') and name or known(ICONS, name, 'icon')
+  local size = take(o, 'size', 90 * K.unit())
+  local color = paint(take(o, 'color'), 'accent')
+  local k = size / take(o, 'grid', 24)
+  local filled = take(o, 'solid')
+  if filled == nil then filled = SOLID[name] end
+  local s = o.scale or 1
+  if type(s) == 'function' then o.scale = function() return s() * k end else o.scale = s * k end
+  local second = take(o, 'color2')
+  local spec = {path = d, shape = 'path', fill = filled and color or CLEAR, stroke = color, strokeWidth = take(o, 'thickness') and o.thickness or filled and 0.6 or 2}
+  if second and filled then spec.fill2 = paint(second); spec.gradient = 'linear' end
+  if o.enter == nil then o.enter = filled and 'pop' or 'draw' end
+  return element(b, spec, o)
+end
+
+---------------------------------------------------------------- cards and mockups
+
+-- A soft shadow for a box, as its own clip, which costs less than an effect on the whole group.
+local function shadow_of(c, w, h, radius, strength)
+  local u = K.unit()
+  c:clip{shape = 'rectangle', width = w * 0.96, height = h * 0.96, cornerRadius = radius, fill = alpha('#000000', strength), strokeWidth = 0, y = 26 * u, effects = {{type = 'blur', radius = 34 * u}}}
+end
+local function face(c, w, h, o)
+  local th, u = K.theme(), K.unit()
+  local radius = o.radius or 0
+  if o.shadow then shadow_of(c, w, h, radius, o.shadow ~= true and o.shadow or 0.3) end
+  local fill = paint(o.fill, 'panel')
+  local second = o.fill2 and paint(o.fill2)
+  c:clip{shape = 'rectangle', width = w, height = h, cornerRadius = radius, fill = fill, fill2 = second, gradient = second and 'linear' or nil, stroke = paint(o.border, CLEAR), strokeWidth = o.borderWidth or o.border and 3 * u or 0}
+  if o.accent then
+    c:clip{shape = 'rectangle', width = w, height = 14 * u, y = -h / 2 + 7 * u, fill = paint(o.accent == true and 'accent' or o.accent), strokeWidth = 0}
+  end
+end
+local PANEL = {'w', 'h', 'radius', 'fill', 'fill2', 'border', 'borderWidth', 'accent', 'shadow', 'title', 'url', 'icon', 'text'}
+local function split(o)
+  local own = {}
+  for _, k in ipairs(PANEL) do own[k] = take(o, k) end
+  return own
+end
+-- s:card({x, y, w, h, tilt = {x, y}, enter}, function(c) c:title('Inside') end). x and y inside
+-- start from the card's middle. icon, title and text fill a simple card without a function.
+function B.card(b, o, fn)
+  o = copy({enter = 'up'}, o)
+  local own, u = split(o), K.unit()
+  local w, h = own.w or 520 * u, own.h or 320 * u
+  o.w, o.h = w, h
+  return B.group(b, o, function(c)
+    face(c, w, h, own)
+    if own.icon or own.title or own.text then
+      local pad = 44 * u
+      local left = -w / 2 + pad
+      local top = -h / 2 + pad
+      if own.icon then
+        local size = 56 * u
+        c:icon(own.icon, {x = left + size / 2, y = top + size / 2, size = size, at = 0.25})
+        top = top + size + 28 * u
+      end
+      if own.title then
+        local e = c:heading(own.title, {size = 42 * u, align = 'left', x = left, y = top + 24 * u, at = 0.3, fit = w - pad * 2, tracking = -0.5})
+        top = top + 24 * u + e.height_ / 2 + 18 * u
+      end
+      if own.text then
+        local style = {size = 28 * u, weight = 400, font = K.theme().font, lineHeight = 1.35, wrap = w - pad * 2}
+        local box = measure(own.text, style)
+        c:body(own.text, {size = 28 * u, color = 'muted', align = 'left', wrap = w - pad * 2, x = left, y = top + box.height / 2, at = 0.4})
+      end
+    end
+    if fn then fn(c) end
+  end)
+end
+local function bar(c, w, h, tall, own, u)
+  local y = -h / 2 + tall / 2
+  for i, color in ipairs{'#ff5f57', '#febc2e', '#28c840'} do c:clip{shape = 'ellipse', width = 15 * u, height = 15 * u, x = -w / 2 + (14 + i * 24) * u, y = y, fill = color, strokeWidth = 0} end
+  c:clip{shape = 'rectangle', width = w - 2 * u, height = 1.5 * u, y = -h / 2 + tall, fill = paint('line'), strokeWidth = 0}
+  return y
+end
+-- A desktop window. Inside, c.w and c.h are the content's size, and its middle is the origin.
+local function window(b, o, fn, web)
+  o = copy({enter = 'up'}, o)
+  local own, u = split(o), K.unit()
+  local w, h, tall = own.w or 1100 * u, own.h or 680 * u, (web and 66 or 54) * u
+  own.radius = own.radius or 12 * u
+  o.w, o.h = w, h
+  return B.group(b, o, function(c)
+    face(c, w, h, own)
+    local y = bar(c, w, h, tall, own, u)
+    if web then
+      c:clip{shape = 'rectangle', width = w * 0.52, height = 38 * u, y = y, cornerRadius = 19 * u, fill = alpha(K.theme().ink, 0.08), strokeWidth = 0}
+      c:text(own.url or 'example.com', {size = 21 * u, y = y, color = 'muted', at = 0.2, role = 'label', fit = false})
+    elseif own.title then c:text(own.title, {size = 21 * u, y = y, color = 'muted', enter = 'fade', role = 'label', fit = false}) end
+    if fn then
+      c:group({y = tall / 2, w = w, h = h - tall}, fn)
+    end
+  end)
+end
+function B.window(b, o, fn) return window(b, o, fn, false) end
+function B.browser(b, o, fn) return window(b, o, fn, true) end
+function B.phone(b, o, fn)
+  o = copy({enter = 'up'}, o)
+  local own, u = split(o), K.unit()
+  local h = own.h or 820 * u
+  local w = own.w or h * 0.485
+  o.w, o.h = w, h
+  return B.group(b, o, function(c)
+    local r = w * 0.15
+    shadow_of(c, w, h, r, 0.5)
+    c:clip{shape = 'rectangle', width = w, height = h, cornerRadius = r, fill = '#3a3a44', fill2 = '#0c0c10', gradient = 'linear', stroke = '#ffffff33', strokeWidth = 2 * u}
+    local th = K.theme()
+    c:clip{shape = 'rectangle', width = w * 0.94, height = h * 0.972, cornerRadius = r * 0.84, fill = paint(own.fill, th.light and '#ffffff' or mix(th.bg, th.ink, 0.05)), fill2 = paint(own.fill2, th.bg), gradient = 'linear', strokeWidth = 0}
+    if fn then c:group({w = w * 0.94, h = h * 0.972}, fn) end
+    c:clip{shape = 'rectangle', width = w * 0.3, height = w * 0.075, y = -h * 0.486 + w * 0.085, cornerRadius = w * 0.04, fill = '#000000', strokeWidth = 0}
+  end)
+end
+-- A label in a rounded box.
+function B.pill(b, str, o)
+  o = copy({enter = 'pop'}, o)
+  local u = K.unit()
+  local size = take(o, 'size', 30 * u)
+  local fill, color, icon = take(o, 'fill', 'accent'), take(o, 'color'), take(o, 'icon')
+  local bg = paint(fill)
+  local r, g, bl, al = D.rgba(bg)
+  if not color then color = (al > 0.5 and 0.2126 * r + 0.7152 * g + 0.0722 * bl > 0.45) and '#0b0b12' or al > 0.5 and '#ffffff' or 'ink' end
+  local weight, font = take(o, 'weight', 650), take(o, 'font', K.theme().font)
+  local box = measure(str, {size = size, weight = weight, font = font})
+  local ic = icon and size * 1.35 or 0
+  local w, h = box.width + ic + size * 1.7, size * 1.95
+  local stroke, radius = take(o, 'border'), take(o, 'radius', h / 2)
+  local g = B.group(b, o, function(c)
+    c:clip{shape = 'rectangle', width = w, height = h, cornerRadius = radius, fill = bg, stroke = paint(stroke, CLEAR), strokeWidth = stroke and 2 * u or 0}
+    if icon then c:icon(icon, {size = size * 0.95, color = color, x = -w / 2 + size * 1.3, enter = 'fade'}) end
+    c:text(str, {role = 'label', size = size, weight = weight, font = font, tracking = 0, color = color, x = ic / 2, enter = 'none', fit = false})
+  end)
+  g.width_, g.height_ = w, h
+  return g
+end
+function B.lower_third(b, name, detail, o)
+  local u = K.unit()
+  o = copy({x = -b.w * 0.42, y = b.h * 0.34, enter = 'left', exit = 'left'}, o)
+  return B.group(b, o, function(c)
+    c:rect{w = 7 * u, h = 108 * u, x = 0, fill = 'accent', radius = 3 * u}
+    c:heading(name, {size = 50 * u, align = 'left', x = 28 * u, y = -24 * u, at = 0.15, fit = false})
+    c:label(detail or '', {align = 'left', x = 28 * u, y = 32 * u, at = 0.3, fit = false})
+  end)
+end
+
+---------------------------------------------------------------- code
+
+local WORDS = {}
+for w in ([[and break case catch class const continue def do else elseif end enum export extends false fails finally fn for from func function
+  global if impl import in interface let local loop match mut namespace needs new nil none not null or pass pub return self static struct
+  super switch test then this throw true try type until use var void while with yield async await None True False]]):gmatch('%S+') do WORDS[w] = true end
+local function tokens(line)
+  local out, i = {}, 1
+  while i <= #line do
+    local a = line:match('^%s+', i)
+    local kind = 'space'
+    if not a then a = line:match('^%-%-.*', i) or line:match('^//.*', i) or line:match('^\35 .*', i); kind = 'comment' end
+    if not a then a = line:match('^"[^"]*"?', i) or line:match("^'[^']*'?", i) or line:match('^`[^`]*`?', i); kind = 'string' end
+    if not a then a = line:match('^\35?%x*%.?%d[%w%.]*', i); kind = 'number' end
+    if not a then
+      a = line:match('^[%a_][%w_]*', i)
+      if a then
+        local after = line:sub(i + #a, i + #a)
+        kind = WORDS[a] and 'word' or (after == '(' or after == '{' or after == "'" or after == '"') and 'call' or line:sub(i - 1, i - 1) == '.' and 'field' or 'name'
+      end
+    end
+    if not a then a = line:match('^[\194-\244][\128-\191]*', i) or line:sub(i, i); kind = 'sign' end
+    out[#out + 1] = {a, kind, #a:gsub('[\128-\191]', '')}
+    i = i + #a
+  end
+  return out
+end
+local function code_colors()
+  local th = K.theme()
+  local function on(c) return K.readable(c, th.panel) end
+  return {comment = on(th.muted), string = on(th.accent2), number = on(th.accent), word = on(th.accent), call = on(th.accent2),
+    field = th.ink, name = th.ink, sign = th.muted, space = th.ink}
+end
+local function lines_of(s)
+  local out = {}
+  s = s:gsub('\t', '  '):gsub('^\n', ''):gsub('%s+$', '')
+  for line in (s .. '\n'):gmatch('(.-)\n') do out[#out + 1] = line end
+  return out
+end
+local function mono_width(size) return measure(('M'):rep(20), {size = size, font = K.theme().mono, weight = 500}).width / 20 end
+-- Draws lines of tokens in a box. `shown(i)` gives how many letters of line i show.
+local function listing(c, rows, o, shown)
+  local u, colors = K.unit(), code_colors()
+  local size, w, h = o.size, o.w, o.h
+  local cw, step, font = mono_width(size), size * 1.55, K.theme().mono
+  local left, top = -w / 2 + o.pad, -h / 2 + o.pad
+  local muted, ink, accent = paint('muted'), paint('ink'), paint('accent')
+  local start = c.start
+  c:draw(function(g, now)
+    local caret
+    for i, row in ipairs(rows) do
+      local n = shown(i, now)
+      if n > 0 then
+        local y = g.cy + top + (i - 1) * step
+        local dim = 1
+        if o.focus then
+          local on = false
+          for _, f in ipairs(o.focus) do if f == i then on = true end end
+          local k = clamp((now - (o.focusAt or 0)) / 0.4)
+          if not on then dim = 1 - 0.72 * k else g:rrect(g.cx - w / 2 + 6 * u, y - size * 0.22, w - 12 * u, step, 8 * u, alpha(accent, 0.16 * k)) end
+        end
+        local col = 0
+        if o.numbers then
+          g:text(tostring(i), g.cx + left + cw * 1.6, y, size, alpha(muted, 0.5 * dim), {font = font, weight = 500, align = 'right'})
+          col = 3
+        end
+        for _, tk in ipairs(row) do
+          if n <= 0 then break end
+          local s = tk[1]
+          if n < tk[3] then s = s:match('^' .. ('[%z\1-\127\194-\244][\128-\191]*'):rep(min(n, 40))) or s end
+          if tk[2] ~= 'space' then g:text(s, g.cx + left + col * cw, y, size, alpha(tk[4] or colors[tk[2]] or ink, dim), {font = font, weight = 500}) end
+          col = col + min(n, tk[3])
+          n = n - tk[3]
+        end
+        if n <= 0 or i == #rows then caret = {g.cx + left + col * cw, y} end
+      end
+    end
+    if o.caret ~= false and caret and (now % 1 < 0.55 or not o.done or now < o.done) then g:rect(caret[1] + 2 * u, caret[2] - size * 0.05, cw * 0.55, size * 1.15, accent) end
+  end)
+end
+local function listing_size(rows, o, extra)
+  local u = K.unit()
+  local widest = 0
+  for _, r in ipairs(rows) do local n = 0; for _, k in ipairs(r) do n = n + k[3] end; widest = max(widest, n) end
+  local size = o.size or 30 * u
+  local pad = 36 * u
+  if o.w and not o.size then size = min(size, (o.w - 2 * pad) / ((widest + extra) * mono_width(100) / 100)) end
+  if o.h and not o.size then size = min(size, (o.h - 2 * pad - 54 * u) / (#rows * 1.55)) end
+  return size, pad, o.w or (widest + extra) * mono_width(size) + 2 * pad, o.h or #rows * size * 1.55 + 2 * pad + 54 * u - size * 0.4
+end
+-- s:code([[ ... ]], {title = 'app.lua', cps = 60, focus = {3, 4}, focusAt = 2, numbers = true})
+-- Types itself at cps letters a second; cps = false shows it whole.
+function B.code(b, str, o)
+  o = copy(o)
+  local rows = {}
+  for i, line in ipairs(lines_of(str)) do rows[i] = tokens(line) end
+  local numbers = take(o, 'numbers')
+  local size, pad, w, h = listing_size(rows, o, numbers and 4 or 1)
+  local cps, focus, focus_at, delay = take(o, 'cps', 70), take(o, 'focus'), take(o, 'focusAt'), take(o, 'typeAt', 0.35)
+  local caret = take(o, 'caret')
+  o.size = nil
+  o.w, o.h = w, h
+  local before, total = {}, 0
+  for i, r in ipairs(rows) do before[i] = total; for _, k in ipairs(r) do total = total + k[3] end; total = total + 1 end
+  local done = cps and delay + total / cps or 0
+  local g = B.window(b, o, function(c)
+    if cps then K.cue('typing', c.start + delay, {dur = total / cps, gain = -12}) end
+    listing(c, rows, {size = size, pad = pad * 0.8, w = w, h = c.h, focus = focus, focusAt = focus_at or done + 0.2, numbers = numbers, done = done, caret = caret},
+      function(i, now) if not cps then return 1e9 end return floor((now - delay) * cps) - before[i] end)
+  end)
+  g.done_ = done
+  return g
+end
+-- s:terminal({'$ npm test', 'ok 42 passed', '', '$ '}, {cps = 24, pause = 0.35}): lines that start
+-- with '$ ' are typed, and the others appear.
+function B.terminal(b, list, o)
+  o = copy(o)
+  if type(list) == 'string' then list = lines_of(list) end
+  local th = K.theme()
+  local rows, begin, speed = {}, {}, {}
+  local cps, pause = take(o, 'cps', 26), take(o, 'pause', 0.3)
+  local now = take(o, 'typeAt', 0.4)
+  for i, line in ipairs(list) do
+    local n = #line:gsub('[\128-\191]', '')
+    if line:sub(1, 2) == '$ ' then
+      rows[i] = {{'$ ', 'sign', 2, th.accent}, {line:sub(3), 'name', n - 2, th.ink}}
+      begin[i], speed[i] = now, cps
+      if n > 2 then K.cue('typing', b.start + (o.at or b.at or 0) + now, {dur = (n - 2) / cps, gain = -10}) end
+      now = now + (n - 2) / cps + pause
+    else
+      local mark = line:match('^\226\156\147') or line:match('^ok%f[%W]')
+      rows[i] = {{line, 'name', n, mark and '#3ddc84' or th.muted}}
+      begin[i], speed[i] = now, 1e6
+      now = now + pause * 0.4
+    end
+  end
+  local size, pad, w, h = listing_size(rows, o, 2)
+  local caret = take(o, 'caret')
+  o.size = nil
+  o.w, o.h = w, h
+  o.title = o.title or 'terminal'
+  local g = B.window(b, o, function(c)
+    listing(c, rows, {size = size, pad = pad * 0.8, w = w, h = c.h, done = now, caret = caret}, function(i, at)
+      if at < begin[i] then return 0 end
+      return floor((at - begin[i]) * speed[i]) + (speed[i] < 1e5 and 2 or 1)
+    end)
+  end)
+  g.done_ = now
+  return g
+end
+
+---------------------------------------------------------------- numbers and charts
+
+local function commas(s)
+  local sign, whole, rest = s:match('^([-+]?)(%d+)(.*)$')
+  if not whole then return s end
+  whole = whole:reverse():gsub('(%d%d%d)', '%1,'):reverse():gsub('^,', '')
+  return sign .. whole .. rest
+end
+local function number_text(v, o) return (o.prefix or '') .. commas(string.format('%.' .. (o.decimals or 0) .. 'f', v)) .. (o.suffix or '') end
+-- s:counter(98, {from = 0, suffix = '%', time = 1.4, role = 'number'})
+function B.counter(b, to, o)
+  o = copy({role = 'number', enter = 'up'}, o)
+  local how = {prefix = take(o, 'prefix'), suffix = take(o, 'suffix'), decimals = take(o, 'decimals')}
+  local from, T = take(o, 'from', 0), take(o, 'time', 1.4)
+  local start = b.start + (o.at or b.at or 0)
+  K.cue('ticks', start, {dur = T * 0.8, gain = -14})
+  local box = measure(number_text(to, how), {size = o.size or 200 * K.unit(), weight = 800})
+  local e = B.text(b, function() return number_text(from + (to - from) * curve('ease-out-expo', (t - start) / T), how) end, o)
+  e.width_, e.height_ = box.width, box.height
+  return e
+end
+local function growth(b, o, i, gap, T)
+  local start = b.start + (o.at or b.at or 0) + (i - 1) * gap
+  return function() return curve('ease-out-expo', (t - start) / T) end, (o.at or b.at or 0) + (i - 1) * gap
+end
+-- s:bars({12, 40, 95}, {labels = {'A', 'B', 'C'}, w = 900, h = 420, suffix = 'x', best = 3})
+function B.bars(b, values, o)
+  o = copy(o)
+  local u = K.unit()
+  local w, h = take(o, 'w', 900 * u), take(o, 'h', 420 * u)
+  local x0, y0, labels, best = take(o, 'x', 0), take(o, 'y', 0), take(o, 'labels', {}), take(o, 'best')
+  local how = {prefix = take(o, 'prefix'), suffix = take(o, 'suffix'), decimals = take(o, 'decimals')}
+  local top, colors, flat = take(o, 'max'), take(o, 'colors'), take(o, 'horizontal')
+  local n = #values
+  if not top then top = 0; for _, v in ipairs(values) do top = max(top, v) end end
+  if top <= 0 then fail('bars needs a value above 0') end
+  local cell, corner = (flat and h or w) / n, take(o, 'radius', 0)
+  local thick = cell * (take(o, 'width', 0.62))
+  for i, v in ipairs(values) do
+    local e, at = growth(b, o, i, 0.09, 1.1)
+    local strong = best == nil or best == i
+    local c1 = colors and paint(colors[i]) or strong and paint('accent') or paint('muted')
+    local c2 = c1
+    local long = (flat and w or h) * v / top
+    local mid = (i - (n + 1) / 2) * cell
+    local fx = nil
+    local radius = corner
+    local function text(show) return number_text(v * show, how) end
+    if flat then
+      element(b, {shape = 'rectangle', width = function() return max(2, long * e()) end, height = thick, cornerRadius = radius, fill = c2, strokeWidth = 0, effects = fx},
+        {x = function() return x0 - w / 2 + long * e() / 2 end, y = y0 + mid, at = at})
+      if labels[i] then B.label(b, labels[i], {x = x0 - w / 2 - 22 * u, y = y0 + mid, align = 'right', at = at, color = strong and 'ink' or 'muted'}) end
+      B.text(b, function() return text(e()) end, {role = 'label', x = function() return x0 - w / 2 + long * e() + 18 * u end, y = y0 + mid, align = 'left', at = at, color = 'ink'})
+    else
+      element(b, {shape = 'rectangle', width = thick, height = function() return max(2, long * e()) end, cornerRadius = radius, fill = c1, strokeWidth = 0, effects = fx},
+        {x = x0 + mid, y = function() return y0 + h / 2 - long * e() / 2 end, at = at})
+      if labels[i] then B.label(b, labels[i], {x = x0 + mid, y = y0 + h / 2 + 34 * u, at = at, color = strong and 'ink' or 'muted', fit = cell * 0.95}) end
+      B.text(b, function() return text(e()) end, {role = 'label', x = x0 + mid, y = function() return y0 + h / 2 - long * e() - 30 * u end, at = at, color = 'ink', size = strong and 36 * u or 28 * u})
+    end
+  end
+  if not flat then element(b, {shape = 'rectangle', width = w, height = 2 * u, fill = paint('line'), strokeWidth = 0}, {x = x0, y = y0 + h / 2, at = o.at, enter = 'fade'}) end
+end
+-- s:line_chart({3, 5, 4, 9, 14}, {w = 900, h = 400, time = 1.6, labels = {...}})
+function B.line_chart(b, values, o)
+  o = copy(o)
+  local u = K.unit()
+  local w, h, T = take(o, 'w', 900 * u), take(o, 'h', 400 * u), take(o, 'time', 1.6)
+  local x0, y0, labels = take(o, 'x', 0), take(o, 'y', 0), take(o, 'labels')
+  local color, second = paint(take(o, 'color'), 'accent'), paint(take(o, 'color2'), 'accent2')
+  local lo, hi = take(o, 'min', 0), take(o, 'max')
+  if not hi then hi = values[1]; for _, v in ipairs(values) do hi = max(hi, v) end end
+  local n = #values
+  if n < 2 then fail('line_chart needs at least 2 values') end
+  local px, py = {}, {}
+  for i, v in ipairs(values) do px[i] = (i - 1) / (n - 1) * w - w / 2; py[i] = h / 2 - (v - lo) / (hi - lo) * h end
+  local parts = {string.format('M %.2f %.2f', px[1], py[1])}
+  for i = 1, n - 1 do
+    local dx = (px[i + 1] - px[i]) / 2
+    parts[#parts + 1] = string.format('C %.2f %.2f %.2f %.2f %.2f %.2f', px[i] + dx, py[i], px[i + 1] - dx, py[i + 1], px[i + 1], py[i + 1])
+  end
+  local d = concat(parts, ' ')
+  local at = o.at or b.at or 0
+  local start = b.start + at
+  local function e() return curve('ease-in-out-cubic', (t - start) / T) end
+  B.group(b, {x = x0, y = y0, at = at}, function(c)
+    for i = 0, 4 do c:clip{shape = 'rectangle', width = w, height = 1.5 * u, y = h / 2 - i * h / 4, fill = alpha(K.theme().ink, i == 0 and 0.3 or 0.09), strokeWidth = 0, enter = 'fade'} end
+    c:clip{path = d .. string.format(' L %.2f %.2f L %.2f %.2f Z', px[n], h / 2, px[1], h / 2), shape = 'path', fill = alpha(color, 0.25), stroke = CLEAR, strokeWidth = 0,
+      effects = {{type = 'mask', x = function() return -w / 2 * (1 - e()) end, width = function() return w * e() end, height = h * 2 + 200}}}
+    c:clip{path = d, shape = 'path', fill = CLEAR, stroke = color, strokeWidth = take(o, 'thickness', 7 * u), trimEnd = e}
+    c:clip{shape = 'ellipse', width = 24 * u, height = 24 * u, fill = second, stroke = paint('ink'), strokeWidth = 4 * u, motionPath = d, motionProgress = e}
+    if labels then for i, l in ipairs(labels) do c:label(l, {x = px[1] + (i - 1) / (#labels - 1) * w, y = h / 2 + 38 * u, at = (i - 1) * T / #labels}) end end
+  end)
+end
+-- s:ring(0.87, {size = 280, label = 'Coverage'})
+function B.ring(b, value, o)
+  o = copy(o)
+  local u = K.unit()
+  local size, T, label = take(o, 'size', 280 * u), take(o, 'time', 1.5), take(o, 'label')
+  local thick, color = take(o, 'thickness', 0) , paint(take(o, 'color'), 'accent')
+  if thick == 0 then thick = size * 0.09 end
+  local r = (size - thick) / 2
+  local d = string.format('M 0 %.3f A %.3f %.3f 0 1 1 -0.01 %.3f', -r, r, r, -r)
+  local suffix = take(o, 'suffix', '%')
+  local shown = take(o, 'text')
+  o.enter = o.enter or 'far'
+  return B.group(b, o, function(c)
+    local function e() return value * curve('ease-out-expo', (t - c.start) / T) end
+    c:clip{path = d, shape = 'path', fill = CLEAR, stroke = alpha(K.theme().ink, 0.12), strokeWidth = thick}
+    c:clip{path = d, shape = 'path', fill = CLEAR, stroke = color, strokeWidth = thick, trimEnd = e}
+    if shown then c:number(shown, {size = size * 0.24, at = 0.2, fit = size * 0.66})
+    else c:text(function() return string.format('%.0f', e() * 100) .. suffix end, {role = 'number', size = size * 0.25}) end
+    if label then c:label(label, {y = size / 2 + 44 * u, at = 0.3, color = 'ink'}) end
+  end)
+end
+function B.progress(b, value, o)
+  o = copy(o)
+  local u = K.unit()
+  local w, h, T = take(o, 'w', 800 * u), take(o, 'h', 18 * u), take(o, 'time', 1.5)
+  local c1 = paint(take(o, 'color'), 'accent')
+  o.enter = o.enter or 'fade'
+  return B.group(b, o, function(c)
+    local moving = type(value) == 'function'
+    local function e() if moving then return clamp(value(t - c.start)) end return value * curve('ease-in-out-cubic', (t - c.start) / T) end
+    c:clip{shape = 'rectangle', width = w, height = h, fill = alpha(K.theme().ink, 0.14), strokeWidth = 0}
+    c:clip{shape = 'rectangle', width = function() return max(h, w * e()) end, x = function() return (max(h, w * e()) - w) / 2 end, height = h, fill = c1, strokeWidth = 0}
+  end)
+end
+-- Bars that move with the beat, like a spectrum.
+function B.equalizer(b, o)
+  o = copy(o)
+  local u = K.unit()
+  local w, h, n = take(o, 'w', 900 * u), take(o, 'h', 220 * u), take(o, 'count', 48)
+  local c1, c2, mirror = paint(take(o, 'color'), 'accent'), paint(take(o, 'color2'), 'accent2'), take(o, 'mirror')
+  o.enter = o.enter or 'fade'
+  return B.draw(b, function(g, now)
+    local step = w / n
+    local time = g.t
+    for i = 1, n do
+      local x = (i - 0.5) / n
+      local shape = 0.35 + 0.65 * sin(x * pi)
+      local low, high = mf.pulse(time, 1, 3), mf.pulse(time + mf.beat(0.5), 0.5, 2)
+      local v = 0.1 + shape * (0.55 * low * (1 - x * 0.6) + 0.35 * high * x + 0.35 * (0.5 + 0.5 * noise(time * 6 + i * 3.3)))
+      local tall = max(step * 0.5, h * min(1, v))
+      local px = g.cx - w / 2 + (i - 1) * step
+      g:rrect(px, mirror and g.cy - tall / 2 or g.cy + h / 2 - tall, step * 0.6, tall, step * 0.3, mix(c1, c2, x))
+    end
+  end, o)
+end
+
+---------------------------------------------------------------- accents
+
+-- s:cursor({{0, 300, 200}, {0.8, 40, -20, 'click'}, {1.6, 200, 90}}): {time, x, y} stops.
+function B.cursor(b, stops, o)
+  o = copy(o)
+  local u = K.unit()
+  local at = o.at or b.at or 0
+  local kx, ky, clicks = {}, {}, {}
+  for i, s in ipairs(stops) do
+    kx[i], ky[i] = {s[1], s[2], 'ease-in-out-cubic'}, {s[1], s[3], 'ease-in-out-cubic'}
+    if s[4] then clicks[#clicks + 1] = s end
+  end
+  local start = b.start + at
+  for _, c in ipairs(clicks) do
+    B.ripple(b, {x = c[2], y = c[3], at = at + c[1], z = o.z})
+    K.cue('click', start + c[1], {gain = -4})
+  end
+  local size = take(o, 'size', 52 * u)
+  local k = size / 24
+  return element(b, {path = ICONS.cursor, shape = 'path', fill = '#ffffff', stroke = '#101018', strokeWidth = 1.6, effects = {{type = 'drop_shadow', x = 0, y = 6 * u, blur = 12 * u, opacity = 0.5}}},
+    copy(o, {x = function() return mf.tween(t - start, kx) + 6 * k end, y = function() return mf.tween(t - start, ky) + 9 * k end,
+      scale = function()
+        local s = 1
+        for _, c in ipairs(clicks) do local d = abs(t - start - c[1]); if d < 0.14 then s = min(s, 0.78 + d / 0.14 * 0.22) end end
+        return s * k
+      end}))
+end
+function B.ripple(b, o)
+  o = copy(o)
+  local T, size, color = take(o, 'time', 0.7), take(o, 'size', 190 * K.unit()), paint(take(o, 'color'), 'accent')
+  local at = o.at or b.at or 0
+  local start = b.start + at
+  local function e() return curve('ease-out-expo', (t - start) / T) end
+  o.hold = T
+  return element(b, {shape = 'ellipse', width = function() return size * e() end, height = function() return size * e() end, fill = alpha(color, 0.15), stroke = color, strokeWidth = function() return 7 * K.unit() * (1 - e()) end},
+    copy(o, {opacity = function() return 1 - clamp((t - start) / T) end}))
+end
+-- Sparks thrown from a point.
+function B.burst(b, o)
+  o = copy(o)
+  local u = K.unit()
+  local T, count, size = take(o, 'time', 1.1), take(o, 'count', 42), take(o, 'size', 620 * u)
+  local x, y = take(o, 'x', 0), take(o, 'y', 0)
+  local colors = {paint('accent'), paint('accent2'), paint('accent3'), paint('ink')}
+  o.hold = o.hold or T
+  return B.draw(b, function(g, now)
+    local v = clamp(now / T)
+    local e = curve('ease-out-expo', v)
+    for i = 1, count do
+      local a, d = hash(i * 1.7) * 2 * pi, 0.35 + 0.65 * hash(i * 3.1)
+      local r, r0 = e * size * d, max(0, curve('ease-out-expo', v - 0.09)) * size * d
+      local fade = (1 - v) ^ 1.5
+      local cx, cy = g.cx + x, g.cy + y
+      local drop = v * v * 90 * u
+      g:line(cx + cos(a) * r0, cy + sin(a) * r0 + drop, cx + cos(a) * r, cy + sin(a) * r + drop, (2 + 5 * hash(i)) * u * (1 - v * 0.6), alpha(colors[i % 4 + 1], fade))
+    end
+  end, o)
+end
+function B.confetti(b, o)
+  o = copy(o)
+  local u = K.unit()
+  local T, count = take(o, 'time', 3), take(o, 'count', 140)
+  local colors = {paint('accent'), paint('accent2'), paint('accent3'), paint('ink')}
+  o.hold = o.hold or T
+  return B.draw(b, function(g, now)
+    for i = 1, count do
+      local side = i % 2 == 0 and 1 or -1
+      local power, up = 500 + 900 * hash(i * 1.1), 900 + 900 * hash(i * 2.3)
+      local drag = (1 - exp(-1.6 * now)) / 1.6
+      local x = g.cx + side * (g.w * 0.52 - power * u * drag * 1.6) + 40 * u * sin(now * 3 + i)
+      local y = g.h * 0.9 - up * u * drag * 1.5 + 260 * u * now * now
+      local a = now * (3 + 6 * hash(i * 4.4)) + i
+      local w, h = (9 + 10 * hash(i)) * u, (5 + 8 * hash(i * 7)) * u * abs(cos(a * 1.3)) + 1
+      local c, s = cos(a), sin(a)
+      g:poly({x - w * c + h * s, y - w * s - h * c, x + w * c + h * s, y + w * s - h * c, x + w * c - h * s, y + w * s + h * c, x - w * c - h * s, y - w * s + h * c}, alpha(colors[i % 4 + 1], clamp((T - now) * 2)))
+    end
+  end, o)
+end
+-- Surfaces over (a, b), both 0 to 1, as points of a shape of radius 1.
+local SURFACES = {}
+function SURFACES.sphere(a, b) local v = b * pi; return sin(v) * cos(a * 2 * pi), cos(v), sin(v) * sin(a * 2 * pi) end
+function SURFACES.torus(a, b) local u, v = a * 2 * pi, b * 2 * pi; local r = 0.7 + 0.3 * cos(v); return r * cos(u), 0.3 * sin(v), r * sin(u) end
+function SURFACES.cube(a, b)
+  local x, y, z = SURFACES.sphere(a, b)
+  local k = 0.72 / max(abs(x), abs(y), abs(z))
+  return x * k, y * k, z * k
+end
+function SURFACES.knot(a, b)
+  local function at(s) local r = 0.62 + 0.24 * cos(3 * s); return r * cos(2 * s), 0.34 * sin(3 * s), r * sin(2 * s) end
+  local s, v = a * 2 * pi, b * 2 * pi
+  local x, y, z = at(s)
+  local r = sqrt(x * x + z * z)
+  local nx, nz = x / r, z / r
+  return x + nx * 0.13 * cos(v), y + 0.13 * sin(v), z + nz * 0.13 * cos(v)
+end
+function SURFACES.plane(a, b, now) return (a - 0.5) * 2.6, 0.16 * sin(a * 9 + now * 2) * cos(b * 7 + now * 1.4), (b - 0.5) * 2.6 end
+function SURFACES.helix(a, b, now) local u = a * 6 * pi; local r = 0.42 + 0.1 * b; return r * cos(u + b * pi), (a - 0.5) * 2.2, r * sin(u + b * pi) end
+-- A turning wireframe: s:mesh('sphere', {size = 700, spin = 0.3, lean = 0.4, morph = {{2, 'torus'}, {4, 'knot'}}})
+function B.mesh(b, name, o)
+  o = copy(o)
+  local u = K.unit()
+  local size, spin, lean = take(o, 'size', 640 * u) / 2, take(o, 'spin', 0.35), take(o, 'lean', 0.45)
+  local shapes = {{-1, known(SURFACES, name, 'mesh')}}
+  for _, m in ipairs(take(o, 'morph') or {}) do shapes[#shapes + 1] = {m[1], known(SURFACES, m[2], 'mesh')} end
+  local cols, rows = take(o, 'cols', 44), take(o, 'rows', 20)
+  local c1, c2, dots, thick = paint(take(o, 'color'), 'accent'), paint(take(o, 'color2'), 'accent3'), take(o, 'dots', true), take(o, 'thickness', 1.8 * u)
+  local cx, cy = take(o, 'x', 0), take(o, 'y', 0)
+  local time = take(o, 'morphTime', 0.9)
+  local xs, ys, zs = {}, {}, {}
+  return B.draw(b, function(g, now)
+    local from, to, k = shapes[1][2], nil, 0
+    for i = 2, #shapes do
+      local e = (now - shapes[i][1]) / time
+      if e >= 1 then from = shapes[i][2] elseif e > 0 then to = shapes[i][2]; k = curve('ease-in-out-cubic', e) end
+    end
+    local ca, sa = cos(now * spin * 2), sin(now * spin * 2)
+    local cb, sb = cos(lean + 0.12 * sin(now * 0.7)), sin(lean + 0.12 * sin(now * 0.7))
+    local r = size
+    for i = 0, cols do for j = 0, rows do
+      local x, y, z = from(i / cols, j / rows, now)
+      if to then
+        local x2, y2, z2 = to(i / cols, j / rows, now)
+        local swell = 1 + 0.35 * sin(k * pi) * (hash(i * 1.3 + j * 7.1) - 0.3)
+        x, y, z = (x + (x2 - x) * k) * swell, (y + (y2 - y) * k) * swell, (z + (z2 - z) * k) * swell
+      end
+      x, z = x * ca - z * sa, x * sa + z * ca
+      y, z = y * cb - z * sb, y * sb + z * cb
+      local p = 3.2 / (3.2 + z)
+      local n = i * (rows + 1) + j
+      xs[n], ys[n], zs[n] = g.cx + cx + x * p * r, g.cy + cy + y * p * r, z
+    end end
+    local function link(n, m)
+      local near = clamp(0.5 - (zs[n] + zs[m]) * 0.3, 0.06, 1)
+      g:line(xs[n], ys[n], xs[m], ys[m], thick * (0.6 + near), alpha(mix(c2, c1, near), near * 0.85))
+    end
+    for i = 0, cols do for j = 0, rows do
+      local n = i * (rows + 1) + j
+      if i < cols then link(n, n + rows + 1) end
+      if j < rows then link(n, n + 1) end
+      if dots and zs[n] < 0 then g:circle(xs[n], ys[n], (1.2 - zs[n] * 2) * u, alpha(c1, clamp(0.3 - zs[n]))) end
+    end end
+  end, o)
+end
+-- Rows of the same words sliding past each other, behind the main content.
+function B.marquee(b, str, o)
+  o = copy(o)
+  local u = K.unit()
+  local rows, size, speed = take(o, 'rows', 5), take(o, 'size', 190 * u), take(o, 'speed', 90) * u
+  local color, strength = paint(take(o, 'color'), 'ink'), take(o, 'strength', 0.07)
+  local style = {size = size, weight = take(o, 'weight', 900), font = take(o, 'font', K.theme().heading), tracking = -2 * u}
+  local unit_text = str .. '  '
+  local one = measure(unit_text .. 'x', style).width - measure('x', style).width
+  local n = math.ceil(b.w * 1.4 / one) + 2
+  local long = unit_text:rep(n)
+  return B.group(b, copy({rotation = -8, enter = 'fade'}, o), function(c)
+    for i = 1, rows do
+      local dir = i % 2 == 0 and 1 or -1
+      c:clip(copy(style, {text = long, color = alpha(color, strength), y = (i - (rows + 1) / 2) * size * 1.02,
+        x = function() local s = (t * speed * (0.8 + 0.1 * i)) % one; return dir * (s - one / 2) end}))
+    end
+  end)
+end
+K.icons = ICONS
+"#
