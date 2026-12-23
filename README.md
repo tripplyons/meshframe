@@ -8,9 +8,8 @@ expression that can read time, named signals, and other properties. meshframe
 recomputes only what changes.
 
 `meshframe-cli` works on project files, so AI agents and scripts can edit,
-render, and export videos. This branch is written in
-[Blood](https://github.com/anomalyco/blood) and has no editor. The `main` branch
-has the C++ version with the editor.
+render, and export videos. It is written in
+[Blood](https://github.com/anomalyco/blood).
 
 An agent can also write a whole video as one Lua script, with scenes, transitions,
 textures, and a generated soundtrack. The video above comes from

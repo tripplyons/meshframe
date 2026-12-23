@@ -73,23 +73,10 @@ that draw text or polygons still run on the CPU, which hands over the finished
 layer. An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 
-## Differences from the C++ version
+## Limits of scripts
 
-The C++ version, which includes the editor, is on the `main` branch. Both read
-and write the same `.mfproj` files and accept the same commands, except that
-this one has no editor and no `ui.*` commands. Also:
-
-- This one has more: scenes, music, and sounds in scripts, `build` and `fonts`,
-  text reveals, tracking and gradients, more video effects, reverb, group
-  effects, and `motionBlur`. The C++ version opens projects that use them, but
-  leaves those effects out, and a script that uses `mf.scene` or the like stops
-  with an error there.
-- `schema` prints text here. Add `--json` for JSON.
 - `sig.NAME`, `prop()`, and `measure()` do not work inside a callback that
   LuaJIT itself calls, such as a `table.sort` comparison or a `string.gsub`
   replacement function. Read the value before the call.
-- Expressions and signals stop after 0.5 seconds even in a loop that LuaJIT
-  would compile. The C++ version can hang there. Generators run compiled in
-  both, so a loop that never ends in a generator can hang either one.
-- An export or transcription advances between requests on the session's own
-  thread, while a separate thread encodes.
+- Expressions and signals stop after 0.5 seconds. Generators run compiled and
+  have no time limit, so a loop that never ends in one hangs the program.
