@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # Generates the test videos the render benchmark composites. Run from the
-# repository root after building:
+# repository root:
 #
 #   bench/make-media.sh
 #
 # Writes bench/media/clip_*.mp4. The files are ignored by git because ffmpeg
 # output is not reproducible byte for byte; the benchmark generates them the
 # same way in a fresh checkout. Each clip is lossless and needs no color
-# conversion, so the decoded frames, and with them the pinned digests, do not
-# change between x264 and ffmpeg versions.
+# conversion, so the decoded frames do not change between x264 and ffmpeg
+# versions.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/bench/media"
 mkdir -p "$out"
 
-# Regenerate when this script changes, so old clips never meet new digests.
+# Regenerate when this script changes, so every checkout has the same clips.
 recipe="$(shasum -a 256 "$0" | cut -d' ' -f1)"
 if [[ -f "$out/clip_a.mp4" && -f "$out/clip_b.mp4" && -f "$out/clip_c.mp4" &&
       "$(cat "$out/recipe" 2>/dev/null)" == "$recipe" ]]; then

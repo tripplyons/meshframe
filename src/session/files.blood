@@ -1,0 +1,114 @@
+/// Paths and small files, with the rules of C++ `std::filesystem`.
+namespace mf.session
+
+/// The working directory.
+pub fn working_dir() -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(".")).ok() ?? "" }
+
+/// `path` from the root, not tidied.
+pub fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { path.clone() } else { std.path.join(working_dir(), path) }
+}
+
+/// Folds `.`, `..` and repeated slashes; a slash at the end stays.
+pub fn tidy_path(path: str) -> str {
+    if path.is_empty() { return "" }
+    let out = std.path.normalize(path)
+    let folder = path.ends_with("/") || path.ends_with("/.") || path.ends_with("/..")
+    if folder && !out.ends_with("/") && !out.ends_with(".") { out.push("/") }
+    out
+}
+
+/// What follows the last slash.
+pub fn file_name(path: str) -> str {
+    match (try std.text.rfind(path, "/")).ok() {
+        .Some(i) => path[i + 1..].clone()
+        .None => path.clone()
+    }
+}
+
+/// The last `.` of the file name and what follows; empty without one or for a dot file.
+pub fn extension(path: str) -> str {
+    let name = file_name(path)
+    match (try std.text.rfind(name, ".")).ok() {
+        .Some(i) if i > 0 && name != ".." => name[i..].clone()
+        _ => ""
+    }
+}
+
+/// Whether something stands at `path`, following links.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(real) = (try std.sys.Fs.resolve(path)).ok() else { return false }
+    (try std.sys.Fs.exists(real)).ok() ?? false
+}
+
+/// Replaces a file's contents.
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { mf.model.EditError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        let written = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        written?
+    } catch { std.sys.IoError { .. } => fail bad("cannot write $path") }
+}
+
+pub fn write_png(path: str, img: mf.render.Image) needs { std.sys.Fs } fails { mf.model.EditError } {
+    let bytes = try { mf.render.encode_png(img)? } catch { _ => fail bad("cannot write $path") }
+    write_bytes(path, bytes)?
+}
+
+/// Shell patterns as `fnmatch` reads them: `*`, `?`, `[a-z]`, `[!a]` and backslash escapes. `*`
+/// also matches slashes.
+pub fn glob_matches(glob: str, name: str) -> bool { glob_at(glob, 0, name, 0) }
+
+priv fn glob_at(glob: [u8], from: u64, name: [u8], at: u64) -> bool {
+    let g = from
+    let n = at
+    while g < glob.len() {
+        let c = glob[g]
+        if c == '*' {
+            for k in n..name.len() + 1 { if glob_at(glob, g + 1, name, k) { return true } }
+            return false
+        }
+        if n >= name.len() { return false }
+        if c == '[' {
+            if glob_set(glob, g + 1, name[n]) is .Some((hit, end)) {
+                if !hit { return false }
+                g = end
+                n += 1
+                continue
+            }
+        } else if c == '\\' && g + 1 < glob.len() {
+            g += 1
+        }
+        if c != '?' && glob[g] != name[n] { return false }
+        g += 1
+        n += 1
+    }
+    n == name.len()
+}
+
+/// Whether the set that opens before `from` holds `c`, and where it ends; none when it never closes.
+priv fn glob_set(glob: [u8], from: u64, c: u8) -> Option<(bool, u64)> {
+    let i = from
+    let negated = i < glob.len() && (glob[i] == '!' || glob[i] == '^')
+    if negated { i += 1 }
+    let first = i
+    let hit = false
+    while i < glob.len() {
+        if glob[i] == ']' && i > first { return .Some((hit != negated, i + 1)) }
+        if glob[i] == '\\' && i + 1 < glob.len() { i += 1 }
+        let lo = glob[i]
+        let hi = lo
+        if i + 2 < glob.len() && glob[i + 1] == '-' && glob[i + 2] != ']' {
+            i += 2
+            if glob[i] == '\\' && i + 1 < glob.len() { i += 1 }
+            hi = glob[i]
+        }
+        if c >= lo && c <= hi { hit = true }
+        i += 1
+    }
+    .None
+}
+
+/// Orders numbers for sorting.
+fn order(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

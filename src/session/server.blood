@@ -1,0 +1,275 @@
+/// Serves a session on a Unix socket: one JSON request per line, one JSON reply per line.
+namespace mf.session
+
+/// Where running sessions leave their sockets.
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    let uid = std.os.current_euid() ?? 0
+    std.sys.Env.var_non_empty("MESHFRAME_RUNTIME_DIR") ?? "/tmp/meshframe-$uid"
+}
+
+/// A running session, as its JSON file describes it.
+pub struct SessionInfo {
+    pub pid: i64
+    pub kind: str
+    pub socket: str
+}
+
+/// The sessions running from a runtime folder, by process id. Removes the files of dead ones.
+pub fn list_sessions(dir: str) -> Vec<SessionInfo> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<SessionInfo> = []
+    for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if extension(entry.name) != ".json" { continue }
+        let path = std.path.join(dir, entry.name)
+        let .Some(j) = read_json(path) else { continue }
+        let info = SessionInfo { pid: j.int_or("pid", 0), kind: j.text_or("kind", "editor"), socket: j.text_or("socket", "") }
+        if info.pid <= 0 || info.socket.is_empty() { continue }
+        if !process_exists(info.pid) {
+            let _ = try std.sys.Fs.remove(path)
+            let _ = try std.sys.Fs.remove(info.socket)
+            continue
+        }
+        out.push(info)
+    }
+    out.sort_by { a, b => a.pid.cmp(b.pid) }
+    out
+}
+
+priv fn read_json(path: str) -> Option<mf.core.Json> needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return .None }
+    (try mf.core.Json.parse(std.text.from_utf8_lossy(bytes))).ok()
+}
+
+/// Another user's process counts as running.
+priv fn process_exists(pid: i64) -> bool needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid.to_u64(), 0)?
+        true
+    } catch { std.os.Errno { code } => code != std.os.ESRCH }
+}
+
+struct Connection {
+    client: u64
+    fd: std.os.Fd
+    input: std.bytes.Bytes
+    output: std.bytes.Bytes
+    /// The client sends no more. Replies it still waits for keep the connection.
+    ended: bool
+    broken: bool
+    /// What the poller watches it for.
+    watched: Watched
+}
+
+@derive(std.Eq, Copy)
+enum Watched {
+    Nothing
+    Reads
+    Writes
+    Both
+}
+
+pub struct Server {
+    pub path: str
+    priv info_path: str
+    priv listener: std.os.Fd
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    priv connections: Vec<Connection>
+    /// Numbers the next client.
+    priv next: u64
+}
+
+/// Bytes read from one client before others get a turn.
+priv const READ_LIMIT: u64 = 4194304
+
+priv const LISTENER: std.sys.Token = std.sys.Token { raw: 0 }
+
+/// Listens on `<pid>.sock` in the runtime folder `dir` and describes the session in `<pid>.json`.
+pub fn Server.start(dir: str, kind: str) -> Server
+    needs { std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net, std.sys.Poll, mf.native.Mem } fails { mf.model.EditError } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    set_mode(dir, 0o700)
+    let pid = std.sys.Process.pid()
+    let path = std.path.join(dir, "$pid.sock")
+    let info_path = std.path.join(dir, "$pid.json")
+    let _ = try std.sys.Fs.remove(path)
+    let listener = try { std.sys.Unix.listen(path, 16)? } catch {
+        std.sys.IoError { kind: why, .. } => {
+            if path.len() >= std.os.UNIX_PATH_MAX { fail bad("socket path is too long: $path") }
+            fail bad("cannot bind $path: ${std.sys.IoKind.message(why)}")
+        }
+    }
+    set_mode(path, 0o600)
+    let opened = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, listener.borrow().raw_fd(), LISTENER, std.sys.Interest.of(.Readable))?
+        p
+    }
+    match move opened {
+        .Ok(poller) => {
+            let info = obj([("pid", .Int(pid.to_i64())), ("kind", text(kind)), ("socket", text(path))])
+            let _ = try write_bytes(info_path, "${info.dump()}\n")
+            Server { path, info_path, listener, poller, events: [], connections: std.Vec.new_linear(), next: 1 }
+        }
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move listener)
+            let _ = try std.sys.Fs.remove(path)
+            fail bad("listen: ${std.sys.IoKind.message(e.kind)}")
+        }
+    }
+}
+
+/// Changes who may use a file. The standard library has no chmod.
+priv fn set_mode(path: str, mode: u32) needs { mf.native.Mem } { let _ = mf.native.Mem.chmod(mf.native.c_text(path), mode) }
+
+/// Sends what is left, closes every connection and removes the socket.
+pub fn Server.stop(move s: Server) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let Server { path, info_path, listener, poller, connections, .. } = move s
+    let _ = try std.sys.Net.close(move listener)
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove(info_path)
+    for c in move connections {
+        let left = c
+        if !left.broken && !left.output.is_empty() {
+            let _ = try std.sys.Net.set_nonblocking(left.fd, false)
+            let _ = try std.sys.Net.send(left.fd, left.output.view_of())
+        }
+        let Connection { fd, .. } = move left
+        let _ = try std.sys.Net.close(move fd)
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Waits up to `timeout_ns` for clients, runs their requests and sends replies. Returns how many
+/// requests came in.
+pub fn Server.poll(mut s: Server, mut session: Session, timeout_ns: u64) -> u64
+    needs { mf.native.Machine, std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    let ready = (try std.sys.Poll.wait(mut s.poller, mut s.events, .Some(timeout_ns))).ok() ?? 0
+    if ready == 0 { return 0 }
+    s.accept_clients()
+    let count: u64 = 0
+    for c in mut s.connections {
+        c.receive()
+        let from: u64 = 0
+        loop {
+            let end = c.input.view_of().find_byte(from, c.input.len(), '\n')
+            if end == c.input.len() { break }
+            let line = std.text.from_utf8_lossy(c.input.view_range(from, end))
+            from = end + 1
+            if line.trim().is_empty() { continue }
+            count += 1
+            let request = try { mf.core.Json.parse(line)? } catch { mf.core.BadJson { .. } => {
+                c.queue(bad_reply("request is not valid JSON"))
+                continue
+            } }
+            if session.run(request, c.client) is .Some(reply) { c.queue(reply) }
+        }
+        c.input.consume(from)
+    }
+    s.flush(session)
+    count
+}
+
+/// Sends the replies `Session.tick` made.
+pub fn Server.answer(mut s: Server, session: Session, answers: Vec<Answer>) needs { std.sys.Net, std.sys.Poll } {
+    for a in answers { for c in mut s.connections { if c.client == a.client { c.queue(a.reply) } } }
+    if !answers.is_empty() { s.flush(session) }
+}
+
+priv fn Server.accept_clients(mut s: Server) needs { std.sys.Unix, std.sys.Net, std.sys.Poll } {
+    loop {
+        let .Ok(fd) = try std.sys.Unix.accept(s.listener) else { return }
+        let client = s.next
+        s.next += 1
+        let watching = try {
+            std.sys.Net.set_nonblocking(fd, true)?
+            std.sys.Poll.register(mut s.poller, fd.borrow().raw_fd(), std.sys.Token { raw: client }, std.sys.Interest.of(.Readable))?
+        }
+        let broken = watching is .Err(_)
+        s.connections.push_linear(Connection {
+            client, fd, input: std.bytes.Bytes.new(), output: std.bytes.Bytes.new(), ended: false, broken,
+            watched: if broken { .Nothing } else { .Reads },
+        })
+    }
+}
+
+/// Reads what has arrived.
+priv fn Connection.receive(mut c: Connection) needs { std.sys.Net } {
+    if c.ended || c.broken { return }
+    let taken: u64 = 0
+    while taken < READ_LIMIT {
+        match (try std.sys.Net.recv_upto(c.fd, mut c.input, 65536)) {
+            .Ok(0) => {
+                c.ended = true
+                return
+            }
+            .Ok(n) => taken += n
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { c.ended = true }
+                return
+            }
+        }
+    }
+}
+
+priv fn Connection.queue(mut c: Connection, reply: mf.core.Json) {
+    c.output.push_str(reply.dump())
+    c.output.push_byte('\n')
+}
+
+priv fn Connection.send_some(mut c: Connection) needs { std.sys.Net } {
+    let sent: u64 = 0
+    while sent < c.output.len() && !c.broken {
+        match (try std.sys.Net.send_from(c.fd, c.output, sent)) {
+            .Ok(n) => sent += n
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                c.broken = true
+            }
+        }
+    }
+    c.output.consume(sent)
+}
+
+/// Sends what the sockets take, and closes connections that are done.
+priv fn Server.flush(mut s: Server, session: Session) needs { std.sys.Net, std.sys.Poll } {
+    let waiting = std.mem.replace(mut s.connections, std.Vec.new_linear())
+    for item in move waiting {
+        let c = item
+        c.send_some()
+        let done = c.broken || (c.ended && c.output.is_empty() && !session.owes(c.client))
+        if !done && s.watch(mut c) {
+            s.connections.push_linear(c)
+            continue
+        }
+        let Connection { fd, .. } = move c
+        let _ = try std.sys.Poll.deregister(mut s.poller, fd.borrow().raw_fd())
+        let _ = try std.sys.Net.close(move fd)
+    }
+}
+
+/// Asks for the events a connection needs now. False when the poller refuses.
+priv fn Server.watch(mut s: Server, mut c: Connection) -> bool needs { std.sys.Poll } {
+    let wanted: Watched = if c.output.is_empty() { if c.ended { .Nothing } else { .Reads } } else if c.ended { .Writes } else { .Both }
+    if wanted == c.watched { return true }
+    let raw = c.fd.borrow().raw_fd()
+    let token = std.sys.Token { raw: c.client }
+    let interest = match wanted {
+        .Writes => std.sys.Interest.of(.Writable)
+        .Both => std.sys.Interest.of(.Readable).with(.Writable)
+        _ => std.sys.Interest.of(.Readable)
+    }
+    let changed = try {
+        if wanted == .Nothing { std.sys.Poll.deregister(mut s.poller, raw)? }
+        else if c.watched == .Nothing { std.sys.Poll.register(mut s.poller, raw, token, interest)? }
+        else { std.sys.Poll.modify(mut s.poller, raw, token, interest)? }
+    }
+    c.watched = wanted
+    changed is .Ok(_)
+}
+
+/// Whether a client still waits for a reply.
+fn Session.owes(s: Session, client: u64) -> bool {
+    for p in s.pending { if p.to.client == client { return true } }
+    false
+}

@@ -1,0 +1,362 @@
+/// The Metal kernels. Images are rows of premultiplied RGBA bytes in plain buffers.
+namespace mf.render
+
+const SHADERS: str = r#"#include <metal_stdlib>
+using namespace metal;
+
+struct DrawParams {
+    uint4 sizes;
+    int4 bounds;
+    float4 matrix;
+    float4 offset;
+    float4 props;
+    float4 color;
+};
+struct TransitionParams {
+    uint4 sizes;
+    int4 shifts;
+    float4 props;
+    float4 color;
+};
+struct EffectParams {
+    uint4 sizes;
+    float4 p0;
+    float4 p1;
+    float4 color;
+};
+
+uchar4 pack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
+float4 unpack(uchar4 c) { return float4(c) / 255.0f; }
+
+float4 blend(float4 s, float4 d, uint mode) {
+    switch (mode) {
+        case 1: return min(1.0f, s + d);
+        case 2: return float4(s.rgb * d.rgb + s.rgb * (1.0f - d.a) + d.rgb * (1.0f - s.a),
+                              s.a + d.a * (1.0f - s.a));
+        case 3: return float4(s.rgb + d.rgb - s.rgb * d.rgb, s.a + d.a * (1.0f - s.a));
+        default: return s + d * (1.0f - s.a);
+    }
+}
+
+kernel void fill_image(device uchar4* out [[buffer(0)]], constant uint4& sizes [[buffer(1)]],
+                       constant uchar4& color [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    out[xy.y * sizes.x + xy.x] = color;
+}
+
+// An aligned solid covers every pixel in its clipped bounds.
+kernel void solid_region(device uchar4* dst [[buffer(0)]], constant DrawParams& p [[buffer(1)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    uint index = (p.bounds.y + xy.y) * p.sizes.x + p.bounds.x + xy.x;
+    uchar4 raw = pack(p.color);
+    if (raw.a == 255 && p.props.x == 1 && p.props.y == 0) dst[index] = raw;
+    else dst[index] = pack(blend(unpack(raw) * p.props.x, unpack(dst[index]), uint(p.props.y)));
+}
+
+kernel void draw_layer(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                       constant DrawParams& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    int x = p.bounds.x + int(xy.x), y = p.bounds.y + int(xy.y);
+    float4 s = 0;
+    uchar4 raw = 0;
+    bool aligned = p.props.z != 0, solid = p.props.w != 0;
+    if (aligned) {
+        int sx = x + int(p.offset.x), sy = y + int(p.offset.y);
+        if (sx >= 0 && sy >= 0 && sx < int(p.sizes.z) && sy < int(p.sizes.w)) {
+            raw = solid ? pack(p.color) : src[sy * p.sizes.z + sx];
+            s = unpack(raw);
+        }
+    } else {
+        float2 pos = float2(x, y) + 0.5f;
+        float u = dot(pos, p.matrix.xy) + p.offset.x;
+        float v = dot(pos, p.matrix.zw) + p.offset.y;
+        if (u > -1 && v > -1 && u < p.sizes.z && v < p.sizes.w) {
+            int2 base = int2(floor(float2(u, v)));
+            float2 f = float2(u, v) - float2(base);
+            float4 samples[4];
+            for (int dy = 0; dy < 2; ++dy) for (int dx = 0; dx < 2; ++dx) {
+                int sx = base.x + dx, sy = base.y + dy;
+                bool inside = sx >= 0 && sy >= 0 && sx < int(p.sizes.z) && sy < int(p.sizes.w);
+                samples[dy * 2 + dx] = inside ? (solid ? p.color : unpack(src[sy * p.sizes.z + sx])) : float4(0);
+            }
+            s = mix(mix(samples[0], samples[1], f.x), mix(samples[2], samples[3], f.x), f.y);
+        }
+    }
+    if (s.a > 0) {
+        uint index = y * p.sizes.x + x;
+        if (aligned && raw.a == 255 && p.props.x == 1 && p.props.y == 0) {
+            dst[index] = raw;
+        } else {
+            dst[index] = pack(blend(s * p.props.x, unpack(dst[index]), uint(p.props.y)));
+        }
+    }
+}
+
+kernel void transition_image(device const uchar4* a [[buffer(0)]], device const uchar4* b [[buffer(1)]],
+                             device uchar4* out [[buffer(2)]], constant TransitionParams& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.sizes.x + xy.x;
+    float4 result;
+    float m = p.props.x;
+    uint type = p.sizes.z, direction = p.sizes.w;
+    if (type == 3) {
+        result = 0;
+        int2 sa = int2(xy) - p.shifts.xy, sb = int2(xy) - p.shifts.zw;
+        if (all(sa >= 0) && sa.x < int(p.sizes.x) && sa.y < int(p.sizes.y)) {
+            result = unpack(a[sa.y * p.sizes.x + sa.x]);
+        }
+        if (all(sb >= 0) && sb.x < int(p.sizes.x) && sb.y < int(p.sizes.y)) {
+            result = blend(unpack(b[sb.y * p.sizes.x + sb.x]), result, 0);
+        }
+    } else if (type == 2) {
+        result = m < 0.5f ? mix(unpack(a[index]), p.color, m * 2)
+                          : mix(p.color, unpack(b[index]), m * 2 - 1);
+    } else {
+        float k = m;
+        if (type == 1) {
+            float2 n = (float2(xy) + 0.5f) / float2(p.sizes.xy);
+            float s = direction == 1 ? n.x : direction == 2 ? 1 - n.y : direction == 3 ? n.y : 1 - n.x;
+            float soft = p.props.y;
+            k = soft > 0 ? clamp((m * (1 + soft) - s) / soft, 0.0f, 1.0f) : float(s < m);
+        }
+        result = mix(unpack(a[index]), unpack(b[index]), k);
+    }
+    out[index] = pack(result);
+}
+
+kernel void blur_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                       constant uint4& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    uint4 sum = 0;
+    int r = int(p.z);
+    for (int offset = -r; offset <= r; ++offset) {
+        int x = p.w ? clamp(int(xy.x) + offset, 0, int(p.x) - 1) : int(xy.x);
+        int y = p.w ? int(xy.y) : clamp(int(xy.y) + offset, 0, int(p.y) - 1);
+        sum += uint4(src[y * p.x + x]);
+    }
+    dst[xy.y * p.x + xy.x] = uchar4(float4(sum) * (1.0f / float(2 * r + 1)) + 0.5f);
+}
+
+// A row tile reads each texel once, including its clamped halo. SIMD prefix
+// sums turn every box window into two threadgroup reads and a subtraction.
+template<uint Tile>
+__attribute__((always_inline)) inline
+void blurRows(device const uchar4* src, device uchar4* dst, constant uint4& p, uint tid, uint lane, uint simd, uint2 group,
+              threadgroup uint4* totals, threadgroup uint4* prefix) {
+    uint core = Tile - 2 * p.z;
+    int sx = clamp(int(group.x * core + tid) - int(p.z), 0, int(p.x) - 1);
+    uint4 sum = simd_prefix_inclusive_sum(uint4(src[group.y * p.x + sx]));
+    if (lane + 1 == p.w) totals[simd] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (Tile > 128) {
+        // The first SIMD group scans the group totals. A wide tile needs one
+        // carry addition per thread instead of a loop over all earlier groups.
+        if (simd == 0) {
+            uint4 carry = simd_prefix_exclusive_sum(lane < Tile / p.w ? totals[lane] : uint4(0));
+            if (lane < Tile / p.w) totals[lane] = carry;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        sum += totals[simd];
+    } else {
+        for (uint i = 0; i < simd; ++i) sum += totals[i];
+    }
+    prefix[tid] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint x = group.x * core + tid;
+    if (tid >= core || x >= p.x) return;
+    sum = prefix[tid + 2 * p.z];
+    if (tid) sum -= prefix[tid - 1];
+    dst[group.y * p.x + x] = uchar4(float4(sum) * (1.0f / float(2 * p.z + 1)) + 0.5f);
+}
+
+kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                      constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                      uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uint4 totals[4], prefix[128];
+    blurRows<128>(src, dst, p, tid, lane, simd, group, totals, prefix);
+}
+
+kernel void blur_rows_wide(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                           constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                           uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uint4 totals[16], prefix[512];
+    blurRows<512>(src, dst, p, tid, lane, simd, group, totals, prefix);
+}
+
+kernel void blur_rows_large(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                           constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                           uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uint4 totals[32], prefix[1024];
+    blurRows<1024>(src, dst, p, tid, lane, simd, group, totals, prefix);
+}
+
+kernel void transpose_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                            constant uint2& size [[buffer(2)]], uint2 tid [[thread_position_in_threadgroup]],
+                            uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uchar4 tile[32][33];
+    uint2 input = group * 32 + tid;
+    for (uint j = 0; j < 32; j += 8)
+        if (input.x < size.x && input.y + j < size.y)
+            tile[tid.y + j][tid.x] = src[(input.y + j) * size.x + input.x];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 output = group.yx * 32 + tid;
+    for (uint j = 0; j < 32; j += 8)
+        if (output.x < size.y && output.y + j < size.x)
+            dst[(output.y + j) * size.y + output.x] = tile[tid.x][tid.y + j];
+}
+
+__attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, constant EffectParams& p) {
+    uchar4 result = raw;
+    uint type = p.sizes.z;
+    float2 pos = float2(xy) + 0.5f;
+    if (type >= 7) {
+        float k;
+        if (type == 7) {
+            float x = clamp(min(p.p0.y, float(xy.x) + 1) - max(p.p0.x, float(xy.x)), 0.0f, 1.0f);
+            float y = clamp(min(p.p0.w, float(xy.y) + 1) - max(p.p0.z, float(xy.y)), 0.0f, 1.0f);
+            k = x * y;
+        } else {
+            float2 point = pos - p.p0.xy;
+            float d;
+            if (p.p1.y != 0) {
+                float2 radius = max(p.p0.zw, 1e-6f);
+                d = (length(point / radius) - 1) * min(radius.x, radius.y);
+            } else {
+                float2 q = abs(point) - p.p0.zw;
+                d = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f);
+            }
+            k = clamp(0.5f - d / p.p1.x, 0.0f, 1.0f);
+            if (p.p1.z != 0) k = 1 - k;
+        }
+        if (k < 1) result = uchar4(clamp(float4(raw) * k + 0.5f, 0.0f, 255.0f));
+    } else if (raw.a != 0) {
+        float a = float(raw.a) / 255.0f;
+        float3 c = float3(raw.rgb) / 255.0f / a;
+        bool changed = true;
+        switch (type) {
+            case 1: c = (c - 0.5f) * p.p0.y + 0.5f + p.p0.x;
+                    changed = p.p0.x != 0 || p.p0.y != 1; break;
+            case 2: { float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+                      c = l + (c - l) * p.p0.x; changed = p.p0.x != 1; break; }
+            case 3: c += (1 - 2 * c) * p.p0.x; changed = p.p0.x != 0; break;
+            case 4: { float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+                      c += (l * p.color.rgb - c) * p.p0.x; changed = p.p0.x != 0; break; }
+            case 5: { float d = length(pos - p.p1.xy) / p.p0.z;
+                      float t = clamp((d - p.p0.y) / (1 - p.p0.y + 1e-6f), 0.0f, 1.0f);
+                      float f = 1 - p.p0.x * t * t * (3 - 2 * t);
+                      if (f != 1) c *= f; changed = f != 1; break; }
+            case 6: c = float3(dot(c, float3(0.2126f, 0.7152f, 0.0722f)) >= p.p0.x ? 1 : 0); break;
+        }
+        if (changed || a != 1) {
+            result = pack(float4(clamp(c, 0.0f, 1.0f) * a, a));
+        }
+    }
+    return result;
+}
+
+kernel void effect_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                         constant EffectParams* params [[buffer(2)]], constant uint& count [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * params[0].sizes.x + xy.x;
+    uchar4 result = src[index];
+    for (uint i = 0; i < count; ++i) result = effectPixel(result, xy, params[i]);
+    dst[index] = result;
+}
+
+struct RectParams {
+    uint4 sizes;
+    float4 bounds;
+    float4 color;
+};
+
+kernel void raster_rect(device uchar4* dst [[buffer(0)]], constant RectParams& p [[buffer(1)]],
+                        uint2 xy [[thread_position_in_grid]]) {
+    uint2 pos = xy + p.sizes.zw;
+    float2 coverage = clamp(min(float2(pos) + 1.0f, p.bounds.zw) - max(float2(pos), p.bounds.xy), 0.0f, 1.0f);
+    float cov = coverage.x * coverage.y;
+    if (cov <= 0.002f) return;
+    uint index = pos.y * p.sizes.x + pos.x;
+    float alpha = p.color.a * cov;
+    float4 source = float4(p.color.rgb * p.color.a, p.color.a) * cov * 255.0f;
+    dst[index] = uchar4(min(255.0f, source + float4(dst[index]) * (1.0f - alpha) + 0.5f));
+}
+
+struct ConvexParams {
+    uint4 sizes;
+    float4 color;
+    float4 shape;
+    uint4 count;
+};
+
+// Area under f(x) = clamp(1 - x, 0, 1): the part of a unit pixel right of x.
+float rightArea(float x) { return x <= 0 ? x : x >= 1 ? 0.5f : x - 0.5f * x * x; }
+
+// Exact area of a pixel inside a polygon, as the CPU accumulates it: each
+// edge adds its signed height in the pixel's row times the mean part of the
+// pixel right of it. Pixels well inside or outside the radii skip the edges.
+kernel void raster_convex(device uchar4* dst [[buffer(0)]], constant ConvexParams& p [[buffer(1)]],
+                          constant float2* pts [[buffer(2)]], constant float2* blocks [[buffer(3)]],
+                          uint2 xy [[thread_position_in_grid]]) {
+    uint2 pos = xy + p.sizes.zw;
+    float2 origin = float2(pos);
+    float d = distance(origin + 0.5f, p.shape.xy);
+    if (d - 0.75f >= p.shape.w) return;
+    float cov = 1.0f;
+    if (d + 0.75f > p.shape.z) {
+        float sum = 0;
+        // Blocks of 16 edges with their y range skip edges outside this row.
+        for (uint block = 0; block * 16 < p.count.x; ++block) {
+            if (blocks[block].y <= origin.y || blocks[block].x >= origin.y + 1) continue;
+            for (uint e = block * 16; e < min(block * 16 + 16, p.count.x); ++e) {
+                float2 a = pts[e] - origin, b = pts[e + 1 == p.count.x ? 0 : e + 1] - origin;
+                float dir = 1;
+                if (a.y > b.y) {
+                    float2 t = a;
+                    a = b, b = t;
+                    dir = -1;
+                }
+                if (b.y <= 0 || a.y >= 1 || b.y - a.y <= 1e-6f) continue;
+                float dxdy = (b.x - a.x) / (b.y - a.y);
+                float top = max(a.y, 0.0f), bottom = min(b.y, 1.0f);
+                float xa = a.x + (top - a.y) * dxdy, xb = a.x + (bottom - a.y) * dxdy;
+                // Away from the pixel the mean is exact. Dividing there would magnify rounding when
+                // both ends are far off and close together.
+                float mean = max(xa, xb) <= 0 ? 1.0f : min(xa, xb) >= 1 ? 0.0f
+                           : abs(xb - xa) < 1e-4f ? clamp(1 - 0.5f * (xa + xb), 0.0f, 1.0f)
+                                                  : (rightArea(xb) - rightArea(xa)) / (xb - xa);
+                sum += dir * (bottom - top) * mean;
+            }
+        }
+        cov = min(1.0f, abs(sum));
+    }
+    if (cov <= 0.002f) return;
+    uint index = pos.y * p.sizes.x + pos.x;
+    float alpha = p.color.a * cov;
+    float4 source = float4(p.color.rgb * p.color.a, p.color.a) * cov * 255.0f;
+    dst[index] = uchar4(min(255.0f, source + float4(dst[index]) * (1.0f - alpha) + 0.5f));
+}
+
+struct ShadowParams {
+    uint4 sizes;
+    int4 shifts;
+    float4 color;
+    float4 props;
+};
+uchar4 shadowPack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
+kernel void shadow_mask(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                         constant ShadowParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.sizes.x + xy.x;
+    float alpha = float(src[index].a) / 255.0f * p.props.x;
+    dst[index] = shadowPack(float4(p.color.rgb * alpha, alpha));
+}
+kernel void shadow_composite(device const uchar4* src [[buffer(0)]], device const uchar4* shadow [[buffer(1)]],
+                              device uchar4* dst [[buffer(2)]], constant ShadowParams& p [[buffer(3)]],
+                              uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.sizes.x + xy.x;
+    int2 shifted = int2(xy) - p.shifts.xy;
+    float4 under = 0;
+    if (all(shifted >= 0) && shifted.x < int(p.sizes.x) && shifted.y < int(p.sizes.y))
+        under = float4(shadow[shifted.y * p.sizes.x + shifted.x]) / 255.0f;
+    float4 original = float4(src[index]) / 255.0f;
+    dst[index] = shadowPack(original + under * (1.0f - original.a));
+}
+"#

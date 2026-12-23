@@ -4,7 +4,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-cli="${MESHFRAME_CLI:-$root/build/meshframe-cli}"
+cli="${MESHFRAME_CLI:-$root/bin/meshframe-cli}"
 out="${1:-$root/demo-out/paths}"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"

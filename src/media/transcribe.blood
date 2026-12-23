@@ -1,0 +1,248 @@
+/// Speech to text through the whisper-cli program from whisper.cpp.
+namespace mf.media
+
+/// whisper-cli on PATH or in the usual Homebrew places; empty when missing.
+pub fn find_whisper_cli() -> str needs { std.sys.Fs, std.sys.Env } {
+    let dirs = (std.sys.Env.var_non_empty("PATH") ?? "").split(":")
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    for d in dirs {
+        let p = "$d/whisper-cli"
+        let real = (try std.sys.Fs.resolve(p)).ok() ?? ""
+        if real.is_empty() { continue }
+        if (try std.sys.Fs.stat(real)).ok() is .Some(s) { if s.mode % 512 / 64 % 2 == 1 { return p } }
+    }
+    ""
+}
+
+/// $MESHFRAME_WHISPER_MODEL, else a large-v3-turbo model in ~/.cache/meshframe/whisper when one is
+/// there, else ggml-base.en.bin there.
+pub fn default_whisper_model() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("MESHFRAME_WHISPER_MODEL") is .Some(m) { return m }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let dir = "$home/.cache/meshframe/whisper"
+    for name in ["ggml-large-v3-turbo.bin", "ggml-large-v3-turbo-q8_0.bin", "ggml-large-v3-turbo-q5_0.bin"] {
+        if (try std.sys.Fs.exists("$dir/$name")).ok() ?? false { return "$dir/$name" }
+    }
+    "$dir/ggml-base.en.bin"
+}
+
+priv fn json_time(j: mf.core.Json, key: str) -> f64 {
+    match j.get("offsets") {
+        .Some(o) => o.num_or(key, 0.0) / 1000.0
+        .None => 0.0
+    }
+}
+
+/// Converts whisper-cli --output-json-full output. Words join the tokens between leading spaces;
+/// bracketed non-speech segments are dropped.
+pub fn parse_whisper_json(j: mf.core.Json, model: str) -> mf.model.Transcript {
+    let t = mf.model.Transcript { model: model.clone(), segments: [], words: [] }
+    let .Some(segments) = j.get("transcription") else { return t }
+    for i in 0..segments.len() {
+        let .Some(seg) = segments.at(i) else { continue }
+        let text = seg.text_or("text", "").trim().clone()
+        if text.is_empty() || (text.starts_with("[") && text.ends_with("]")) { continue }
+        t.segments.push(mf.model.Span { text, start: json_time(seg, "from"), end: json_time(seg, "to") })
+        // A segment's first token starts a word even without a space.
+        let first = true
+        let .Some(tokens) = seg.get("tokens") else { continue }
+        for k in 0..tokens.len() {
+            let .Some(tok) = tokens.at(k) else { continue }
+            let piece = tok.text_or("text", "")
+            if piece.is_empty() || piece.starts_with("[_") { continue }
+            let end = json_time(tok, "to")
+            if piece.starts_with(" ") || first {
+                let word = piece.trim().clone()
+                if !word.is_empty() {
+                    t.words.push(mf.model.Span { text: word, start: json_time(tok, "from"), end })
+                    first = false
+                }
+            } else {
+                let last = t.words.len() - 1
+                t.words[last].text.push(piece)
+                t.words[last].end = end
+            }
+        }
+    }
+    t
+}
+
+priv fn merge_spans(old: Vec<mf.model.Span>, fresh: Vec<mf.model.Span>, start: f64, end: f64) -> Vec<mf.model.Span> {
+    let out: Vec<mf.model.Span> = []
+    for s in old { if s.end <= start || s.start >= end { out.push(s.clone()) } }
+    for s in fresh { out.push(s.clone()) }
+    out.sort_by { a, b => if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal } }
+    out
+}
+
+/// Replaces the spans of `old` that overlap [start, end) with those of `fresh`.
+pub fn merge_transcript(old: mf.model.Transcript, fresh: mf.model.Transcript, start: f64, end: f64) -> mf.model.Transcript {
+    mf.model.Transcript {
+        model: fresh.model.clone()
+        segments: merge_spans(old.segments, fresh.segments, start, end)
+        words: merge_spans(old.words, fresh.words, start, end)
+    }
+}
+
+/// whisper can give several words one start and no length. Spreads each such run across its time
+/// by letter count, so every word has its own start.
+pub fn separate_shared_starts(mut words: Vec<mf.model.Span>) {
+    let shortest = 1.0 / 15.0
+    let i: u64 = 0
+    while i < words.len() {
+        let stop = i + 1
+        while stop < words.len() && words[stop].start - words[i].start < shortest { stop += 1 }
+        if stop - i > 1 {
+            let at = words[i].start
+            let end = at
+            let letters: u64 = 0
+            for k in i..stop {
+                end = std.f64.max(end, words[k].end)
+                letters += std.num.max(1, words[k].text.len())
+            }
+            let span = end - at
+            for k in i..stop {
+                let length = span * std.num.max(1, words[k].text.len()).to_f64() / letters.to_f64()
+                words[k].start = at
+                words[k].end = at + length
+                at += length
+            }
+        }
+        i = stop
+    }
+}
+
+pub struct TranscribeOptions {
+    pub model: str
+    /// Empty or "auto" detects it.
+    pub language: str
+    /// Text whisper continues from: names to spell, and a punctuated style.
+    pub prompt: str = ""
+    /// Source range in seconds; times in the result stay source times. A negative end is the end
+    /// of the file.
+    pub start: f64 = 0.0
+    pub end: f64 = -1.0
+}
+
+/// whisper-cli at work on a file's audio. It owns a process, so `poll` or `cancel` must take it.
+pub struct Transcription {
+    child: std.sys.IoChild
+    dir: str
+    model: str
+    offset: f64
+}
+
+priv const WHISPER_RATE: i64 = 16000
+
+/// 16-bit PCM bytes of mono samples.
+priv fn wav_mono(samples: [i16]) -> std.bytes.Bytes {
+    let bytes = (samples.len() * 2).to_u32()
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(36 + bytes)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(WHISPER_RATE.to_u32())
+    out.push_u32_le((WHISPER_RATE * 2).to_u32())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(bytes)
+    for s in samples { out.push_u16_le(s.to_u16()) }
+    out
+}
+
+/// Decodes the audio and starts whisper-cli on it.
+pub fn start_transcription(path: str, o: TranscribeOptions, serial: u64) -> Transcription
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, mf.native.Av } fails { MediaError } {
+    let cli = find_whisper_cli()
+    if cli.is_empty() { fail MediaError { message: "whisper-cli is not installed; install it with: brew install whisper-cpp" } }
+    if !((try std.sys.Fs.exists(o.model)).ok() ?? false) {
+        fail MediaError { message: "no whisper model at ${o.model}; download one from https://huggingface.co/ggerganov/whisper.cpp (for example ggml-base.en.bin) or pass model=PATH" }
+    }
+    let audio = try { decode_audio(path, WHISPER_RATE)? } catch { MediaError { message } => fail MediaError { message: "cannot decode audio: $message" } }
+    // whisper-cli ignores its own offset options, so cut the range here.
+    let rate = WHISPER_RATE.to_f64()
+    let frames = audio.frames()
+    let first = std.num.clamp(mf.core.lround(std.f64.max(0.0, o.start) * rate), 0, frames)
+    let last = if o.end < 0.0 { frames } else { std.num.clamp(mf.core.lround(o.end * rate), first, frames) }
+    if last <= first { fail MediaError { message: "the range has no audio" } }
+    let mono: Vec<i16> = []
+    for i in first.to_u64()..last.to_u64() {
+        let v = (audio.samples[2 * i] + audio.samples[2 * i + 1]) / 2.0
+        mono.push((std.f32.clamp(v, -1.0, 1.0) * 32767.0).to_i16())
+    }
+    let tmp = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let base: view str = if tmp.ends_with("/") { tmp[0..tmp.len() - 1] } else { tmp[0..] }
+    let dir = "$base/meshframe-whisper-${std.sys.Process.pid()}-$serial"
+    let wav = "$dir/audio.wav"
+    try {
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        std.sys.Fs.write_atomic(wav, wav_mono(mono))?
+    } catch { std.sys.IoError { .. } => fail MediaError { message: "cannot write $wav" } }
+    let cmd = std.sys.command(cli)
+    let language = if o.language.is_empty() { "auto" } else { o.language.clone() }
+    for a in ["-m", o.model.clone(), "-f", wav, "-l", language, "-ojf", "-of", "$dir/out", "-np"] { std.sys.arg(mut cmd, a) }
+    if !o.prompt.is_empty() {
+        std.sys.arg(mut cmd, "--prompt")
+        std.sys.arg(mut cmd, o.prompt)
+    }
+    let options = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: "$dir/stderr.txt" }, own_group: false, reset_sigpipe: true
+    }
+    let child = try { std.sys.spawn_io(cmd, options)? } catch {
+        std.sys.IoError { kind, .. } => {
+            remove_work(dir)
+            fail MediaError { message: "cannot run $cli: ${std.sys.IoKind.message(kind)}" }
+        }
+    }
+    Transcription { child, dir, model: o.model.clone(), offset: first.to_f64() / rate }
+}
+
+priv fn remove_work(dir: str) needs { std.sys.Fs } {
+    for name in ["audio.wav", "out.json", "stderr.txt"] { let _ = try std.sys.Fs.remove("$dir/$name") }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+pub enum SpeechStep {
+    Running(Transcription)
+    Done(mf.model.Transcript)
+}
+
+/// The transcript once whisper-cli has finished, or the transcription itself while it works.
+pub fn Transcription.poll(move t: Transcription) -> SpeechStep needs { std.sys.Fs, std.sys.Process } fails { MediaError } {
+    let exit = try { t.child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    let .Some(code) = exit else { return .Running(t) }
+    let Transcription { child, dir, model, offset } = move t
+    child.abort()
+    if !(code is .Code { code: 0 }) {
+        let log = std.text.from_utf8_lossy((try std.sys.Fs.read("$dir/stderr.txt")).ok() ?? [])
+        remove_work(dir)
+        let from = if log.len() > 2000 { log.len() - 2000 } else { 0 }
+        while from < log.len() && log.byte(from) >= 128 && log.byte(from) < 192 { from += 1 }
+        fail MediaError { message: "whisper-cli failed: ${log[from..].trim()}" }
+    }
+    let source = std.text.from_utf8_lossy((try std.sys.Fs.read("$dir/out.json")).ok() ?? [])
+    remove_work(dir)
+    let j = try { mf.core.Json.parse(source)? } catch { mf.core.BadJson { .. } => fail MediaError { message: "whisper-cli wrote no readable JSON" } }
+    let out = parse_whisper_json(j, model)
+    for i in 0..out.segments.len() {
+        out.segments[i].start += offset
+        out.segments[i].end += offset
+    }
+    for i in 0..out.words.len() {
+        out.words[i].start += offset
+        out.words[i].end += offset
+    }
+    .Done(out)
+}
+
+/// Stops whisper-cli.
+pub fn Transcription.cancel(move t: Transcription) needs { std.sys.Fs, std.sys.Process } {
+    let Transcription { child, dir, .. } = move t
+    child.abort()
+    remove_work(dir)
+}

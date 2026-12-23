@@ -1,0 +1,440 @@
+/// Loudness, peaks, silence and clipping of a mix, and speech detection.
+namespace mf.audio
+
+@derive(Copy, Eq, Show)
+pub struct TimeRange {
+    pub start: f64
+    pub end: f64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ClipRange {
+    pub start: f64
+    pub end: f64
+    /// Clipped samples, both channels.
+    pub samples: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct LoudnessStep {
+    pub time: f64
+    /// None when silent.
+    pub lufs: Option<f64>
+    /// Linear sample peak.
+    pub peak: f64
+}
+
+/// Least and greatest mono sample of a waveform column.
+@derive(Copy, Eq, Show)
+pub struct Column {
+    pub lo: f32
+    pub hi: f32
+}
+
+pub struct Analysis {
+    pub start: f64 = 0.0
+    pub duration: f64 = 0.0
+    /// LUFS, gated per ITU-R BS.1770-4.
+    pub integrated: Option<f64> = .None
+    /// LU, per EBU Tech 3342.
+    pub range: Option<f64> = .None
+    /// Linear, 4x oversampled.
+    pub true_peak: f64 = 0.0
+    pub sample_peak: f64 = 0.0
+    /// Linear, both channels.
+    pub rms: f64 = 0.0
+    pub silence: Vec<TimeRange> = []
+    pub clipping: Vec<ClipRange> = []
+    pub steps: Vec<LoudnessStep> = []
+    pub columns: Vec<Column> = []
+}
+
+@derive(Copy)
+pub struct AnalysisOptions {
+    /// Seconds per loudness step.
+    pub step: f64 = 0.5
+    /// dBFS RMS.
+    pub silence_db: f64 = -50.0
+    pub min_silence: f64 = 0.3
+    /// Waveform columns, 0 for none.
+    pub columns: i64 = 0
+}
+
+priv const ABSOLUTE_GATE: f64 = -70.0
+priv const FULL_SCALE: f32 = 0.999
+/// True-peak interpolation taps per phase.
+priv const TAPS: u64 = 12
+
+/// LUFS of a K-weighted mean square summed over channels.
+pub fn lufs_of(mean_square: f64) -> f64 {
+    if mean_square > 0.0 { -0.691 + 10.0 * std.f64.log10(mean_square) } else { std.f64.NEG_INFINITY }
+}
+
+/// Decibels of a linear amplitude.
+pub fn db_of(amplitude: f64) -> f64 {
+    if amplitude > 0.0 { 20.0 * std.f64.log10(amplitude) } else { std.f64.NEG_INFINITY }
+}
+
+/// Windowed-sinc weights for the three points between two samples, one phase after another.
+priv fn interpolation_table() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in 1..4u64 {
+        let frac = p.to_f64() / 4.0
+        let phase: Vec<f64> = []
+        let sum: f64 = 0.0
+        for k in 0..TAPS {
+            let x = k.to_f64() - 5.0 - frac
+            let sinc = if x.abs() < 1e-12 { 1.0 } else { (std.f64.PI * x).sin() / (std.f64.PI * x) }
+            let w = sinc * (0.5 * (1.0 + (std.f64.PI * x / 6.5).cos()))
+            phase.push(w)
+            sum += w
+        }
+        for w in phase { out.push((w.to_f32().to_f64() / sum).to_f32()) }
+    }
+    out
+}
+
+/// A biquad in transposed direct form II, with state for two channels.
+@derive(Copy)
+pub struct Biquad {
+    pub b0: f64 = 1.0
+    pub b1: f64 = 0.0
+    pub b2: f64 = 0.0
+    pub a1: f64 = 0.0
+    pub a2: f64 = 0.0
+    pub l1: f64 = 0.0
+    pub l2: f64 = 0.0
+    pub r1: f64 = 0.0
+    pub r2: f64 = 0.0
+}
+
+@inline
+pub fn Biquad.left(mut q: Biquad, x: f64) -> f64 {
+    let y = q.b0 * x + q.l1
+    q.l1 = q.b1 * x - q.a1 * y + q.l2
+    q.l2 = q.b2 * x - q.a2 * y
+    y
+}
+
+@inline
+pub fn Biquad.right(mut q: Biquad, x: f64) -> f64 {
+    let y = q.b0 * x + q.r1
+    q.r1 = q.b1 * x - q.a1 * y + q.r2
+    q.r2 = q.b2 * x - q.a2 * y
+    y
+}
+
+pub fn Biquad.clear(mut q: Biquad) {
+    q.l1 = 0.0
+    q.l2 = 0.0
+    q.r1 = 0.0
+    q.r2 = 0.0
+}
+
+/// Measures interleaved stereo pushed in order.
+pub struct Analyzer {
+    rate: f64
+    start: f64
+    total: i64
+    options: AnalysisOptions
+    out: Analysis
+    shelf: Biquad
+    highpass: Biquad
+    done: i64
+    table: Vec<f32>
+
+    // 100 ms K-weighted sub-blocks: mean square summed over channels.
+    sub_len: i64
+    sub_fill: i64
+    sub_sum: f64
+    sub_blocks: Vec<f64>
+
+    // The last taps of each channel, written twice so a window is always contiguous.
+    history_l: Vec<f32>
+    history_r: Vec<f32>
+    history_pos: u64
+
+    sum_squares: f64
+
+    // 10 ms windows for silence.
+    win_len: i64
+    win_fill: i64
+    win_sum: f64
+    silent_since: i64
+    silence_power: f64
+
+    clip_end: i64
+
+    step_len: i64
+    step_fill: i64
+    step_sum: f64
+    step_peak: f64
+}
+
+/// `start` is the time of the first frame and `frames` the total count, which places the columns.
+pub fn Analyzer.new(rate: i64, start: f64, frames: i64, options: AnalysisOptions) -> Analyzer {
+    let fs = rate.to_f64()
+    // K-weighting (ITU-R BS.1770-4) for any sample rate, designed as in libebur128: a high shelf,
+    // then a high pass. At 48 kHz these give the coefficients published in the recommendation.
+    let k = (std.f64.PI * 1681.974450955533 / fs).tan()
+    let q = 0.7071752369554196
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    let shelf = Biquad {
+        b0: (vh + vb * k / q + k * k) / a0, b1: 2.0 * (k * k - vh) / a0, b2: (vh - vb * k / q + k * k) / a0
+        a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0
+    }
+    let hk = (std.f64.PI * 38.13547087602444 / fs).tan()
+    let hq = 0.5003270373238773
+    let h0 = 1.0 + hk / hq + hk * hk
+    let highpass = Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (hk * hk - 1.0) / h0, a2: (1.0 - hk / hq + hk * hk) / h0 }
+    let columns: Vec<Column> = Vec.filled(std.num.max(options.columns, 0).to_u64(), Column { lo: std.f32.MAX, hi: std.f32.MIN })
+    Analyzer {
+        rate: fs, start, total: frames, options
+        out: Analysis { start, duration: frames.to_f64() / fs, columns }
+        shelf, highpass, done: 0, table: interpolation_table()
+        sub_len: std.num.max(1, mf.core.lround(fs * 0.1)), sub_fill: 0, sub_sum: 0.0, sub_blocks: []
+        history_l: Vec.filled(TAPS * 2, 0.0), history_r: Vec.filled(TAPS * 2, 0.0), history_pos: 0
+        sum_squares: 0.0
+        win_len: std.num.max(1, mf.core.lround(fs * 0.01)), win_fill: 0, win_sum: 0.0, silent_since: -1
+        silence_power: std.f64.pow(10.0, options.silence_db / 10.0)
+        clip_end: -1
+        step_len: std.num.max(1, mf.core.lround(fs * options.step)), step_fill: 0, step_sum: 0.0, step_peak: 0.0
+    }
+}
+
+priv fn Analyzer.time(a: Analyzer, frame: i64) -> f64 { a.start + frame.to_f64() / a.rate }
+
+pub fn Analyzer.push(mut a: Analyzer, stereo: [f32]) {
+    let columns = a.out.columns.len()
+    for i in 0..stereo.len() / 2 {
+        let l = stereo[2 * i]
+        let r = stereo[2 * i + 1]
+        let dl = l.to_f64()
+        let dr = r.to_f64()
+        let sl = a.shelf.left(dl)
+        let sr = a.shelf.right(dr)
+        let kl = a.highpass.left(sl)
+        let kr = a.highpass.right(sr)
+        let k = kl * kl + kr * kr
+        a.sub_sum += k
+        a.step_sum += k
+
+        let al = l.abs()
+        let ar = r.abs()
+        let peak = std.f32.max(al, ar).to_f64()
+        a.out.sample_peak = std.f64.max(a.out.sample_peak, peak)
+        a.step_peak = std.f64.max(a.step_peak, peak)
+        let sq = dl * dl + dr * dr
+        a.sum_squares += sq
+        a.win_sum += sq / 2.0
+
+        // True peak: interpolate between the middle taps of the history.
+        let at = a.history_pos
+        a.history_l[at] = l
+        a.history_l[at + TAPS] = l
+        a.history_r[at] = r
+        a.history_r[at + TAPS] = r
+        a.history_pos = (at + 1) % TAPS
+        let tp = peak
+        for p in 0..3u64 {
+            let yl: f64 = 0.0
+            let yr: f64 = 0.0
+            for t in 0..TAPS {
+                let w = a.table[p * TAPS + t]
+                yl += (w * a.history_l[a.history_pos + t]).to_f64()
+                yr += (w * a.history_r[a.history_pos + t]).to_f64()
+            }
+            tp = std.f64.max(tp, std.f64.max(yl.abs(), yr.abs()))
+        }
+        a.out.true_peak = std.f64.max(a.out.true_peak, tp)
+
+        // Clipping: runs of full-scale samples, merged across gaps under 10 ms.
+        let clipped: i64 = (if al >= FULL_SCALE { 1 } else { 0 }) + (if ar >= FULL_SCALE { 1 } else { 0 })
+        if clipped > 0 {
+            let end = a.time(a.done + 1)
+            if a.clip_end >= 0 && a.done - a.clip_end <= a.win_len {
+                let last = a.out.clipping.len() - 1
+                a.out.clipping[last].end = end
+                a.out.clipping[last].samples += clipped
+            } else {
+                let from = a.time(a.done)
+                a.out.clipping.push(ClipRange { start: from, end, samples: clipped })
+            }
+            a.clip_end = a.done
+        }
+
+        if columns > 0 && a.total > 0 {
+            let col = std.num.min(columns - 1, (a.done.to_f64() * columns.to_f64() / a.total.to_f64()).to_u64())
+            let m = (l + r) / 2.0
+            a.out.columns[col].lo = std.f32.min(a.out.columns[col].lo, m)
+            a.out.columns[col].hi = std.f32.max(a.out.columns[col].hi, m)
+        }
+
+        a.sub_fill += 1
+        if a.sub_fill == a.sub_len {
+            a.sub_blocks.push(a.sub_sum / a.sub_fill.to_f64())
+            a.sub_sum = 0.0
+            a.sub_fill = 0
+        }
+        a.win_fill += 1
+        if a.win_fill == a.win_len { a.end_window(a.done + 1) }
+        a.step_fill += 1
+        if a.step_fill == a.step_len { a.end_step(a.done + 1) }
+        a.done += 1
+    }
+}
+
+priv fn Analyzer.end_window(mut a: Analyzer, end: i64) {
+    let first = end - a.win_fill
+    let silent = a.win_sum / a.win_fill.to_f64() < a.silence_power
+    if silent && a.silent_since < 0 { a.silent_since = first }
+    if !silent && a.silent_since >= 0 {
+        a.end_silence(first)
+        a.silent_since = -1
+    }
+    a.win_sum = 0.0
+    a.win_fill = 0
+}
+
+priv fn Analyzer.end_silence(mut a: Analyzer, end: i64) {
+    if (end - a.silent_since).to_f64() / a.rate < a.options.min_silence { return }
+    let range = TimeRange { start: a.time(a.silent_since), end: a.time(end) }
+    a.out.silence.push(range)
+}
+
+priv fn Analyzer.end_step(mut a: Analyzer, end: i64) {
+    let l = lufs_of(a.step_sum / a.step_fill.to_f64())
+    let step = LoudnessStep { time: a.time(end - a.step_fill), lufs: if l > ABSOLUTE_GATE { .Some(l) } else { .None }, peak: a.step_peak }
+    a.out.steps.push(step)
+    a.step_sum = 0.0
+    a.step_peak = 0.0
+    a.step_fill = 0
+}
+
+/// Power mean of the blocks above a gate, in LUFS.
+priv fn gated_loudness(energies: Vec<f64>, gate: f64) -> Option<f64> {
+    let sum: f64 = 0.0
+    let n: u64 = 0
+    for e in energies {
+        if lufs_of(e) > gate {
+            sum += e
+            n += 1
+        }
+    }
+    if n == 0 { .None } else { .Some(lufs_of(sum / n.to_f64())) }
+}
+
+/// `v` is sorted.
+priv fn percentile(v: Vec<f64>, q: f64) -> f64 {
+    let pos = q * (v.len() - 1).to_f64()
+    let i = pos.to_u64()
+    let f = pos - i.to_f64()
+    if i + 1 < v.len() { v[i] * (1.0 - f) + v[i + 1] * f } else { v[i] }
+}
+
+pub fn Analyzer.finish(move m: Analyzer) -> Analysis {
+    let a = m
+    if a.win_fill > 0 { a.end_window(a.done) }
+    if a.silent_since >= 0 { a.end_silence(a.done) }
+    if a.step_fill > 0 { a.end_step(a.done) }
+    // A partial sub-block would skew the 400 ms blocks, so it is dropped.
+
+    // Integrated loudness: 400 ms blocks every 100 ms, absolute then relative gate.
+    let blocks: Vec<f64> = []
+    let i: u64 = 0
+    while i + 4 <= a.sub_blocks.len() {
+        blocks.push((a.sub_blocks[i] + a.sub_blocks[i + 1] + a.sub_blocks[i + 2] + a.sub_blocks[i + 3]) / 4.0)
+        i += 1
+    }
+    if gated_loudness(blocks, ABSOLUTE_GATE) is .Some(ungated) {
+        a.out.integrated = gated_loudness(blocks, std.f64.max(ABSOLUTE_GATE, ungated - 10.0))
+    }
+
+    // Loudness range: 3 s blocks every 100 ms, gated, 10th to 95th percentile.
+    let short_term: Vec<f64> = []
+    i = 0
+    while i + 30 <= a.sub_blocks.len() {
+        let sum: f64 = 0.0
+        for j in i..i + 30 { sum += a.sub_blocks[j] }
+        short_term.push(sum / 30.0)
+        i += 1
+    }
+    if gated_loudness(short_term, ABSOLUTE_GATE) is .Some(ungated) {
+        let kept: Vec<f64> = []
+        for e in short_term {
+            let l = lufs_of(e)
+            if l > ABSOLUTE_GATE && l > ungated - 20.0 { kept.push(l) }
+        }
+        kept.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        if !kept.is_empty() { a.out.range = .Some(percentile(kept, 0.95) - percentile(kept, 0.10)) }
+    }
+    a.out.rms = if a.done > 0 { (a.sum_squares / (2.0 * a.done.to_f64())).sqrt() } else { 0.0 }
+    for c in 0..a.out.columns.len() {
+        if a.out.columns[c].lo > a.out.columns[c].hi { a.out.columns[c] = Column { lo: 0.0, hi: 0.0 } }
+    }
+    a.out
+}
+
+@derive(Copy)
+pub struct SpeechOptions {
+    /// Mono RMS in 20 ms windows below this is quiet.
+    pub quiet_db: f64 = -40.0
+    /// Quiet at least this long is a pause; shorter pauses stay.
+    pub min_pause: f64 = 0.5
+    /// Seconds kept on each side of a removed pause.
+    pub pad: f64 = 0.07
+    /// Spoken ranges no longer than this are dropped.
+    pub shortest: f64 = 0.12
+}
+
+/// Splits [start, end) of interleaved stereo into the spoken ranges between its pauses, each
+/// padded into the pause on both sides. Times are seconds of the buffer.
+pub fn spoken_ranges(stereo: [f32], rate: i64, from_time: f64, to_time: f64, o: SpeechOptions) -> Vec<TimeRange> {
+    let start = std.f64.max(0.0, from_time)
+    let end = std.f64.min(to_time, (stereo.len() / 2).to_f64() / rate.to_f64())
+    if end <= start { return [] }
+    let window = std.num.max(1, rate / 50)
+    let step = window.to_f64() / rate.to_f64()
+    let last = mf.core.lround(end * rate.to_f64())
+    let limit = std.f64.pow(10.0, o.quiet_db / 20.0)
+    let quiet: Vec<bool> = []
+    let k = mf.core.lround(start * rate.to_f64())
+    while k + window <= last {
+        let sum: f64 = 0.0
+        for i in k.to_u64()..(k + window).to_u64() {
+            let m = 0.5 * (stereo[i * 2] + stereo[i * 2 + 1]).to_f64()
+            sum += m * m
+        }
+        quiet.push((sum / window.to_f64()).sqrt() < limit)
+        k += window
+    }
+    let cuts: Vec<TimeRange> = [TimeRange { start, end }]
+    let at: u64 = 0
+    while at < quiet.len() {
+        if !quiet[at] {
+            at += 1
+            continue
+        }
+        let j = at
+        while j < quiet.len() && quiet[j] { j += 1 }
+        let from = start + at.to_f64() * step
+        // Quiet to the end of the range.
+        let to = if j == quiet.len() { end } else { start + j.to_f64() * step }
+        at = j
+        if to - from < o.min_pause - 1e-9 { continue }
+        let c = cuts.len() - 1
+        if from <= cuts[c].start {
+            cuts[c].start = std.f64.max(cuts[c].start, to - o.pad)
+        } else if to >= cuts[c].end {
+            cuts[c].end = std.f64.min(cuts[c].end, from + o.pad)
+        } else {
+            let tail = cuts[c].end
+            cuts[c].end = from + o.pad
+            cuts.push(TimeRange { start: to - o.pad, end: tail })
+        }
+    }
+    cuts.retain { r => r.end - r.start > o.shortest }
+    cuts
+}

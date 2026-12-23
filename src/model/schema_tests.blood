@@ -1,0 +1,97 @@
+namespace mf.model
+
+priv fn spec_json(s: PropSpec) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_text("name", s.name)
+    j.put_text("type", prop_type_name(s.kind))
+    j.set("default", value_to_json(s.def))
+    if s.kind == .Number {
+        j.put_num("min", s.min)
+        j.put_num("max", s.max)
+        j.put_num("step", s.step)
+        if !s.unit.is_empty() { j.put_text("unit", s.unit) }
+    }
+    if !s.choices.is_empty() {
+        let list = mf.core.Json.list()
+        for c in s.choices { list.push(.Text(c.clone())) }
+        j.set("choices", list)
+    }
+    if !s.animatable { j.put_bool("animatable", false) }
+    j
+}
+
+priv fn specs_json(specs: Vec<PropSpec>) -> mf.core.Json {
+    let list = mf.core.Json.list()
+    for s in specs { list.push(spec_json(s)) }
+    list
+}
+
+priv fn effects_json(set: EffectSet) -> mf.core.Json {
+    let list = mf.core.Json.list()
+    for e in effect_specs(set) {
+        let j = mf.core.Json.object()
+        j.put_text("type", e.kind)
+        j.put_text("label", e.label)
+        j.set("params", specs_json(e.props))
+        list.push(j)
+    }
+    list
+}
+
+priv fn clip_json(kind: ClipKind, track: TrackKind) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_text("kind", clip_kind_name(kind))
+    j.put_text("track", track_kind_name(track))
+    j.set("props", specs_json(clip_prop_specs(kind, track)))
+    j
+}
+
+test "the tables match what the C++ version's schema command printed" {
+    let j = mf.core.Json.object()
+    let clips = mf.core.Json.list()
+    clips.push(clip_json(.Text, .Video))
+    clips.push(clip_json(.Solid, .Video))
+    clips.push(clip_json(.Path, .Video))
+    clips.push(clip_json(.Generator, .Video))
+    clips.push(clip_json(.Media, .Video))
+    clips.push(clip_json(.Media, .Audio))
+    clips.push(clip_json(.Synth, .Audio))
+    j.set("clips", clips)
+    j.set("videoEffects", effects_json(.Video))
+    j.set("audioEffects", effects_json(.Audio))
+    j.set("transitions", effects_json(.Transition))
+    provide { std.sys.Host } {
+        assert "${j.dump()}\n" == std.sys.Fs.read_text("src/model/testdata/schema.json")?
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scale_top() -> f64 { if find_clip_prop(.Text, .Video, "scale") is .Some(s) { s.max } else { 0.0 } }
+
+@budget(max_heap_allocs: 0)
+priv fn cutoff_top() -> f64 { if find_effect_prop(.Audio, "lowpass", "cutoff") is .Some(s) { s.max } else { 0.0 } }
+
+test "finding a number property allocates nothing" {
+    assert scale_top() == 10.0 && cutoff_top() == 20000.0
+    assert find_clip_prop(.Media, .Audio, "fit").is_none() && find_clip_prop(.Media, .Video, "fit").is_some()
+    assert find_clip_prop(.Group, .Video, "blend").is_some() && find_effect(.Video, "gain").is_none()
+}
+
+priv fn coerced(name: str, v: mf.core.Value) -> str {
+    let .Some(s) = find_clip_prop(.Text, .Video, name) else { return "no spec" }
+    let out = s.coerce(v) catch { EditError { message } => return message.clone() }
+    "${mf.core.type_name(out)} ${mf.core.describe(out)}"
+}
+
+test "values convert to their property's type or say why not" {
+    assert coerced("x", .Text("12.5px")) == "number 12.5"
+    assert coerced("x", .Text("wide")) == "invalid value for x: wide"
+    assert coerced("x", .None) == "invalid value for x: -"
+    assert coerced("color", .Text("#ff0000")) == "color #ff0000"
+    assert coerced("color", .Number(1.0)) == "color #ffffff"
+    assert coerced("color", .Text("red")) == "invalid value for color: red"
+    assert coerced("blend", .Text("screen")) == "string screen"
+    assert coerced("blend", .Text("overlay")) == "invalid value for blend: overlay"
+    assert coerced("blend", .Number(1.0)) == "invalid value for blend: 1"
+    assert coerced("text", .Number(12.5)) == "string 12.5"
+}

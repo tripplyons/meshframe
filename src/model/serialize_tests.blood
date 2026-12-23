@@ -1,0 +1,176 @@
+namespace mf.model
+
+priv const DATA: str = "src/model/testdata"
+
+/// A fixture with `@DIR@` replaced by the folder the C++ version would have saved it in.
+priv fn data_file(name: str, dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("$DATA/$name")?.replace("@DIR@", dir)
+}
+
+/// Runs the edits that made testdata/edited.json in the C++ version, one call per command there.
+priv fn edited(dir: str) -> Project fails { EditError, mf.core.BadJson } {
+    let p = Project.make_default()
+    for _ in 0..2u64 {
+        let _ = p.add_media(MediaSource {
+            path: "$dir/media/clip.mp4", kind: .Video, duration: 10.0, width: 64, height: 36, fps: 30.0,
+            has_video: true, has_audio: true, sample_rate: 44100, channels: 1,
+            file_size: 112851, file_time: 1798052588723628476,
+        })?
+    }
+    let _ = p.add_media_clips(6, 2.0)?
+    let title = p.add_clip(Clip { kind: .Text, track: 4, start: 0.0, duration: 4.0, name: "title" })?
+    p.set_prop_constant(title, "color", .Text("#ff8000"))?
+    let size = mf.core.Json.parse("{\"curve\":[[0,40],{\"t\":1,\"v\":96,\"ease\":\"ease-out-back\"},{\"t\":2.5,\"v\":80,\"interp\":\"hold\"}]}")?
+    p.set_prop(title, "size", property_from_json(size)?)?
+    p.set_prop_constant(title, "text", .Text("Hello"))?
+    p.set_prop_constant(title, "y", .Number(-120.0))?
+    let _ = p.add_clip(Clip { kind: .Solid, track: 3, start: 0.0, duration: 1.5 })?
+    let shape = p.add_clip(Clip { kind: .Path, track: 5, start: 1.0, duration: 3.0 })?
+    p.set_prop(shape, "fill", property_from_json(mf.core.Json.parse("[1,0.5,0,0.25]")?)?)?
+    p.set_prop_constant(shape, "shape", .Text("ellipse"))?
+    p.set_prop_constant(shape, "strokeMiterLimit", .Number(7.0))?
+    p.set_prop_constant(shape, "width", .Number(300.0))?
+    let synth = p.add_clip(Clip { kind: .Synth, track: 2, start: 0.0, duration: 2.0 })?
+    p.set_prop_constant(synth, "synth", .Text("beep"))?
+    let _ = p.add_clip(Clip { kind: .Group, track: 5, start: 0.0, duration: 5.0, name: "rig" })?
+    let _ = p.add_track(.Video)
+    let _ = p.add_track(.Audio)
+    let _ = p.add_track(.Audio, "A1")
+    p.set_track(1, TrackFlags { gain: .Some(-3.5), limit: .Some(.Some(-1.0)) })?
+    p.set_track(3, TrackFlags { hidden: .Some(true), name: .Some("Main") })?
+    p.move_track(5, 0)?
+    p.set_prop_expr(title, "x", "sin(t) * 100")?
+    let i = p.set_keyframe(title, "opacity", 0.0, 0.0)?
+    p.set_keyframe_ease(title, "opacity", i, .Bezier, 0.42, 0.0, 1.0, 1.0)?
+    let _ = p.set_keyframe(title, "opacity", 1.0, 1.0)?
+    let _ = p.set_keyframe(title, "opacity", 3.0, 0.33, .Some(.Hold))?
+    let _ = p.split_clip(title, 2.25)?
+    assert p.split_clip(9, 5.1)? == [21, 22]
+    let tr = p.add_transition(9, 21, "wipe", 0.4)?
+    p.set_transition(tr, .None, .Some(0.6))?
+    p.set_prop_constant(tr, "direction", .Text("up"))?
+    let blur = p.add_effect(9, false, "blur")?
+    let tint = p.add_effect(9, false, "tint", 0)?
+    let _ = p.add_effect(0, true, "compressor")?
+    let low = p.add_effect(22, true, "lowpass")?
+    let _ = p.add_effect(0, true, "eq", 0)?
+    p.set_effect_enabled(blur, false)?
+    p.move_effect(tint, 5)?
+    p.set_prop_constant(low, "cutoff", .Text("440.5hz"))?
+    p.set_prop_constant(tint, "color", .Number(0.25))?
+    let _ = p.add_marker("", 3.0, "Intro")?
+    let _ = p.add_marker("drop", 1.5)?
+    let _ = p.add_marker("", 9.0)?
+    p.set_signal("beat", .Expr("floor(t * 2)"))?
+    p.set_signal("level", .Constant(.Number(3.0)))?
+    p.ripple_trim_clip(9, 2.5, 2.0)?
+    p.set_clip_speed(22, 1.5)?
+    let inserted = p.add_clip(Clip { kind: .Text, track: 3, start: 2.75, duration: 0.5 })?
+    p.ripple_insert([inserted])?
+    p.remove_clip(12)?
+    let _ = p.add_clip(Clip { kind: .Solid, track: 16, start: 30.0, duration: 1.0 })?
+    let _ = p.add_marker("late", 28.0)?
+    assert p.close_gaps(0.0, 40.0)?.len() == 1
+    p.move_clip(shape, 0.1, .Some(4))?
+    p.unlink_clip(21)?
+    p.remove_keyframe(title, "opacity", 0.0)?
+    let background = mf.core.parse_color("#10203040") ?? p.settings.background
+    p.set_settings(Settings { width: 1280, height: 720, fps: 29.97, background })?
+    p.set_script("-- quote \" tab\t back\\slash\nreturn \u{e9}\n")
+    p
+}
+
+test "the same edits save the same bytes as the C++ version" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mf_edits") { raw =>
+            let dir = std.sys.Fs.resolve(raw)?
+            std.sys.Fs.make_dir_all("$dir/media")?
+            std.sys.write_text("$dir/media/clip.mp4", "x")?
+            let p = edited(dir)?
+            save_project(p, "$dir/p.mfproj")?
+            assert std.sys.Fs.read_text("$dir/p.mfproj")? == data_file("edited.json", dir)?
+            assert !std.sys.Fs.exists("$dir/p.mfproj.tmp")?
+            // Loading gives the project back, with colors rounded to 8 bits.
+            assert project_to_json(load_project("$dir/p.mfproj")?) == project_to_json(p)
+        }?
+    }
+}
+
+test "a hand-written file loads with defaults and saves as the C++ version saved it" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mf_hand") { raw =>
+            let dir = std.sys.Fs.resolve(raw)?
+            std.sys.write_text("$dir/h.mfproj", data_file("hand.json", dir)?)?
+            let p = load_project("$dir/h.mfproj")?
+            assert p.next_id == 64 && p.markers[0].name == "a" && p.markers[1].name == "b"
+            save_project(p, "$dir/h.mfproj")?
+            assert std.sys.Fs.read_text("$dir/h.mfproj")? == data_file("hand_saved.json", dir)?
+        }?
+    }
+}
+
+test "media paths survive moves" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("mf_moves") { raw =>
+            let dir = std.sys.Fs.resolve(raw)?
+            std.sys.Fs.make_dir_all("$dir/repo/broll")?
+            std.sys.Fs.make_dir_all("$dir/repo/videos/demo")?
+            std.sys.Fs.make_dir_all("$dir/elsewhere")?
+            std.sys.write_text("$dir/repo/broll/clip.mp4", "x")?
+            let media = "$dir/repo/broll/clip.mp4"
+            let p = Project.make_default()
+            let _ = p.add_media(MediaSource { path: media.clone(), has_video: true })?
+            let file = "$dir/repo/videos/demo/demo.mfproj"
+            save_project(p, file)?
+            let saved = mf.core.Json.parse(std.sys.Fs.read_text(file)?)?
+            let m = need_item(need_key(saved, "media")?, 0)?
+            assert need_text(need_key(m, "path")?)? == "../../broll/clip.mp4"
+            assert need_text(need_key(m, "absolutePath")?)? == media
+            assert load_project(file)?.media[0].path == media
+
+            // The project moves without its media: the absolute path still finds them.
+            let _ = std.sys.Fs.copy_file(file, "$dir/elsewhere/demo.mfproj")?
+            assert load_project("$dir/elsewhere/demo.mfproj")?.media[0].path == media
+
+            // The project moves with its media: the relative path finds them.
+            std.sys.Fs.rename("$dir/repo", "$dir/moved")?
+            assert load_project("$dir/moved/videos/demo/demo.mfproj")?.media[0].path == "$dir/moved/broll/clip.mp4"
+        }?
+    }
+}
+
+/// What loading `text` as a project fails with.
+priv fn refusal(text: str) -> str {
+    let j = mf.core.Json.parse(text) catch { mf.core.BadJson { message } => return message.clone() }
+    let _ = project_from_json(j) catch { EditError { message } => return message.clone() }
+    "ok"
+}
+
+priv fn clip_refusal(rest: str) -> str { refusal("{\"format\":\"meshframe\",\"clips\":[{\"id\":1,\"track\":2,$rest}]}") }
+
+test "broken projects are refused with the C++ version's messages" {
+    assert refusal("[]") == "[json.exception.type_error.306] cannot use value() with array"
+    assert refusal("{\"format\":\"x\"}") == "not a meshframe project"
+    assert refusal("{\"format\":\"meshframe\",\"version\":2}") == "project was saved by a newer meshframe"
+    assert refusal("{\"format\":\"meshframe\",\"clips\":[{\"id\":1}]}") == "[json.exception.out_of_range.403] key 'track' not found"
+    assert refusal("{\"format\":\"meshframe\",\"clips\":[{\"id\":\"1\"}]}") == "[json.exception.type_error.302] type must be number, but is string"
+    assert refusal("{\"format\":\"meshframe\",\"clips\":[3]}") == "[json.exception.type_error.304] cannot use at() with number"
+    assert refusal("{\"format\":\"meshframe\",\"name\":4}") == "[json.exception.type_error.302] type must be string, but is number"
+    assert refusal("{\"format\":\"meshframe\",\"settings\":[]}") == "[json.exception.type_error.306] cannot use value() with array"
+    assert refusal("{\"format\":\"meshframe\",\"media\":[{\"id\":1,\"hasVideo\":1}]}") == "[json.exception.type_error.302] type must be boolean, but is number"
+    assert refusal("{\"format\":\"meshframe\",\"signals\":[{\"name\":\"a\"}]}") == "[json.exception.out_of_range.403] key 'value' not found"
+    assert clip_refusal("\"kind\":\"zz\"") == "unknown clip kind"
+    assert clip_refusal("\"props\":{\"x\":{}}") == "property object needs 'curve', 'expr', or 'value'"
+    assert clip_refusal("\"props\":{\"x\":{\"curve\":3}}") == "curve must be an array of keys"
+    assert clip_refusal("\"props\":{\"x\":{\"curve\":[{\"t\":1,\"v\":0,\"bezier\":[1,2]}]}}") == "[json.exception.out_of_range.401] array index 2 is out of range"
+    assert clip_refusal("\"props\":{\"x\":{\"curve\":[{\"t\":1,\"v\":0,\"ease\":\"zip\"}]}}") == "unknown ease zip"
+}
+
+test "files that cannot be read or written say so" {
+    provide { std.sys.Host } {
+        let gone = try load_project("/nowhere/x.mfproj")
+        assert gone is .Err(e) && e.message == "cannot open /nowhere/x.mfproj"
+        let blocked = try save_project(Project {}, "/nowhere/x.mfproj")
+        assert blocked is .Err(e) && e.message == "cannot write /nowhere/x.mfproj"
+    }
+}

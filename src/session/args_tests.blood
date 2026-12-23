@@ -1,0 +1,54 @@
+namespace mf.session
+
+priv fn sample() -> mf.model.Project fails { mf.model.EditError } {
+    let p = mf.model.Project.make_default()
+    let _ = p.add_clip(mf.model.Clip { track: p.tracks[p.track_named("V1") ?? 0].id, kind: .Solid, name: "bg", start: 1.0, duration: 4.0 })?
+    let _ = p.add_marker("beat", 2.5, "")?
+    p
+}
+
+/// The error of a request to `clip.add`, or its arguments as JSON.
+priv fn read(words: Vec<str>) -> str fails { mf.model.EditError } {
+    let p = sample()?
+    for c in COMMANDS {
+        if c.name != "clip.add" { continue }
+        match (try read_args(c, request_from_words(words, ""), "/work", p)) {
+            .Ok(a) => return a.dump()
+            .Err(e) => return e.message
+        }
+    }
+    ""
+}
+
+test "lines split like shell words" {
+    assert split_words("a 'b c' \"d \\\"e\\\"\" f\\ g") == ["a", "b c", "d \"e\"", "f g"]
+    assert split_words("x=\"1 2\"  ''") == ["x=1 2", ""]
+}
+
+test "arguments take values by position and by name" {
+    let given = read(["clip.add", "solid", "V1", "bg.end", "duration=12f", "name=x=y"])?
+    assert given == "{\"duration\":0.4,\"kind\":\"solid\",\"name\":\"x=y\",\"start\":5.0,\"track\":\"V1\"}"
+    assert read(["clip.add", "solid", "V1", "@beat+1", "1"])?.contains("\"start\":3.5")
+    assert read(["clip.add", "solid", "V1", "0:01.5", "1"])?.contains("\"start\":1.5")
+    assert read(["clip.add"])? == "missing argument 'kind'; usage: clip.add <kind> <track> <start> <duration> [name] [props] [insert]"
+}
+
+test "clips, tracks and markers resolve by id or name" {
+    let p = sample()?
+    let id = p.clips[0].id
+    assert resolve_clip(p, .Text("bg"))? == id && resolve_clip(p, .Int(id.to_i64()))? == id
+    assert resolve_marker(p, .Text("@beat"))? == p.markers[0].id
+    let .Err(e) = try resolve_clip(p, .Text("nope")) else { assert false; return }
+    assert e.message == "no clip named 'nope'"
+}
+
+test "the command table is sorted and names are unique" {
+    for i in 1..COMMANDS.len() { assert COMMANDS[i - 1].name.cmp(COMMANDS[i].name) is .Less }
+}
+
+test "paths and globs" {
+    assert tidy_path("/a/./b/../c//d") == "/a/c/d"
+    assert extension("/x/a.b.mfproj") == ".mfproj" && extension("/x/.hidden") == "" && file_name("/x/y.z") == "y.z"
+    assert glob_matches("*.png", "a/b.png") && glob_matches("t?p", "tip") && glob_matches("[a-c]x", "bx") && glob_matches("[!a-c]x", "dx")
+    assert !glob_matches("*.png", "a.jpg") && !glob_matches("[a-c]x", "dx") && !glob_matches("", "a")
+}

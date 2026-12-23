@@ -1,0 +1,68 @@
+namespace mf.session
+
+/// Runs the server until `client` has a whole line, and returns it.
+priv fn reply_to(mut server: Server, mut s: Session, client: std.os.Fd) -> str
+    needs { mf.native.Machine, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..2000 {
+        let _ = server.poll(mut s, 1000000)
+        let answers = s.tick()
+        server.answer(s, answers)
+        if std.sys.Net.readable(client)? > 0 { let _ = std.sys.Net.recv_upto(client, mut got, 65536)? }
+        if got.len() > 0 && got.byte(got.len() - 1) == '\n' { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Two clients at once: `a` waits for a change that `b` makes. Returns their replies in order.
+priv fn two_clients(mut server: Server, mut s: Session, a: std.os.Fd, b: std.os.Fd) -> Vec<str>
+    needs { mf.native.Machine, std.sys.Unix, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Net.send(a, "{\"cmd\":\"wait\",\"args\":{\"timeout\":30},\"id\":1}\n")?
+    // This client is done sending but still gets its reply.
+    std.sys.Net.shutdown_write(a)?
+    let _ = server.poll(mut s, 100000000)
+    std.sys.Net.send(b, "nonsense\n")?
+    let refused = reply_to(mut server, mut s, b)?
+    std.sys.Net.send(b, "{\"cmd\":\"marker.add\",\"argv\":[\"m\",\"1\"]}\n")?
+    let added = reply_to(mut server, mut s, b)?
+    [refused, added, reply_to(mut server, mut s, a)?]
+}
+
+test "a server answers several clients, late replies included" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        // A short folder: socket paths have a length limit.
+        let dir = std.test.TempDir.new_in("/tmp", "mf")?
+        defer { dir.close_quiet() }
+        let server = Server.start(dir.path(), "headless")?
+        let s = Session.new()
+        let found = list_sessions(dir.path())
+        assert found.len() == 1 && found[0].socket == server.path && found[0].kind == "headless"
+        let a = try std.sys.Unix.connect(server.path)
+        let replies: Vec<str> = []
+        if move a is .Ok(x) {
+            let b = try std.sys.Unix.connect(server.path)
+            if move b is .Ok(y) {
+                replies = (try two_clients(mut server, mut s, x, y)).ok() ?? []
+                let _ = try std.sys.Net.close(move y)
+            }
+            let _ = try std.sys.Net.close(move x)
+        }
+        s.close()
+        server.stop()
+        assert replies.len() == 3
+        assert replies[0] == "{\"error\":\"request is not valid JSON\",\"ok\":false}\n"
+        assert replies[1].contains("\"name\":\"m\"")
+        assert replies[2].starts_with("{\"id\":1,\"ok\":true,")
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "files of dead sessions are removed" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let path = std.path.join(dir.path(), "99999999.json")
+        write_bytes(path, "{\"pid\":99999999,\"kind\":\"editor\",\"socket\":\"/nope.sock\"}\n")?
+        assert list_sessions(dir.path()).is_empty() && !exists(path)
+    }
+}

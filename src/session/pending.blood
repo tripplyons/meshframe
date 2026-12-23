@@ -1,0 +1,192 @@
+/// Requests that are answered later: waits, exports and transcriptions. `Session.tick` moves them on.
+namespace mf.session
+
+/// Who asked: the server's number for the client, and the request's own id.
+pub struct ReplyTo {
+    pub client: u64
+    pub id: mf.core.Json
+}
+
+pub struct Answer {
+    pub client: u64
+    pub reply: mf.core.Json
+}
+
+pub struct Pending {
+    pub to: ReplyTo
+    pub work: Work
+}
+
+/// whisper-cli at work on a media file.
+struct MediaSpeech {
+    job: mf.media.Transcription
+    media: u64
+    /// With a range, the words outside it stay.
+    old: Option<mf.model.Transcript>
+    start: f64
+    end: f64
+}
+
+/// The timeline's mix on its way through a WAV file to whisper-cli.
+struct MixSpeech {
+    mix: mf.engine.ExportJob
+    path: str
+    start: f64
+    end: f64
+    options: mf.media.TranscribeOptions
+    serial: u64
+    job: Option<mf.media.Transcription>
+}
+
+pub enum Work {
+    /// For a change after revision `since`, until the clock reads `deadline`.
+    Change { since: i64, deadline: u64 }
+    Export
+    Media(MediaSpeech)
+    Mix(MixSpeech)
+}
+
+fn good_reply(move result: mf.core.Json) -> mf.core.Json { obj([("ok", .Bool(true)), ("result", result)]) }
+
+fn bad_reply(message: str) -> mf.core.Json { obj([("ok", .Bool(false)), ("error", text(message))]) }
+
+/// A reply with the request's id, when it had one, so clients can match them.
+fn ReplyTo.answer(to: ReplyTo, move reply: mf.core.Json) -> Answer {
+    if !to.id.is_null() { reply.set("id", to.id.clone()) }
+    Answer { client: to.client, reply }
+}
+
+/// Whether it advances only while `tick` runs.
+fn Work.steps(w: Work) -> bool {
+    match w {
+        .Mix(m) => m.mix.running
+        _ => false
+    }
+}
+
+/// Gives up, and removes temporary files.
+fn Work.stop(move w: Work) needs { mf.native.Machine } {
+    match move w {
+        .Media(m) => {
+            let MediaSpeech { job, .. } = move m
+            job.cancel()
+        }
+        .Mix(m) => {
+            let MixSpeech { mix, path, job, .. } = move m
+            mix.cancel()
+            if move job is .Some(j) { j.cancel() }
+            let _ = try std.sys.Fs.remove(path)
+        }
+        .Change { .. } => {}
+        .Export => {}
+    }
+}
+
+/// How a request stands after a look at its work.
+enum Progress {
+    Waiting(Work)
+    Ready(mf.core.Json)
+}
+
+fn Session.advance(mut s: Session, move w: Work) -> Progress needs { mf.native.Machine } fails { mf.model.EditError } {
+    match move w {
+        .Change { since, deadline } => {
+            let changed = s.revision.to_i64() > since
+            if !changed && std.sys.Clock.now() < deadline { return .Waiting(.Change { since, deadline }) }
+            let j = s.revision_diff(since)?
+            j.put_bool("timedOut", !changed)
+            .Ready(j)
+        }
+        .Export => {
+            if s.export.running { return .Waiting(.Export) }
+            if s.export.finished && !s.export.error.is_empty() { fail bad(s.export.error) }
+            .Ready(s.export_status())
+        }
+        .Media(m) => s.advance_media(move m)?
+        .Mix(m) => s.advance_mix(move m)?
+    }
+}
+
+priv fn Session.advance_media(mut s: Session, move m: MediaSpeech) -> Progress needs { mf.native.Machine } fails { mf.model.EditError } {
+    let MediaSpeech { job, media, old, start, end } = move m
+    match poll_speech(move job)? {
+        .Running(j) => .Waiting(.Media(MediaSpeech { job: j, media, old, start, end }))
+        .Done(fresh) => {
+            let t = if old is .Some(o) { mf.media.merge_transcript(o, fresh, start, if end < 0.0 { 1e300 } else { end }) } else { fresh }
+            s.begin()
+            s.project.set_transcript(media, .Some(t))?
+            s.commit("transcribe")
+            .Ready(transcript_summary(s.project.media[s.project.media_index(media) ?? 0]))
+        }
+    }
+}
+
+/// Mixes the timeline to a file, transcribes that, and moves the times to where the mix starts.
+priv fn Session.advance_mix(mut s: Session, move m: MixSpeech) -> Progress needs { mf.native.Machine } fails { mf.model.EditError } {
+    if m.mix.running && m.mix.step() { return .Waiting(.Mix(m)) }
+    let MixSpeech { mix, path, start, end, options, serial, job } = move m
+    let .Some(speech) = move job else {
+        let error = mix.error.clone()
+        let begun = try { if !error.is_empty() { fail bad(error) }; start_speech(path, options, serial)? }
+        // whisper-cli has its own copy of the audio by now.
+        let _ = try std.sys.Fs.remove(path)
+        return .Waiting(.Mix(MixSpeech { mix, path, start, end, options, serial, job: .Some(begun?) }))
+    }
+    match poll_speech(move speech)? {
+        .Running(j) => .Waiting(.Mix(MixSpeech { mix, path, start, end, options, serial, job: .Some(j) }))
+        .Done(t) => s.keep_mix_speech(t, start, end)
+    }
+}
+
+priv fn Session.keep_mix_speech(mut s: Session, move t: mf.model.Transcript, start: f64, end: f64) -> Progress needs { mf.native.Machine } {
+    for sp in mut t.segments {
+        sp.start += start
+        sp.end += start
+    }
+    for sp in mut t.words {
+        sp.start += start
+        sp.end += start
+    }
+    mf.media.separate_shared_starts(mut t.words)
+    let result = obj([
+        ("start", .Num(start)),
+        ("end", .Num(end)),
+        ("model", text(t.model)),
+        ("words", mf.core.Json.count(t.words.len())),
+        ("segments", mf.core.Json.count(t.segments.len())),
+        ("text", .Text(spoken_text(t.segments))),
+    ])
+    s.begin()
+    s.project.set_timeline_transcript(.Some(t))
+    s.commit("transcribe timeline")
+    .Ready(result)
+}
+
+fn start_speech(path: str, o: mf.media.TranscribeOptions, serial: u64) -> mf.media.Transcription needs { mf.native.Machine } fails { mf.model.EditError } {
+    try { mf.media.start_transcription(path, o, serial)? } catch { mf.media.MediaError { message } => fail bad(message) }
+}
+
+priv fn poll_speech(move job: mf.media.Transcription) -> mf.media.SpeechStep needs { mf.native.Machine } fails { mf.model.EditError } {
+    try { job.poll()? } catch { mf.media.MediaError { message } => fail bad(message) }
+}
+
+priv fn spoken_text(segments: Vec<mf.model.Span>) -> str {
+    let out = ""
+    for sp in segments {
+        if !out.is_empty() { out.push(" ") }
+        out.push(sp.text)
+    }
+    out
+}
+
+fn transcript_summary(m: mf.model.MediaSource) -> mf.core.Json {
+    let .Some(t) = m.transcript else { return .Null }
+    obj([
+        ("media", mf.core.Json.count(m.id)),
+        ("name", text(m.name)),
+        ("model", text(t.model)),
+        ("words", mf.core.Json.count(t.words.len())),
+        ("segments", mf.core.Json.count(t.segments.len())),
+        ("text", .Text(spoken_text(t.segments))),
+    ])
+}

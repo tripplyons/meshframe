@@ -1,0 +1,161 @@
+/// Reads media files through FFmpeg.
+namespace mf.media
+
+pub struct MediaError { pub message: str }
+
+priv const ERR_LEN: u64 = 1024
+
+/// A file's size in bytes and modification time in nanoseconds; none when it cannot be read.
+pub fn file_stamp(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+    match (try std.sys.Fs.stat(real)).ok() {
+        .Some(s) => .Some((s.len.to_i64(), s.modified.ns))
+        .None => .None
+    }
+}
+
+/// Reads stream facts.
+pub fn probe_media(path: str) -> mf.model.MediaSource needs { std.sys.Fs, mf.native.Av } fails { MediaError } {
+    let out: [f64; 9] = [0.0; 9]
+    let err = Vec.zeroed_u8(ERR_LEN)
+    if mf.native.Av.probe(mf.native.c_text(path), mut out, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    let m = mf.model.MediaSource { path: path.clone(), has_video: out[0] != 0.0, has_audio: out[1] != 0.0 }
+    if !m.has_video && !m.has_audio { fail MediaError { message: "$path has no video or audio stream" } }
+    if file_stamp(path) is .Some(stamp) {
+        m.file_size = stamp.0
+        m.file_time = stamp.1
+    }
+    m.kind = if out[2] != 0.0 { .Image } else if m.has_video { .Video } else { .Audio }
+    m.width = out[3].to_i64()
+    m.height = out[4].to_i64()
+    m.fps = out[5]
+    m.sample_rate = out[6].to_i64()
+    m.channels = out[7].to_i64()
+    m.duration = out[8]
+    m.name = match (try path.rfind("/")).ok() {
+        .Some(i) => path[i + 1..].clone()
+        .None => path.clone()
+    }
+    m
+}
+
+/// Interleaved stereo samples at a fixed rate.
+pub struct AudioBuffer {
+    pub rate: i64
+    pub samples: Vec<f32>
+}
+
+pub fn AudioBuffer.frames(b: AudioBuffer) -> i64 { (b.samples.len() / 2).to_i64() }
+
+pub fn decode_audio(path: str, rate: i64) -> AudioBuffer needs { mf.native.Av } fails { MediaError } {
+    let err = Vec.zeroed_u8(ERR_LEN)
+    let d = mf.native.Av.adec_open(mf.native.c_text(path), rate.to_i32(), mut err)
+    if d == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    let samples: Vec<f32> = []
+    loop {
+        let most = mf.native.Av.adec_next(d)
+        if most <= 0 { break }
+        let part: Vec<f32> = Vec.filled((most * 2).to_u64(), 0.0)
+        let got = mf.native.Av.adec_take(d, mut part)
+        part.truncate((got * 2).to_u64())
+        samples.append_copy(part)
+    }
+    mf.native.Av.adec_close(d)
+    AudioBuffer { rate, samples }
+}
+
+/// Size of a source scaled to fit within max_w x max_h, never upscaled, with even sides.
+pub fn output_size(w: i64, h: i64, max_w: i64, max_h: i64) -> (i64, i64) {
+    let scale = std.f64.min(1.0, std.f64.min(max_w.to_f64() / w.to_f64(), max_h.to_f64() / h.to_f64()))
+    (even_size(w.to_f64() * scale), even_size(h.to_f64() * scale))
+}
+
+priv fn even_size(x: f64) -> i64 { std.num.max(2, mf.core.lround(x) / 2 * 2) }
+
+/// A video decoder that is quick at reading forward. Close it when done.
+pub struct VideoDecoder {
+    handle: u64
+    time_base: f64
+    start_time: f64
+    pub frame_duration: f64
+    /// Source time of the frame last returned.
+    pub position: f64
+    /// End of that frame.
+    frame_end: f64
+    have_cur: bool
+    have_next: bool
+    next_pts: f64
+    next_length: f64
+    eof: bool
+    pub w: i64
+    pub h: i64
+}
+
+pub fn VideoDecoder.open(path: str, max_w: i64, max_h: i64) -> VideoDecoder needs { mf.native.Av } fails { MediaError } {
+    let out: [f64; 5] = [0.0; 5]
+    let err = Vec.zeroed_u8(ERR_LEN)
+    let handle = mf.native.Av.vdec_open(mf.native.c_text(path), mut out, mut err)
+    if handle == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    let size = output_size(out[3].to_i64(), out[4].to_i64(), max_w, max_h)
+    VideoDecoder {
+        handle, time_base: out[0], start_time: out[1], frame_duration: out[2], position: -1e9, frame_end: -1e9
+        have_cur: false, have_next: false, next_pts: 0.0, next_length: 0.0, eof: false, w: size.0, h: size.1
+    }
+}
+
+pub fn VideoDecoder.close(mut d: VideoDecoder) needs { mf.native.Av } {
+    if d.handle != 0 { mf.native.Av.vdec_close(d.handle) }
+    d.handle = 0
+}
+
+/// Moves to the frame shown at source time t. False past the end.
+pub fn VideoDecoder.seek_to(mut d: VideoDecoder, t: f64) -> bool needs { mf.native.Av } {
+    let eps = 1e-4
+    if d.handle == 0 { return false }
+    if d.have_cur && t + eps >= d.position && t < d.frame_end - eps { return true }
+    let ts = ((t + d.start_time) / d.time_base).to_i64()
+    // Decode forward when the target is close ahead; otherwise seek. A known keyframe on the way
+    // lets us skip to the target's group of pictures. Without one, keep decoding forward rather
+    // than replaying the same group from its beginning.
+    let jump = t > d.position + 2.0
+    if d.have_cur && jump {
+        let key = mf.native.Av.vdec_keyframe(d.handle, ts)
+        if !key.is_nan() { jump = key * d.time_base - d.start_time > d.position + d.frame_duration }
+    }
+    if !d.have_cur || t < d.position || jump {
+        mf.native.Av.vdec_seek(d.handle, ts)
+        d.have_cur = false
+        d.have_next = false
+        d.eof = false
+        d.position = -1e9
+    }
+    loop {
+        if !d.have_next {
+            if d.eof { break }
+            let out: [f64; 2] = [0.0; 2]
+            let rc = mf.native.Av.vdec_decode(d.handle, mut out)
+            if rc == 0 { d.eof = true }
+            if rc != 1 { break }
+            d.have_next = true
+            d.next_pts = out[0]
+            d.next_length = out[1]
+        }
+        let timed = !d.next_pts.is_nan()
+        let at = if timed { d.next_pts * d.time_base - d.start_time } else { d.position + d.frame_duration }
+        if d.have_cur && at > t + eps { break }
+        mf.native.Av.vdec_take(d.handle)
+        d.have_next = false
+        d.have_cur = true
+        d.position = at
+        d.frame_end = if timed && d.next_length > 0.0 { (d.next_pts + d.next_length) * d.time_base - d.start_time } else { at + d.frame_duration }
+    }
+    d.have_cur && !(d.eof && t >= d.frame_end)
+}
+
+/// The frame shown at source time t, or none past the end.
+pub fn VideoDecoder.frame_at(mut d: VideoDecoder, t: f64) -> Option<mf.render.Image> needs { mf.native.Av } {
+    if !d.seek_to(t) { return .None }
+    let img = mf.render.Image.new(d.w, d.h)
+    if mf.native.Av.vdec_convert(d.handle, mut img.px, d.w.to_i32(), d.h.to_i32()) == 0 { return .None }
+    .Some(img)
+}

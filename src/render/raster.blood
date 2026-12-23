@@ -1,0 +1,333 @@
+/// Anti-aliased polygons and the drawing commands of script generators.
+namespace mf.render
+
+@derive(Copy)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// A generator's drawing command, in project pixels with y down.
+pub enum DrawCmd {
+    Clear(mf.core.Color)
+    Rect { x: f32, y: f32, w: f32, h: f32, color: mf.core.Color }
+    Circle { x: f32, y: f32, r: f32, color: mf.core.Color }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: mf.core.Color }
+    Text { text: str, x: f32, y: f32, size: f32, color: mf.core.Color }
+    /// Flat x, y pairs.
+    Poly { points: Vec<f32>, color: mf.core.Color }
+}
+
+/// Signed-area coverage over a clipped box, as font-rs does it.
+priv struct Coverage {
+    x0: i64
+    y0: i64
+    w: i64
+    h: i64
+    acc: Vec<f32>
+}
+
+priv fn Coverage.line(mut c: Coverage, a: Vec2, b: Vec2) {
+    let p0 = Vec2 { x: a.x - c.x0.to_f32(), y: a.y - c.y0.to_f32() }
+    let p1 = Vec2 { x: b.x - c.x0.to_f32(), y: b.y - c.y0.to_f32() }
+    // Split where the segment crosses the box's left or right side. Each part then lies on one
+    // side, and clamping moves only outside parts onto the border, where they still count for
+    // pixels to their right.
+    let w = c.w.to_f32()
+    let splits: [f32; 2] = [0.0, 0.0]
+    let count: u64 = 0
+    for side in [0.0f32, w] {
+        if (p0.x < side) == (p1.x < side) { continue }
+        let t = (side - p0.x) / (p1.x - p0.x)
+        if t > 0.0 && t < 1.0 {
+            splits[count] = t
+            count += 1
+        }
+    }
+    if count == 2 && splits[0] > splits[1] { splits = [splits[1], splits[0]] }
+    let from = p0
+    for i in 0..count {
+        let t = splits[i]
+        let x = p0.x + (p1.x - p0.x) * t
+        let to = Vec2 { x: if x.abs() < (x - w).abs() { 0.0 } else { w }, y: p0.y + (p1.y - p0.y) * t }
+        c.segment(from, to)
+        from = to
+    }
+    c.segment(from, p1)
+}
+
+@inline
+priv fn clamp32(x: f32, lo: f32, hi: f32) -> f32 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+/// One segment in box coordinates. Parts left or right of the box are clamped onto its sides.
+priv fn Coverage.segment(mut c: Coverage, a: Vec2, b: Vec2) {
+    if (a.y - b.y).abs() <= 0.000001 { return }
+    let down = a.y <= b.y
+    let p0 = if down { a } else { b }
+    let p1 = if down { b } else { a }
+    let dir: f32 = if down { 1.0 } else { -1.0 }
+    let dxdy = (p1.x - p0.x) / (p1.y - p0.y)
+    let x = p0.x
+    if p0.y < 0.0 { x -= p0.y * dxdy }
+    let y = if p0.y > 0.0 { p0.y.to_i64() } else { 0 }
+    let yend = p1.y.ceil().to_i64()
+    if yend > c.h { yend = c.h }
+    let w = c.w.to_f32()
+    while y < yend {
+        let row = y * (c.w + 2)
+        let dy = std.f32.min((y + 1).to_f32(), p1.y) - std.f32.max(y.to_f32(), p0.y)
+        let xnext = x + dxdy * dy
+        let d = dy * dir
+        let xa = clamp32(std.f32.min(x, xnext), 0.0, w)
+        let xb = clamp32(std.f32.max(x, xnext), 0.0, w)
+        let xaf = xa.floor()
+        let xbc = xb.ceil()
+        let xai = xaf.to_i64()
+        let xbi = xbc.to_i64()
+        let at = (row + xai).to_u64()
+        if xbi <= xai + 1 {
+            let xmf = 0.5 * (xa + xb) - xaf
+            c.acc[at] += d - d * xmf
+            c.acc[at + 1] += d * xmf
+        } else {
+            let s = 1.0 / (xb - xa)
+            let x0f = xa - xaf
+            let a0 = 0.5 * s * (1.0 - x0f) * (1.0 - x0f)
+            let x1f = xb - xbc + 1.0
+            let am = 0.5 * s * x1f * x1f
+            c.acc[at] += d * a0
+            if xbi == xai + 2 {
+                c.acc[at + 1] += d * (1.0 - a0 - am)
+            } else {
+                let a1 = s * (1.5 - x0f)
+                c.acc[at + 1] += d * (a1 - a0)
+                for xi in xai + 2..xbi - 1 { c.acc[(row + xi).to_u64()] += d * s }
+                let a2 = a1 + (xbi - xai - 3).to_f32() * s
+                c.acc[(row + xbi - 1).to_u64()] += d * (1.0 - a2 - am)
+            }
+            c.acc[(row + xbi).to_u64()] += d * am
+        }
+        x = xnext
+        y += 1
+    }
+}
+
+priv fn Coverage.fill(c: Coverage, mut dst: Image, color: mf.core.Color) {
+    for y in 0..c.h {
+        let at = dst.at(c.x0, c.y0 + y)
+        let row = (y * (c.w + 2)).to_u64()
+        let acc: f32 = 0.0
+        for x in 0..c.w.to_u64() {
+            acc += c.acc[row + x]
+            let cov = std.f32.min(1.0, acc.abs())
+            if cov > 0.002 { cover_pixel(mut dst.px, at + x * 4, color, cov) }
+        }
+    }
+}
+
+/// Fills a polygon with a straight-alpha color, nonzero winding.
+pub fn fill_polygon(mut dst: Image, pts: Vec<Vec2>, color: mf.core.Color) {
+    if pts.len() < 3 || dst.is_empty() || !(color.a > 0.0) { return }
+    let minx = pts[0].x
+    let maxx = minx
+    let miny = pts[0].y
+    let maxy = miny
+    for p in pts {
+        if !p.x.is_finite() || !p.y.is_finite() { return }
+        minx = std.f32.min(minx, p.x)
+        maxx = std.f32.max(maxx, p.x)
+        miny = std.f32.min(miny, p.y)
+        maxy = std.f32.max(maxy, p.y)
+    }
+    let w = dst.w.to_f32()
+    let h = dst.h.to_f32()
+    let x0 = clamp32(minx.floor(), 0.0, w).to_i64()
+    let y0 = clamp32(miny.floor(), 0.0, h).to_i64()
+    let x1 = clamp32(maxx.ceil() + 1.0, 0.0, w).to_i64()
+    let y1 = clamp32(maxy.ceil() + 1.0, 0.0, h).to_i64()
+    if x0 >= x1 || y0 >= y1 { return }
+    let cov = Coverage { x0, y0, w: x1 - x0, h: y1 - y0, acc: Vec.filled(((x1 - x0 + 2) * (y1 - y0)).to_u64(), 0.0) }
+    for i in 0..pts.len() { cov.line(pts[i], pts[(i + 1) % pts.len()]) }
+    cov.fill(mut dst, color)
+}
+
+priv fn fill_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, c: mf.core.Color) {
+    if dst.is_empty() || !(c.a > 0.0) { return }
+    let left = std.f32.min(x, x + w)
+    let right = std.f32.max(x, x + w)
+    let top = std.f32.min(y, y + h)
+    let bottom = std.f32.max(y, y + h)
+    if !left.is_finite() || !right.is_finite() || !top.is_finite() || !bottom.is_finite() || left >= right || top >= bottom { return }
+    let dw = dst.w.to_f32()
+    let dh = dst.h.to_f32()
+    let x0 = clamp32(left.floor(), 0.0, dw).to_i64()
+    let x1 = clamp32(right.ceil(), 0.0, dw).to_i64()
+    let y0 = clamp32(top.floor(), 0.0, dh).to_i64()
+    let y1 = clamp32(bottom.ceil(), 0.0, dh).to_i64()
+    // Columns between these are covered from side to side.
+    let full0 = clamp32(left.ceil(), 0.0, dw).to_i64()
+    let full1 = clamp32(right.floor(), 0.0, dw).to_i64()
+    for py in y0..y1 {
+        let ycov = clamp32(std.f32.min((py + 1).to_f32(), bottom) - std.f32.max(py.to_f32(), top), 0.0, 1.0)
+        let px = x0
+        while px < x1 {
+            if px == full0 && full0 < full1 {
+                px = full1
+                continue
+            }
+            let xcov = clamp32(std.f32.min((px + 1).to_f32(), right) - std.f32.max(px.to_f32(), left), 0.0, 1.0)
+            let cov = ycov * xcov
+            if cov > 0.002 {
+                let i = dst.at(px, py)
+                cover_pixel(mut dst.px, i, c, cov)
+            }
+            px += 1
+        }
+        if full0 < full1 && ycov > 0.002 {
+            let from = dst.at(full0, py)
+            cover_run(mut dst.px[from..from + ((full1 - full0) * 4).to_u64()], c, ycov)
+        }
+    }
+}
+
+/// `cover_pixel` for a run of pixels with one coverage.
+@overflow(wrap)
+priv fn cover_run(mut d: [u8], c: mf.core.Color, cov: f32) {
+    let sa = c.a * cov
+    let inv = 1.0 - sa
+    let k = sa * 255.0
+    let r = c.r * k
+    let g = c.g * k
+    let b = c.b * k
+    let n = d.len() / 4
+    if inv == 0.0 {
+        let p: [u8; 4] = [to_byte(r), to_byte(g), to_byte(b), 255]
+        for i in 0..n {
+            d[i * 4] = p[0]
+            d[i * 4 + 1] = p[1]
+            d[i * 4 + 2] = p[2]
+            d[i * 4 + 3] = p[3]
+        }
+        return
+    }
+    for i in 0..n {
+        d[i * 4] = to_byte(r + d[i * 4].to_f32() * inv)
+        d[i * 4 + 1] = to_byte(g + d[i * 4 + 1].to_f32() * inv)
+        d[i * 4 + 2] = to_byte(b + d[i * 4 + 2].to_f32() * inv)
+        d[i * 4 + 3] = to_byte(k + d[i * 4 + 3].to_f32() * inv)
+    }
+}
+
+priv fn circle_points(x: f32, y: f32, r: f32) -> Vec<Vec2> {
+    let n = clamp32(r * 0.75, 16.0, 256.0).to_i64()
+    let pts: Vec<Vec2> = []
+    for i in 0..n {
+        let a = 2.0 * std.f32.PI * i.to_f32() / n.to_f32()
+        pts.push(Vec2 { x: x + r * a.cos(), y: y + r * a.sin() })
+    }
+    pts
+}
+
+priv fn line_points(x1: f32, y1: f32, x2: f32, y2: f32, width: f32) -> Vec<Vec2> {
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let len = std.f32.hypot(dx, dy)
+    if !(len > 0.0) { return [] }
+    let hw = std.f32.max(0.5, width * 0.5)
+    let nx = 0.0 - dy / len * hw
+    let ny = dx / len * hw
+    [
+        Vec2 { x: x1 + nx, y: y1 + ny },
+        Vec2 { x: x2 + nx, y: y2 + ny },
+        Vec2 { x: x2 - nx, y: y2 - ny },
+        Vec2 { x: x1 - nx, y: y1 - ny },
+    ]
+}
+
+/// Draws a generator's commands, scaling project coordinates by `s`.
+pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, s: f32) needs { mf.native.Ft } {
+    for cmd in cmds {
+        match cmd {
+            .Clear(c) => fill(mut dst, c)
+            .Rect { x, y, w, h, color } => fill_rect(mut dst, x * s, y * s, w * s, h * s, color)
+            .Circle { x, y, r, color } => fill_polygon(mut dst, circle_points(x * s, y * s, r * s), color)
+            .Line { x1, y1, x2, y2, width, color } => fill_polygon(mut dst, line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s), color)
+            .Text { text, x, y, size, color } => {
+                if fonts.sans() is .Some(face) { draw_text(mut dst, mut fonts, face, text, x * s, y * s, size * s, color) }
+            }
+            .Poly { points, color } => {
+                let pts: Vec<Vec2> = []
+                for i in 0..points.len() / 2 { pts.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
+                fill_polygon(mut dst, pts, color)
+            }
+        }
+    }
+}
+
+/// Squared distance along one line to the nearest seed, by the lower envelope of parabolas
+/// (Felzenszwalb).
+priv fn distance_line(mut line: Vec<f32>, mut out: Vec<f32>, mut v: Vec<u64>, mut z: Vec<f32>) {
+    let far: f32 = 1e20
+    let n = line.len()
+    let k: u64 = 0
+    v[0] = 0
+    z[0] = 0.0 - far
+    z[1] = far
+    for q in 1..n {
+        let at = meet(line, q, v[k])
+        while k > 0 && at <= z[k] {
+            k -= 1
+            at = meet(line, q, v[k])
+        }
+        k += 1
+        v[k] = q
+        z[k] = at
+        z[k + 1] = far
+    }
+    k = 0
+    for q in 0..n {
+        while z[k + 1] < q.to_f32() { k += 1 }
+        let d = q.to_f32() - v[k].to_f32()
+        out[q] = d * d + line[v[k]]
+    }
+}
+
+@inline
+priv fn meet(line: Vec<f32>, q: u64, p: u64) -> f32 {
+    let fq = q.to_f32()
+    let fp = p.to_f32()
+    ((line[q] + fq * fq) - (line[p] + fp * fp)) / (2.0 * (fq - fp))
+}
+
+/// Fills `color` around and under the shapes in `src`, by its alpha, out to `width` pixels.
+pub fn outline_of(src: Image, width: f32, color: mf.core.Color) -> Image {
+    let out = Image.new(src.w, src.h)
+    if out.is_empty() { return out }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let d: Vec<f32> = Vec.filled(w * h, 0.0)
+    for i in 0..w * h { d[i] = if src.px[i * 4 + 3] >= 128 { 0.0 } else { 1e20 } }
+    for pass in 0..2u64 {
+        let length = if pass == 0 { h } else { w }
+        let count = if pass == 0 { w } else { h }
+        let stride = if pass == 0 { w } else { 1 }
+        let line: Vec<f32> = Vec.filled(length, 0.0)
+        let res: Vec<f32> = Vec.filled(length, 0.0)
+        let v: Vec<u64> = Vec.filled(length + 1, 0)
+        let z: Vec<f32> = Vec.filled(length + 2, 0.0)
+        for i in 0..count {
+            let base = if pass == 0 { i } else { i * w }
+            for q in 0..length { line[q] = d[base + q * stride] }
+            distance_line(mut line, mut res, mut v, mut z)
+            for q in 0..length { d[base + q * stride] = res[q] }
+        }
+    }
+    for i in 0..w * h {
+        let a = std.f32.max(clamp32(width + 0.5 - d[i].sqrt(), 0.0, 1.0), src.px[i * 4 + 3].to_f32() / 255.0) * color.a
+        out.px[i * 4] = to_byte(color.r * a * 255.0)
+        out.px[i * 4 + 1] = to_byte(color.g * a * 255.0)
+        out.px[i * 4 + 2] = to_byte(color.b * a * 255.0)
+        out.px[i * 4 + 3] = to_byte(a * 255.0)
+    }
+    out
+}

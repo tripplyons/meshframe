@@ -1,0 +1,348 @@
+/// What properties clips, effects and transitions have. The tables are constants in the binary,
+/// so finding one property costs a scan and a copy of that one row.
+namespace mf.model
+
+/// An edit or a file that breaks the rules, with the message people see.
+@derive(Eq, Show)
+pub struct EditError { pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum PropType { Number, Color, Text }
+
+/// The name errors and `schema` print.
+pub fn prop_type_name(t: PropType) -> str {
+    match t {
+        .Number => "number"
+        .Color => "color"
+        .Text => "string"
+    }
+}
+
+/// One property: its type, default, range, and how an editor changes it.
+@derive(Eq, Show)
+pub struct PropSpec {
+    pub name: str
+    pub kind: PropType = .Number
+    pub def: mf.core.Value
+    pub min: f64 = 0.0
+    pub max: f64 = 1.0
+    pub step: f64 = 0.01
+    pub unit: str = ""
+    /// The only texts allowed; empty allows any.
+    pub choices: Vec<str> = []
+    pub animatable: bool = true
+}
+
+/// An effect or transition type and its parameters.
+@derive(Eq, Show)
+pub struct EffectSpec {
+    pub kind: str
+    pub label: str
+    pub props: Vec<PropSpec>
+}
+
+/// Which table an effect type is in.
+@derive(Copy, Eq, Show)
+pub enum EffectSet { Video, Audio, Transition }
+
+priv fn num(name: str, def: f64, min: f64, max: f64, step: f64, unit: str = "") -> PropSpec {
+    PropSpec { name: name.clone(), def: .Number(def), min, max, step, unit: unit.clone() }
+}
+
+priv fn tone(name: str, gray: f32) -> PropSpec {
+    PropSpec { name: name.clone(), kind: .Color, def: .Color(mf.core.Color.gray(gray)) }
+}
+
+priv fn words(name: str, def: str, animatable: bool = true) -> PropSpec {
+    PropSpec { name: name.clone(), kind: .Text, def: .Text(def.clone()), animatable }
+}
+
+priv const VISUAL_PROPS: [PropSpec; 12] = [
+    num("x", 0.0, -4000.0, 4000.0, 1.0, "px"),
+    num("y", 0.0, -4000.0, 4000.0, 1.0, "px"),
+    num("scale", 1.0, 0.0, 10.0, 0.01),
+    num("rotation", 0.0, -360.0, 360.0, 0.1, "deg"),
+    num("opacity", 1.0, 0.0, 1.0, 0.01),
+    num("anchorX", 0.0, -4000.0, 4000.0, 1.0, "px"),
+    num("anchorY", 0.0, -4000.0, 4000.0, 1.0, "px"),
+    words("parent", "", false),
+    words("motionPath", ""),
+    num("motionProgress", 0.0, 0.0, 1.0, 0.01),
+    num("motionRotate", 0.0, 0.0, 1.0, 1.0),
+    PropSpec { name: "blend", kind: .Text, def: .Text("normal"), choices: ["normal", "add", "multiply", "screen"] },
+]
+
+priv const SOUND_PROPS: [PropSpec; 2] = [
+    num("gain", 0.0, -60.0, 12.0, 0.1, "dB"),
+    num("pan", 0.0, -1.0, 1.0, 0.01),
+]
+
+priv const MEDIA_PROPS: [PropSpec; 1] = [
+    PropSpec { name: "fit", kind: .Text, def: .Text("contain"), choices: ["contain", "cover", "stretch", "none"], animatable: false },
+]
+
+priv const TEXT_PROPS: [PropSpec; 9] = [
+    words("text", "Text"),
+    num("size", 96.0, 4.0, 800.0, 1.0, "px"),
+    tone("color", 1.0),
+    words("font", "", false),
+    PropSpec { name: "align", kind: .Text, def: .Text("center"), choices: ["left", "center", "right"], animatable: false },
+    num("lineHeight", 1.0, 0.5, 4.0, 0.01),
+    num("wrap", 0.0, 0.0, 8000.0, 1.0, "px"),
+    num("outline", 0.0, 0.0, 100.0, 0.5, "px"),
+    tone("outlineColor", 0.0),
+]
+
+priv const SOLID_PROPS: [PropSpec; 1] = [tone("color", 0.5)]
+
+priv const GENERATOR_PROPS: [PropSpec; 1] = [words("generator", "", false)]
+
+priv const PATH_PROPS: [PropSpec; 15] = [
+    PropSpec { name: "shape", kind: .Text, def: .Text("rectangle"), choices: ["path", "rectangle", "ellipse", "line", "triangle"] },
+    words("path", ""),
+    num("width", 240.0, 0.0, 8000.0, 1.0, "px"),
+    num("height", 160.0, 0.0, 8000.0, 1.0, "px"),
+    tone("fill", 1.0),
+    tone("stroke", 1.0),
+    num("strokeWidth", 2.0, 0.0, 1000.0, 0.5, "px"),
+    PropSpec { name: "strokeLinecap", kind: .Text, def: .Text("round"), choices: ["round", "butt", "square"] },
+    PropSpec { name: "strokeLinejoin", kind: .Text, def: .Text("round"), choices: ["round", "bevel", "miter"] },
+    num("strokeMiterLimit", 4.0, 1.0, 100.0, 0.1),
+    PropSpec { name: "fillRule", kind: .Text, def: .Text("nonzero"), choices: ["nonzero", "evenodd"] },
+    num("trimStart", 0.0, 0.0, 1.0, 0.01),
+    num("trimEnd", 1.0, 0.0, 1.0, 0.01),
+    words("targetPath", ""),
+    num("morph", 0.0, 0.0, 1.0, 0.01),
+]
+
+priv const SYNTH_PROPS: [PropSpec; 1] = [words("synth", "", false)]
+
+priv const VIDEO_EFFECTS: [EffectSpec; 10] = [
+    EffectSpec { kind: "brightness_contrast", label: "Brightness / contrast", props: [
+        num("brightness", 0.0, -1.0, 1.0, 0.01),
+        num("contrast", 1.0, 0.0, 4.0, 0.01),
+    ] },
+    EffectSpec { kind: "saturation", label: "Saturation", props: [num("amount", 1.0, 0.0, 4.0, 0.01)] },
+    EffectSpec { kind: "blur", label: "Blur", props: [num("radius", 4.0, 0.0, 200.0, 0.5, "px")] },
+    EffectSpec { kind: "invert", label: "Invert", props: [num("mix", 1.0, 0.0, 1.0, 0.01)] },
+    EffectSpec { kind: "tint", label: "Tint", props: [
+        PropSpec { name: "color", kind: .Color, def: .Color(mf.core.Color { r: 1.0, g: 0.8, b: 0.6, a: 1.0 }) },
+        num("amount", 0.5, 0.0, 1.0, 0.01),
+    ] },
+    EffectSpec { kind: "vignette", label: "Vignette", props: [
+        num("amount", 0.5, 0.0, 1.0, 0.01),
+        num("softness", 0.5, 0.01, 1.0, 0.01),
+    ] },
+    EffectSpec { kind: "threshold", label: "Threshold", props: [num("level", 0.5, 0.0, 1.0, 0.01)] },
+    EffectSpec { kind: "drop_shadow", label: "Drop shadow", props: [
+        tone("color", 0.0),
+        num("opacity", 0.6, 0.0, 1.0, 0.01),
+        num("x", 6.0, -500.0, 500.0, 1.0, "px"),
+        num("y", 6.0, -500.0, 500.0, 1.0, "px"),
+        num("blur", 8.0, 0.0, 200.0, 0.5, "px"),
+    ] },
+    EffectSpec { kind: "crop", label: "Crop", props: [
+        num("left", 0.0, 0.0, 1.0, 0.001),
+        num("right", 0.0, 0.0, 1.0, 0.001),
+        num("top", 0.0, 0.0, 1.0, 0.001),
+        num("bottom", 0.0, 0.0, 1.0, 0.001),
+    ] },
+    EffectSpec { kind: "mask", label: "Mask", props: [
+        PropSpec { name: "shape", kind: .Text, def: .Text("rectangle"), choices: ["rectangle", "ellipse"], animatable: false },
+        num("x", 0.0, -4000.0, 4000.0, 1.0, "px"),
+        num("y", 0.0, -4000.0, 4000.0, 1.0, "px"),
+        num("width", 400.0, 0.0, 8000.0, 1.0, "px"),
+        num("height", 300.0, 0.0, 8000.0, 1.0, "px"),
+        num("feather", 0.0, 0.0, 1000.0, 0.5, "px"),
+        PropSpec { name: "keep", kind: .Text, def: .Text("inside"), choices: ["inside", "outside"], animatable: false },
+    ] },
+]
+
+priv const AUDIO_EFFECTS: [EffectSpec; 9] = [
+    EffectSpec { kind: "gain", label: "Gain", props: [num("gain", 0.0, -60.0, 24.0, 0.1, "dB")] },
+    EffectSpec { kind: "pan", label: "Pan", props: [num("pan", 0.0, -1.0, 1.0, 0.01)] },
+    EffectSpec { kind: "lowpass", label: "Low-pass", props: [
+        num("cutoff", 2000.0, 20.0, 20000.0, 1.0, "Hz"),
+        num("q", 0.707, 0.1, 10.0, 0.01),
+    ] },
+    EffectSpec { kind: "highpass", label: "High-pass", props: [
+        num("cutoff", 200.0, 20.0, 20000.0, 1.0, "Hz"),
+        num("q", 0.707, 0.1, 10.0, 0.01),
+    ] },
+    EffectSpec { kind: "delay", label: "Delay", props: [
+        num("time", 0.25, 0.001, 2.0, 0.001, "s"),
+        num("feedback", 0.35, 0.0, 0.95, 0.01),
+        num("mix", 0.3, 0.0, 1.0, 0.01),
+    ] },
+    EffectSpec { kind: "compressor", label: "Compressor", props: [
+        num("threshold", -18.0, -60.0, 0.0, 0.1, "dB"),
+        num("ratio", 4.0, 1.0, 20.0, 0.1),
+        num("attack", 0.01, 0.0005, 0.5, 0.0005, "s"),
+        num("release", 0.15, 0.01, 2.0, 0.01, "s"),
+        num("makeup", 0.0, 0.0, 24.0, 0.1, "dB"),
+    ] },
+    EffectSpec { kind: "eq", label: "Peaking EQ", props: [
+        num("freq", 1000.0, 20.0, 20000.0, 1.0, "Hz"),
+        num("gain", 0.0, -24.0, 24.0, 0.1, "dB"),
+        num("q", 1.0, 0.1, 10.0, 0.01),
+    ] },
+    EffectSpec { kind: "limiter", label: "Limiter", props: [
+        num("ceiling", -1.0, -60.0, 0.0, 0.1, "dB"),
+        num("release", 0.06, 0.001, 2.0, 0.001, "s"),
+    ] },
+    EffectSpec { kind: "denoise", label: "Denoise (RNNoise)", props: [
+        words("model", "", false),
+        num("mix", 1.0, 0.0, 1.0, 0.01),
+    ] },
+]
+
+priv const TRANSITIONS: [EffectSpec; 4] = [
+    EffectSpec { kind: "crossfade", label: "Crossfade", props: [] },
+    EffectSpec { kind: "wipe", label: "Wipe", props: [
+        PropSpec { name: "direction", kind: .Text, def: .Text("left"), choices: ["left", "right", "up", "down"], animatable: false },
+        num("softness", 0.02, 0.0, 0.5, 0.005),
+    ] },
+    EffectSpec { kind: "dip", label: "Dip to color", props: [tone("color", 0.0)] },
+    EffectSpec { kind: "slide", label: "Slide", props: [
+        PropSpec { name: "direction", kind: .Text, def: .Text("left"), choices: ["left", "right", "up", "down"], animatable: false },
+    ] },
+]
+
+/// Whether clips of this kind have the visual properties (position, opacity, blend).
+priv fn is_visual(kind: ClipKind, track: TrackKind) -> bool {
+    match kind {
+        .Media => track == .Video
+        .Synth => false
+        _ => true
+    }
+}
+
+priv fn pick_spec(table: [PropSpec], name: str) -> Option<PropSpec> {
+    for s in table {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// The spec of one clip property, or none.
+pub fn find_clip_prop(kind: ClipKind, track: TrackKind, name: str) -> Option<PropSpec> {
+    let base = if is_visual(kind, track) { pick_spec(VISUAL_PROPS, name) } else { pick_spec(SOUND_PROPS, name) }
+    if base.is_some() { return base }
+    match kind {
+        .Media => if track == .Video { pick_spec(MEDIA_PROPS, name) } else { .None }
+        .Text => pick_spec(TEXT_PROPS, name)
+        .Solid => pick_spec(SOLID_PROPS, name)
+        .Generator => pick_spec(GENERATOR_PROPS, name)
+        .Synth => pick_spec(SYNTH_PROPS, name)
+        .Path => pick_spec(PATH_PROPS, name)
+        .Group => .None
+    }
+}
+
+priv fn add_specs(mut out: Vec<PropSpec>, table: [PropSpec]) {
+    for s in table { out.push(s.clone()) }
+}
+
+/// Every property of a clip kind, in the order editors list them.
+pub fn clip_prop_specs(kind: ClipKind, track: TrackKind) -> Vec<PropSpec> {
+    let out: Vec<PropSpec> = []
+    if is_visual(kind, track) { add_specs(mut out, VISUAL_PROPS) } else { add_specs(mut out, SOUND_PROPS) }
+    match kind {
+        .Media => if track == .Video { add_specs(mut out, MEDIA_PROPS) }
+        .Text => add_specs(mut out, TEXT_PROPS)
+        .Solid => add_specs(mut out, SOLID_PROPS)
+        .Generator => add_specs(mut out, GENERATOR_PROPS)
+        .Synth => add_specs(mut out, SYNTH_PROPS)
+        .Path => add_specs(mut out, PATH_PROPS)
+        .Group => {}
+    }
+    out
+}
+
+priv fn copy_effects(table: [EffectSpec]) -> Vec<EffectSpec> {
+    let out: Vec<EffectSpec> = []
+    for s in table { out.push(s.clone()) }
+    out
+}
+
+/// Every effect type in a set, in listing order.
+pub fn effect_specs(set: EffectSet) -> Vec<EffectSpec> {
+    match set {
+        .Video => copy_effects(VIDEO_EFFECTS)
+        .Audio => copy_effects(AUDIO_EFFECTS)
+        .Transition => copy_effects(TRANSITIONS)
+    }
+}
+
+priv fn pick_effect(table: [EffectSpec], kind: str) -> Option<EffectSpec> {
+    for s in table {
+        if s.kind == kind { return .Some(s.clone()) }
+    }
+    .None
+}
+
+/// An effect type with all its parameters. For one parameter, `find_effect_prop` copies less.
+pub fn find_effect(set: EffectSet, kind: str) -> Option<EffectSpec> {
+    match set {
+        .Video => pick_effect(VIDEO_EFFECTS, kind)
+        .Audio => pick_effect(AUDIO_EFFECTS, kind)
+        .Transition => pick_effect(TRANSITIONS, kind)
+    }
+}
+
+priv fn pick_effect_prop(table: [EffectSpec], kind: str, name: str) -> Option<PropSpec> {
+    for s in table {
+        if s.kind == kind { return pick_spec(s.props, name) }
+    }
+    .None
+}
+
+/// The spec of one effect parameter, or none.
+pub fn find_effect_prop(set: EffectSet, kind: str, name: str) -> Option<PropSpec> {
+    match set {
+        .Video => pick_effect_prop(VIDEO_EFFECTS, kind, name)
+        .Audio => pick_effect_prop(AUDIO_EFFECTS, kind, name)
+        .Transition => pick_effect_prop(TRANSITIONS, kind, name)
+    }
+}
+
+pub fn find_spec(specs: Vec<PropSpec>, name: str) -> Option<view PropSpec> {
+    for i in 0..specs.len() {
+        if specs[i].name == name { return specs.get_view(i) }
+    }
+    .None
+}
+
+/// Fills missing properties with their defaults.
+pub fn apply_defaults(mut props: Props, specs: Vec<PropSpec>) {
+    for s in specs {
+        if !props.has(s.name) { props.set(s.name, .Constant(s.def.clone())) }
+    }
+}
+
+/// Converts a value to the spec's type, or fails when it cannot.
+pub fn PropSpec.coerce(s: PropSpec, v: mf.core.Value) -> mf.core.Value fails { EditError } {
+    match s.kind {
+        .Number => {
+            if v is .Number(_) { return v.clone() }
+            if v is .Text(_) {
+                let d = mf.core.as_number(v, std.f64.NAN)
+                if !d.is_nan() { return .Number(d) }
+            }
+        }
+        .Color => {
+            if v is .Color(_) { return v.clone() }
+            if v is .Text(t) {
+                if mf.core.parse_color(t) is .Some(c) { return .Color(c) }
+            }
+            if v is .Number(_) { return .Color(mf.core.as_color(v, mf.core.Color {})) }
+        }
+        .Text => {
+            if s.choices.is_empty() { return .Text(mf.core.as_text(v)) }
+            if v is .Text(t) {
+                if s.choices.contains(t) { return v.clone() }
+            }
+        }
+    }
+    fail EditError { message: "invalid value for ${s.name}: ${mf.core.describe(v)}" }
+}

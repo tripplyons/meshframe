@@ -1,0 +1,324 @@
+/// The project script: its files, what it declares, and the documented Lua API.
+namespace mf.engine
+
+/// Why a script or expression failed.
+pub struct ScriptFailure { pub message: str }
+
+@derive(Eq)
+pub struct ScriptError {
+    /// Line in `file`, or in the script when file is empty. 0 when unknown.
+    pub line: i64 = 0
+    pub message: str
+    pub file: str = ""
+    /// Line in the whole script text.
+    pub source_line: i64 = 0
+}
+
+/// A piece of a script made of files, and the line it starts on.
+@derive(Eq)
+pub struct ScriptChunk {
+    /// "script" for text before the first marker.
+    pub name: str
+    pub text: str
+    pub first_line: i64 = 1
+}
+
+/// An effect on a script clip. Whether it is a video or audio effect depends on the clip's track.
+pub struct ScriptEffect {
+    pub kind: str
+    pub enabled: bool
+    pub props: mf.model.Props
+}
+
+/// A clip declared with mf.clip.
+pub struct ScriptClip {
+    /// A track name, or empty when `index` is used.
+    pub track: str
+    pub index: i64
+    pub kind: mf.model.ClipKind
+    pub name: str
+    pub media: str
+    pub start: f64
+    pub duration: f64
+    pub source_in: f64
+    pub speed: f64
+    pub props: mf.model.Props
+    pub effects: Vec<ScriptEffect>
+    /// Where mf.clip was called, and the outermost script line when that differs.
+    pub file: str
+    pub line: i64
+    pub outer_file: str
+    pub outer_line: i64
+}
+
+/// What a run of the script declared.
+pub struct ScriptOutput {
+    pub signals: Vec<str> = []
+    pub generators: Vec<str> = []
+    pub synths: Vec<str> = []
+    pub clips: Vec<ScriptClip> = []
+    /// How many clips mf.clip declared.
+    pub clip_count: u64 = 0
+    pub error: Option<ScriptError> = .None
+    /// File names when the script is made of files.
+    pub files: Vec<str> = []
+    /// The first line of each chunk in the whole script.
+    pub chunk_lines: Vec<(str, i64)> = []
+}
+
+/// An error at a chunk line.
+pub fn ScriptOutput.error_at(s: ScriptOutput, chunk: str, line: i64, message: str) -> ScriptError {
+    let e = ScriptError { line, message: message.clone(), file: if chunk == "script" { "" } else { chunk.clone() }, source_line: line }
+    for c in s.chunk_lines { if c.0 == chunk && line > 0 { e.source_line = c.1 + line - 1 } }
+    e
+}
+
+/// Reads "NAME:12: message" for one of the script's chunks: the chunk, line and message.
+pub fn ScriptOutput.locate(s: ScriptOutput, text: str) -> Option<(str, i64, str)> {
+    for c in s.chunk_lines {
+        let head = "${c.0}:"
+        if !text.starts_with(head) { continue }
+        let i = head.len()
+        while i < text.len() && mf.core.is_digit(text.byte(i)) { i += 1 }
+        if i == head.len() || i >= text.len() || text.byte(i) != ':' { continue }
+        let line = (try std.num.parse_i64(text[head.len()..i])).ok() ?? 0
+        let from = if i + 1 < text.len() && text.byte(i + 1) == ' ' { i + 2 } else { i + 1 }
+        return .Some((c.0.clone(), line, text[from..].clone()))
+    }
+    .None
+}
+
+priv const FILE_MARKER: str = "--@file "
+
+/// Joins (name, text) pairs to one script. It runs the files in order in one environment, and
+/// errors name the file and line.
+pub fn bundle_script_files(files: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in files {
+        out.push_str(FILE_MARKER)
+        out.push_str(f.0)
+        out.push_byte('\n')
+        out.push_str(f.1)
+        if !f.1.is_empty() && !f.1.ends_with("\n") { out.push_byte('\n') }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn split_script_files(source: str) -> Vec<ScriptChunk> {
+    let out: Vec<ScriptChunk> = []
+    let name: str = "script"
+    let first: i64 = 1
+    let begin: u64 = 0
+    let pos: u64 = 0
+    let line: i64 = 1
+    let marked = false
+    while pos <= source.len() {
+        let eol = pos
+        while eol < source.len() && source.byte(eol) != '\n' { eol += 1 }
+        let text: view str = source[pos..eol]
+        if text.starts_with(FILE_MARKER) {
+            marked = true
+            close_chunk(mut out, name, source[begin..pos].clone(), first)
+            let end = text.len()
+            while end > FILE_MARKER.len() && (text.byte(end - 1) == '\r' || text.byte(end - 1) == ' ') { end -= 1 }
+            name = text[FILE_MARKER.len()..end].clone()
+            first = line + 1
+            begin = std.num.min(source.len(), eol + 1)
+        }
+        if eol == source.len() { break }
+        pos = eol + 1
+        line += 1
+    }
+    if !marked { return [ScriptChunk { name: "script", text: source.clone() }] }
+    close_chunk(mut out, name, source[begin..].clone(), first)
+    out
+}
+
+priv fn close_chunk(mut out: Vec<ScriptChunk>, name: str, move text: str, first_line: i64) {
+    if name == "script" && text.trim().is_empty() { return }
+    out.push(ScriptChunk { name: name.clone(), text, first_line })
+}
+
+priv fn spec_number(j: mf.core.Json) -> f64 { mf.core.number_prefix(j.as_text() ?? "0") ?? 0.0 }
+
+priv fn spec_num(j: mf.core.Json, key: str) -> f64 {
+    match j.get(key) {
+        .Some(v) => spec_number(v)
+        .None => 0.0
+    }
+}
+
+priv fn spec_item(j: mf.core.Json, i: u64) -> f64 {
+    match j.at(i) {
+        .Some(v) => spec_number(v)
+        .None => 0.0
+    }
+}
+
+priv fn read_property(j: mf.core.Json) -> mf.model.Property {
+    if j.get("e") is .Some(e) { return .Expr(e.as_text() ?? "") }
+    if j.get("k") is .Some(keys) {
+        let c = mf.core.Curve.new()
+        for i in 0..keys.len() {
+            let .Some(k) = keys.at(i) else { continue }
+            let key = mf.core.Keyframe { t: spec_item(k, 0), v: spec_item(k, 1) }
+            let mode = match k.at(2) {
+                .Some(m) => m.as_text() ?? ""
+                .None => ""
+            }
+            if mf.core.parse_interp(mode) is .Some(interp) {
+                key.interp = interp
+            } else if mf.core.find_ease(mode) is .Some(e) {
+                key.interp = .Bezier
+                key.x1 = e.x1
+                key.y1 = e.y1
+                key.x2 = e.x2
+                key.y2 = e.y2
+            }
+            c.keys.push(key)
+        }
+        c.sort()
+        return .Curve(c)
+    }
+    if j.get("n") is .Some(n) { return .Constant(.Number(spec_number(n))) }
+    if j.get("s") is .Some(s) { return .Constant(.Text(s.as_text() ?? "")) }
+    if j.get("c") is .Some(c) {
+        return .Constant(.Color(mf.core.Color {
+            r: spec_item(c, 0).to_f32(), g: spec_item(c, 1).to_f32(), b: spec_item(c, 2).to_f32(), a: spec_item(c, 3).to_f32()
+        }))
+    }
+    .Constant(.None)
+}
+
+priv fn read_props(j: mf.core.Json) -> mf.model.Props {
+    let out = mf.model.Props.new()
+    if j.get("props") is .Some(p) {
+        if p is .Object(o) {
+            for i in 0..o.keys.len() { out.set(o.keys[i], read_property(o.values[i])) }
+        }
+    }
+    out
+}
+
+priv fn read_names(j: mf.core.Json, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if j.get(key) is .Some(list) {
+        for i in 0..list.len() { if list.at(i) is .Some(n) { out.push(n.as_text() ?? "") } }
+    }
+    out
+}
+
+/// Reads the prelude's account of the declarations into `out`.
+pub fn read_declarations(mut out: ScriptOutput, text: str) {
+    let .Some(j) = (try mf.core.Json.parse(text)).ok() else { return }
+    out.signals = read_names(j, "signals")
+    out.generators = read_names(j, "generators")
+    out.synths = read_names(j, "synths")
+    let .Some(clips) = j.get("clips") else { return }
+    for i in 0..clips.len() {
+        let .Some(c) = clips.at(i) else { continue }
+        let effects: Vec<ScriptEffect> = []
+        if c.get("effects") is .Some(list) {
+            for k in 0..list.len() {
+                let .Some(e) = list.at(k) else { continue }
+                effects.push(ScriptEffect { kind: e.text_or("type", ""), enabled: e.bool_or("enabled", true), props: read_props(e) })
+            }
+        }
+        out.clips.push(ScriptClip {
+            track: c.text_or("track", ""), index: spec_num(c, "index").to_i64()
+            kind: mf.model.parse_clip_kind(c.text_or("kind", "")) ?? .Solid
+            name: c.text_or("name", ""), media: c.text_or("media", "")
+            start: spec_num(c, "start"), duration: spec_num(c, "duration"), source_in: spec_num(c, "in"), speed: spec_num(c, "speed")
+            props: read_props(c), effects
+            file: c.text_or("file", ""), line: c.int_or("line", 0)
+            outer_file: c.text_or("outerFile", ""), outer_line: c.int_or("outerLine", 0)
+        })
+    }
+    out.clip_count = out.clips.len()
+}
+
+/// One documented name in the scripting API.
+pub struct ApiEntry {
+    pub name: str
+    pub signature: str
+    pub summary: str
+}
+
+pub struct LuaApi {
+    /// Read in expressions and scripts.
+    pub variables: Vec<ApiEntry>
+    /// Global helpers.
+    pub functions: Vec<ApiEntry>
+    /// Methods of a generator's g.
+    pub canvas: Vec<ApiEntry>
+    /// mf.* functions for the project script.
+    pub declarations: Vec<ApiEntry>
+}
+
+pub fn lua_api() -> LuaApi {
+    LuaApi {
+        variables: [
+            ApiEntry { name: "t", signature: "t", summary: "Project time in seconds" },
+            ApiEntry { name: "lt", signature: "lt", summary: "Seconds since the clip's start" },
+            ApiEntry { name: "progress", signature: "progress", summary: "0 to 1 across the clip, or across a transition's window" },
+            ApiEntry { name: "sig", signature: "sig.NAME", summary: "A project or script signal" },
+            ApiEntry { name: "marker", signature: "marker.NAME", summary: "A timeline marker's time in seconds" },
+            ApiEntry { name: "transcript", signature: "transcript.words, transcript.segments", summary: "Speech on the timeline from timeline.transcribe: lists of {text, start, [\"end\"], dur} in timeline seconds; empty before" },
+            ApiEntry { name: "fps", signature: "fps", summary: "Project frame rate" },
+            ApiEntry { name: "w", signature: "w", summary: "Project width in pixels" },
+            ApiEntry { name: "h", signature: "h", summary: "Project height in pixels" },
+            ApiEntry { name: "sample_rate", signature: "sample_rate", summary: "Project audio sample rate" },
+            ApiEntry { name: "pi", signature: "pi", summary: "The constant pi" },
+            ApiEntry { name: "huge", signature: "huge", summary: "Positive infinity" },
+        ]
+        functions: [
+            ApiEntry { name: "prop", signature: "prop(clip, name)", summary: "Another clip's evaluated property; clip is a name" },
+            ApiEntry { name: "ease", signature: "ease(name, x)", summary: "Applies an ease preset to x in 0..1" },
+            ApiEntry { name: "measure", signature: "measure(text, size=96, font=nil) or measure(text, {size=, font=, wrap=, lineHeight=, outline=})", summary: "Size of the block a text clip draws: {width, height, lines, lineHeight}, in pixels before scale" },
+            ApiEntry { name: "media", signature: "media(name)", summary: "A media file by name: {name, path, kind, width, height, duration, fps, hasVideo, hasAudio, sampleRate, channels}, with w, h, dur as short names; nil when missing" },
+            ApiEntry { name: "clamp", signature: "clamp(x, a=0, b=1)", summary: "Limits x to a..b" },
+            ApiEntry { name: "lerp", signature: "lerp(a, b, x)", summary: "Linear blend from a to b" },
+            ApiEntry { name: "smoothstep", signature: "smoothstep(a, b, x)", summary: "Smooth 0..1 step as x goes from a to b" },
+            ApiEntry { name: "round", signature: "round(x)", summary: "Nearest integer" },
+            ApiEntry { name: "hash", signature: "hash(n)", summary: "Pseudo-random 0..1 from a number" },
+            ApiEntry { name: "noise", signature: "noise(x)", summary: "Smooth value noise, -1..1" },
+            ApiEntry { name: "osc", signature: "osc(freq, phase=0)", summary: "Sine of t at freq Hz, -1..1" },
+            ApiEntry { name: "rgb", signature: "rgb(r, g, b, a=1)", summary: "Color from components 0..1" },
+            ApiEntry { name: "gray", signature: "gray(v, a=1)", summary: "Gray color" },
+            ApiEntry { name: "hsv", signature: "hsv(h, s, v, a=1)", summary: "Color from hue, saturation, value, all 0..1" },
+            ApiEntry { name: "print", signature: "print(...)", summary: "Writes a log line" },
+            ApiEntry { name: "abs", signature: "abs(x)", summary: "math.abs" },
+            ApiEntry { name: "ceil", signature: "ceil(x)", summary: "math.ceil" },
+            ApiEntry { name: "floor", signature: "floor(x)", summary: "math.floor" },
+            ApiEntry { name: "sqrt", signature: "sqrt(x)", summary: "math.sqrt" },
+            ApiEntry { name: "exp", signature: "exp(x)", summary: "math.exp" },
+            ApiEntry { name: "log", signature: "log(x)", summary: "math.log" },
+            ApiEntry { name: "sin", signature: "sin(x)", summary: "math.sin" },
+            ApiEntry { name: "cos", signature: "cos(x)", summary: "math.cos" },
+            ApiEntry { name: "tan", signature: "tan(x)", summary: "math.tan" },
+            ApiEntry { name: "asin", signature: "asin(x)", summary: "math.asin" },
+            ApiEntry { name: "acos", signature: "acos(x)", summary: "math.acos" },
+            ApiEntry { name: "atan", signature: "atan(x)", summary: "math.atan" },
+            ApiEntry { name: "atan2", signature: "atan2(y, x)", summary: "math.atan2" },
+            ApiEntry { name: "min", signature: "min(a, b, ...)", summary: "math.min" },
+            ApiEntry { name: "max", signature: "max(a, b, ...)", summary: "math.max" },
+            ApiEntry { name: "fmod", signature: "fmod(a, b)", summary: "math.fmod" },
+            ApiEntry { name: "pow", signature: "pow(a, b)", summary: "math.pow" },
+        ]
+        canvas: [
+            ApiEntry { name: "clear", signature: "g:clear(color=black)", summary: "Fills the canvas" },
+            ApiEntry { name: "rect", signature: "g:rect(x, y, w, h, color=white)", summary: "Filled rectangle; x, y is the top-left corner" },
+            ApiEntry { name: "circle", signature: "g:circle(x, y, r, color=white)", summary: "Filled circle" },
+            ApiEntry { name: "line", signature: "g:line(x1, y1, x2, y2, width=2, color=white)", summary: "Line segment" },
+            ApiEntry { name: "text", signature: "g:text(str, x, y, size=48, color=white)", summary: "Text; x, y is the top-left corner" },
+            ApiEntry { name: "poly", signature: "g:poly({x1, y1, x2, y2, x3, y3, ...}, color=white)", summary: "Filled polygon" },
+        ]
+        declarations: [
+            ApiEntry { name: "signal", signature: "mf.signal(name, fn)", summary: "Declares a signal computed per frame" },
+            ApiEntry { name: "generator", signature: "mf.generator(name, fn(g))", summary: "Declares a generator; g has w, h, t, lt, progress" },
+            ApiEntry { name: "synth", signature: "mf.synth(name, fn(time))", summary: "Declares a synth that returns one sample in -1..1" },
+            ApiEntry { name: "clip", signature: "mf.clip{track=, kind=, start=, duration=, effects={{type=, ...}}, ...}", summary: "Declares a read-only clip and returns its handle; parent = handle makes the clip follow another one. Props and effect params may be functions. Effects use the video or audio effect types from `schema`" },
+            ApiEntry { name: "log", signature: "mf.log(...)", summary: "Writes a log line" },
+        ]
+    }
+}

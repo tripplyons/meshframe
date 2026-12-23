@@ -1,0 +1,223 @@
+/// Fonts through FreeType, with glyphs cached by code point and size.
+namespace mf.render
+
+pub struct Glyph {
+    pub w: i64
+    pub h: i64
+    /// Bitmap offset from the pen; `top` is above the baseline.
+    pub left: i64
+    pub top: i64
+    pub advance: f32
+    pub alpha: Vec<u8>
+}
+
+@derive(Copy)
+pub struct FontMetrics {
+    pub ascent: f32
+    pub line_height: f32
+}
+
+pub struct Face {
+    pub path: str
+    priv handle: u64
+    priv size: i64
+    priv metrics: Map<i64, FontMetrics>
+    priv glyphs: Map<u64, Glyph>
+}
+
+/// Every font opened so far. A font is known by its index here and stays open.
+pub struct Fonts {
+    pub faces: Vec<Face>
+    priv sans: Option<u64>
+    priv looked: bool
+}
+
+pub struct FontError { pub message: str }
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: [], sans: .None, looked: false } }
+
+pub fn Fonts.load(mut f: Fonts, path: str) -> u64 needs { mf.native.Ft } fails { FontError } {
+    for i in 0..f.faces.len() {
+        if f.faces[i].path == path { return i }
+    }
+    let handle = mf.native.Ft.open(mf.native.c_text(path))
+    if handle == 0 { fail FontError { message: "cannot load font $path" } }
+    f.faces.push(Face { path: path.clone(), handle, size: 0, metrics: Map.new(), glyphs: Map.new() })
+    f.faces.len() - 1
+}
+
+/// The system's plain font, or none when no usual path has one.
+pub fn Fonts.sans(mut f: Fonts) -> Option<u64> needs { mf.native.Ft } {
+    if f.looked { return f.sans }
+    f.looked = true
+    for p in ["/System/Library/Fonts/SFNS.ttf", "/System/Library/Fonts/Helvetica.ttc", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/TTF/DejaVuSans.ttf"] {
+        if (try f.load(p)).ok() is .Some(i) {
+            f.sans = .Some(i)
+            return f.sans
+        }
+    }
+    .None
+}
+
+/// Sizes are cached in quarter pixels.
+priv fn size_key(px: f32) -> i64 { mf.core.lround(px.to_f64() * 4.0) }
+
+priv fn Fonts.set_size(mut f: Fonts, face: u64, key: i64) needs { mf.native.Ft } {
+    if f.faces[face].size == key { return }
+    let m: [i64; 3] = [0, 0, 0]
+    mf.native.Ft.size(f.faces[face].handle, key * 16, mut m)
+    f.faces[face].size = key
+    f.faces[face].metrics.insert(key, FontMetrics { ascent: m[0].to_f32() / 64.0, line_height: m[2].to_f32() / 64.0 })
+}
+
+pub fn Fonts.metrics(mut f: Fonts, face: u64, px: f32) -> FontMetrics needs { mf.native.Ft } {
+    let key = size_key(px)
+    if f.faces[face].metrics.get_view(key) is .Some(m) { return FontMetrics { ascent: m.ascent, line_height: m.line_height } }
+    f.set_size(face, key)
+    if f.faces[face].metrics.get_view(key) is .Some(m) { return FontMetrics { ascent: m.ascent, line_height: m.line_height } }
+    FontMetrics { ascent: 0.0, line_height: 0.0 }
+}
+
+/// Makes sure a glyph is cached and returns its key.
+priv fn Fonts.glyph_key(mut f: Fonts, face: u64, cp: u32, size: i64) -> u64 needs { mf.native.Ft } {
+    let key = (size.to_u64() << 32) | cp.to_u64()
+    if f.faces[face].glyphs.contains(key) { return key }
+    f.set_size(face, size)
+    let g = Glyph { w: 0, h: 0, left: 0, top: 0, advance: 0.0, alpha: [] }
+    let m: [i64; 5] = [0, 0, 0, 0, 0]
+    if mf.native.Ft.glyph(f.faces[face].handle, cp, mut m) != 0 {
+        let alpha: Vec<u8> = Vec.zeroed_u8((m[0] * m[1]).to_u64())
+        mf.native.Ft.bitmap(f.faces[face].handle, mut alpha)
+        g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], advance: m[4].to_f32() / 64.0, alpha }
+    }
+    f.faces[face].glyphs.insert(key, g)
+    key
+}
+
+/// Width of one line of text.
+pub fn Fonts.measure(mut f: Fonts, face: u64, text: str, px: f32) -> f32 needs { mf.native.Ft } {
+    let size = size_key(px)
+    let w: f32 = 0.0
+    for cp in text.chars() {
+        let key = f.glyph_key(face, cp, size)
+        if f.faces[face].glyphs.get_view(key) is .Some(g) { w += g.advance }
+    }
+    w
+}
+
+/// Adds coverage of a straight-alpha color to one pixel.
+@inline
+priv fn cover_pixel(mut d: [u8], i: u64, c: mf.core.Color, cov: f32) {
+    let sa = c.a * cov
+    let inv = 1.0 - sa
+    let k = sa * 255.0
+    d[i] = to_byte(c.r * k + d[i].to_f32() * inv)
+    d[i + 1] = to_byte(c.g * k + d[i + 1].to_f32() * inv)
+    d[i + 2] = to_byte(c.b * k + d[i + 2].to_f32() * inv)
+    d[i + 3] = to_byte(k + d[i + 3].to_f32() * inv)
+}
+
+/// Draws one line of text with its top-left corner at (x, y).
+pub fn draw_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, c: mf.core.Color) needs { mf.native.Ft } {
+    let base = mf.core.lround((y + f.metrics(face, px).ascent).to_f64())
+    let size = size_key(px)
+    let pen = x
+    let w = dst.w
+    let h = dst.h
+    for cp in text.chars() {
+        let key = f.glyph_key(face, cp, size)
+        let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
+        let gx = mf.core.lround(pen.to_f64()) + g.left
+        let gy = base - g.top
+        for row in 0..g.h {
+            let dy = gy + row
+            if dy < 0 || dy >= h { continue }
+            for col in 0..g.w {
+                let dx = gx + col
+                if dx < 0 || dx >= w { continue }
+                let a = g.alpha[(row * g.w + col).to_u64()]
+                if a > 0 { cover_pixel(mut dst.px, ((dy * w + dx) * 4).to_u64(), c, a.to_f32() / 255.0) }
+            }
+        }
+        pen += g.advance
+    }
+}
+
+/// How a block of text is laid out, in pixels.
+@derive(Copy)
+pub struct TextLayout {
+    pub px: f32 = 96.0
+    /// Breaks lines at spaces to fit this width; 0 for no wrapping.
+    pub wrap: f32 = 0.0
+    /// Multiple of the font's line height.
+    pub line_spacing: f32 = 1.0
+    /// Outline width, which widens the margin.
+    pub outline: f32 = 0.0
+}
+
+/// Text split into lines, as text clips draw it.
+pub struct TextBlock {
+    pub lines: Vec<str>
+    pub widths: Vec<f32>
+    /// Distance between baselines.
+    pub line_height: f32 = 0.0
+    /// Around the text: 1 px plus the outline.
+    pub margin: f32 = 1.0
+    pub w: i64 = 0
+    pub h: i64 = 0
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        let from = i
+        while i < s.len() && !is_space(s.byte(i)) { i += 1 }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+pub fn layout_text(mut f: Fonts, face: u64, text: str, layout: TextLayout) -> TextBlock needs { mf.native.Ft } {
+    let b = TextBlock { lines: [], widths: [] }
+    let px = layout.px
+    let paras = text.split("\n")
+    // A final newline ends the last line rather than starting another.
+    let count = if text.is_empty() { 0 } else if text.ends_with("\n") { paras.len() - 1 } else { paras.len() }
+    for i in 0..count {
+        if layout.wrap <= 0.0 {
+            b.lines.push(paras[i].clone())
+            continue
+        }
+        // Greedy: a word wider than the limit keeps its own line.
+        let line: str = ""
+        for word in split_words(paras[i]) {
+            let next = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && f.measure(face, next, px) > layout.wrap {
+                b.lines.push(line)
+                line = word.clone()
+            } else {
+                line = next
+            }
+        }
+        b.lines.push(line)
+    }
+    if b.lines.is_empty() { return b }
+    let base = f.metrics(face, px).line_height
+    b.line_height = base * std.f32.max(0.0, layout.line_spacing)
+    b.margin = 1.0 + std.f32.max(0.0, layout.outline)
+    let width: f32 = 0.0
+    for l in b.lines {
+        let w = f.measure(face, l, px)
+        b.widths.push(w)
+        width = std.f32.max(width, w)
+    }
+    let w = (width + 2.0 * b.margin).ceil().to_i64()
+    let h = (b.line_height * (b.lines.len() - 1).to_f32() + base + 2.0 * b.margin).ceil().to_i64()
+    b.w = if w < 2 { 2 } else { w }
+    b.h = if h < 2 { 2 } else { h }
+    b
+}

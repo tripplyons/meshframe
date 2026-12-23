@@ -1,91 +1,49 @@
 ---
 name: meshframe
-description: Create and edit video, audio, and vector animations in meshframe through its CLI, in a running editor or headless project. Use for shapes, SVG paths, stroke reveals, morphs, motion paths, effects, rendering, export, and driving the meshframe GUI.
+description: Create and edit video, audio, and vector animations in meshframe through its CLI. Use for shapes, SVG paths, stroke reveals, morphs, motion paths, effects, rendering, and export.
 ---
 
 # meshframe
 
 meshframe is a video and vector animation editor in which every property is reactive. A property is
 a constant, a keyframe curve, or a Lua expression, and expressions can read
-time, signals, and other properties. The editor keeps a dependency graph of
-these values and recomputes only what changed. `meshframe-cli` runs the same
-commands as the GUI, so anything you do through it shows up live in an open
-editor, with undo.
+time, signals, and other properties. meshframe keeps a dependency graph of
+these values and recomputes only what changed. `meshframe-cli` edits, renders,
+and exports projects, with undo.
 
 ## Setup
 
-The installed app holds both programs:
-
-- `/Applications/meshframe.app/Contents/MacOS/meshframe` (the editor)
-- `/Applications/meshframe.app/Contents/MacOS/meshframe-cli`
-
-The examples below call both programs by name. If they are not on `PATH`, add
-the app's `MacOS` directory first:
+The examples below call `meshframe-cli` by name. If it is not on `PATH`, build
+it from the repository root. The libraries come from Homebrew, and the
+compiler is [Blood](https://github.com/anomalyco/blood) 0.0.20:
 
 ```sh
-export PATH="/Applications/meshframe.app/Contents/MacOS:$PATH"
+brew install luajit ffmpeg freetype
+mkdir -p bin && blood build --release -o bin/meshframe-cli
+export PATH="$PWD/bin:$PATH"
 ```
-
-If the app is not installed, build it from the repository root (macOS;
-dependencies come from Homebrew, plus `librsvg` for the icon), then copy it
-to `/Applications`:
-
-```sh
-brew install cmake ninja sdl3 luajit ffmpeg freetype libxml2 nlohmann-json fmt googletest pkgconf librsvg
-scripts/build-macos-app.sh
-ditto build-app/meshframe.app /Applications/meshframe.app
-```
-
-For features built from a source checkout, use that checkout's binaries:
-
-```sh
-cmake --build build -j 6
-./build/meshframe-cli --project animation.mfproj help path.import
-./build/meshframe-cli --project animation.mfproj schema clips
-```
-
-The installed app can be older than the checkout. An open editor executes
-commands with its own binary, even when you call a newer CLI. Check its
-`schema clips` for `path` and `motionPath` before editing. If it lacks them,
-use a separate project with the source-built editor or headless CLI. Preserve
-any existing editor session and its unsaved work.
 
 ## Choose a session
 
-- If the user has the editor open, use that session. `meshframe-cli sessions`
-  lists running sessions with their pid, kind (`editor` or `headless`),
-  project path, and dirty state. With one session, the CLI connects to it
+- `meshframe-cli sessions` lists running sessions with their pid, project
+  path, and dirty state. With one session, the CLI connects to it
   automatically. With several, pass `--session PID`.
 - Without `--project`, `--session`, or `--socket`, the CLI picks a target in
   this order: the file in `$MESHFRAME_PROJECT`, the one running session, then
   the one `.mfproj` file in the working directory. Set `MESHFRAME_PROJECT`
   once per task instead of passing `--project` to every call.
-- With no editor open, start a headless session and use it for the whole
-  task: `meshframe-cli serve FILE.mfproj`. It returns once the session is
+- Start a session and use it for the whole task: `meshframe-cli serve FILE.mfproj`. It returns once the session is
   ready and prints its pid and socket. Then run `meshframe-cli --project
-  FILE.mfproj CMD` as usual. While a session (headless or editor) has FILE
-  open, `--project FILE` sends commands to it, so separate calls share one
-  undo history. A headless session saves FILE after each change (the editor
-  does not; the user saves there). When you finish, stop it with
+  FILE.mfproj CMD` as usual. While a session has FILE open, `--project FILE`
+  sends commands to it, so separate calls share one undo history. The session
+  saves FILE after each change. When you finish, stop it with
   `meshframe-cli --project FILE.mfproj quit`. It also stops by itself after
   30 minutes without requests (`--idle-timeout SEC` before `serve` changes
   this). Running `serve` on a file that is already open prints that session.
-- Without a running session, `--project FILE` runs a one-off headless
-  session: the file is created if missing and saved after the command
-  (`--no-save` prevents this, and always works on a private copy). GUI
-  commands (`ui.*`) need a running editor.
-- To start an editor yourself, run `meshframe FILE.mfproj &`, then wait until
-  `meshframe-cli sessions` lists it. Stop only editors you started, with
-  `meshframe-cli quit`. With unsaved changes, the editor asks
-  whether to save instead of quitting, and `ui.state` shows the question in
-  `dialog` with its `choices`. Answer with `ui.dialog save` or
-  `ui.dialog discard`.
-- An editor that starts after one crashed may ask to restore unsaved changes
-  (`dialog` choices `restore`, `later`, `discard`). It blocks other input in
-  the window. Ask the user before you answer `restore` or `discard`; `later`
-  keeps the copy for the next launch.
+- Without a running session, `--project FILE` runs a one-off session: the file is created if missing and saved after the command
+  (`--no-save` prevents this, and always works on a private copy).
 
-Without `serve`, each headless invocation is a new session, so `undo` cannot
+Without `serve`, each invocation is a new session, so `undo` cannot
 reach changes from an earlier invocation. You can also send many requests
 through one process with `-`:
 
@@ -107,8 +65,8 @@ lines as one `batch` request. They become one undo step, and if any command
 fails, none of them take effect. The reply holds each command's result in
 order, or an error naming the command that failed. A batch cannot run
 `undo`, `redo`, `new`, `open`, `save`, `export`, `export.cancel`, `play`,
-`pause`, `toggle`, `media.transcribe`, `timeline.transcribe`, `wait`, or `ui.*` commands. Refer to clips made in the same batch
-by name.
+`pause`, `toggle`, `media.transcribe`, `timeline.transcribe`, or `wait`. Refer to clips made in the same batch by
+name.
 
 ```sh
 meshframe-cli --project demo.mfproj --batch - <<'EOF'
@@ -149,7 +107,7 @@ argument with its type and description. Add `--json` for the same as JSON.
   `--json`, the full reply is printed. On failure, `error: MESSAGE` goes to
   stderr. Exit status: 0 for success, 1 when the command fails, 2 for usage
   or connection errors.
-- Relative paths resolve against your working directory, not the editor's.
+- Relative paths resolve against your working directory, not the session's.
 
 ## Workflow
 
@@ -189,7 +147,6 @@ argument with its type and description. Add `--json` for the same as JSON.
      about -14 LUFS for online video, true peak below -1 dBTP.
    - `levels` shows audio meters at the current time. `errors` lists script,
      expression, and render errors at the current frame.
-   - In a GUI session, `ui.screenshot shot.png` saves the whole window.
 4. Run `check` before you hand the work back or export. It lists issues,
    each with `severity` (`error` or `warning`), `kind`, `start` and `end`,
    the clip it concerns, and a message: script errors and errors at any
@@ -200,15 +157,15 @@ argument with its type and description. Add `--json` for the same as JSON.
    (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
    and at clip edges. Fix errors; judge warnings against what the user asked
    for (a fade to black is intentional).
-5. `save` writes the project in a GUI session; headless runs save it for you.
-   Then `export out.mp4 wait=true` if the user wants a video.
+5. Run `export out.mp4 wait=true` if the user wants a video. Changes are
+   already saved.
 
 ## Model
 
 `meshframe-cli schema` lists every clip kind with its properties (type,
 default, range, unit, choices), every video and audio effect with its
 parameters, transition types, eases, blend modes, and the Lua API. It comes
-from the same specs the editor uses, so read it instead of guessing names.
+from the same specs the commands use, so read it instead of guessing names.
 `schema SECTION` shows one part, for example `schema clips` or `schema lua`.
 
 - **Project**: settings (`width`, `height`, `fps`, `sampleRate`,
@@ -297,7 +254,6 @@ Run `meshframe-cli help NAME` for exact arguments.
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
 | Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
-| GUI | `ui.state`, `ui.space N`, `ui.swap N`, `ui.layout NAME [space]`, `ui.pane N VIEW [space]`, `ui.actions`, `ui.action ID`, `ui.dialog CHOICE`, `ui.bind ID [KEYS]`, `ui.theme [SLOT] [COLOR]`, `ui.settings [set]`, `ui.screenshot PATH` |
 
 Notes:
 
@@ -340,15 +296,14 @@ Notes:
 - `check ignore=unused-media:whoosh*.wav,gap` leaves out issues by kind, or
   by kind and a glob on the clip name, media name, or media path
   (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`.
-- `select` changes what the GUI's inspector, curves, and effects views show.
 - Each change raises the `revision` in `status`. `diff SINCE` lists the
   objects added, removed, and changed since that revision, with the old and
-  new value of each changed field, and the label and source (`gui` or `cli`)
-  of each revision in between. The session keeps the last 200 revisions.
+  new value of each changed field, and the label and source of each revision
+  in between. The session keeps the last 200 revisions.
 - `wait [since] [timeout]` replies when the revision passes `since` (default:
   the current one), with the same diff. After `timeout` seconds (default 30)
-  it replies with `timedOut: true`. Use it to see what the user changes in
-  the GUI: read `revision` from `status`, then call `wait` in a loop with the
+  it replies with `timedOut: true`. Use it to see what another
+  client changes: read `revision` from `status`, then call `wait` in a loop with the
   last reply's `revision`.
 
 ## Shapes and path animation
@@ -600,25 +555,6 @@ outer line that called it (`called from scene.lua:12`). Run `script.set`
 again after you edit a file; the project keeps the text, not the paths.
 `eval CODE [TIME]` runs Lua in the same environment, which is useful for
 checking an expression before you set it.
-
-## Driving the GUI
-
-These commands need a running editor. Read the result back with
-`ui.screenshot` (the whole window) or `ui.state`.
-
-- 10 spaces (`ui.space 1`–`10`), each with a layout preset: `editor`,
-  `single`, `columns-2`, `columns-3`, `rows-2`, `grid-2x2`, `main-stack`,
-  `code`.
-- Panes are numbered from 1 in reading order. Views: `preview`, `timeline`,
-  `media`, `inspector`, `video-effects`, `audio-effects`, `curves`, `script`,
-  `graph`, `meters`, `scopes`, `console`, `history`, `export`, `settings`.
-- `ui.state` also shows the status bar `notice`, such as an export result.
-- `ui.actions` lists every action with its keys. `ui.action ID` runs one, for
-  example `transport.toggle`, `edit.split`, `file.save`, or `app.quit`.
-- `ui.bind ID "Alt+1, Ctrl+1"` rebinds an action. `ui.bind ID` with no keys
-  restores its defaults. `ui.theme SLOT #rrggbb` recolors a theme slot, and
-  `ui.theme` with no arguments lists the slots. These changes persist in the
-  user's settings file, so make them only when asked.
 
 ## Example: a short title sequence
 

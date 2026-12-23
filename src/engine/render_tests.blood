@@ -1,0 +1,87 @@
+namespace mf.engine
+
+priv fn pixel(img: mf.render.Image, x: i64, y: i64) -> [u8; 4] {
+    let i = img.at(x, y)
+    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+}
+
+test "frames composite clips, parents, effects and transitions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 64
+        p.settings.height = 32
+        p.settings.background = mf.core.Color { b: 1.0 }
+        p.script = "mf.generator('dot', function(g) g:rect(lt * 10, 0, 4, 4, 1, 1, 1) end)"
+        let video: Vec<u64> = []
+        for t in p.tracks { if t.kind is .Video { video.push(t.id) } }
+        let red = p.add_clip(mf.model.Clip { track: video[0], kind: .Solid, name: "red", start: 0.0, duration: 2.0 })?
+        p.set_prop(red, "color", .Constant(.Color(mf.core.Color { r: 1.0 })))?
+        p.set_prop(red, "scale", .Constant(.Number(0.5)))?
+        let green = p.add_clip(mf.model.Clip { track: video[0], kind: .Solid, name: "green", start: 2.0, duration: 2.0 })?
+        p.set_prop(green, "color", .Constant(.Color(mf.core.Color { g: 1.0 })))?
+        let _ = p.add_transition(red, green, "crossfade", 1.0)?
+        let dot = p.add_clip(mf.model.Clip { track: video[1], kind: .Generator, name: "dot", start: 0.0, duration: 1.0 })?
+        p.set_prop(dot, "generator", .Constant(.Text("dot")))?
+        p.set_prop(dot, "parent", .Constant(.Text("red")))?
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        let r = FrameRenderer.new()
+        e.set_project(p)
+        let a = r.render(mut e, mut cache, 0.0, 64, 32)
+        assert pixel(a, 1, 1) == [0, 0, 255, 255] && pixel(a, 32, 16) == [255, 0, 0, 255]
+        // The dot follows its parent's scale, about the frame's center.
+        assert pixel(a, 17, 9) == [255, 255, 255, 255] && pixel(a, 19, 9) == [255, 0, 0, 255]
+        let b = r.render(mut e, mut cache, 2.0, 64, 32)
+        assert pixel(b, 1, 1) == [0, 127, 128, 255] || pixel(b, 1, 1) == [0, 128, 127, 255] || pixel(b, 1, 1) == [0, 128, 128, 255]
+        let c = r.render_clip(mut e, mut cache, red, 0.0, 1.0, 2, 2)
+        assert c.w == 68 && pixel(c, 1, 1) == [0, 0, 0, 0] && pixel(c, 34, 18) == [255, 0, 0, 255]
+        assert e.errors().is_empty()
+        cache.clear()
+        e.close()
+    }
+}
+
+test "the mixer applies gain, pan, fades and limits, and exports write files" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 64
+        p.settings.height = 64
+        p.settings.sample_rate = 48000
+        p.script = "mf.synth('one', function(time) return 0.5 end)\nmf.synth('sine', function(time) return 0.5 * sin(time * 6283) end)"
+        let track = p.tracks[0].id
+        let id = p.add_clip(mf.model.Clip { track, kind: .Synth, name: "a", start: 0.01, duration: 1.0 })?
+        p.set_prop(id, "synth", .Constant(.Text("one")))?
+        p.set_prop(id, "pan", .Constant(.Number(1.0)))?
+        p.set_prop(id, "gain", .Constant(.Number(20.0)))?
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        let m = Mixer.new()
+        let out: Vec<f32> = Vec.filled(2048, 7.0)
+        m.render(mut e, mut cache, 0.0, mut out)
+        assert out[480 * 2 - 1] == 0.0 && out[480 * 2] == 0.0 && (out[480 * 2 + 1] - 5.0).abs() < 1e-5
+        assert (m.levels.peak[1] - 5.0).abs() < 1e-5 && m.levels.peak[0] == 0.0
+        m.set_output(0.0, .Some(-6.0206))
+        m.render(mut e, mut cache, 0.5, mut out)
+        assert (out[1001] - 0.5).abs() < 1e-4
+        m.reset()
+        e.close()
+
+        p.set_prop(id, "synth", .Constant(.Text("sine")))?
+        let job = ExportJob.new()
+        let dir = "/tmp/meshframe-blood-test-${std.sys.Clock.now()}"
+        job.start(p, ExportOptions { path: "$dir.wav", end: 0.5, lufs: .Some(-20.0) })?
+        while job.step() {}
+        assert job.error == "" && (try std.sys.Fs.stat("$dir.wav")).ok().is_some() && (job.measured_lufs + job.applied_gain + 20.0).abs() < 0.2
+        let wav = mf.media.probe_media("$dir.wav")?
+        assert wav.sample_rate == 48000 && (wav.duration - 0.5).abs() < 1e-6
+        job.start(p, ExportOptions { path: "$dir.mp4", end: 0.5 })?
+        while job.step() {}
+        assert job.error == ""
+        let mp4 = mf.media.probe_media("$dir.mp4")?
+        assert mp4.width == 64 && mp4.has_audio && (mp4.duration - 0.5).abs() < 0.05
+        job.start(p, ExportOptions { path: "$dir.gif" })?
+        assert !job.running && job.error == "export path must end in .mp4 or .wav"
+        for ext in ["wav", "mp4"] { let _ = try std.sys.Fs.remove("$dir.$ext") }
+    }
+}

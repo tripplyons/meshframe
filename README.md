@@ -2,48 +2,41 @@
 
 # meshframe
 
-meshframe is a video and vector animation editor built on reactive values.
-Every property is a constant, a keyframe curve, or a Lua expression that can
-read time, named signals, and other properties. The editor recomputes only
-what changes.
+meshframe edits video and vector animation from the command line, built on
+reactive values. Every property is a constant, a keyframe curve, or a Lua
+expression that can read time, named signals, and other properties. meshframe
+recomputes only what changes.
 
-![The meshframe editor with script, preview, inspector, and timeline panes](docs/screenshot.png)
-
-The GUI is a keyboard-driven, tiling editor. The CLI, `meshframe-cli`, runs
-the same commands against a running editor or a project file, so AI agents
-and scripts can edit alongside you.
+`meshframe-cli` works on project files, so AI agents and scripts can edit,
+render, and export videos. This branch is written in
+[Blood](https://github.com/anomalyco/blood) and has no editor. The `main` branch
+has the C++ version with the editor.
 
 ## Set up
 
-These steps are for macOS with Homebrew. See
+These steps are for macOS with Homebrew and
+[Blood](https://github.com/anomalyco/blood) 0.0.20. See
 [Building meshframe](docs/building.md) for details.
 
 ```sh
-git clone https://github.com/tripplyons/meshframe.git
-cd meshframe
-brew install cmake ninja sdl3 luajit ffmpeg freetype libxml2 nlohmann-json fmt googletest pkgconf librsvg
-scripts/build-macos-app.sh
-ditto build-app/meshframe.app /Applications/meshframe.app
-export PATH="/Applications/meshframe.app/Contents/MacOS:$PATH"
+brew install luajit ffmpeg freetype
+mkdir -p bin
+blood build --release -o bin/meshframe-cli
+export PATH="$PWD/bin:$PATH"
+examples/demo.sh        # writes demo-out/demo.mp4
 ```
 
-To let an AI agent drive the editor, link the skill into the agent's skills
-directory. For Claude Code:
+To let an AI agent use it, link the skill into the agent's skills directory.
+For Claude Code:
 
 ```sh
 ln -s "$PWD/skills/meshframe" ~/.claude/skills/meshframe
 ```
 
-An agent can also do the whole setup. Give it this prompt:
-
-> Go to https://github.com/tripplyons/meshframe and set up meshframe for me.
-> Build and install the app as described in `docs/building.md`, and install
-> the agent skill in `skills/meshframe` into your skills directory.
-
 ## Documentation
 
 - [Building meshframe](docs/building.md)
-- [Using the editor](docs/editor.md)
 - [Using the CLI](docs/cli.md)
 - [Path animation](docs/path-animation.md)
 - [Agent skill](skills/meshframe/SKILL.md)
+- [Benchmark](bench/README.md)

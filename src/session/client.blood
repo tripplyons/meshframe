@@ -1,0 +1,63 @@
+/// Talks to a running session over its socket.
+namespace mf.session
+
+pub struct ClientError { pub message: str }
+
+/// Owns a socket, so `close` must take it.
+pub struct Client {
+    priv fd: std.os.Fd
+    priv buffer: std.bytes.Bytes
+}
+
+pub fn Client.connect(path: str) -> Client needs { std.sys.Unix } fails { ClientError } {
+    if path.len() >= std.os.UNIX_PATH_MAX { fail ClientError { message: "socket path is too long" } }
+    let fd = try { std.sys.Unix.connect(path)? } catch {
+        std.sys.IoError { kind, .. } => fail ClientError { message: "cannot connect to $path: ${std.sys.IoKind.message(kind)}" }
+    }
+    Client { fd, buffer: std.bytes.Bytes.new() }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { fd, .. } = move c
+    let _ = try std.sys.Net.close(move fd)
+}
+
+/// Sends one request and waits for its reply line; a timeout of 0 waits forever.
+pub fn Client.call(mut c: Client, request: mf.core.Json, timeout: f64) -> mf.core.Json
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    try { std.sys.Net.send(c.fd, std.bytes.of_str("${request.dump()}\n"))? } catch {
+        std.sys.IoError { kind, .. } => fail ClientError { message: "the session closed the connection: ${std.sys.IoKind.message(kind)}" }
+    }
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { kind, .. } => fail ClientError { message: "poll: ${std.sys.IoKind.message(kind)}" } }
+    let _ = try std.sys.Poll.register(mut poller, c.fd.borrow().raw_fd(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let reply = try c.next_line(mut poller, timeout)
+    let _ = try std.sys.Poll.close(mut poller)
+    let line = reply?
+    try { mf.core.Json.parse(line)? } catch { mf.core.BadJson { .. } => fail ClientError { message: "the session sent a reply that is not JSON" } }
+}
+
+priv fn Client.next_line(mut c: Client, mut poller: std.sys.Poller, timeout: f64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { ClientError } {
+    let limited = timeout > 0.0 && timeout < 1e9
+    let deadline = std.sys.Clock.now() + if limited { (timeout * 1e9).to_u64() } else { 0 }
+    let events: Vec<std.sys.PollEvent> = []
+    let seen: u64 = 0
+    loop {
+        let end = c.buffer.view_of().find_byte(seen, c.buffer.len(), '\n')
+        if end < c.buffer.len() {
+            let line = std.text.from_utf8_lossy(c.buffer.view_range(0, end))
+            c.buffer.consume(end + 1)
+            return line
+        }
+        seen = c.buffer.len()
+        let wait: Option<u64> = .None
+        if limited {
+            let now = std.sys.Clock.now()
+            if now >= deadline { fail ClientError { message: "no reply within ${mf.core.shortest(timeout)} s" } }
+            wait = .Some(deadline - now)
+        }
+        if ((try std.sys.Poll.wait(mut poller, mut events, wait)).ok() ?? 1) == 0 { continue }
+        let got = (try std.sys.Net.recv_upto(c.fd, mut c.buffer, 65536)).ok() ?? 0
+        if got == 0 { fail ClientError { message: "the session closed the connection" } }
+    }
+}

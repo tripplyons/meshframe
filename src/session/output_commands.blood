@@ -1,0 +1,213 @@
+/// Commands about playback, frames, sound and export.
+namespace mf.session
+
+fn Session.toggle(mut s: Session) -> mf.core.Json needs { mf.native.Machine } {
+    if s.player.playing { s.player.pause() } else { s.play() }
+    obj([("playing", .Bool(s.player.playing)), ("time", .Num(s.time()))])
+}
+
+fn Session.show_time(mut s: Session) -> mf.core.Json needs { mf.native.Machine } {
+    s.sync()
+    obj([("time", .Num(s.time())), ("playing", .Bool(s.player.playing)), ("duration", .Num(s.evaluator.project.duration()))])
+}
+
+/// Playback without an audio device mixes nothing, so the meters stay at zero.
+fn levels() -> mf.core.Json {
+    obj([("peak", .List([.Num(0.0), .Num(0.0)])), ("rms", .List([.Num(0.0), .Num(0.0)]))])
+}
+
+/// `size` scaled by `to / from`, at least 2.
+fn scaled(size: i64, to: i64, from: i64) -> i64 {
+    std.num.max(2, mf.core.lround(size.to_f64() * to.to_f64() / from.to_f64()))
+}
+
+pub fn Session.render_frame(mut s: Session, t: f64, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    s.sync()
+    s.frames.render(mut s.evaluator, mut s.cache, t, w, h)
+}
+
+fn Session.frame(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let st = s.project.settings
+    let w = a.int_or("width", 0)
+    let h = a.int_or("height", 0)
+    if w > 0 && h <= 0 { h = scaled(w, st.height, st.width) }
+    if h > 0 && w <= 0 { w = scaled(h, st.width, st.height) }
+    if w <= 0 {
+        w = st.width
+        h = st.height
+    }
+    if w > 16384 || h > 16384 { fail bad("frame size too large") }
+    let t = a.num_or("time", s.time())
+    let img = s.render_frame(t, w, h)
+    let path = arg_text(a, "path")
+    write_png(path, img)?
+    obj([("path", text(path)), ("time", .Num(t)), ("width", .Int(img.w)), ("height", .Int(img.h)), ("errors", s.errors_at(t))])
+}
+
+fn snap(t: f64, fps: f64) -> f64 { round_away(t * fps) / fps }
+
+/// The frame times of a contact sheet.
+priv fn sheet_times(a: mf.core.Json, from: f64, to: f64, fps: f64) -> Vec<f64> fails { mf.model.EditError } {
+    if a.has("count") && a.has("every") { fail bad("give count or every, not both") }
+    let frame = 1.0 / fps
+    let last = snap(to - frame, fps)
+    let start = snap(from, fps)
+    if last < start { fail bad("the range is empty; give start and end, or add clips") }
+    let times: Vec<f64> = []
+    if a.has("every") {
+        let every = arg_num(a, "every")
+        if every < frame { fail bad("every must be at least one frame") }
+        let t = start
+        while t <= last + 1e-9 && times.len() <= 400 {
+            times.push(snap(t, fps))
+            t += every
+        }
+    } else {
+        let count = a.int_or("count", 12)
+        if count < 1 { fail bad("count must be at least 1") }
+        for i in 0..std.num.min(count, 401) {
+            times.push(snap(if count == 1 { start } else { start + (last - start) * i.to_f64() / (count - 1).to_f64() }, fps))
+        }
+    }
+    let out: Vec<f64> = []
+    for t in times { if out.is_empty() || out[out.len() - 1] != t { out.push(t) } }
+    if out.len() > 400 { fail bad("a sheet holds at most 400 frames") }
+    out
+}
+
+fn Session.sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let p = s.evaluator.project
+    let st = p.settings
+    let start: f64 = 0.0
+    let end = p.duration()
+    if a.get("clip") is .Some(v) {
+        let c = p.clips[p.clip_index(resolve_clip(p, v)?) ?? 0]
+        start = c.start
+        end = c.end()
+    }
+    let times = sheet_times(a, a.num_or("start", start), a.num_or("end", end), st.fps)?
+    let w = a.int_or("width", 320)
+    if w < 16 || w > 4096 { fail bad("width must be 16 to 4096") }
+    let h = scaled(w, st.height, st.width)
+    let cells: Vec<mf.render.SheetCell> = []
+    let info = mf.core.Json.list()
+    let errors = mf.core.Json.list()
+    for t in times {
+        let label = mf.core.format_timecode(t, st.fps)
+        let cell = obj([("time", .Num(t)), ("timecode", text(label))])
+        for m in s.evaluator.project.markers {
+            if mf.core.lround(m.time * st.fps) != mf.core.lround(t * st.fps) { continue }
+            label.push("  @${m.name}")
+            cell.put_text("marker", m.name)
+            break
+        }
+        info.push(cell)
+        cells.push(mf.render.SheetCell { frame: s.render_frame(t, w, h), label })
+        if s.errors_at(t) is .List(found) {
+            for e in found {
+                let j = e.clone()
+                j.put_num("time", t)
+                errors.push(j)
+            }
+        }
+    }
+    let columns = a.int_or("columns", mf.render.square_columns(cells.len().to_i64(), w, h))
+    let (sheet, layout) = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
+    let path = arg_text(a, "path")
+    write_png(path, sheet)?
+    obj([
+        ("path", text(path)),
+        ("width", .Int(sheet.w)),
+        ("height", .Int(sheet.h)),
+        ("columns", .Int(layout.columns)),
+        ("rows", .Int(layout.rows)),
+        ("cells", info),
+        ("errors", errors),
+    ])
+}
+
+fn Session.audio_analyze(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    if a.has("clip") && a.has("media") { fail bad("give clip or media, not both") }
+    let p = s.evaluator.project
+    let rate = p.settings.sample_rate
+    let from: f64 = 0.0
+    let to = p.duration()
+    let buffer: Option<u64> = .None
+    if a.get("media") is .Some(v) {
+        let m = p.media[p.media_index(resolve_media(p, v)?) ?? 0]
+        if !m.has_audio { fail bad("${m.name} has no audio") }
+        let i = decoded(mut s.cache, m, rate)?
+        rate = s.cache.buffer(i).rate
+        to = s.cache.buffer(i).frames().to_f64() / rate.to_f64()
+        buffer = .Some(i)
+    } else if a.get("clip") is .Some(v) {
+        let c = p.clips[p.clip_index(resolve_clip(p, v)?) ?? 0]
+        from = c.start
+        to = c.end()
+    }
+    let start = std.f64.max(0.0, a.num_or("start", from))
+    let end = a.num_or("end", to)
+    if buffer.is_some() { end = std.f64.min(end, to) }
+    let first = mf.core.lround(start * rate.to_f64())
+    let frames = mf.core.lround(end * rate.to_f64()) - first
+    if frames <= 0 { fail bad("the range is empty; give start and end, or add clips") }
+    let o = mf.audio.AnalysisOptions { step: a.num_or("step", 0.5), silence_db: a.num_or("silence", -50.0) }
+    if o.step <= 0.0 { fail bad("step must be positive") }
+    if a.has("waveform") {
+        o.columns = a.int_or("width", 1200)
+        if o.columns < 16 || o.columns > 8192 { fail bad("width must be 16 to 8192") }
+    }
+    let result = if buffer is .Some(i) {
+        let samples: [f32] = s.cache.buffer(i).samples
+        let analyzer = mf.audio.Analyzer.new(rate, first.to_f64() / rate.to_f64(), frames, o)
+        analyzer.push(samples[(first * 2).to_u64()..((first + frames) * 2).to_u64()])
+        analyzer.finish()
+    } else {
+        s.analyze_mix(start, end, o)
+    }
+    let j = analysis_json(result)
+    j.put_text("source", if buffer.is_some() { "media" } else { "mix" })
+    if a.has("waveform") {
+        let marks: Vec<mf.render.WaveMark> = []
+        if buffer.is_none() {
+            for m in s.evaluator.project.markers { marks.push(mf.render.WaveMark { time: m.time, name: m.name.clone() }) }
+        }
+        let path = arg_text(a, "waveform")
+        write_png(path, mf.render.draw_waveform(result, 200, marks, mut s.evaluator.fonts))?
+        j.put_text("waveform", path)
+    }
+    j
+}
+
+// ---- export ----
+
+fn Session.export_status(s: Session) -> mf.core.Json {
+    let x = s.export
+    let j = obj([
+        ("running", .Bool(x.running)),
+        ("progress", .Num(x.fraction)),
+        ("finished", .Bool(x.finished)),
+        ("path", text(x.options.path)),
+    ])
+    if x.finished && !x.error.is_empty() { j.put_text("error", x.error) }
+    if x.options.lufs is .Some(target) {
+        j.put_num("lufs", target)
+        if x.measured_lufs.is_finite() { j.put_num("measuredLufs", x.measured_lufs) }
+        j.put_num("gain", x.applied_gain)
+    }
+    j
+}
+
+fn Session.start_export(mut s: Session, a: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let o = mf.engine.ExportOptions {
+        path: arg_text(a, "path"), width: a.int_or("width", 0), height: a.int_or("height", 0), start: a.num_or("start", 0.0),
+        end: a.num_or("end", -1.0), crf: a.int_or("crf", 18), lufs: if a.has("lufs") { .Some(arg_num(a, "lufs")) } else { .None },
+        peak: a.num_or("peak", -1.0),
+    }
+    if o.peak > 0.0 { fail bad("peak must be 0 dBFS or lower") }
+    try { s.export.start(s.project, o)? } catch { mf.engine.ExportError { message } => fail bad(message) }
+    s.note(.Info, "export started: ${arg_text(a, "path")}")
+    if a.bool_or("wait", false) { .Later(.Export) } else { .Done(s.export_status()) }
+}

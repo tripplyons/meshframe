@@ -1,0 +1,253 @@
+/// Commands about the project as a whole and the session's state.
+namespace mf.session
+
+/// The changes from revision `since` to the current one, with each revision in between.
+fn Session.revision_diff(mut s: Session, since: i64) -> mf.core.Json fails { mf.model.EditError } {
+    if since > s.revision.to_i64() { fail bad("revision $since is newer than the current revision ${s.revision}") }
+    let base: Option<u64> = .None
+    for i in 0..s.revisions.len() { if s.revisions[i].number.to_i64() == since { base = .Some(i) } }
+    let .Some(at) = base else { fail bad("revision $since is no longer kept; the oldest is ${s.revisions[0].number}") }
+    let now = take_snapshot(mut s.project)
+    let out = diff_projects(s.revisions[at].project, now)
+    let steps = [
+        obj([("revision", mf.core.Json.count(s.revisions[i].number)), ("label", text(s.revisions[i].label)), ("source", text("cli"))])
+        for i in at + 1..s.revisions.len()
+    ]
+    out.put_int("since", since)
+    out.put_id("revision", s.revision)
+    out.set("revisions", .List(steps))
+    out
+}
+
+fn Session.wait(mut s: Session, a: mf.core.Json) -> Outcome needs { std.sys.Clock } fails { mf.model.EditError } {
+    let since = a.int_or("since", s.revision.to_i64())
+    let timeout = mf.core.clamp(a.num_or("timeout", 30.0), 0.0, 3600.0)
+    let now = s.revision_diff(since)?
+    if s.revision.to_i64() > since { return .Done(now) }
+    .Later(.Change { since, deadline: std.sys.Clock.now() + (timeout * 1e9).to_u64() })
+}
+
+/// Script, expression and render errors with the frame at `t` evaluated.
+fn Session.errors_at(mut s: Session, t: f64) -> mf.core.Json needs { mf.native.Machine } {
+    s.sync()
+    s.evaluator.set_time(t)
+    s.evaluator.refresh_outputs()
+    let out = mf.core.Json.list()
+    for e in s.evaluator.errors() {
+        let j = obj([("node", text(e.key)), ("message", text(e.message))])
+        if e.line != 0 { j.put_int("line", e.line) }
+        if !e.file.is_empty() { j.put_text("file", e.file) }
+        out.push(j)
+    }
+    out
+}
+
+fn Session.status(mut s: Session) -> mf.core.Json needs { mf.native.Machine } {
+    let time = s.time()
+    let errors = s.errors_at(time)
+    let undo = s.undo_labels()
+    obj([
+        ("path", text(s.path)),
+        ("dirty", .Bool(s.dirty())),
+        ("revision", mf.core.Json.count(s.revision)),
+        ("name", text(s.project.name)),
+        ("time", .Num(time)),
+        ("playing", .Bool(s.player.playing)),
+        ("duration", .Num(s.evaluator.project.duration())),
+        ("settings", mf.model.settings_to_json(s.project.settings)),
+        ("tracks", mf.core.Json.count(s.project.tracks.len())),
+        ("clips", mf.core.Json.count(s.project.clips.len())),
+        ("scriptClips", .Int(s.evaluator.project.clips.len().to_i64() - s.project.clips.len().to_i64())),
+        ("media", mf.core.Json.count(s.project.media.len())),
+        ("transitions", mf.core.Json.count(s.project.transitions.len())),
+        ("markers", mf.core.Json.count(s.project.markers.len())),
+        ("errors", errors),
+        ("undo", if undo.is_empty() { .Null } else { text(undo[undo.len() - 1]) }),
+        ("export", s.export_status()),
+    ])
+}
+
+/// Tracks from the top down, each with its clips in time order.
+fn summary(p: mf.model.Project) -> mf.core.Json {
+    let tracks = mf.core.Json.list()
+    let i = p.tracks.len()
+    while i > 0 {
+        i -= 1
+        let sorted = [k for k in 0..p.clips.len() if p.clips[k].track == p.tracks[i].id]
+        sorted.sort_by { a, b => order(p.clips[a].start, p.clips[b].start) }
+        let clips = mf.core.Json.list()
+        for k in sorted {
+            let c = p.clips[k]
+            let j = obj([
+                ("id", mf.core.Json.count(c.id)),
+                ("kind", text(mf.model.clip_kind_name(c.kind))),
+                ("name", text(c.name)),
+                ("start", .Num(c.start)),
+                ("end", .Num(c.end())),
+            ])
+            if c.link != 0 { j.put_id("link", c.link) }
+            let effects = c.video_effects.len() + c.audio_effects.len()
+            if effects > 0 { j.put_id("effects", effects) }
+            clips.push(j)
+        }
+        let t = mf.model.track_to_json(p.tracks[i])
+        t.set("clips", clips)
+        tracks.push(t)
+    }
+    tracks
+}
+
+fn Session.show(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let what = a.text_or("what", "summary")
+    if what == "clips" {
+        s.sync()
+        return .List([mf.model.clip_to_json(c) for c in s.evaluator.project.clips])
+    }
+    match what {
+        "summary" => summary(s.project)
+        "project" => mf.model.project_to_json(s.project)
+        "tracks" => .List([mf.model.track_to_json(t) for t in s.project.tracks])
+        "media" => .List([mf.model.media_to_json(m) for m in s.project.media])
+        "transitions" => .List([mf.model.transition_to_json(t) for t in s.project.transitions])
+        "signals" => .List([
+            obj([("id", mf.core.Json.count(d.id)), ("name", text(d.name)), ("value", mf.model.property_to_json(d.value))])
+            for d in s.project.signals
+        ])
+        "markers" => .List([mf.model.marker_to_json(m) for m in s.project.markers])
+        "master" => .List([mf.model.effect_to_json(e) for e in s.project.master_audio])
+        "settings" => mf.model.settings_to_json(s.project.settings)
+        "script" => text(s.project.script)
+        "selection" => selection_json(s.selection)
+        _ => fail bad("unknown section '$what'")
+    }
+}
+
+fn Session.settings(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    if a.len() > 0 {
+        let next = mf.model.settings_from_json(a, s.project.settings)?
+        s.begin()
+        s.project.set_settings(next)?
+        s.commit("settings")
+    }
+    mf.model.settings_to_json(s.project.settings)
+}
+
+priv fn selection_json(sel: Selection) -> mf.core.Json {
+    obj([
+        ("clips", ids_json(sel.clips)),
+        ("effect", mf.core.Json.count(sel.effect)),
+        ("transition", mf.core.Json.count(sel.transition)),
+        ("track", mf.core.Json.count(sel.track)),
+        ("media", mf.core.Json.count(sel.media)),
+        ("prop", text(sel.prop)),
+    ])
+}
+
+fn Session.select(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    if a.len() > 0 {
+        let sel = Selection { prop: a.text_or("prop", "") }
+        if a.get("clips") is .Some(given) {
+            let list: Vec<mf.core.Json> = if given is .List(items) { items.clone() } else { [given.to_owned()] }
+            for v in list {
+                if v is .Text(name) && name.is_empty() { continue }
+                sel.clips.push(resolve_clip(s.project, v)?)
+            }
+        }
+        if a.get("track") is .Some(v) { sel.track = resolve_track(s.project, v)? }
+        if a.get("media") is .Some(v) { sel.media = resolve_media(s.project, v)? }
+        if a.get("effect") is .Some(v) { sel.effect = resolve_target(s.project, v)? }
+        if a.get("transition") is .Some(v) { sel.transition = resolve_target(s.project, v)? }
+        s.selection = sel
+    }
+    selection_json(s.selection)
+}
+
+fn Session.show_log(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } {
+    // A script that has not run yet may log.
+    s.sync()
+    s.pull_logs()
+    let first = s.log_count - s.log.len()
+    let since = a.int_or("since", 0)
+    let out = mf.core.Json.list()
+    for i in 0..s.log.len() {
+        let seq = (first + i + 1).to_i64()
+        if since < 0 || seq <= since { continue }
+        let level = match s.log[i].level {
+            .Error => "error"
+            .Warn => "warn"
+            .Info => "info"
+        }
+        out.push(obj([("seq", .Int(seq)), ("level", text(level)), ("text", text(s.log[i].text))]))
+    }
+    out
+}
+
+// ---- schema ----
+
+priv fn prop_spec_json(p: mf.model.PropSpec) -> mf.core.Json {
+    let j = obj([
+        ("name", text(p.name)),
+        ("type", text(mf.model.prop_type_name(p.kind))),
+        ("default", mf.model.value_to_json(p.def)),
+    ])
+    if p.kind is .Number {
+        j.put_num("min", p.min)
+        j.put_num("max", p.max)
+        j.put_num("step", p.step)
+        if !p.unit.is_empty() { j.put_text("unit", p.unit) }
+    }
+    if !p.choices.is_empty() { j.set("choices", texts(p.choices)) }
+    if !p.animatable { j.put_bool("animatable", false) }
+    j
+}
+
+priv fn prop_specs_json(list: Vec<mf.model.PropSpec>) -> mf.core.Json { .List([prop_spec_json(p) for p in list]) }
+
+priv fn effect_specs_json(set: mf.model.EffectSet) -> mf.core.Json {
+    let specs = mf.model.effect_specs(set)
+    .List([obj([("type", text(e.kind)), ("label", text(e.label)), ("params", prop_specs_json(e.props))]) for e in specs])
+}
+
+priv fn api_json(list: Vec<mf.engine.ApiEntry>) -> mf.core.Json {
+    .List([obj([("name", text(e.name)), ("signature", text(e.signature)), ("summary", text(e.summary))]) for e in list])
+}
+
+priv const CLIP_ROWS: [(mf.model.ClipKind, mf.model.TrackKind); 7] = [
+    (.Text, .Video), (.Solid, .Video), (.Path, .Video), (.Generator, .Video), (.Media, .Video), (.Media, .Audio), (.Synth, .Audio),
+]
+
+/// Everything a client needs to name things correctly, from the tables the engine itself uses.
+fn schema(a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let clips = mf.core.Json.list()
+    for row in CLIP_ROWS {
+        clips.push(obj([
+            ("kind", text(mf.model.clip_kind_name(row.0))),
+            ("track", text(mf.model.track_kind_name(row.1))),
+            ("props", prop_specs_json(mf.model.clip_prop_specs(row.0, row.1))),
+        ]))
+    }
+    let blends: Vec<str> = if mf.model.find_clip_prop(.Solid, .Video, "blend") is .Some(b) { b.choices } else { [] }
+    let eases: Vec<mf.core.Json> = [text("hold")]
+    for e in mf.core.ease_presets() { eases.push(text(e.name)) }
+    let lua = mf.engine.lua_api()
+    let j = obj([
+        ("trackKinds", .List([text("video"), text("audio")])),
+        ("clips", clips),
+        ("blendModes", texts(blends)),
+        ("videoEffects", effect_specs_json(.Video)),
+        ("audioEffects", effect_specs_json(.Audio)),
+        ("transitions", effect_specs_json(.Transition)),
+        ("eases", .List(eases)),
+        ("lua", obj([
+            ("variables", api_json(lua.variables)),
+            ("functions", api_json(lua.functions)),
+            ("canvas", api_json(lua.canvas)),
+            ("declarations", api_json(lua.declarations)),
+        ])),
+    ])
+    if a.get("section") is .Some(.Text(section)) {
+        if j.get(section) is .Some(part) { return part.to_owned() }
+        fail bad("unknown section '$section'")
+    }
+    j
+}

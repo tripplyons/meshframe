@@ -1,0 +1,55 @@
+namespace mf.audio
+
+priv fn tone(seconds: f64, gain: f64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(seconds * 48000.0).to_u64() {
+        let v = (gain * (2.0 * std.f64.PI * 997.0 * i.to_f64() / 48000.0).sin()).to_f32()
+        out.push(v)
+        out.push(v)
+    }
+    out
+}
+
+test "a full-scale sine in both channels measures 0 LUFS" {
+    let s = tone(4.0, 1.0)
+    let a = Analyzer.new(48000, 0.0, 192000, AnalysisOptions {})
+    a.push(s)
+    let r = a.finish()
+    assert ((r.integrated ?? -99.0) - 0.0).abs() < 0.05
+    assert (r.rms - 0.7071).abs() < 0.001 && r.clipping.len() == 1 && r.steps.len() == 8
+}
+
+test "silence and speech ranges are found" {
+    let s = tone(1.0, 0.5)
+    for i in 0..96000u64 { s.push(0.0) }
+    s.append_copy(tone(1.0, 0.5))
+    let a = Analyzer.new(48000, 10.0, 144000, AnalysisOptions {})
+    a.push(s)
+    let r = a.finish()
+    assert r.silence == [TimeRange { start: 11.0, end: 12.0 }]
+    let talk = spoken_ranges(s, 48000, 0.0, 9.0, SpeechOptions {})
+    assert talk.len() == 2 && (talk[0].end - 1.07).abs() < 1e-9 && (talk[1].start - 1.93).abs() < 1e-9
+}
+
+test "effects change the level as asked" {
+    provide { std.sys.Host, mf.native.Av } {
+        let p = mf.core.Params.new()
+        p.set("gain", .Number(-6.0206))
+        let .Some(g) = AudioFx.new("gain", 48000) else { return }
+        let s: Vec<f32> = [1.0, 0.5]
+        assert g.run(mut s, p) == "" && (s[0] - 0.5).abs() < 0.001
+        let q = mf.core.Params.new()
+        q.set("ceiling", .Number(-6.0206))
+        let .Some(l) = AudioFx.new("limiter", 48000) else { return }
+        let t = tone(0.1, 1.0)
+        assert l.run(mut t, q) == ""
+        for v in t { assert v.abs() <= 0.5001 }
+        assert AudioFx.new("nope", 48000).is_none()
+        for kind in ["lowpass", "highpass", "eq", "delay", "compressor", "pan"] {
+            let .Some(fx) = AudioFx.new(kind, 48000) else { return }
+            let u = tone(0.05, 0.5)
+            assert fx.run(mut u, mf.core.Params.new()) == ""
+            for v in u { assert v.is_finite() && v.abs() < 1.0 }
+        }
+    }
+}

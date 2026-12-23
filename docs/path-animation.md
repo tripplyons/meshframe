@@ -1,18 +1,15 @@
 # Path animation
 
 Path clips hold editable vector geometry. Create rectangles, ellipses, lines,
-triangles, or custom SVG path data. In the timeline's video-track menu, add a
-shape and edit its properties in the inspector. Use **Import paths** to import
-an SVG or a text file containing SVG path data. Imported elements become
-separate clips in paint order, with their geometry stored in the project.
-
-The CLI exposes the same objects and undo history:
+triangles, or custom SVG path data with `clip.add path`. `path.import` reads an
+SVG or a text file containing SVG path data. Imported elements become separate
+clips in paint order, with their geometry stored in the project:
 
 ```sh
-./build/meshframe-cli --project shapes.mfproj clip.add path V2 0 4 box 'props={"shape":"rectangle","width":180,"height":100,"fill":"#65d5d0","stroke":"#ffffff","strokeWidth":3}'
-./build/meshframe-cli --project shapes.mfproj path.import drawing.svg V3 0 4
-./build/meshframe-cli --project shapes.mfproj prop.key box trimEnd 0 0
-./build/meshframe-cli --project shapes.mfproj prop.key box trimEnd 2 1 ease-in-out
+meshframe-cli --project shapes.mfproj clip.add path V2 0 4 box 'props={"shape":"rectangle","width":180,"height":100,"fill":"#65d5d0","stroke":"#ffffff","strokeWidth":3}'
+meshframe-cli --project shapes.mfproj path.import drawing.svg V3 0 4
+meshframe-cli --project shapes.mfproj prop.key box trimEnd 0 0
+meshframe-cli --project shapes.mfproj prop.key box trimEnd 2 1 ease-in-out
 ```
 
 ## Stroke reveals and morphs
@@ -35,9 +32,9 @@ The usual `x`, `y`, `scale`, and `rotation` apply as well. You can use curves,
 Lua expressions, and signals for the numeric animation properties:
 
 ```sh
-./build/meshframe-cli --project shapes.mfproj prop.set box motionPath 'M -200 0 C -100 -150 100 150 200 0'
-./build/meshframe-cli --project shapes.mfproj prop.expr box motionProgress 'progress'
-./build/meshframe-cli --project shapes.mfproj prop.set box motionRotate 1
+meshframe-cli --project shapes.mfproj prop.set box motionPath 'M -200 0 C -100 -150 100 150 200 0'
+meshframe-cli --project shapes.mfproj prop.expr box motionProgress 'progress'
+meshframe-cli --project shapes.mfproj prop.set box motionRotate 1
 ```
 
 ## Other features

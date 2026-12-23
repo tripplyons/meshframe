@@ -1,0 +1,135 @@
+/// The reactive graph's nodes and edges.
+///
+/// Setting a source marks direct dependents dirty and further dependents as "check". Reading a node
+/// refreshes it only if one of its dependencies changed, so unchanged values stop propagation.
+/// Dependencies are recorded while a node computes, so they follow the code path that was taken.
+/// The evaluator does the computing.
+namespace mf.engine
+
+@derive(Copy, Eq)
+pub enum NodeKind { Source, Signal, Property, Clip, Transition, Output }
+
+pub fn node_kind_name(k: NodeKind) -> str {
+    match k {
+        .Source => "source"
+        .Signal => "signal"
+        .Property => "property"
+        .Clip => "clip"
+        .Transition => "transition"
+        .Output => "output"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum NodeState { Clean, Check, Dirty }
+
+pub struct Node {
+    pub key: str
+    pub label: str
+    pub kind: NodeKind
+    pub value: mf.core.Value
+    pub error: str
+    pub deps: Vec<u64>
+    pub dependents: Vec<u64>
+    pub eval_count: u64
+    /// The model object this node belongs to.
+    pub subject: u64
+    pub state: NodeState
+    pub computing: bool
+}
+
+pub struct Graph {
+    pub nodes: Vec<Node>
+    by_key: std.Map<str, u64>
+    /// Nodes that are computing, outermost first.
+    pub stack: Vec<u64>
+}
+
+pub fn Graph.new() -> Graph { Graph { nodes: [], by_key: std.Map.new(), stack: [] } }
+
+pub fn Graph.find(g: Graph, key: str) -> Option<u64> { g.by_key.get_cloned_str(key) }
+
+/// Adds a node. A key that is taken keeps its first node.
+pub fn Graph.add(mut g: Graph, key: str, label: str, kind: NodeKind, move value: mf.core.Value, subject: u64) -> u64 {
+    if g.find(key) is .Some(i) { return i }
+    let i = g.nodes.len()
+    g.by_key.insert(key.clone(), i)
+    g.nodes.push(Node {
+        key: key.clone(), label: if label.is_empty() { key.clone() } else { label.clone() }, kind, value, error: ""
+        deps: [], dependents: [], eval_count: 0, subject, state: if kind is .Source { .Clean } else { .Dirty }, computing: false
+    })
+    i
+}
+
+/// Replaces a source value. Returns whether it changed.
+pub fn Graph.set(mut g: Graph, i: u64, move v: mf.core.Value) -> bool {
+    if g.nodes[i].value == v { return false }
+    g.nodes[i].value = v
+    g.nodes[i].eval_count += 1
+    // Direct dependents are dirty; their dependents only need a check.
+    let work: Vec<u64> = g.nodes[i].dependents.clone()
+    for d in work { g.nodes[d].state = .Dirty }
+    while work.try_pop() is .Some(cur) {
+        for k in 0..g.nodes[cur].dependents.len() {
+            let d = g.nodes[cur].dependents[k]
+            if g.nodes[d].state is .Clean {
+                g.nodes[d].state = .Check
+                work.push(d)
+            }
+        }
+    }
+    true
+}
+
+/// Records that the computing node depends on `i`.
+pub fn Graph.track(mut g: Graph, i: u64) {
+    if g.stack.is_empty() { return }
+    let from = g.stack[g.stack.len() - 1]
+    if g.nodes[from].deps.contains(i) { return }
+    g.nodes[from].deps.push(i)
+    g.nodes[i].dependents.push(from)
+}
+
+/// Attaches an error to the node that is computing. The first one stays.
+pub fn Graph.report_error(mut g: Graph, message: str) {
+    if g.stack.is_empty() { return }
+    let i = g.stack[g.stack.len() - 1]
+    if g.nodes[i].error.is_empty() { g.nodes[i].error = message.clone() }
+}
+
+/// Reports a cycle on every node in the loop through `i`.
+pub fn Graph.report_cycle(mut g: Graph, i: u64) {
+    let message = "dependency cycle through ${g.nodes[i].key}"
+    let k = g.stack.len()
+    while k > 0 {
+        k -= 1
+        let n = g.stack[k]
+        g.nodes[n].error = message.clone()
+        if n == i { break }
+    }
+}
+
+/// Drops a node's edges and error before it computes again.
+pub fn Graph.begin(mut g: Graph, i: u64) {
+    let deps = std.mem.replace(mut g.nodes[i].deps, [])
+    for d in deps {
+        let at = g.nodes[d].dependents.index_of(i) ?? continue
+        let _ = try g.nodes[d].dependents.swap_remove(at)
+    }
+    g.nodes[i].error = ""
+    g.nodes[i].computing = true
+    g.stack.push(i)
+}
+
+pub fn Graph.finish(mut g: Graph, i: u64, move v: mf.core.Value) {
+    let _ = g.stack.try_pop()
+    g.nodes[i].computing = false
+    g.nodes[i].eval_count += 1
+    g.nodes[i].state = .Clean
+    if g.nodes[i].value == v { return }
+    g.nodes[i].value = v
+    for k in 0..g.nodes[i].dependents.len() {
+        let d = g.nodes[i].dependents[k]
+        g.nodes[d].state = .Dirty
+    }
+}

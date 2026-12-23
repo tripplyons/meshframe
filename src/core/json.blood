@@ -1,0 +1,396 @@
+/// JSON values. Objects keep their keys sorted, so output has the order the C++ version wrote.
+namespace mf.core
+
+@derive(Eq, Show)
+pub enum Json {
+    Null
+    Bool(bool)
+    Int(i64)
+    Num(f64)
+    Text(str)
+    List(Vec<Json>)
+    Object(JsonObject)
+}
+
+@derive(Eq, Show)
+pub struct JsonObject {
+    pub keys: Vec<str>
+    pub values: Vec<Json>
+}
+
+pub struct BadJson { pub message: str }
+
+pub fn Json.object() -> Json { .Object(JsonObject { keys: [], values: [] }) }
+pub fn Json.list() -> Json { .List([]) }
+pub fn Json.text(s: str) -> Json { .Text(s.clone()) }
+pub fn Json.count(n: u64) -> Json { .Int(n.to_i64()) }
+
+/// Takes the members out of an object, leaving null; anything else gives an empty object.
+priv fn take_object(mut j: Json) -> JsonObject {
+    let old = std.mem.replace(mut j, .Null)
+    match move old {
+        .Object(o) => o
+        _ => JsonObject { keys: [], values: [] }
+    }
+}
+
+priv fn take_list(mut j: Json) -> Vec<Json> {
+    let old = std.mem.replace(mut j, .Null)
+    match move old {
+        .List(v) => v
+        _ => []
+    }
+}
+
+/// Sets a key of an object. Anything else turns into an object first.
+pub fn Json.set(mut j: Json, key: str, move value: Json) {
+    let o = take_object(mut j)
+    let at = lower_bound(o.keys, key)
+    if at < o.keys.len() && o.keys[at] == key {
+        o.values[at] = value
+    } else {
+        let _ = try o.keys.insert(at, key.clone())
+        let _ = try o.values.insert(at, value)
+    }
+    j = .Object(o)
+}
+
+pub fn Json.put_text(mut j: Json, key: str, value: str) { j.set(key, .Text(value.clone())) }
+pub fn Json.put_num(mut j: Json, key: str, value: f64) { j.set(key, .Num(value)) }
+pub fn Json.put_int(mut j: Json, key: str, value: i64) { j.set(key, .Int(value)) }
+pub fn Json.put_id(mut j: Json, key: str, value: u64) { j.set(key, .Int(value.to_i64())) }
+pub fn Json.put_bool(mut j: Json, key: str, value: bool) { j.set(key, .Bool(value)) }
+
+/// Appends to a list. Anything else turns into a list first.
+pub fn Json.push(mut j: Json, move value: Json) {
+    let v = take_list(mut j)
+    v.push(value)
+    j = .List(v)
+}
+
+/// Removes a key from an object. Returns whether it was there.
+pub fn Json.remove(mut j: Json, key: str) -> bool {
+    if !j.has(key) { return false }
+    let o = take_object(mut j)
+    let at = lower_bound(o.keys, key)
+    let _ = try o.keys.remove(at)
+    let _ = try o.values.remove(at)
+    j = .Object(o)
+    true
+}
+
+priv fn lower_bound(keys: Vec<str>, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn Json.get(j: Json, key: str) -> Option<view Json> {
+    match j {
+        .Object(o) => {
+            let at = lower_bound(o.keys, key)
+            if at < o.keys.len() && o.keys[at] == key { o.values.get_view(at) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+pub fn Json.has(j: Json, key: str) -> bool { j.get(key).is_some() }
+
+pub fn Json.at(j: Json, i: u64) -> Option<view Json> {
+    match j {
+        .List(v) => v.get_view(i)
+        _ => .None
+    }
+}
+
+/// Elements of a list or members of an object; 0 for anything else.
+pub fn Json.len(j: Json) -> u64 {
+    match j {
+        .List(v) => v.len()
+        .Object(o) => o.keys.len()
+        _ => 0
+    }
+}
+
+pub fn Json.is_object(j: Json) -> bool { j is .Object(_) }
+pub fn Json.is_list(j: Json) -> bool { j is .List(_) }
+pub fn Json.is_text(j: Json) -> bool { j is .Text(_) }
+pub fn Json.is_null(j: Json) -> bool { j is .Null }
+pub fn Json.is_number(j: Json) -> bool { j is .Int(_) || j is .Num(_) }
+
+pub fn Json.as_num(j: Json) -> Option<f64> {
+    match j {
+        .Int(n) => .Some(n.to_f64())
+        .Num(n) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Json.as_int(j: Json) -> Option<i64> {
+    match j {
+        .Int(n) => .Some(n)
+        .Num(n) => .Some(n.to_i64())
+        _ => .None
+    }
+}
+
+pub fn Json.as_bool(j: Json) -> Option<bool> {
+    match j {
+        .Bool(b) => .Some(b)
+        _ => .None
+    }
+}
+
+pub fn Json.as_text(j: Json) -> Option<str> {
+    match j {
+        .Text(s) => .Some(s.clone())
+        _ => .None
+    }
+}
+
+/// A member with a fallback, like nlohmann's `value(key, fallback)`.
+pub fn Json.num_or(j: Json, key: str, fallback: f64) -> f64 {
+    if j.get(key) is .Some(v) { v.as_num() ?? fallback } else { fallback }
+}
+pub fn Json.int_or(j: Json, key: str, fallback: i64) -> i64 {
+    if j.get(key) is .Some(v) { v.as_int() ?? fallback } else { fallback }
+}
+pub fn Json.bool_or(j: Json, key: str, fallback: bool) -> bool {
+    if j.get(key) is .Some(v) { v.as_bool() ?? fallback } else { fallback }
+}
+pub fn Json.text_or(j: Json, key: str, fallback: str) -> str {
+    if j.get(key) is .Some(v) { v.as_text() ?? fallback.clone() } else { fallback.clone() }
+}
+
+/// Compact text, like nlohmann's `dump()`.
+pub fn Json.dump(j: Json) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json(j, 0, 0, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Indented text, like nlohmann's `dump(indent)`.
+pub fn Json.pretty(j: Json, indent: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_json(j, indent, 0, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn newline(indent: u64, depth: u64, mut out: std.bytes.Bytes) {
+    if indent == 0 { return }
+    out.push_byte('\n')
+    for _ in 0..indent * depth { out.push_byte(' ') }
+}
+
+priv fn write_json(j: Json, indent: u64, depth: u64, mut out: std.bytes.Bytes) {
+    match j {
+        .Null => out.push_str("null")
+        .Bool(b) => out.push_str(if b { "true" } else { "false" })
+        .Int(n) => out.push_i64(n)
+        .Num(n) => out.push_str(json_number(n))
+        .Text(s) => write_json_text(s, mut out)
+        .List(v) => {
+            out.push_byte('[')
+            for i in 0..v.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(indent, depth + 1, mut out)
+                write_json(v[i], indent, depth + 1, mut out)
+            }
+            if v.len() > 0 { newline(indent, depth, mut out) }
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            out.push_byte('{')
+            for i in 0..o.keys.len() {
+                if i > 0 { out.push_byte(',') }
+                newline(indent, depth + 1, mut out)
+                write_json_text(o.keys[i], mut out)
+                out.push_str(if indent > 0 { ": " } else { ":" })
+                write_json(o.values[i], indent, depth + 1, mut out)
+            }
+            if o.keys.len() > 0 { newline(indent, depth, mut out) }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv fn write_json_text(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c >= 32 { out.push_byte(c) }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else {
+            let hex: str = "\\u00"
+            push_hex2(mut hex, c.to_u64())
+            out.push_str(hex)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv struct JsonReader { at: u64, depth: u64 }
+
+priv const JSON_DEPTH: u64 = 512
+
+/// Reads one JSON document.
+pub fn Json.parse(text: str) -> Json fails { BadJson } {
+    let r = JsonReader { at: 0, depth: 0 }
+    let v = read_value(text, mut r)?
+    skip_space(text, mut r)
+    if r.at < text.len() { fail bad_json(text, r.at, "unexpected text after the value") }
+    v
+}
+
+priv fn bad_json(text: str, at: u64, what: str) -> BadJson {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..(if at < text.len() { at } else { text.len() }) {
+        if text.byte(i) == '\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    BadJson { message: "JSON parse error at line $line, column $col: $what" }
+}
+
+priv fn skip_space(text: str, mut r: JsonReader) {
+    while r.at < text.len() {
+        let c = text.byte(r.at)
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return }
+        r.at += 1
+    }
+}
+
+priv fn take_word(text: str, mut r: JsonReader, word: str) -> bool {
+    if r.at + word.len() > text.len() { return false }
+    for i in 0..word.len() {
+        if text.byte(r.at + i) != word.byte(i) { return false }
+    }
+    r.at += word.len()
+    true
+}
+
+priv fn read_value(text: str, mut r: JsonReader) -> Json fails { BadJson } {
+    skip_space(text, mut r)
+    if r.at >= text.len() { fail bad_json(text, r.at, "unexpected end of input") }
+    if r.depth > JSON_DEPTH { fail bad_json(text, r.at, "nesting is too deep") }
+    let c = text.byte(r.at)
+    if c == '"' { return .Text(read_text(text, mut r)?) }
+    if c == '{' {
+        r.at += 1
+        r.depth += 1
+        let obj = Json.object()
+        skip_space(text, mut r)
+        if take_word(text, mut r, "}") { r.depth -= 1; return obj }
+        loop {
+            skip_space(text, mut r)
+            if r.at >= text.len() || text.byte(r.at) != '"' { fail bad_json(text, r.at, "expected a string key") }
+            let key = read_text(text, mut r)?
+            skip_space(text, mut r)
+            if !take_word(text, mut r, ":") { fail bad_json(text, r.at, "expected ':'") }
+            obj.set(key, read_value(text, mut r)?)
+            skip_space(text, mut r)
+            if take_word(text, mut r, ",") { continue }
+            if take_word(text, mut r, "}") { break }
+            fail bad_json(text, r.at, "expected ',' or '}'")
+        }
+        r.depth -= 1
+        return obj
+    }
+    if c == '[' {
+        r.at += 1
+        r.depth += 1
+        let items: Vec<Json> = []
+        skip_space(text, mut r)
+        if take_word(text, mut r, "]") { r.depth -= 1; return .List(items) }
+        loop {
+            items.push(read_value(text, mut r)?)
+            skip_space(text, mut r)
+            if take_word(text, mut r, ",") { continue }
+            if take_word(text, mut r, "]") { break }
+            fail bad_json(text, r.at, "expected ',' or ']'")
+        }
+        r.depth -= 1
+        return .List(items)
+    }
+    if take_word(text, mut r, "true") { return .Bool(true) }
+    if take_word(text, mut r, "false") { return .Bool(false) }
+    if take_word(text, mut r, "null") { return .Null }
+    read_number(text, mut r)?
+}
+
+priv fn read_number(text: str, mut r: JsonReader) -> Json fails { BadJson } {
+    let n = number_len(text, r.at)
+    let first = if n > 0 && text.byte(r.at) == '-' { r.at + 1 } else { r.at }
+    let zero_led = n > 0 && text.byte(first) == '0' && first + 1 < r.at + n && is_digit(text.byte(first + 1))
+    if n == 0 || !is_digit(text.byte(first)) || text.byte(r.at + n - 1) == '.' || zero_led {
+        fail bad_json(text, r.at, "invalid value")
+    }
+    let s: view str = text[r.at..r.at + n]
+    r.at += n
+    let whole = !(s.contains(".") || s.contains("e") || s.contains("E"))
+    if whole {
+        if (try std.num.parse_i64(s)).ok() is .Some(i) { return .Int(i) }
+    }
+    match (try std.num.parse_f64(s)).ok() {
+        .Some(x) if x.is_finite() => .Num(x)
+        _ => fail bad_json(text, r.at, "number is out of range")
+    }
+}
+
+priv fn read_hex4(text: str, mut r: JsonReader) -> u32 fails { BadJson } {
+    if r.at + 4 > text.len() { fail bad_json(text, r.at, "bad \\u escape") }
+    let v: u32 = 0
+    for i in 0..4u64 {
+        let d = std.num.digit_value(text.byte(r.at + i))
+        if d >= 16 { fail bad_json(text, r.at, "bad \\u escape") }
+        v = v * 16 + d.to_u32()
+    }
+    r.at += 4
+    v
+}
+
+priv fn read_text(text: str, mut r: JsonReader) -> str fails { BadJson } {
+    r.at += 1
+    let out: Vec<u8> = []
+    loop {
+        if r.at >= text.len() { fail bad_json(text, r.at, "missing closing quote") }
+        let c = text.byte(r.at)
+        r.at += 1
+        if c == '"' { break }
+        if c < 32 { fail bad_json(text, r.at - 1, "control character in a string") }
+        if c != '\\' { out.push_byte(c); continue }
+        if r.at >= text.len() { fail bad_json(text, r.at, "missing closing quote") }
+        let e = text.byte(r.at)
+        r.at += 1
+        if e == 'n' { out.push_byte('\n') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 'b' { out.push_byte(8) }
+        else if e == 'f' { out.push_byte(12) }
+        else if e == '"' || e == '\\' || e == '/' { out.push_byte(e) }
+        else if e == 'u' {
+            let cp = read_hex4(text, mut r)?
+            if cp >= 0xD800 && cp < 0xDC00 {
+                if !take_word(text, mut r, "\\u") { fail bad_json(text, r.at, "lone surrogate") }
+                let lo = read_hex4(text, mut r)?
+                if lo < 0xDC00 || lo > 0xDFFF { fail bad_json(text, r.at, "lone surrogate") }
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00)
+            } else if cp >= 0xDC00 && cp < 0xE000 {
+                fail bad_json(text, r.at, "lone surrogate")
+            }
+            let _ = out.push_scalar(cp)
+        }
+        else { fail bad_json(text, r.at - 1, "bad escape") }
+    }
+    std.text.from_utf8_lossy(out)
+}

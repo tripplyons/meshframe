@@ -1,0 +1,137 @@
+/// The GPU against the CPU. These pass without checking anything where there is no GPU.
+namespace mf.render
+
+/// Translucent stripes, so blending and rounding both matter.
+priv fn stripes(w: i64, h: i64) -> Image {
+    let img = Image.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = img.at(x, y)
+            let a = if (x / 9 + y / 7) % 3 == 0 { 255 } else { (x * 5 + y * 3) % 256 }
+            img.px[i] = (a * (x % 32) / 31).to_u8()
+            img.px[i + 1] = (a * (y % 24) / 23).to_u8()
+            img.px[i + 2] = (a / 2).to_u8()
+            img.px[i + 3] = a.to_u8()
+        }
+    }
+    img
+}
+
+/// The largest difference in any channel.
+priv fn furthest(a: Image, b: Image) -> i64 {
+    assert a.w == b.w && a.h == b.h
+    let most: i64 = 0
+    for i in 0..a.px.len() { most = std.num.max(most, (a.px[i].to_i64() - b.px[i].to_i64()).abs()) }
+    most
+}
+
+/// Finishes the frame and returns the surface's pixels.
+priv fn read(mut g: Gpu, s: Option<Surface>) -> Image needs { mf.native.Metal, mf.native.Mem } {
+    let .Some(f) = g.submit(s) else { return Image.new(0, 0) }
+    let out = Image.new(f.canvas.w, f.canvas.h)
+    assert g.finish(f, mut out)
+    out
+}
+
+test "layers land the same on the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let src = stripes(90, 70)
+        let places = [
+            Placement { cx: 80.0, cy: 60.0 }, Placement { cx: 10.0, cy: 110.0 }, Placement { cx: 80.3, cy: 60.7, sx: 1.4, sy: 0.6, rotation: 0.4 },
+            Placement { cx: 60.0, cy: 60.0, sx: -1.0, sy: 1.0 },
+        ]
+        for at in places {
+            for blend in [Blend.Normal, Blend.Add, Blend.Multiply, Blend.Screen] {
+                if !g.begin() { return }
+                let cpu = stripes(160, 120)
+                let canvas = g.upload(cpu)
+                if canvas is .Some(c) {
+                    if g.upload(src) is .Some(s) { g.draw_layer(c, s, at, 0.7, blend) }
+                    g.draw_solid(c, 40, 30, [100, 50, 20, 128], at, 0.9, blend)
+                }
+                draw_layer(mut cpu, src, at, 0.7, blend)
+                let color = mf.core.Color { r: 100.0 / 128.0, g: 50.0 / 128.0, b: 20.0 / 128.0, a: 128.0 / 255.0 }
+                if !draw_solid(mut cpu, at, 40, 30, color, 0.9, blend) {
+                    let img = Image.new(40, 30)
+                    fill(mut img, color)
+                    draw_layer(mut cpu, img, at, 0.9, blend)
+                }
+                assert furthest(read(mut g, canvas), cpu) <= 2
+            }
+        }
+    }
+}
+
+test "effects match between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let p = mf.core.Params.new()
+        let settings: Vec<(str, f64)> = [("brightness", 0.2), ("contrast", 1.4), ("amount", 0.6), ("mix", 0.7), ("left", 0.21), ("top", 0.13), ("width", 150.0), ("height", 90.0), ("feather", 12.0)]
+        for v in settings { p.set(v.0, .Number(v.1)) }
+        let kinds = ["brightness_contrast", "saturation", "invert", "tint", "vignette", "crop", "mask", "blur", "drop_shadow"]
+        // Radii that reach each blur kernel, and images on both sides of the size that turns them.
+        let sizes: Vec<(i64, i64)> = [(200, 140), (420, 300)]
+        for size in sizes {
+            for radius in [3.0f64, 20.0, 120.0, 400.0] {
+                p.set("radius", .Number(radius))
+                p.set("blur", .Number(radius))
+                let steps: Vec<EffectStep> = []
+                let cpu = stripes(size.0, size.1)
+                if !g.begin() { return }
+                for kind in kinds {
+                    let step = effect_step(kind, p, 1.0, PixelBox { w: size.0, h: size.1 })
+                    assert g.supports(step)
+                    steps.push(step)
+                }
+                let on = g.upload(cpu)
+                if on is .Some(s) { on = .Some(g.apply_effects(s, steps)) }
+                for step in steps { apply_effect(mut cpu, step) }
+                assert furthest(read(mut g, on), cpu) <= 3
+            }
+        }
+        assert !g.supports(effect_step("threshold", p, 1.0, PixelBox { w: 9, h: 9 }))
+    }
+}
+
+test "transitions and shapes match between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let a = stripes(120, 80)
+        let b = solid_image(120, 80, [10, 200, 90, 255])
+        for kind in ["crossfade", "wipe", "dip", "slide"] {
+            for side in ["left", "right", "up", "down"] {
+                let p = mf.core.Params.new()
+                p.set("direction", .Text(side.clone()))
+                let mix = transition_step(kind, 0.37, p, 120, 80)
+                if !g.begin() { return }
+                let out: Option<Surface> = .None
+                if g.upload(a) is .Some(x) { if g.upload(b) is .Some(y) { out = g.mix_transition(x, y, mix) } }
+                assert furthest(read(mut g, out), mix_transition(a, b, mix)) <= 1
+            }
+        }
+        let red = mf.core.Color { r: 1.0, g: 0.2, b: 0.1, a: 0.6 }
+        let cmds: Vec<DrawCmd> = [
+            .Circle { x: 5.0, y: 5.0, r: 9.0, color: red }, .Clear(mf.core.Color { r: 0.1, g: 0.2, b: 0.3, a: 0.5 })
+            .Rect { x: 10.3, y: 20.6, w: 300.5, h: 100.2, color: red }, .Circle { x: 200.4, y: 150.2, r: 90.7, color: red }
+            .Line { x1: -20.0, y1: 10.0, x2: 390.0, y2: 280.5, width: 7.5, color: mf.core.Color { r: 1.0, g: 1.0, b: 1.0 } }
+            // Nearly level, so its ends are nearly upright and far from most of its pixels.
+            .Line { x1: 0.0, y1: 18.0, x2: 1280.0, y2: 18.78, width: 1.5, color: mf.core.Color { r: 1.0, g: 1.0, b: 1.0 } }
+        ]
+        let fonts = Fonts.new()
+        let cpu = Image.new(1280, 300)
+        draw_list(mut cpu, mut fonts, cmds, 1.0)
+        let shapes = gpu_shapes(cmds, 1.0, 1280, 300)
+        assert g.begin()
+        let .Some(list) = shapes else { assert false }
+        let drawn = g.rasterize(list, 1280, 300)
+        assert furthest(read(mut g, drawn), cpu) <= 1
+        assert gpu_shapes([.Text { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red }], 1.0, 1280, 300) is .None
+    }
+}
+
+priv fn solid_image(w: i64, h: i64, p: [u8; 4]) -> Image {
+    let img = Image.new(w, h)
+    fill_bytes(mut img, p)
+    img
+}

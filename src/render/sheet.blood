@@ -1,0 +1,89 @@
+/// Contact sheets: frames in a grid, each with a label under it.
+namespace mf.render
+
+pub struct SheetCell {
+    /// Every frame has the same size.
+    pub frame: Image
+    pub label: str
+}
+
+@derive(Copy)
+pub struct SheetLayout {
+    pub columns: i64
+    pub rows: i64
+    /// Frame size plus the label strip.
+    pub cell_w: i64
+    pub cell_h: i64
+    pub gap: i64
+}
+
+/// Top-left corner of cell i.
+pub fn SheetLayout.x(l: SheetLayout, i: i64) -> i64 { l.gap + (i % l.columns) * (l.cell_w + l.gap) }
+pub fn SheetLayout.y(l: SheetLayout, i: i64) -> i64 { l.gap + (i / l.columns) * (l.cell_h + l.gap) }
+
+/// Columns that keep a grid of `count` frames of size w x h near square.
+pub fn square_columns(count: i64, w: i64, h: i64) -> i64 {
+    if count <= 0 || w <= 0 || h <= 0 { return 1 }
+    let best: i64 = 1
+    let best_score: f64 = 1e300
+    for cols in 1..count + 1 {
+        let rows = (count + cols - 1) / cols
+        let score = std.f64.ln(cols.to_f64() * w.to_f64() / (rows.to_f64() * h.to_f64())).abs()
+        if score < best_score - 1e-9 {
+            best = cols
+            best_score = score
+        }
+    }
+    best
+}
+
+priv fn gray_box(mut img: Image, x0: i64, y0: i64, w: i64, h: i64, v: u8) {
+    for y in y0..y0 + h {
+        let i = img.at(x0, y)
+        for x in 0..w.to_u64() {
+            img.px[i + x * 4] = v
+            img.px[i + x * 4 + 1] = v
+            img.px[i + x * 4 + 2] = v
+            img.px[i + x * 4 + 3] = 255
+        }
+    }
+}
+
+/// Lays frames out in a grid with a label strip under each one.
+pub fn compose_sheet(cells: Vec<SheetCell>, columns: i64, mut fonts: Fonts) -> (Image, SheetLayout) needs { mf.native.Ft } {
+    let count = cells.len().to_i64()
+    if count == 0 { return (Image.new(0, 0), SheetLayout { columns: 0, rows: 0, cell_w: 0, cell_h: 0, gap: 0 }) }
+    let w = cells[0].frame.w
+    let h = cells[0].frame.h
+    let px = std.f32.clamp(w.to_f32() / 20.0, 11.0, 18.0)
+    let strip = (px * 1.6).ceil().to_i64()
+    let cols = std.num.clamp(columns, 1, count)
+    let l = SheetLayout { columns: cols, rows: (count + cols - 1) / cols, cell_w: w, cell_h: h + strip, gap: std.num.max(2, w / 80) }
+    let out = Image.new(l.gap + l.columns * (l.cell_w + l.gap), l.gap + l.rows * (l.cell_h + l.gap))
+    let out_w = out.w
+    let out_h = out.h
+    gray_box(mut out, 0, 0, out_w, out_h, 26)
+    let face = fonts.sans()
+    for i in 0..count {
+        let x = l.x(i)
+        let y = l.y(i)
+        // Frames are premultiplied; draw them over black.
+        let f = cells[i.to_u64()].frame
+        let n = (std.num.min(f.w, w) * 4).to_u64()
+        for r in 0..std.num.min(f.h, h) {
+            let src = f.at(0, r)
+            let dst = out.at(x, y + r)
+            out.px.copy_from_slice(dst, f.px[src..src + n], 0, n)
+            let a: u64 = 3
+            while a < n {
+                out.px[dst + a] = 255
+                a += 4
+            }
+        }
+        gray_box(mut out, x, y + h, l.cell_w, strip, 40)
+        if face is .Some(id) {
+            draw_text(mut out, mut fonts, id, cells[i.to_u64()].label, x.to_f32() + px * 0.5, (y + h).to_f32() + (strip.to_f32() - px * 1.2) / 2.0, px, mf.core.Color.gray(0.9))
+        }
+    }
+    (out, l)
+}

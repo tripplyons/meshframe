@@ -1,0 +1,183 @@
+/// Keyframe curves and easing.
+namespace mf.core
+
+@derive(Copy, Eq, Show)
+pub enum Interp { Hold, Linear, Bezier }
+
+pub fn interp_name(i: Interp) -> str {
+    match i {
+        .Hold => "hold"
+        .Linear => "linear"
+        .Bezier => "bezier"
+    }
+}
+
+pub fn parse_interp(s: str) -> Option<Interp> {
+    if s == "hold" { return .Some(.Hold) }
+    if s == "linear" { return .Some(.Linear) }
+    if s == "bezier" { return .Some(.Bezier) }
+    .None
+}
+
+/// A named cubic-bezier easing, as in CSS.
+pub struct EasePreset {
+    pub name: str
+    pub x1: f32
+    pub y1: f32
+    pub x2: f32
+    pub y2: f32
+}
+
+pub fn ease_presets() -> Vec<EasePreset> {
+    [
+        EasePreset { name: "linear", x1: 0.0, y1: 0.0, x2: 1.0, y2: 1.0 },
+        EasePreset { name: "ease", x1: 0.25, y1: 0.1, x2: 0.25, y2: 1.0 },
+        EasePreset { name: "ease-in", x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0 },
+        EasePreset { name: "ease-out", x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 },
+        EasePreset { name: "ease-in-out", x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 },
+        EasePreset { name: "ease-in-cubic", x1: 0.55, y1: 0.055, x2: 0.675, y2: 0.19 },
+        EasePreset { name: "ease-out-cubic", x1: 0.215, y1: 0.61, x2: 0.355, y2: 1.0 },
+        EasePreset { name: "ease-in-out-cubic", x1: 0.645, y1: 0.045, x2: 0.355, y2: 1.0 },
+        EasePreset { name: "ease-in-back", x1: 0.6, y1: -0.28, x2: 0.735, y2: 0.045 },
+        EasePreset { name: "ease-out-back", x1: 0.175, y1: 0.885, x2: 0.32, y2: 1.275 },
+        EasePreset { name: "ease-in-out-back", x1: 0.68, y1: -0.55, x2: 0.265, y2: 1.55 },
+    ]
+}
+
+pub fn find_ease(name: str) -> Option<EasePreset> {
+    for p in move ease_presets() {
+        if p.name == name { return .Some(p) }
+    }
+    .None
+}
+
+/// The segment from a key to the next one uses that key's `interp` and, for Bezier, its control
+/// points, normalized to the segment as in CSS.
+@derive(Copy, Eq, Show)
+pub struct Keyframe {
+    pub t: f64 = 0.0
+    pub v: f64 = 0.0
+    pub interp: Interp = .Linear
+    pub x1: f32 = 0.42
+    pub y1: f32 = 0.0
+    pub x2: f32 = 0.58
+    pub y2: f32 = 1.0
+}
+
+/// Keys sorted by time.
+@derive(Eq, Show)
+pub struct Curve { pub keys: Vec<Keyframe> }
+
+pub fn Curve.new() -> Curve { Curve { keys: [] } }
+
+priv fn bez(t: f64, a: f64, b: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+}
+
+priv fn dbez(t: f64, a: f64, b: f64) -> f64 {
+    let u = 1.0 - t
+    3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+}
+
+/// Solves a CSS-style cubic bezier: maps x in 0..1 to y.
+pub fn cubic_bezier(at: f64, x1: f32, y1: f32, x2: f32, y2: f32) -> f64 {
+    let x = clamp(at, 0.0, 1.0)
+    let ax = x1.to_f64()
+    let bx = x2.to_f64()
+    let ay = y1.to_f64()
+    let by = y2.to_f64()
+    // Newton first, bisection as a fallback for flat slopes.
+    let t = x
+    for _ in 0..8u64 {
+        let err = bez(t, ax, bx) - x
+        if err.abs() < 1e-7 { return bez(t, ay, by) }
+        let d = dbez(t, ax, bx)
+        if d.abs() < 1e-6 { break }
+        t = clamp(t - err / d, 0.0, 1.0)
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    t = x
+    for _ in 0..40u64 {
+        let v = bez(t, ax, bx)
+        if (v - x).abs() < 1e-7 { break }
+        if v < x { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    bez(t, ay, by)
+}
+
+/// Clamps, sending NaN to `lo`.
+pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+/// Index of the first key later than `t`.
+priv fn upper_key(keys: Vec<Keyframe>, t: f64) -> u64 {
+    let i: u64 = 0
+    while i < keys.len() && keys[i].t <= t { i += 1 }
+    i
+}
+
+pub fn Curve.sample(c: Curve, t: f64) -> f64 {
+    let n = c.keys.len()
+    if n == 0 { return 0.0 }
+    if t <= c.keys[0].t { return c.keys[0].v }
+    if t >= c.keys[n - 1].t { return c.keys[n - 1].v }
+    let i = upper_key(c.keys, t)
+    if i == 0 || i >= n { return c.keys[n - 1].v }
+    let b = c.keys[i]
+    let a = c.keys[i - 1]
+    let span = b.t - a.t
+    if span <= 0.0 { return b.v }
+    let x = (t - a.t) / span
+    match a.interp {
+        .Hold => a.v
+        .Linear => a.v + (b.v - a.v) * x
+        .Bezier => a.v + (b.v - a.v) * cubic_bezier(x, a.x1, a.y1, a.x2, a.y2)
+    }
+}
+
+/// Sorts by time, keeping the order of keys at the same time.
+pub fn Curve.sort(mut c: Curve) {
+    for i in 1..c.keys.len() {
+        let j = i
+        while j > 0 && c.keys[j].t < c.keys[j - 1].t {
+            let k = c.keys[j]
+            c.keys[j] = c.keys[j - 1]
+            c.keys[j - 1] = k
+            j -= 1
+        }
+    }
+}
+
+/// Sets the value of the key at `t`, or adds one. Returns its index.
+pub fn Curve.set_key(mut c: Curve, t: f64, v: f64, interp: Interp) -> u64 {
+    for i in 0..c.keys.len() {
+        if (c.keys[i].t - t).abs() < 1e-6 {
+            c.keys[i].v = v
+            return i
+        }
+    }
+    let at = upper_key(c.keys, t)
+    let _ = try c.keys.insert(at, Keyframe { t, v, interp })
+    at
+}
+
+pub fn Curve.remove_key(mut c: Curve, t: f64, epsilon: f64) -> bool {
+    for i in 0..c.keys.len() {
+        if (c.keys[i].t - t).abs() < epsilon {
+            let _ = try c.keys.remove(i)
+            return true
+        }
+    }
+    false
+}
+
+/// A 0..1 ramp with the given easing, as transitions use.
+pub fn Curve.ramp(ease: str) -> Curve {
+    let a = Keyframe {}
+    if find_ease(ease) is .Some(p) && p.name != "linear" {
+        a = Keyframe { interp: .Bezier, x1: p.x1, y1: p.y1, x2: p.x2, y2: p.y2 }
+    }
+    Curve { keys: [a, Keyframe { t: 1.0, v: 1.0 }] }
+}

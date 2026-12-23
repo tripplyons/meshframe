@@ -1,0 +1,254 @@
+/// Mixes audio tracks, clip effects, transitions and the master chain into interleaved stereo at
+/// the project's sample rate.
+namespace mf.engine
+
+/// Parameters are evaluated once per block of this many frames.
+priv const BLOCK: u64 = 256
+/// Release time of track and output limiters, in seconds.
+priv const RELEASE: f64 = 0.06
+
+/// Linear levels per channel.
+@derive(Copy)
+pub struct Levels {
+    pub peak: [f32; 2]
+    pub rms: [f32; 2]
+}
+
+priv struct EffectState {
+    id: u64
+    fx: mf.audio.AudioFx
+}
+
+/// Effects keep state between calls, so render consecutive ranges, and reset after a seek.
+pub struct Mixer {
+    pub levels: Levels
+    effects: Vec<EffectState>
+    limiters: Vec<(u64, mf.audio.Limiter)>
+    output_gain: f64
+    output_limit: Option<f64>
+    output_limiter: Option<mf.audio.Limiter>
+}
+
+pub fn Mixer.new() -> Mixer {
+    Mixer { levels: Levels { peak: [0.0, 0.0], rms: [0.0, 0.0] }, effects: [], limiters: [], output_gain: 1.0, output_limit: .None, output_limiter: .None }
+}
+
+/// Forgets the state of effects. Also call it before dropping a mixer: denoise holds an FFmpeg
+/// filter.
+pub fn Mixer.reset(mut m: Mixer) needs { mf.native.Machine } {
+    for i in 0..m.effects.len() { m.effects[i].fx.reset() }
+    m.limiters.clear()
+    m.output_limiter = .None
+}
+
+/// A static gain and an optional peak limiter after the master chain.
+pub fn Mixer.set_output(mut m: Mixer, gain_db: f64, limit_db: Option<f64>) {
+    m.output_gain = mf.audio.db_to_gain(gain_db)
+    m.output_limit = limit_db
+    m.output_limiter = .None
+}
+
+priv fn enabled_effects(chain: Vec<mf.model.Effect>) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for fx in chain { if fx.enabled { out.push((fx.id, fx.kind.clone())) } }
+    out
+}
+
+priv fn Mixer.run_chain(mut m: Mixer, mut e: Evaluator, chain: Vec<(u64, str)>, mut buf: [f32]) needs { mf.native.Machine } {
+    for item in chain {
+        let at = m.effects.len()
+        for i in 0..m.effects.len() { if m.effects[i].id == item.0 { at = i } }
+        if at == m.effects.len() || m.effects[at].fx.kind != item.1 {
+            let .Some(fx) = mf.audio.AudioFx.new(item.1, e.project.settings.sample_rate) else { continue }
+            if at < m.effects.len() {
+                m.effects[at].fx.reset()
+                m.effects[at].fx = fx
+            } else {
+                m.effects.push(EffectState { id: item.0, fx })
+            }
+        }
+        let params = e.effect_params(item.0, item.1, .Audio)
+        let error = m.effects[at].fx.run(mut buf, params)
+        let key = "effect:${item.0}"
+        if error.is_empty() { e.clear_runtime_error(key) } else { e.report_runtime_error(key, "${item.1}: $error") }
+    }
+}
+
+/// Writes a clip's own samples for frames from..to of a block. False when it has none.
+priv fn clip_source(mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64, t0: f64, from: u64, to: u64, mut buf: [f32]) -> bool needs { mf.native.Machine } {
+    let rate = e.project.settings.sample_rate.to_f64()
+    let id = e.project.clips[index].id
+    if e.project.clips[index].kind is .Synth {
+        let key = "clip:$id"
+        let made = try e.render_synth(id, t0 + from.to_f64() / rate, mut buf[from * 2..to * 2])
+        if made is .Err(why) {
+            e.report_runtime_error(key, why.message)
+            return false
+        }
+        e.clear_runtime_error(key)
+        return true
+    }
+    let c = e.project.clips[index]
+    if !(c.kind is .Media) { return false }
+    let .Some(k) = e.project.media_index(c.media) else { return false }
+    let .Some(found) = cache.audio(e.project.media[k], e.project.settings.sample_rate) else { return false }
+    let audio = cache.buffer(found)
+    let n = audio.frames()
+    if n == 0 { return false }
+    let pos = (c.source_in + (t0 + from.to_f64() / rate - c.start) * c.speed) * audio.rate.to_f64()
+    let step = c.speed * audio.rate.to_f64() / rate
+    for i in from..to {
+        let base = pos.floor()
+        let k = base.to_i64()
+        if k >= 0 && k < n {
+            let f = (pos - base).to_f32()
+            let a = (k * 2).to_u64()
+            let b = (std.num.min(k + 1, n - 1) * 2).to_u64()
+            buf[i * 2] = audio.samples[a] + (audio.samples[b] - audio.samples[a]) * f
+            buf[i * 2 + 1] = audio.samples[a + 1] + (audio.samples[b + 1] - audio.samples[a + 1]) * f
+        }
+        pos += step
+    }
+    true
+}
+
+priv fn Mixer.limit(mut m: Mixer, track: u64, rate: f64, mut buf: [f32], ceiling: f64) {
+    let at = m.limiters.len()
+    for i in 0..m.limiters.len() { if m.limiters[i].0 == track { at = i } }
+    if at == m.limiters.len() { m.limiters.push((track, mf.audio.Limiter { rate })) }
+    m.limiters[at].1.run(mut buf, ceiling, RELEASE)
+}
+
+priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+    let n = out.len()
+    for i in 0..n { out[i] = 0.0 }
+    e.set_time(t0)
+    let rate = e.project.settings.sample_rate.to_f64()
+    let frames = n / 2
+    let t1 = t0 + frames.to_f64() / rate
+    for k in 0..e.project.tracks.len() {
+        if !(e.project.tracks[k].kind is .Audio) || e.project.tracks[k].muted { continue }
+        let track = e.project.tracks[k].id
+        let any = false
+        let sum: Vec<f32> = Vec.filled(n, 0.0)
+        for i in 0..e.project.clips.len() {
+            if e.project.clips[i].track != track { continue }
+            let id = e.project.clips[i].id
+            // The clip sounds within its range, extended through any transition window.
+            let from = e.project.clips[i].start
+            let to = e.project.clips[i].end()
+            let fade: f64 = 1.0
+            for w in e.windows_of(id) {
+                from = std.f64.min(from, w.start)
+                to = std.f64.max(to, w.end)
+                if t0 < w.start || t0 >= w.end { continue }
+                let mix = mf.core.clamp(e.transition_mix(w.transition), 0.0, 1.0)
+                let first = match e.project.transition_index(w.transition) {
+                    .Some(x) => e.project.transitions[x].clip_a == id
+                    .None => false
+                }
+                fade *= if first { 1.0 - mix } else { mix }
+            }
+            if to <= t0 || from >= t1 { continue }
+            let i0 = std.num.min(((from - t0) * rate - 1e-6).ceil().to_u64(), frames)
+            let i1 = std.num.min(((to - t0) * rate - 1e-6).ceil().to_u64(), frames)
+            if i0 >= i1 { continue }
+            let buf: Vec<f32> = Vec.filled(n, 0.0)
+            if !clip_source(mut e, mut cache, i, t0, i0, i1, mut buf) { continue }
+            let chain = enabled_effects(e.project.clips[i].audio_effects)
+            m.run_chain(mut e, chain, mut buf)
+            let pan = mf.audio.pan_gains(mf.core.clamp(e.num(id, "pan", 0.0), -1.0, 1.0))
+            let g = (mf.audio.db_to_gain(e.num(id, "gain", 0.0)) * fade).to_f32()
+            for s in 0..frames {
+                sum[s * 2] += buf[s * 2] * g * pan.0
+                sum[s * 2 + 1] += buf[s * 2 + 1] * g * pan.1
+            }
+            any = true
+        }
+        let limit = e.project.tracks[k].limit
+        if !any && limit.is_none() { continue }
+        if e.project.tracks[k].gain != 0.0 {
+            let g = mf.audio.db_to_gain(e.project.tracks[k].gain).to_f32()
+            for i in 0..n { sum[i] *= g }
+        }
+        if limit is .Some(ceiling) { m.limit(track, rate, mut sum, ceiling) }
+        for i in 0..n { out[i] += sum[i] }
+    }
+    let master = enabled_effects(e.project.master_audio)
+    m.run_chain(mut e, master, mut out)
+    if m.output_gain != 1.0 { for i in 0..n { out[i] *= m.output_gain.to_f32() } }
+    if m.output_limit is .Some(ceiling) {
+        let l = m.output_limiter ?? mf.audio.Limiter { rate }
+        l.run(mut out, ceiling, RELEASE)
+        m.output_limiter = .Some(l)
+    }
+}
+
+/// Overwrites `out` with stereo from timeline time t0. Waits for media audio to decode.
+pub fn Mixer.render(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+    let rate = e.project.settings.sample_rate.to_f64()
+    let frames = out.len() / 2
+    let peak: [f64; 2] = [0.0, 0.0]
+    let sum: [f64; 2] = [0.0, 0.0]
+    let done: u64 = 0
+    while done < frames {
+        let n = std.num.min(BLOCK, frames - done)
+        m.render_block(mut e, mut cache, t0 + done.to_f64() / rate, mut out[done * 2..(done + n) * 2])
+        for i in done * 2..(done + n) * 2 {
+            if !out[i].is_finite() { out[i] = 0.0 }
+            let v = out[i].to_f64()
+            peak[i % 2] = std.f64.max(peak[i % 2], v.abs())
+            sum[i % 2] += v * v
+        }
+        done += n
+    }
+    let count = std.num.max(1, frames).to_f64()
+    m.levels = Levels { peak: [peak[0].to_f32(), peak[1].to_f32()], rms: [std.f64.sqrt(sum[0] / count).to_f32(), std.f64.sqrt(sum[1] / count).to_f32()] }
+}
+
+/// Measures the mix's loudness a chunk at a time.
+pub struct LoudnessPass {
+    mixer: Mixer
+    analyzer: mf.audio.Analyzer
+    start: f64
+    total: i64
+    done: i64
+}
+
+priv const CHUNK: i64 = 4096
+
+pub fn LoudnessPass.new(e: Evaluator, start: f64, end: f64, gain_db: f64, limit_db: Option<f64>) -> LoudnessPass {
+    let rate = e.project.settings.sample_rate
+    let total = std.num.max(0, ((end - start) * rate.to_f64()).round().to_i64())
+    let mixer = Mixer.new()
+    mixer.set_output(gain_db, limit_db)
+    let options = mf.audio.AnalysisOptions { step: std.f64.max(1.0, end - start) }
+    LoudnessPass { mixer, analyzer: mf.audio.Analyzer.new(rate, start, total, options), start, total, done: 0 }
+}
+
+/// Returns whether there is more to measure.
+pub fn LoudnessPass.step(mut p: LoudnessPass, mut e: Evaluator, mut cache: mf.media.MediaCache) -> bool needs { mf.native.Machine } {
+    let n = std.num.min(CHUNK, p.total - p.done)
+    if n > 0 {
+        let buf: Vec<f32> = Vec.filled((n * 2).to_u64(), 0.0)
+        p.mixer.render(mut e, mut cache, p.start + p.done.to_f64() / e.project.settings.sample_rate.to_f64(), mut buf)
+        p.analyzer.push(buf)
+        p.done += n
+    }
+    p.done < p.total
+}
+
+pub fn LoudnessPass.finish(move p: LoudnessPass) -> Option<f64> needs { mf.native.Machine } {
+    let pass = p
+    pass.mixer.reset()
+    pass.analyzer.finish().integrated
+}
+
+/// The mix's integrated loudness over [start, end) in LUFS. None when it is silent.
+pub fn measure_mix_loudness(mut e: Evaluator, start: f64, end: f64, gain_db: f64, limit_db: Option<f64>) -> Option<f64> needs { mf.native.Machine } {
+    let cache = mf.media.MediaCache.new(256 << 20)
+    let pass = LoudnessPass.new(e, start, end, gain_db, limit_db)
+    while pass.step(mut e, mut cache) {}
+    cache.clear()
+    pass.finish()
+}

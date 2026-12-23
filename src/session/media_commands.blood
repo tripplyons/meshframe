@@ -1,0 +1,318 @@
+/// Commands about media files, speech and captions.
+namespace mf.session
+
+priv fn Session.media_arg(s: Session, a: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    let id = resolve_media(s.project, arg(a, "media")?)?
+    s.project.media_index(id) ?? 0
+}
+
+fn Session.media_import(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let id = s.import_media(arg_text(a, "path"))?
+    mf.model.media_to_json(s.project.media[s.project.media_index(id) ?? 0])
+}
+
+fn Session.media_list(s: Session) -> mf.core.Json {
+    let out = mf.core.Json.list()
+    for m in s.project.media {
+        let j = mf.model.media_to_json(m)
+        let error = s.cache.error(m.path)
+        if !error.is_empty() { j.put_text("error", error) }
+        out.push(j)
+    }
+    out
+}
+
+/// The decoded audio of a media file: its place in the cache.
+fn decoded(mut cache: mf.media.MediaCache, m: mf.model.MediaSource, rate: i64) -> u64 needs { mf.native.Machine } fails { mf.model.EditError } {
+    if cache.audio(m, rate) is .Some(i) { return i }
+    fail bad("cannot decode audio of ${m.name}: ${cache.error(m.path)}")
+}
+
+/// Decibels rounded to 0.01, or null for silence.
+priv fn db_json(v: Option<f64>) -> mf.core.Json {
+    match v {
+        .Some(x) if x.is_finite() => .Num(round_to(x, 100.0))
+        _ => .Null
+    }
+}
+
+/// Halves go away from zero, as C's `round` does.
+fn round_away(x: f64) -> f64 {
+    let r = std.f64.trunc(x)
+    if (x - r).abs() >= 0.5 { r + std.f64.copysign(1.0, x) } else { r }
+}
+
+fn round_to(x: f64, scale: f64) -> f64 { round_away(x * scale) / scale }
+
+fn micros(t: f64) -> mf.core.Json { .Num(round_to(t, 1e6)) }
+
+fn analysis_json(a: mf.audio.Analysis) -> mf.core.Json {
+    let silence = [obj([("start", micros(r.start)), ("end", micros(r.end))]) for r in a.silence]
+    let clipping = [obj([("start", micros(r.start)), ("end", micros(r.end)), ("samples", .Int(r.samples))]) for r in a.clipping]
+    let steps = [
+        obj([("time", micros(p.time)), ("lufs", db_json(p.lufs)), ("peakDbfs", db_json(.Some(mf.audio.db_of(p.peak))))])
+        for p in a.steps
+    ]
+    obj([
+        ("start", micros(a.start)),
+        ("end", micros(a.start + a.duration)),
+        ("integratedLufs", db_json(a.integrated)),
+        ("loudnessRangeLu", db_json(a.range)),
+        ("truePeakDbtp", db_json(.Some(mf.audio.db_of(a.true_peak)))),
+        ("samplePeakDbfs", db_json(.Some(mf.audio.db_of(a.sample_peak)))),
+        ("rmsDbfs", db_json(.Some(mf.audio.db_of(a.rms)))),
+        ("silence", .List(silence)),
+        ("clipping", .List(clipping)),
+        ("steps", .List(steps)),
+    ])
+}
+
+fn Session.media_inspect(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let m = s.project.media[s.media_arg(a)?].clone()
+    let j = mf.model.media_to_json(m)
+    if m.has_video && !(m.kind is .Image) {
+        let cuts = try { mf.media.detect_cuts(m.path, m.duration, a.num_or("threshold", 0.15))? } catch {
+            mf.media.MediaError { message } => fail bad("cannot read ${m.name}: $message")
+        }
+        j.set("cuts", .List([obj([("time", .Num(c.time)), ("score", .Num(round_to(c.score, 1000.0)))]) for c in cuts]))
+    }
+    if m.has_audio {
+        let i = decoded(mut s.cache, m, s.project.settings.sample_rate)?
+        let b = s.cache.buffer(i)
+        let length = b.frames().to_f64() / b.rate.to_f64()
+        let analyzer = mf.audio.Analyzer.new(b.rate, 0.0, b.frames(), mf.audio.AnalysisOptions { step: std.f64.max(1.0, length) })
+        analyzer.push(b.samples)
+        let audio = analysis_json(analyzer.finish())
+        let _ = audio.remove("steps")
+        j.set("audio", audio)
+    }
+    j.set("transcript", transcript_summary(m))
+    if a.has("sheet") {
+        s.media_sheet(m, a)?
+        j.put_text("sheet", arg_text(a, "sheet"))
+    }
+    j
+}
+
+/// Writes evenly spaced frames of a file as a contact sheet.
+priv fn Session.media_sheet(mut s: Session, m: mf.model.MediaSource, a: mf.core.Json) needs { mf.native.Machine } fails { mf.model.EditError } {
+    if !m.has_video { fail bad("${m.name} has no video") }
+    let count = a.int_or("count", 12)
+    if count < 1 || count > 400 { fail bad("count must be 1 to 400") }
+    let d = try { mf.media.VideoDecoder.open(m.path, 320, 320)? } catch {
+        mf.media.MediaError { message } => fail bad("cannot read ${m.name}: $message")
+    }
+    let fps = if m.fps > 0.0 { m.fps } else { 30.0 }
+    let last = std.f64.max(0.0, m.duration - 1.0 / fps)
+    let cells: Vec<mf.render.SheetCell> = []
+    for i in 0..count {
+        let t = if count == 1 { 0.0 } else { last * i.to_f64() / (count - 1).to_f64() }
+        let .Some(frame) = d.frame_at(t) else { break }
+        if !cells.is_empty() && (frame.w != cells[0].frame.w || frame.h != cells[0].frame.h) { break }
+        cells.push(mf.render.SheetCell { frame, label: mf.core.format_timecode(t, fps) })
+    }
+    d.close()
+    if cells.is_empty() { fail bad("cannot decode frames of ${m.name}") }
+    let columns = mf.render.square_columns(cells.len().to_i64(), cells[0].frame.w, cells[0].frame.h)
+    let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
+    write_png(arg_text(a, "sheet"), sheet.0)?
+}
+
+/// Model, language and prompt arguments.
+priv fn speech_options(a: mf.core.Json) -> mf.media.TranscribeOptions needs { mf.native.Machine } {
+    let model = if a.has("model") { arg_text(a, "model") } else { mf.media.default_whisper_model() }
+    let name = file_name(model)
+    let ext = extension(name)
+    let stem = name[0..name.len() - ext.len()].clone()
+    let language: str = if extension(stem) == ".en" { "en" } else { "auto" }
+    mf.media.TranscribeOptions { model, language: a.text_or("language", language), prompt: a.text_or("prompt", "") }
+}
+
+fn Session.transcribe_media(mut s: Session, a: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let i = s.media_arg(a)?
+    let m = s.project.media[i]
+    if !m.has_audio { fail bad("${m.name} has no audio") }
+    let ranged = a.has("start") || a.has("end")
+    if m.transcript.is_some() && !ranged && !a.bool_or("force", false) { return .Done(transcript_summary(m)) }
+    let o = speech_options(a)
+    o.start = a.num_or("start", 0.0)
+    o.end = a.num_or("end", -1.0)
+    if o.start < 0.0 { fail bad("start must be 0 or later") }
+    if o.end >= 0.0 && o.end <= o.start { fail bad("end must be after start") }
+    let path = m.path.clone()
+    let media = m.id
+    let old: Option<mf.model.Transcript> = if ranged { m.transcript.clone() } else { .None }
+    let line = "transcribing ${m.name}"
+    s.note(.Info, line)
+    s.serial += 1
+    let job = start_speech(path, o, s.serial)?
+    .Later(.Media(MediaSpeech { job, media, old, start: o.start, end: o.end }))
+}
+
+fn Session.transcribe_timeline(mut s: Session, a: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let p = s.evaluator.project
+    let chosen: Vec<u64> = []
+    if a.get("tracks") is .Some(v) {
+        for name in name_list(v, "tracks")? {
+            let id = resolve_track(p, text(name))?
+            if p.tracks[p.track_index(id) ?? 0].kind != .Audio { fail bad("$name is not an audio track") }
+            chosen.push(id)
+        }
+    } else {
+        for t in p.tracks { if t.kind == .Audio && !t.muted { chosen.push(t.id) } }
+    }
+    // whisper puts the first word at 0 s, even after silence, so start at the first clip.
+    let .Some(span) = clips_span(p, chosen) else { fail bad("no clips on those audio tracks") }
+    let start = a.num_or("start", span.0)
+    let end = a.num_or("end", span.1)
+    if end <= start { fail bad("end must be after start") }
+    let options = speech_options(a)
+    let copy = s.project.clone()
+    for t in mut copy.tracks { if t.kind == .Audio { t.muted = !chosen.contains(t.id) } }
+    s.serial += 1
+    let folder = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    let path = std.path.join(folder, "meshframe-mix-${std.sys.Process.pid()}-${s.serial}.wav")
+    s.note(.Info, "transcribing the timeline")
+    let mix = mf.engine.ExportJob.new()
+    let to = mf.engine.ExportOptions { path: path.clone(), start, end }
+    try { mix.start(copy, to)? } catch { mf.engine.ExportError { message } => fail bad(message) }
+    .Later(.Mix(MixSpeech { mix, path, start, end, options, serial: s.serial, job: .None }))
+}
+
+/// From the first start to the last end of the clips on some tracks.
+fn clips_span(p: mf.model.Project, tracks: Vec<u64>) -> Option<(f64, f64)> {
+    let first = std.f64.INFINITY
+    let last: f64 = 0.0
+    for c in p.clips {
+        if !tracks.contains(c.track) { continue }
+        first = std.f64.min(first, c.start)
+        last = std.f64.max(last, c.end())
+    }
+    if first.is_finite() { .Some((first, last)) } else { .None }
+}
+
+/// The spans that overlap a range.
+priv fn spans_json(spans: Vec<mf.model.Span>, a: mf.core.Json) -> mf.core.Json {
+    let start = a.num_or("start", 0.0)
+    let end = a.num_or("end", std.f64.INFINITY)
+    .List([
+        obj([("text", text(sp.text)), ("start", .Num(sp.start)), ("end", .Num(sp.end))])
+        for sp in spans if sp.end > start && sp.start < end
+    ])
+}
+
+fn Session.timeline_transcript(s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let .Some(t) = s.project.timeline_transcript else { fail bad("no timeline transcript; run timeline.transcribe first") }
+    let j = obj([("model", text(t.model)), ("segments", spans_json(t.segments, a))])
+    if a.bool_or("words", true) { j.set("words", spans_json(t.words, a)) }
+    j
+}
+
+fn Session.transcript_get(s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let m = s.project.media[s.media_arg(a)?]
+    let .Some(t) = m.transcript else { fail bad("${m.name} has no transcript; run media.transcribe first") }
+    let j = obj([("media", mf.core.Json.count(m.id)), ("name", text(m.name)), ("segments", spans_json(t.segments, a))])
+    if a.bool_or("words", false) { j.set("words", spans_json(t.words, a)) }
+    j
+}
+
+fn Session.transcript_find(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let media: Option<u64> = if a.get("media") is .Some(v) { .Some(resolve_media(s.evaluator.project, v)?) } else { .None }
+    find_speech(s.evaluator.project, arg_text(a, "text"), media)
+}
+
+fn Session.captions(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let o = mf.model.CaptionOptions { line_length: a.int_or("lineLength", 42) }
+    if a.get("replace") is .Some(given) {
+        let .Object(words) = given else { fail bad("replace must be an object such as {\"VLLM\": \"vLLM\"}") }
+        for i in 0..words.keys.len() {
+            o.replace.push(mf.model.Respelling { from: words.keys[i].clone(), to: mf.model.need_text(words.values[i])? })
+        }
+    }
+    s.sync()
+    let captions = mf.model.timeline_captions(s.evaluator.project, o)
+    if captions.is_empty() { fail bad("no speech to caption; transcribe the media on unmuted audio tracks first") }
+    let path = arg_text(a, "path")
+    write_bytes(path, mf.model.format_captions(captions, extension(path) == ".vtt"))?
+    obj([
+        ("path", text(path)),
+        ("captions", mf.core.Json.count(captions.len())),
+        ("start", .Num(captions[0].start)),
+        ("end", .Num(captions[captions.len() - 1].end)),
+    ])
+}
+
+fn Session.chapters(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let chapters = mf.model.chapters_in(s.evaluator.project, 0.0, s.evaluator.project.duration())
+    let lines = mf.model.youtube_chapter_list(chapters)
+    if a.has("path") { write_bytes(arg_text(a, "path"), lines)? }
+    let list = [obj([("title", text(c.title)), ("start", .Num(c.start)), ("end", .Num(c.end))]) for c in chapters]
+    obj([("chapters", .List(list)), ("text", text(lines)), ("problems", texts(mf.model.youtube_chapter_problems(chapters)))])
+}
+
+fn Session.media_speech(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let index = s.media_arg(a)?
+    let m = s.project.media[index]
+    let media = m.id
+    if !m.has_audio { fail bad("${m.name} has no audio") }
+    let b = s.cache.buffer(decoded(mut s.cache, m, s.project.settings.sample_rate)?)
+    let length = b.frames().to_f64() / b.rate.to_f64()
+    let o = mf.audio.SpeechOptions {}
+    o.pad = a.num_or("pad", o.pad)
+    o.min_pause = a.num_or("min", o.min_pause)
+    o.quiet_db = a.num_or("threshold", o.quiet_db)
+    if o.pad < 0.0 || o.min_pause <= 0.0 { fail bad("pad must be 0 or more and min above 0") }
+    let start = a.num_or("start", 0.0)
+    let end = a.num_or("end", length)
+    if end <= start { fail bad("end must be after start") }
+    let ranges = [
+        mf.audio.TimeRange { start: round_to(r.start, 1000.0), end: round_to(r.end, 1000.0) }
+        for r in mf.audio.spoken_ranges(b.samples, b.rate, start, end, o)
+    ]
+    let kept: f64 = 0.0
+    for r in ranges { kept += r.end - r.start }
+    let j = obj([
+        ("media", mf.core.Json.count(media)),
+        ("start", .Num(start)),
+        ("end", .Num(std.f64.min(end, length))),
+        ("kept", .Num(round_to(kept, 1000.0))),
+        ("ranges", .List([obj([("start", .Num(r.start)), ("end", .Num(r.end))]) for r in ranges])),
+    ])
+    if !a.has("place") { return j }
+    if ranges.is_empty() { fail bad("no speech to place") }
+    let video = s.track_or_first(a, "track")?
+    let audio = s.track_or_first(a, "audioTrack")?
+    let t = arg_num(a, "place")
+    let clips = mf.core.Json.list()
+    s.begin()
+    for r in ranges {
+        let ids = s.project.add_media_clips(media, t, video, audio)?
+        for id in ids {
+            let i = s.project.clip_index(id) ?? 0
+            s.project.clips[i].source_in = r.start
+            s.project.clips[i].duration = r.end - r.start
+        }
+        clips.push(ids_json(ids))
+        t += r.end - r.start
+    }
+    s.commit("place speech")
+    j.set("clips", clips)
+    j.put_num("placedEnd", t)
+    j
+}
+
+/// A track argument's id, or 0 to let the edit choose.
+fn Session.track_or_first(s: Session, a: mf.core.Json, name: str) -> u64 fails { mf.model.EditError } {
+    if a.get(name) is .Some(v) { resolve_track(s.project, v)? } else { 0 }
+}
+
+fn Session.media_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = resolve_media(s.project, arg(a, "media")?)?
+    s.begin()
+    s.project.remove_media(id)?
+    s.commit("remove media")
+    .Null
+}

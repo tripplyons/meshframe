@@ -1,0 +1,1012 @@
+/// Evaluates a project's properties, signals and transitions over time through a reactive graph.
+/// Holds the effective project: the user's project plus the clips the script declares.
+namespace mf.engine
+
+pub struct NodeError {
+    pub key: str
+    pub message: str
+    /// Script line, when known: in `file` when that is set.
+    pub line: i64 = 0
+    pub file: str = ""
+    /// Line in the whole script text.
+    pub source_line: i64 = 0
+}
+
+/// The clip an expression runs for, or none for signals.
+@derive(Copy)
+priv struct Context {
+    set: bool = false
+    start: f64 = 0.0
+    duration: f64 = 1.0
+}
+
+/// What a value must become: a property's type and default.
+priv struct Want {
+    kind: mf.model.PropType
+    def: mf.core.Value
+}
+
+priv enum Compute {
+    Source
+    Curve { curve: mf.core.Curve, offset: f64 }
+    Expr { code: str, want: Option<Want>, ctx: Context }
+    ScriptSignal(str)
+    Clip { id: u64, nodes: Vec<u64> }
+    Transition { curve: mf.core.Curve, start: f64, length: f64 }
+    Sum(Vec<u64>)
+}
+
+priv enum Slot {
+    Const(mf.core.Value)
+    Node(u64)
+}
+
+/// The evaluated properties of a clip, effect or transition.
+priv struct Owner {
+    names: Vec<str>
+    slots: Vec<Slot>
+}
+
+@derive(Copy)
+pub struct ClipWindow {
+    pub transition: u64
+    pub start: f64
+    pub end: f64
+}
+
+/// A clip's place in time, with the transitions it takes part in.
+priv struct ClipTime {
+    start: f64
+    end: f64
+    windows: Vec<ClipWindow>
+    parent: Option<u64>
+}
+
+pub struct Evaluator {
+    pub project: mf.model.Project
+    pub script: ScriptOutput
+    pub graph: Graph
+    /// Every user of fonts shares these.
+    pub fonts: mf.render.Fonts
+    /// print and mf.log lines since the caller last emptied it.
+    pub logs: Vec<str>
+    pub time: f64
+    lua: LuaState
+    computes: Vec<Compute>
+    time_node: u64
+    out_video: u64
+    out_audio: u64
+    owners: Vec<Owner>
+    owner_at: std.Map<u64, u64>
+    clip_times: Vec<ClipTime>
+    clip_at: std.Map<u64, u64>
+    clip_names: std.Map<str, u64>
+    transition_nodes: std.Map<u64, u64>
+    // What the script last ran with.
+    script_ran: bool
+    last_script: str
+    last_markers: Vec<mf.model.Marker>
+    last_media: str
+    last_transcript: Option<mf.model.Transcript>
+    script_errors: Vec<ScriptError>
+    parent_errors: Vec<str>
+    runtime_keys: Vec<str>
+    runtime_messages: Vec<str>
+}
+
+priv const EXPR_SECONDS: f64 = 0.5
+priv const SCRIPT_SECONDS: f64 = 2.0
+
+pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
+    Evaluator {
+        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), logs: [], time: 0.0
+        lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
+        clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), transition_nodes: std.Map.new()
+        script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
+        script_errors: [], parent_errors: [], runtime_keys: [], runtime_messages: []
+    }
+}
+
+/// Frees the Lua state. The evaluator is no use afterwards.
+pub fn Evaluator.close(mut e: Evaluator) needs { mf.native.Machine } { e.lua.close() }
+
+/// Copies the project, reruns the script if something it reads changed, and rebuilds the graph.
+pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.native.Machine } {
+    let rerun = !e.script_ran || p.script != e.last_script
+    // The script can read markers, media("name") and the transcript, so a change in them reruns it.
+    if p.markers != e.last_markers || !e.script_ran {
+        rerun = true
+        e.last_markers = p.markers.clone()
+        let _ = try e.lua.call("clear_markers", [], 0)
+        for m in p.markers { let _ = try e.lua.call("add_marker", [.Text(m.name.clone()), .Num(m.time)], 0) }
+    }
+    let media = std.bytes.Bytes.new()
+    for m in p.media { media.push_str("${m.name}|${m.path}|${m.width}|${m.height}|${mf.core.shortest(m.duration)}|${mf.model.media_kind_name(m.kind)}\n") }
+    let media_key = std.text.from_utf8_lossy(media)
+    if media_key != e.last_media {
+        rerun = true
+        e.last_media = media_key
+        let _ = try e.lua.call("clear_media", [], 0)
+        for m in p.media {
+            let _ = try e.lua.call("add_media", [
+                .Text(m.name.clone()), .Text(m.path.clone()), .Text(mf.model.media_kind_name(m.kind)), .Num(m.width.to_f64()), .Num(m.height.to_f64()),
+                .Num(m.duration), .Num(m.fps), .Num(m.sample_rate.to_f64()), .Num(m.channels.to_f64()), .Flag(m.has_video), .Flag(m.has_audio),
+            ], 0)
+        }
+    }
+    if p.timeline_transcript != e.last_transcript {
+        rerun = true
+        e.last_transcript = p.timeline_transcript.clone()
+        let _ = try e.lua.call("clear_transcript", [], 0)
+        if p.timeline_transcript is .Some(t) {
+            for s in t.words { let _ = try e.lua.call("add_span", [.Text("words"), .Text(s.text.clone()), .Num(s.start), .Num(s.end)], 0) }
+            for s in t.segments { let _ = try e.lua.call("add_span", [.Text("segments"), .Text(s.text.clone()), .Num(s.start), .Num(s.end)], 0) }
+        }
+    }
+    let st = p.settings
+    let _ = try e.lua.call("set_constants", [.Num(st.fps), .Num(st.width.to_f64()), .Num(st.height.to_f64()), .Num(st.sample_rate.to_f64())], 0)
+    e.graph = Graph.new()
+    e.computes.clear()
+    if rerun {
+        e.run_script(p.script)
+        e.last_script = p.script.clone()
+        e.script_ran = true
+    }
+    e.project = p.clone()
+    e.add_script_clips()
+    e.index_clips()
+    e.resolve_parents()
+    e.rebuild_graph()
+}
+
+priv fn Evaluator.run_script(mut e: Evaluator, source: str) needs { mf.native.Machine } {
+    e.script = ScriptOutput {}
+    e.lua.begin_script()
+    if source.is_empty() { return }
+    let chunks = split_script_files(source)
+    for c in chunks {
+        e.script.chunk_lines.push((c.name.clone(), c.first_line))
+        if c.name != "script" { e.script.files.push(c.name.clone()) }
+    }
+    // One time budget for the whole script, however many files it has.
+    let start = std.sys.Clock.now()
+    let error: str = ""
+    for c in chunks {
+        let loaded = try e.lua.load("load_chunk", [.Text(c.text.clone()), .Text(c.name.clone())])
+        let f = match loaded {
+            .Ok(n) => n
+            .Err(why) => {
+                error = why.message.clone()
+                break
+            }
+        }
+        let left = SCRIPT_SECONDS - (std.sys.Clock.now() - start).to_f64() / 1e9
+        let co = e.lua.acquire()
+        let _ = e.lua.push_fn(co, f)
+        let failure = e.drive(co, 0, Context {}, std.f64.max(0.05, left), false)
+        e.lua.release(failure.is_none())
+        if failure is .Some(m) {
+            error = m.clone()
+            break
+        }
+    }
+    e.collect_logs()
+    if (try e.lua.call("end_script", [], 1)).ok().is_some() {
+        let text = lua_text(e.lua.l, 1)
+        read_declarations(mut e.script, text)
+    }
+    if error.is_empty() { return }
+    e.script.error = .Some(match e.script.locate(error) {
+        .Some(at) => e.script.error_at(at.0, at.1, at.2)
+        .None => ScriptError { message: error }
+    })
+}
+
+priv fn Evaluator.collect_logs(mut e: Evaluator) needs { mf.native.Machine } {
+    for line in move e.lua.take_logs() { e.logs.push(line) }
+}
+
+/// Generators run compiled: they draw a lot, and the others are short. Compiled code cannot be
+/// stopped, so the time limit only covers the parts of a generator that LuaJIT does not compile.
+///
+/// Runs what is on a coroutine's stack, answering its requests. Results stay on the stack. Returns
+/// the error, if any.
+priv fn Evaluator.drive(mut e: Evaluator, co: u64, args: i32, ctx: Context, seconds: f64, jit: bool) -> Option<str> needs { mf.native.Machine } {
+    let begin = std.sys.Clock.now()
+    let n = args
+    let t = e.time
+    let time: [f64; 3] = if ctx.set {
+        [t, t - ctx.start, (t - ctx.start) / std.f64.max(1e-9, ctx.duration)]
+    } else {
+        let d = e.project.duration()
+        [t, t, if d > 0.0 { t / d } else { 0.0 }]
+    }
+    loop {
+        let left = seconds - (std.sys.Clock.now() - begin).to_f64() / 1e9
+        if left <= 0.0 { return .Some("time budget exceeded (infinite loop?)") }
+        let r = e.lua.resume(co, n, time, left, jit)
+        if r.1 && !e.graph.nodes.is_empty() { e.graph.track(e.time_node) }
+        if r.0 == LUA_DONE { return .None }
+        if r.0 != LUA_YIELDED {
+            let m = lua_text(co, -1)
+            return .Some(if m.is_empty() { "unknown Lua error" } else { m })
+        }
+        n = e.answer(co)
+    }
+}
+
+/// Answers the request a coroutine yielded, and returns how many values it pushed.
+priv fn Evaluator.answer(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machine } {
+    let what = mf.native.Lua.tonumber(co, 1).to_i64()
+    let a = lua_text(co, 2)
+    if what == 1 {
+        mf.native.Lua.settop(co, 0)
+        lua_push(co, e.signal(a))
+        return 1
+    }
+    if what == 2 {
+        let name = lua_text(co, 3)
+        mf.native.Lua.settop(co, 0)
+        let v: mf.core.Value = match e.clip_names.get_cloned_str(a) {
+            .Some(id) => e.prop(id, name)
+            .None => {
+                e.graph.report_error("no clip named '$a'")
+                .None
+            }
+        }
+        lua_push(co, v)
+        return 1
+    }
+    let layout = mf.render.TextLayout {
+        px: mf.native.Lua.tonumber(co, 3).to_f32(), wrap: mf.native.Lua.tonumber(co, 4).to_f32()
+        line_spacing: mf.native.Lua.tonumber(co, 5).to_f32(), outline: mf.native.Lua.tonumber(co, 6).to_f32()
+    }
+    let path = lua_text(co, 7)
+    mf.native.Lua.settop(co, 0)
+    let face: Option<u64> = if path.is_empty() { e.fonts.sans() } else { (try e.fonts.load(path)).ok() }
+    let .Some(id) = face else {
+        mf.native.Lua.pushnil(co)
+        mf.native.Lua.pushlstring(co, if path.is_empty() { "no built-in font" } else { "cannot load font $path" })
+        return 2
+    }
+    let b = mf.render.layout_text(mut e.fonts, id, a, layout)
+    mf.native.Lua.createtable(co, 0, 4)
+    mf.native.Lua.pushnumber(co, b.w.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("width"))
+    mf.native.Lua.pushnumber(co, b.h.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("height"))
+    mf.native.Lua.pushnumber(co, b.line_height.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("lineHeight"))
+    mf.native.Lua.createtable(co, b.lines.len().to_i32(), 0)
+    for i in 0..b.lines.len() {
+        mf.native.Lua.pushlstring(co, b.lines[i])
+        mf.native.Lua.rawseti(co, 2, i.to_i32() + 1)
+    }
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("lines"))
+    1
+}
+
+/// Calls a script function, or reads the plain value a signal was declared with.
+priv fn Evaluator.call_fn(mut e: Evaluator, f: i64, ctx: Context) -> mf.core.Value needs { mf.native.Machine } fails { ScriptFailure } {
+    let co = e.lua.acquire()
+    if !e.lua.push_fn(co, f) {
+        let v = lua_value(co, 1)
+        e.lua.release(true)
+        return v
+    }
+    let failure = e.drive(co, 0, ctx, EXPR_SECONDS, false)
+    if failure is .Some(m) {
+        e.lua.release(false)
+        fail ScriptFailure { message: m.clone() }
+    }
+    let v = if mf.native.Lua.gettop(co) > 0 { lua_value(co, 1) } else { .None }
+    e.lua.release(true)
+    v
+}
+
+/// Runs Lua for the console: an expression, or a block.
+pub fn Evaluator.eval(mut e: Evaluator, code: str) -> mf.core.Value needs { mf.native.Machine } fails { ScriptFailure } {
+    let f = e.lua.load("load", [.Text(code.clone()), .Text("console")])?
+    let co = e.lua.acquire()
+    let _ = e.lua.push_fn(co, f)
+    let failure = e.drive(co, 0, Context {}, SCRIPT_SECONDS, false)
+    let v = if failure.is_none() && mf.native.Lua.gettop(co) > 0 { lua_value(co, 1) } else { .None }
+    e.lua.release(failure.is_none())
+    e.collect_logs()
+    if failure is .Some(m) { fail ScriptFailure { message: m.clone() } }
+    v
+}
+
+priv fn Evaluator.fail_clip(mut e: Evaluator, i: u64, message: str) {
+    let s = e.script.clips[i]
+    let text = "mf.clip #${i + 1}: $message"
+    if s.outer_line != 0 && (s.outer_file != s.file || s.outer_line != s.line) {
+        text.push(if s.outer_file == "script" { " (called from line ${s.outer_line})" } else { " (called from ${s.outer_file}:${s.outer_line})" })
+    }
+    let error = if s.line != 0 { e.script.error_at(s.file, s.line, text) } else { ScriptError { message: text } }
+    e.script_errors.push(error)
+}
+
+priv struct ClipProblem { message: str }
+
+/// Properties with constants coerced to their specs. `who` starts the message for unknown names.
+priv fn coerce_props(props: mf.model.Props, specs: Vec<mf.model.PropSpec>, before: str, who: str) -> mf.model.Props fails { ClipProblem } {
+    let out = mf.model.Props.new()
+    for i in 0..props.names.len() {
+        let name = props.names[i]
+        let .Some(spec) = mf.model.find_spec(specs, name) else { fail ClipProblem { message: "$who '$name'" } }
+        if props.values[i] is .Constant(v) {
+            let fixed = try { spec.coerce(v)? } catch { mf.model.EditError { message } => fail ClipProblem { message: "$before$message" } }
+            out.set(name, .Constant(fixed))
+        } else {
+            out.set(name, props.values[i].clone())
+        }
+    }
+    out
+}
+
+/// The track a script clip asks for.
+priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails { ClipProblem } {
+    if !s.track.is_empty() {
+        match p.track_named(s.track) {
+            .Some(i) => return p.tracks[i].clone()
+            .None => fail ClipProblem { message: "no track named '${s.track}'" }
+        }
+    }
+    let audio = s.kind is .Synth
+    if s.kind is .Media {
+        if p.media_named(s.media) is .Some(m) { if !p.media[m].has_video { audio = true } }
+    }
+    let want = std.num.max(0, s.index)
+    for t in p.tracks {
+        if (t.kind is .Audio) != audio { continue }
+        if want == 0 { return t.clone() }
+        want -= 1
+    }
+    fail ClipProblem { message: "no matching track; name one with track = \"V1\"" }
+}
+
+/// Builds a script clip. Also returns the handle its parent was given as, or 0.
+priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, i64) fails { ClipProblem } {
+    let track = script_track(p, s)?
+    let c = mf.model.Clip {
+        kind: s.kind, track: track.id, name: if s.name.is_empty() { "script $number" } else { s.name.clone() }
+        start: s.start, duration: s.duration, source_in: s.source_in, speed: s.speed
+    }
+    if s.kind is .Media {
+        match p.media_named(s.media) {
+            .Some(m) => c.media = p.media[m].id
+            .None => fail ClipProblem { message: "no media named '${s.media}'" }
+        }
+    }
+    // mf.clip returns a handle, its 1-based index; parent = handle names that clip.
+    let handle: i64 = 0
+    let props = s.props.clone()
+    if track.kind is .Video {
+        if props.get("parent") is .Some(v) {
+            if v is .Constant(k) {
+                if k is .Number(d) {
+                    handle = d.to_i64()
+                    if handle < 1 || handle > count { fail ClipProblem { message: "parent $handle is not a clip handle from mf.clip" } }
+                }
+            }
+        }
+        if handle != 0 { let _ = props.remove("parent") }
+    }
+    c.props = coerce_props(props, mf.model.clip_prop_specs(s.kind, track.kind), "", "${mf.model.clip_kind_name(s.kind)} clips have no property")?
+    let audio = track.kind is .Audio
+    let chain: Vec<mf.model.Effect> = []
+    for k in 0..s.effects.len() {
+        let fx = s.effects[k]
+        let .Some(spec) = mf.model.find_effect(if audio { .Audio } else { .Video }, fx.kind) else {
+            fail ClipProblem { message: "effects[${k + 1}]: unknown ${if audio { "audio" } else { "video" }} effect '${fx.kind}'" }
+        }
+        let out = mf.model.Effect {
+            kind: fx.kind.clone(), enabled: fx.enabled
+            props: coerce_props(fx.props, spec.props, "effects[${k + 1}]: ", "effects[${k + 1}]: ${fx.kind} has no parameter")?
+        }
+        mf.model.apply_defaults(mut out.props, spec.props)
+        chain.push(out)
+    }
+    if audio { c.audio_effects = chain } else { c.video_effects = chain }
+    (c, handle)
+}
+
+priv fn Evaluator.add_script_clips(mut e: Evaluator) {
+    e.script_errors.clear()
+    let next = mf.model.SCRIPT_ID_BASE
+    let count = e.script.clips.len()
+    let ids: Vec<u64> = Vec.filled(count, 0)
+    let children: Vec<(u64, i64)> = []
+    for i in 0..count {
+        let built = try build_clip(e.project, e.script.clips[i], i + 1, count.to_i64())
+        match move built {
+            .Err(why) => e.fail_clip(i, why.message)
+            .Ok(made) => {
+                let handle = made.1
+                let added = try e.project.add_clip(made.0)
+                match added {
+                    .Err(why) => e.fail_clip(i, why.message)
+                    .Ok(id) => {
+                        let .Some(at) = e.project.clip_index(id) else { continue }
+                        // Script ids keep edit commands away from script-owned clips and effects.
+                        e.project.clips[at].id = next
+                        ids[i] = next
+                        if handle != 0 { children.push((next, handle)) }
+                        next += 1
+                        for k in 0..e.project.clips[at].video_effects.len() {
+                            e.project.clips[at].video_effects[k].id = next
+                            next += 1
+                        }
+                        for k in 0..e.project.clips[at].audio_effects.len() {
+                            e.project.clips[at].audio_effects[k].id = next
+                            next += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in children {
+        let .Some(at) = e.project.clip_index(c.0) else { continue }
+        let parent = ids[(c.1 - 1).to_u64()]
+        if parent == 0 {
+            e.script_errors.push(ScriptError { message: "clip '${e.project.clips[at].name}': its parent, mf.clip #${c.1}, was not created" })
+            continue
+        }
+        e.project.clips[at].props.set("parent", .Constant(.Text("#$parent")))
+    }
+}
+
+priv fn Evaluator.index_clips(mut e: Evaluator) {
+    e.clip_times.clear()
+    e.clip_at.clear()
+    e.clip_names.clear()
+    for i in 0..e.project.clips.len() {
+        let c = e.project.clips[i]
+        e.clip_times.push(ClipTime { start: c.start, end: c.end(), windows: [], parent: .None })
+        e.clip_at.insert(c.id, i)
+        if !e.clip_names.contains_str(c.name) { e.clip_names.insert(c.name.clone(), c.id) }
+    }
+    for t in e.project.transitions {
+        let w = transition_window(e.project, t)
+        let window = ClipWindow { transition: t.id, start: w.0, end: w.1 }
+        if e.clip_at.lookup(t.clip_a) is .Some(i) { e.clip_times[i].windows.push(window) }
+        if t.clip_b != t.clip_a { if e.clip_at.lookup(t.clip_b) is .Some(i) { e.clip_times[i].windows.push(window) } }
+    }
+}
+
+priv fn Evaluator.find_parent(e: Evaluator, i: u64) -> Option<u64> fails { ClipProblem } {
+    let c = e.project.clips[i]
+    let .Some(v) = c.props.get("parent") else { return .None }
+    let who = "clip '${c.name}'"
+    let name: str = match v {
+        .Constant(k) => if k is .None { "" } else { mf.core.as_text(k) }
+        _ => fail ClipProblem { message: "$who: parent must be a constant clip name or #id" }
+    }
+    if name.is_empty() { return .None }
+    let found: Option<u64> = .None
+    if name.starts_with("#") {
+        if (try std.num.parse_u64(name[1..])).ok() is .Some(id) { found = e.clip_at.lookup(id) }
+    } else {
+        let count: u64 = 0
+        for k in 0..e.project.clips.len() {
+            if e.project.clips[k].name != name { continue }
+            count += 1
+            if count == 1 { found = .Some(k) }
+        }
+        if count > 1 { fail ClipProblem { message: "$who: $count clips are named '$name'; give the parent as #id" } }
+    }
+    let .Some(at) = found else { fail ClipProblem { message: "$who: no parent clip '$name'" } }
+    let video = match e.project.track_index(e.project.clips[at].track) {
+        .Some(t) => e.project.tracks[t].kind is .Video
+        .None => false
+    }
+    if !video { fail ClipProblem { message: "$who: parent '$name' is not a video clip" } }
+    .Some(at)
+}
+
+priv fn Evaluator.resolve_parents(mut e: Evaluator) {
+    e.parent_errors.clear()
+    let n = e.project.clips.len()
+    for i in 0..n {
+        let found = try e.find_parent(i)
+        match found {
+            .Ok(p) => { e.clip_times[i].parent = p }
+            .Err(why) => e.parent_errors.push(why.message.clone())
+        }
+    }
+    // Drop every link that is part of a cycle.
+    let cyclic: Vec<u64> = []
+    for i in 0..n {
+        let at = e.clip_times[i].parent
+        let depth: u64 = 0
+        while at is .Some(p) && depth <= n {
+            if p == i {
+                cyclic.push(i)
+                break
+            }
+            at = e.clip_times[p].parent
+            depth += 1
+        }
+    }
+    for i in cyclic {
+        e.parent_errors.push("clip '${e.project.clips[i].name}': its parents form a cycle")
+        e.clip_times[i].parent = .None
+    }
+}
+
+priv fn Evaluator.add_node(mut e: Evaluator, key: str, label: str, kind: NodeKind, move value: mf.core.Value, subject: u64, move compute: Compute) -> u64 {
+    let i = e.graph.add(key, label, kind, value, subject)
+    if i == e.computes.len() { e.computes.push(compute) }
+    i
+}
+
+/// Registers an owner's properties. Curves and expressions become nodes; returns those.
+priv fn Evaluator.add_owner(mut e: Evaluator, id: u64, label: str, props: mf.model.Props, specs: Vec<mf.model.PropSpec>, ctx: Context) -> Vec<u64> {
+    let nodes: Vec<u64> = []
+    let owner = Owner { names: props.names.clone(), slots: [] }
+    for i in 0..props.names.len() {
+        let name = props.names[i]
+        let slot: Slot = match props.values[i] {
+            .Constant(v) => .Const(v.clone())
+            .Curve(c) => {
+                let n = e.add_node("prop:$id.$name", "$label.$name", .Property, .None, id, .Curve { curve: c.clone(), offset: ctx.start })
+                nodes.push(n)
+                .Node(n)
+            }
+            .Expr(code) => {
+                let want: Option<Want> = match mf.model.find_spec(specs, name) {
+                    .Some(s) => .Some(Want { kind: s.kind, def: s.def.clone() })
+                    .None => .None
+                }
+                let n = e.add_node("prop:$id.$name", "$label.$name", .Property, .None, id, .Expr { code: code.clone(), want, ctx })
+                nodes.push(n)
+                .Node(n)
+            }
+        }
+        owner.slots.push(slot)
+    }
+    e.owner_at.insert(id, e.owners.len())
+    e.owners.push(owner)
+    nodes
+}
+
+priv fn effect_props(set: mf.model.EffectSet, kind: str) -> Vec<mf.model.PropSpec> {
+    match mf.model.find_effect(set, kind) {
+        .Some(s) => s.props
+        .None => []
+    }
+}
+
+priv fn Evaluator.rebuild_graph(mut e: Evaluator) {
+    e.owners.clear()
+    e.owner_at.clear()
+    e.transition_nodes.clear()
+    let now = e.time
+    e.time_node = e.add_node("time", "time", .Source, .Number(now), 0, .Source)
+
+    // Signals: project signals first, then script signals.
+    let signals = std.mem.replace(mut e.project.signals, [])
+    for s in signals {
+        let key = "signal:${s.name}"
+        let _ = match s.value {
+            .Constant(v) => e.add_node(key, s.name, .Source, v.clone(), 0, .Source)
+            .Curve(c) => e.add_node(key, s.name, .Signal, .None, s.id, .Curve { curve: c.clone(), offset: 0.0 })
+            .Expr(code) => e.add_node(key, s.name, .Signal, .None, s.id, .Expr { code: code.clone(), want: .None, ctx: Context { set: true } })
+        }
+    }
+    e.project.signals = signals
+    let names = e.script.signals.clone()
+    for name in names { let _ = e.add_node("signal:$name", name, .Signal, .None, 0, .ScriptSignal(name.clone())) }
+
+    let video: Vec<u64> = []
+    let audio: Vec<u64> = []
+    let clips = std.mem.replace(mut e.project.clips, [])
+    for c in clips {
+        let .Some(t) = e.project.track_index(c.track) else { continue }
+        let kind = e.project.tracks[t].kind
+        let ctx = Context { set: true, start: c.start, duration: c.duration }
+        let nodes = e.add_owner(c.id, c.name, c.props, mf.model.clip_prop_specs(c.kind, kind), ctx)
+        for fx in c.video_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, effect_props(.Video, fx.kind), ctx)) }
+        for fx in c.audio_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, effect_props(.Audio, fx.kind), ctx)) }
+        let n = e.add_node("clip:${c.id}", c.name, .Clip, .None, c.id, .Clip { id: c.id, nodes })
+        if kind is .Video { video.push(n) } else { audio.push(n) }
+    }
+    e.project.clips = clips
+
+    let master = std.mem.replace(mut e.project.master_audio, [])
+    for fx in master { e.add_constants(fx.id, fx.props) }
+    e.project.master_audio = master
+
+    let transitions = std.mem.replace(mut e.project.transitions, [])
+    for t in transitions {
+        let w = transition_window(e.project, t)
+        let ctx = Context { set: true, start: w.0, duration: w.1 - w.0 }
+        let _ = e.add_owner(t.id, "transition", t.props, effect_props(.Transition, t.kind), ctx)
+        let n = e.add_node("transition:${t.id}", "${t.kind} ${t.id}", .Transition, .None, t.id, .Transition {
+            curve: t.curve.clone(), start: w.0, length: std.f64.max(1e-9, w.1 - w.0)
+        })
+        e.transition_nodes.insert(t.id, n)
+    }
+    e.project.transitions = transitions
+    e.out_video = e.add_node("out:video", "video out", .Output, .None, 0, .Sum(video))
+    e.out_audio = e.add_node("out:audio", "audio out", .Output, .None, 0, .Sum(audio))
+}
+
+/// Registers properties that have no nodes: animated ones read as unset.
+priv fn Evaluator.add_constants(mut e: Evaluator, id: u64, props: mf.model.Props) {
+    let owner = Owner { names: props.names.clone(), slots: [] }
+    for v in props.values { owner.slots.push(if v is .Constant(k) { .Const(k.clone()) } else { .Const(.None) }) }
+    e.owner_at.insert(id, e.owners.len())
+    e.owners.push(owner)
+}
+
+pub fn Evaluator.set_time(mut e: Evaluator, t: f64) {
+    e.time = t
+    if !e.graph.nodes.is_empty() { let _ = e.graph.set(e.time_node, .Number(t)) }
+}
+
+/// Reads a node, computing it if needed.
+priv fn Evaluator.read(mut e: Evaluator, i: u64) -> mf.core.Value needs { mf.native.Machine } {
+    e.graph.track(i)
+    if e.graph.nodes[i].computing { e.graph.report_cycle(i) } else { e.update(i) }
+    e.graph.nodes[i].value.clone()
+}
+
+priv fn Evaluator.update(mut e: Evaluator, i: u64) needs { mf.native.Machine } {
+    if e.graph.nodes[i].kind is .Source || e.graph.nodes[i].state is .Clean { return }
+    if e.graph.nodes[i].state is .Check {
+        // A copy: refreshing a dependency can rewire edges.
+        let deps = e.graph.nodes[i].deps.clone()
+        for d in deps {
+            e.update(d)
+            if e.graph.nodes[i].state is .Dirty { break }
+        }
+    }
+    if e.graph.nodes[i].state is .Dirty {
+        e.graph.begin(i)
+        let compute = std.mem.replace(mut e.computes[i], Compute.Source)
+        let v = e.compute(compute)
+        e.computes[i] = compute
+        e.graph.finish(i, v)
+    }
+    e.graph.nodes[i].state = .Clean
+}
+
+/// The project time, tracked as a dependency.
+priv fn Evaluator.now(mut e: Evaluator) -> f64 {
+    e.graph.track(e.time_node)
+    e.time
+}
+
+priv fn Evaluator.compute(mut e: Evaluator, c: Compute) -> mf.core.Value needs { mf.native.Machine } {
+    match c {
+        .Source => .None
+        .Curve { curve, offset } => .Number(curve.sample(e.now() - offset))
+        .Expr { code, want, ctx } => {
+            let result = try e.run_expr(code, ctx)
+            match move result {
+                .Ok(v) => match want {
+                    .Some(w) => coerce_loose(w, v)
+                    .None => v
+                }
+                .Err(why) => {
+                    e.graph.report_error(why.message)
+                    match want {
+                        .Some(w) => w.def.clone()
+                        .None => .None
+                    }
+                }
+            }
+        }
+        .ScriptSignal(name) => {
+            let .Some(f) = e.lua.find("signals", name) else {
+                e.graph.report_error("no signal $name")
+                return .None
+            }
+            let result = try e.call_fn(f, Context {})
+            match move result {
+                .Ok(v) => v
+                .Err(why) => {
+                    e.graph.report_error(why.message)
+                    .None
+                }
+            }
+        }
+        .Clip { id, nodes } => {
+            let t = e.now()
+            let active = e.clip_visible_at(id, t)
+            if active { for n in nodes { let _ = e.read(n) } }
+            .Number(if active { 1.0 } else { 0.0 })
+        }
+        .Transition { curve, start, length } => {
+            let x = mf.core.clamp((e.now() - start) / length, 0.0, 1.0)
+            .Number(mf.core.clamp(curve.sample(x), -1.0, 2.0))
+        }
+        .Sum(nodes) => {
+            let sum: f64 = 0.0
+            for n in nodes { sum += mf.core.as_number(e.read(n), 0.0) }
+            .Number(sum)
+        }
+    }
+}
+
+priv fn Evaluator.run_expr(mut e: Evaluator, code: str, ctx: Context) -> mf.core.Value needs { mf.native.Machine } fails { ScriptFailure } {
+    let f = e.lua.load("compile", [.Text(code.clone())])?
+    e.call_fn(f, ctx)?
+}
+
+/// Converts what it can, and falls back to the default.
+priv fn coerce_loose(w: Want, move v: mf.core.Value) -> mf.core.Value {
+    match w.kind {
+        .Number => .Number(mf.core.as_number(v, mf.core.as_number(w.def, 0.0)))
+        .Color => .Color(mf.core.as_color(v, mf.core.as_color(w.def, mf.core.Color {})))
+        .Text => if v is .None { w.def.clone() } else { .Text(mf.core.as_text(v)) }
+    }
+}
+
+/// A property by its owner's id: a clip, an effect or a transition. None when unset.
+pub fn Evaluator.prop(mut e: Evaluator, owner: u64, name: str) -> mf.core.Value needs { mf.native.Machine } {
+    let .Some(at) = e.owner_at.lookup(owner) else { return .None }
+    for i in 0..e.owners[at].names.len() {
+        if e.owners[at].names[i] == name { return e.slot(at, i) }
+    }
+    .None
+}
+
+priv fn Evaluator.slot(mut e: Evaluator, at: u64, i: u64) -> mf.core.Value needs { mf.native.Machine } {
+    let node = match e.owners[at].slots[i] {
+        .Const(v) => return v.clone()
+        .Node(n) => n
+    }
+    e.read(node)
+}
+
+/// Adds an owner's evaluated properties to a cache key. Names in `skip` stay out.
+pub fn Evaluator.append_props(mut e: Evaluator, owner: u64, skip: [str], mut key: std.bytes.Bytes) needs { mf.native.Machine } {
+    let .Some(at) = e.owner_at.lookup(owner) else { return }
+    for i in 0..e.owners[at].names.len() {
+        let skipped = false
+        for s in skip { if s == e.owners[at].names[i] { skipped = true } }
+        if skipped { continue }
+        key.push_str(e.owners[at].names[i])
+        key.push_byte(31)
+        match e.slot(at, i) {
+            .None => key.push_byte(30)
+            .Number(d) => key.push_u64_le(std.f64.to_bits(d))
+            .Text(s) => {
+                key.push_str(s)
+                key.push_byte(31)
+            }
+            .Color(c) => { for v in [c.r, c.g, c.b, c.a] { key.push_u64_le(std.f64.to_bits(v.to_f64())) } }
+        }
+    }
+}
+
+pub fn Evaluator.num(mut e: Evaluator, owner: u64, name: str, fallback: f64) -> f64 needs { mf.native.Machine } {
+    mf.core.as_number(e.prop(owner, name), fallback)
+}
+
+pub fn Evaluator.color(mut e: Evaluator, owner: u64, name: str, fallback: mf.core.Color) -> mf.core.Color needs { mf.native.Machine } {
+    mf.core.as_color(e.prop(owner, name), fallback)
+}
+
+/// Empty when unset.
+pub fn Evaluator.text(mut e: Evaluator, owner: u64, name: str) -> str needs { mf.native.Machine } {
+    let v = e.prop(owner, name)
+    if v is .None { "" } else { mf.core.as_text(v) }
+}
+
+/// Every parameter of an effect or transition, with its default when it has no value.
+pub fn Evaluator.effect_params(mut e: Evaluator, effect: u64, kind: str, set: mf.model.EffectSet) -> mf.core.Params needs { mf.native.Machine } {
+    let out = mf.core.Params.new()
+    for s in effect_props(set, kind) {
+        let v = e.prop(effect, s.name)
+        out.set(s.name, if v is .None { s.def.clone() } else { v })
+    }
+    out
+}
+
+/// A transition's eased 0..1 mix at the current time.
+pub fn Evaluator.transition_mix(mut e: Evaluator, transition: u64) -> f64 needs { mf.native.Machine } {
+    let .Some(n) = e.transition_nodes.lookup(transition) else { return 0.0 }
+    mf.core.as_number(e.read(n), 0.0)
+}
+
+pub fn Evaluator.signal(mut e: Evaluator, name: str) -> mf.core.Value needs { mf.native.Machine } {
+    match e.graph.find("signal:$name") {
+        .Some(i) => e.read(i)
+        .None => {
+            e.graph.report_error("unknown signal '$name'")
+            .None
+        }
+    }
+}
+
+/// Runs a generator clip's script at the current time in project pixels.
+pub fn Evaluator.draw_generator(mut e: Evaluator, clip: u64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
+    let name = e.text(clip, "generator")
+    let .Some(at) = e.clip_at.lookup(clip) else { return [] }
+    if name.is_empty() { return [] }
+    let .Some(f) = e.lua.find("generators", name) else { fail ScriptFailure { message: "no generator '$name'" } }
+    let start = e.project.clips[at].start
+    let duration = e.project.clips[at].duration
+    let co = e.lua.acquire()
+    e.lua.push_driver(co, "generate")
+    let _ = e.lua.push_fn(co, f)
+    let local = e.time - start
+    for v in [e.project.settings.width.to_f64(), e.project.settings.height.to_f64(), e.time, local, local / std.f64.max(1e-9, duration)] {
+        mf.native.Lua.pushnumber(co, v)
+    }
+    let failure = e.drive(co, 6, Context { set: true, start, duration }, EXPR_SECONDS, true)
+    let out: Vec<mf.render.DrawCmd> = []
+    if failure.is_none() {
+        let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 2).to_u64(), 0.0)
+        mf.native.Lua.numbers(co, 1, mut ops)
+        out = read_draw_list(co, ops)
+    }
+    e.lua.release(failure.is_none())
+    e.collect_logs()
+    if failure is .Some(m) { fail ScriptFailure { message: m.clone() } }
+    out
+}
+
+priv fn op_color(ops: Vec<f64>, i: u64) -> mf.core.Color {
+    mf.core.Color { r: ops[i].to_f32(), g: ops[i + 1].to_f32(), b: ops[i + 2].to_f32(), a: ops[i + 3].to_f32() }
+}
+
+/// The draw list as the prelude's canvas wrote it; texts are in the table at index 3.
+priv fn read_draw_list(co: u64, ops: Vec<f64>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
+    let out: Vec<mf.render.DrawCmd> = []
+    let i: u64 = 0
+    while i < ops.len() {
+        let op = ops[i].to_i64()
+        i += 1
+        if op == 1 {
+            out.push(.Clear(op_color(ops, i)))
+            i += 4
+        } else if op == 2 {
+            out.push(.Rect { x: ops[i].to_f32(), y: ops[i + 1].to_f32(), w: ops[i + 2].to_f32(), h: ops[i + 3].to_f32(), color: op_color(ops, i + 4) })
+            i += 8
+        } else if op == 3 {
+            out.push(.Circle { x: ops[i].to_f32(), y: ops[i + 1].to_f32(), r: ops[i + 2].to_f32(), color: op_color(ops, i + 3) })
+            i += 7
+        } else if op == 4 {
+            out.push(.Line {
+                x1: ops[i].to_f32(), y1: ops[i + 1].to_f32(), x2: ops[i + 2].to_f32(), y2: ops[i + 3].to_f32(), width: ops[i + 4].to_f32()
+                color: op_color(ops, i + 5)
+            })
+            i += 9
+        } else if op == 5 {
+            mf.native.Lua.rawgeti(co, 3, ops[i].to_i32())
+            let text = lua_text(co, -1)
+            mf.native.Lua.settop(co, 3)
+            out.push(.Text { text, x: ops[i + 1].to_f32(), y: ops[i + 2].to_f32(), size: ops[i + 3].to_f32(), color: op_color(ops, i + 4) })
+            i += 8
+        } else {
+            let n = ops[i].to_u64()
+            let points: Vec<f32> = []
+            for k in i + 1..i + 1 + n { points.push(ops[k].to_f32()) }
+            out.push(.Poly { points, color: op_color(ops, i + 1 + n) })
+            i += n + 5
+        }
+    }
+    out
+}
+
+/// Runs a synth clip's script for stereo samples from timeline time t0.
+pub fn Evaluator.render_synth(mut e: Evaluator, clip: u64, t0: f64, mut out: [f32]) needs { mf.native.Machine } fails { ScriptFailure } {
+    let name = e.text(clip, "synth")
+    let .Some(at) = e.clip_at.lookup(clip) else { return }
+    if name.is_empty() {
+        for i in 0..out.len() { out[i] = 0.0 }
+        return
+    }
+    let .Some(f) = e.lua.find("synths", name) else { fail ScriptFailure { message: "no synth '$name'" } }
+    let ctx = Context { set: true, start: e.project.clips[at].start, duration: e.project.clips[at].duration }
+    let co = e.lua.acquire()
+    e.lua.push_driver(co, "synthesize")
+    let _ = e.lua.push_fn(co, f)
+    mf.native.Lua.pushnumber(co, t0)
+    mf.native.Lua.pushnumber(co, e.project.settings.sample_rate.to_f64())
+    mf.native.Lua.pushnumber(co, (out.len() / 2).to_f64())
+    let failure = e.drive(co, 4, ctx, EXPR_SECONDS, false)
+    if failure.is_none() {
+        let samples: Vec<f64> = Vec.filled(out.len(), 0.0)
+        mf.native.Lua.numbers(co, 1, mut samples)
+        for i in 0..out.len() {
+            let v = samples[i].to_f32()
+            out[i] = if v.is_finite() { v } else { 0.0 }
+        }
+    }
+    e.lua.release(failure.is_none())
+    if failure is .Some(m) { fail ScriptFailure { message: m.clone() } }
+}
+
+/// The time window of a transition: centered on clip B's start.
+pub fn transition_window(p: mf.model.Project, t: mf.model.Transition) -> (f64, f64) {
+    let cut = match p.clip_index(t.clip_b) {
+        .Some(i) => p.clips[i].start
+        .None => 0.0
+    }
+    (cut - t.duration / 2.0, cut + t.duration / 2.0)
+}
+
+/// Whether a clip contributes at time t, including transition overhang.
+pub fn Evaluator.clip_visible_at(e: Evaluator, clip: u64, t: f64) -> bool {
+    let .Some(i) = e.clip_at.lookup(clip) else { return false }
+    let c = e.clip_times[i]
+    if t >= c.start && t < c.end { return true }
+    for w in c.windows { if t >= w.start && t < w.end { return true } }
+    false
+}
+
+/// The transitions a clip takes part in.
+pub fn Evaluator.windows_of(e: Evaluator, clip: u64) -> Vec<ClipWindow> {
+    match e.clip_at.lookup(clip) {
+        .Some(i) => e.clip_times[i].windows.clone()
+        .None => []
+    }
+}
+
+/// The clip that a clip's `parent` property names.
+pub fn Evaluator.parent_of(e: Evaluator, clip: u64) -> Option<u64> {
+    let i = e.clip_at.lookup(clip)?
+    let p = e.clip_times[i].parent?
+    .Some(e.project.clips[p].id)
+}
+
+/// Pulls the output nodes so the graph shows the current state.
+pub fn Evaluator.refresh_outputs(mut e: Evaluator) needs { mf.native.Machine } {
+    if e.graph.nodes.is_empty() { return }
+    let _ = e.read(e.out_video)
+    let _ = e.read(e.out_audio)
+    e.collect_logs()
+}
+
+pub fn Evaluator.errors(e: Evaluator) -> Vec<NodeError> {
+    let out: Vec<NodeError> = []
+    if e.script.error is .Some(s) { out.push(script_node_error(s)) }
+    for s in e.script_errors { out.push(script_node_error(s)) }
+    for m in e.parent_errors { out.push(NodeError { key: "parent", message: m.clone() }) }
+    for n in e.graph.nodes {
+        if n.error.is_empty() { continue }
+        let error = NodeError { key: n.key.clone(), message: n.error.clone() }
+        // A script function's error starts with "FILE:LINE:"; the message stays whole.
+        if e.script.locate(n.error) is .Some(at) {
+            let s = e.script.error_at(at.0, at.1, "")
+            error.line = s.line
+            error.file = s.file
+            error.source_line = s.source_line
+        }
+        out.push(error)
+    }
+    for i in 0..e.runtime_keys.len() { out.push(NodeError { key: e.runtime_keys[i].clone(), message: e.runtime_messages[i].clone() }) }
+    out
+}
+
+priv fn script_node_error(s: ScriptError) -> NodeError {
+    NodeError { key: "script", message: s.message.clone(), line: s.line, file: s.file.clone(), source_line: s.source_line }
+}
+
+pub fn Evaluator.report_runtime_error(mut e: Evaluator, key: str, message: str) {
+    for i in 0..e.runtime_keys.len() {
+        if e.runtime_keys[i] == key {
+            e.runtime_messages[i] = message.clone()
+            return
+        }
+    }
+    e.runtime_keys.push(key.clone())
+    e.runtime_messages.push(message.clone())
+}
+
+pub fn Evaluator.clear_runtime_error(mut e: Evaluator, key: str) {
+    for i in 0..e.runtime_keys.len() {
+        if e.runtime_keys[i] == key {
+            let _ = try e.runtime_keys.remove(i)
+            let _ = try e.runtime_messages.remove(i)
+            return
+        }
+    }
+}

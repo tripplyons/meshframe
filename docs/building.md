@@ -1,35 +1,21 @@
 # Building meshframe
 
-meshframe uses C++23, CMake, SDL3, LuaJIT, FFmpeg, FreeType, and libxml2.
+meshframe is written in [Blood](https://github.com/anomalyco/blood) and uses
+LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.20.
 
 ## Build from source
 
 On macOS with Homebrew:
 
 ```sh
-brew install cmake ninja sdl3 luajit ffmpeg freetype libxml2 nlohmann-json fmt googletest pkgconf
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-./build/meshframe_tests
+brew install luajit ffmpeg freetype
+mkdir -p bin
+blood build --release -o bin/meshframe-cli
+blood test
 ```
 
-The build produces `build/meshframe` and `build/meshframe-cli`.
-
-## Build the macOS app
-
-To build a self-contained `meshframe.app` that runs without Homebrew:
-
-```sh
-brew install librsvg
-scripts/build-macos-app.sh
-ditto build-app/meshframe.app /Applications/meshframe.app
-```
-
-The script writes `build-app/meshframe.app`. The bundle holds the editor,
-`Contents/MacOS/meshframe-cli`, the icon, and copies of the libraries both
-programs load. It registers itself as the editor for `.mfproj` files. It has an
-ad-hoc signature, so other Macs need a Developer ID signature and notarization
-before Gatekeeper will open it.
+`package.blood` lists where the libraries' headers are, for Homebrew and for
+common Linux folders. The Linux build has not been tried.
 
 ## Optional: transcription
 
@@ -59,11 +45,45 @@ needs a model file, such as one from
 
 | Directory | Contents |
 | --- | --- |
-| `src/core` | Values, curves, and the reactive graph |
-| `src/model` | Project data, schema, edits, undo history, and file format |
-| `src/script` | LuaJIT runtime and scripting API |
-| `src/engine` | Evaluator, frame renderer, and player |
-| `src/render`, `src/audio`, `src/media`, `src/exporter` | Compositing, mixing, FFmpeg decoding, and export |
-| `src/session` | Session state, commands, and the socket server |
-| `src/ui` | Immediate-mode UI, workspace, shell, and views |
-| `src/app`, `src/cli` | The editor and CLI executables |
+| `src/core` | Values, colors, curves, JSON, time codes |
+| `src/model` | Projects, schemas, edits, undo, files, captions |
+| `src/render` | Images, compositing, effects, text, paths, SVG, and the Metal backend |
+| `src/audio` | Audio effects, loudness and silence analysis |
+| `src/media` | Decoding, caches, scene cuts, transcription |
+| `src/engine` | Lua, the reactive graph, frames, mixing, export |
+| `src/session` | Commands, sessions, the socket server and its client |
+| `src/native` | Bindings for the C libraries and Metal |
+| `native` | C glue for FFmpeg, FreeType, and a few LuaJIT calls |
+
+FFmpeg and FreeType pass data in large structs that Blood would have to
+declare field by field for each library version, so `native` wraps them in
+small C functions. Metal has no such glue: `src/native/metal.blood` calls it
+through the Objective-C runtime.
+
+## Rendering
+
+An export draws frames of at least 262,144 pixels with Metal on macOS. Everything
+else uses the CPU, on all cores: smaller exports, `frame` and `sheet`, whose
+single frames take less time than starting the GPU, and any frame the GPU could
+not finish. Both give the same pixels within rounding, usually 1 level per
+channel.
+
+On the GPU, a frame is one command buffer. `threshold` effects and generators
+that draw text or polygons still run on the CPU, which hands over the finished
+layer. An export has up to three frames under way: another thread encodes one
+while the GPU draws the next and the CPU prepares the one after.
+
+## Differences from the C++ version
+
+The C++ version, which includes the editor, is on the `main` branch. Both read
+and write the same `.mfproj` files and accept the same commands, except that
+this one has no editor and no `ui.*` commands. Also:
+
+- `sig.NAME`, `prop()`, and `measure()` do not work inside a callback that
+  LuaJIT itself calls, such as a `table.sort` comparison or a `string.gsub`
+  replacement function. Read the value before the call.
+- Expressions and signals stop after 0.5 seconds even in a loop that LuaJIT
+  would compile. The C++ version can hang there. Generators run compiled in
+  both, so a loop that never ends in a generator can hang either one.
+- An export or transcription advances between requests on the session's own
+  thread, while a separate thread encodes.

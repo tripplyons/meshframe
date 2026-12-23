@@ -1,0 +1,381 @@
+/// One open project with its history, evaluator, media, transport and background work. The socket
+/// server and one-shot runs both drive a Session.
+namespace mf.session
+
+/// The project after one change, kept so clients can ask what changed since a revision.
+pub struct Revision {
+    pub number: u64
+    /// The undo label, or `undo: ...`, `open` and so on.
+    pub label: str
+    pub project: Snapshot
+}
+
+priv const REVISIONS_KEPT: u64 = 200
+priv const LOG_KEPT: u64 = 2000
+priv const FRAME_BUDGET: u64 = 1073741824
+
+@derive(Copy, Eq)
+pub enum LogLevel { Info, Warn, Error }
+
+pub struct LogLine {
+    pub level: LogLevel
+    pub text: str
+}
+
+/// What the user has selected; 0 is nothing.
+@derive(Eq)
+pub struct Selection {
+    pub clips: Vec<u64> = []
+    pub effect: u64 = 0
+    pub transition: u64 = 0
+    pub track: u64 = 0
+    pub media: u64 = 0
+    pub prop: str = ""
+}
+
+/// How things were when a batch began.
+priv struct Batch {
+    project: mf.model.Project
+    selection: Selection
+    revision: u64
+    clean: bool
+    /// The undo labels its edits would have had.
+    labels: Vec<str>
+}
+
+pub struct Session {
+    pub project: mf.model.Project
+    pub history: mf.model.History
+    pub selection: Selection
+    /// The project file; empty before the first save.
+    pub path: str
+    pub revision: u64
+    /// Oldest first; the last is the current one.
+    pub revisions: Vec<Revision>
+    /// `sync` brings it up to date with `project`.
+    pub evaluator: mf.engine.Evaluator
+    pub frames: mf.engine.FrameRenderer
+    pub cache: mf.media.MediaCache
+    pub player: Player
+    pub export: mf.engine.ExportJob
+    /// Requests answered later, by `tick`.
+    pub pending: Vec<Pending>
+    pub log: Vec<LogLine>
+    /// Lines ever logged; `log` keeps the last ones.
+    pub log_count: u64
+    /// Whether this session serves a socket, which adds the `quit` command.
+    pub served: bool
+    pub quit: bool
+    priv draft: Option<mf.model.Project>
+    priv batch: Option<Batch>
+    priv saved: u64
+    priv evaluated: u64
+    priv media_checked: u64
+    /// Numbers temporary files.
+    priv serial: u64
+}
+
+/// A session on a new default project.
+pub fn Session.new() -> Session needs { mf.native.Machine } {
+    let project = mf.model.Project.make_default()
+    let first = Revision { number: 1, label: "new", project: take_snapshot(mut project) }
+    Session {
+        project, history: mf.model.History.new(), selection: Selection {}, path: "", revision: 1, revisions: [first],
+        evaluator: mf.engine.Evaluator.new(), frames: mf.engine.FrameRenderer.new(), cache: mf.media.MediaCache.new(FRAME_BUDGET),
+        player: Player {}, export: mf.engine.ExportJob.new(), pending: std.Vec.new_linear(), log: [], log_count: 0, served: false, quit: false,
+        draft: .None, batch: .None, saved: 1, evaluated: 0, media_checked: 0, serial: 0,
+    }
+}
+
+/// Finishes a running export, stops the rest and frees what the session holds.
+pub fn Session.close(move s: Session) needs { mf.native.Machine } {
+    while s.export.running { let _ = s.export.step() }
+    let Session { pending, cache, evaluator, .. } = move s
+    for p in move pending {
+        let Pending { work, .. } = move p
+        work.stop()
+    }
+    cache.clear()
+    evaluator.close()
+}
+
+pub fn Session.dirty(s: Session) -> bool { s.revision != s.saved }
+
+pub fn Session.note(mut s: Session, level: LogLevel, text: str) {
+    s.log.push(LogLine { level, text: text.clone() })
+    s.log_count += 1
+    if s.log.len() > LOG_KEPT { let _ = try s.log.remove(0) }
+}
+
+/// Moves what scripts printed into the log.
+fn Session.pull_logs(mut s: Session) {
+    if s.evaluator.logs.is_empty() { return }
+    for line in move std.mem.replace(mut s.evaluator.logs, []) { s.note(.Info, line) }
+}
+
+/// Gives the evaluator the latest edits. Call it before reading `evaluator`.
+pub fn Session.sync(mut s: Session) needs { mf.native.Machine } {
+    if s.evaluated == s.revision { return }
+    let before = script_error(s.evaluator)
+    s.evaluator.set_project(s.project)
+    s.evaluated = s.revision
+    s.pull_logs()
+    let now = script_error(s.evaluator)
+    if !now.is_empty() && now != before { s.note(.Error, "script: $now") }
+}
+
+priv fn script_error(e: mf.engine.Evaluator) -> str {
+    if e.script.error is .Some(err) { err.message.clone() } else { "" }
+}
+
+// ---- edits ----
+
+/// Starts an edit: change `project`, then `commit`. A failure on the way must reach `abandon`,
+/// which puts the project back; `run` does that for commands.
+pub fn Session.begin(mut s: Session) {
+    // A failure inside a batch undoes the whole batch, so its start is enough.
+    if s.batch.is_none() { s.draft = .Some(s.project.clone()) }
+}
+
+/// Makes the edit one undo step.
+pub fn Session.commit(mut s: Session, label: str) {
+    if std.mem.replace(mut s.draft, .None) is .Some(before) { s.history.push(label, before) }
+    if s.batch is .Some(_) { s.batch_label(label) }
+    s.changed(label)
+}
+
+priv fn Session.batch_label(mut s: Session, label: str) {
+    let .Some(b) = std.mem.replace(mut s.batch, .None) else { return }
+    b.labels.push(label.clone())
+    s.batch = .Some(b)
+}
+
+/// Undoes an edit that was not committed.
+pub fn Session.abandon(mut s: Session) {
+    if std.mem.replace(mut s.draft, .None) is .Some(before) { s.project = before }
+}
+
+priv fn Session.changed(mut s: Session, label: str) {
+    s.revision += 1
+    s.prune_selection()
+    s.revisions.push(Revision { number: s.revision, label: label.clone(), project: take_snapshot(mut s.project) })
+    if s.revisions.len() > REVISIONS_KEPT { let _ = try s.revisions.remove(0) }
+}
+
+/// Drops what no longer exists from the selection. Script clips stay.
+priv fn Session.prune_selection(mut s: Session) {
+    s.selection.clips = [id for id in s.selection.clips if id >= mf.model.SCRIPT_ID_BASE || s.project.clip_index(id).is_some()]
+    if s.project.transition_index(s.selection.transition).is_none() { s.selection.transition = 0 }
+    if s.project.track_index(s.selection.track).is_none() { s.selection.track = 0 }
+    if s.project.media_index(s.selection.media).is_none() { s.selection.media = 0 }
+    if s.project.effect_place(s.selection.effect).is_none() { s.selection.effect = 0 }
+}
+
+/// Groups the edits until `commit_batch` into one undo step; `rollback_batch` undoes them instead.
+pub fn Session.begin_batch(mut s: Session) {
+    s.batch = .Some(Batch { project: s.project.clone(), selection: s.selection.clone(), revision: s.revision, clean: !s.dirty(), labels: [] })
+}
+
+/// Returns whether the batch changed the project and so added an undo step.
+pub fn Session.commit_batch(mut s: Session, label: str) -> bool {
+    let .Some(b) = std.mem.replace(mut s.batch, .None) else { return false }
+    if s.revision == b.revision { return false }
+    s.history.push(label, b.project)
+    true
+}
+
+pub fn Session.rollback_batch(mut s: Session) {
+    let .Some(b) = std.mem.replace(mut s.batch, .None) else { return }
+    let edited = s.revision != b.revision
+    s.project = b.project
+    s.selection = b.selection
+    if edited {
+        s.changed("rollback")
+        if b.clean { s.saved = s.revision }
+    }
+}
+
+/// Oldest first, with the edits of a batch under way.
+pub fn Session.undo_labels(s: Session) -> Vec<str> {
+    let out = s.history.undo_labels()
+    if s.batch is .Some(b) { for l in b.labels { out.push(l.clone()) } }
+    out
+}
+
+pub fn Session.redo_labels(s: Session) -> Vec<str> {
+    if s.batch is .Some(b) && !b.labels.is_empty() { return [] }
+    s.history.redo_labels()
+}
+
+pub fn Session.undo(mut s: Session) -> bool {
+    let .Some(label) = s.history.undo(mut s.project) else { return false }
+    s.changed("undo: $label")
+    s.note(.Info, "undo: $label")
+    true
+}
+
+pub fn Session.redo(mut s: Session) -> bool {
+    let .Some(label) = s.history.redo(mut s.project) else { return false }
+    s.changed("redo: $label")
+    s.note(.Info, "redo: $label")
+    true
+}
+
+// ---- files ----
+
+/// Starts over with the default project.
+pub fn Session.new_project(mut s: Session) needs { std.sys.Clock } {
+    s.player.pause()
+    s.project = mf.model.Project.make_default()
+    s.history.clear()
+    s.path = ""
+    s.selection = Selection {}
+    s.changed("new")
+    s.saved = s.revision
+}
+
+pub fn Session.open(mut s: Session, path: str) needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.project = mf.model.load_project(path)?
+    s.player.pause()
+    s.history.clear()
+    s.path = absolute_path(path)
+    s.selection = Selection {}
+    s.player.seek(0.0)
+    s.changed("open")
+    s.saved = s.revision
+    s.note(.Info, "opened ${s.path}")
+    let _ = s.refresh_media(false)
+}
+
+/// Saves to `path`, or to the open file when it is empty.
+pub fn Session.save(mut s: Session, path: str) needs { std.sys.Fs } fails { mf.model.EditError } {
+    let target = if path.is_empty() { s.path.clone() } else { path.clone() }
+    if target.is_empty() { fail bad("no path: give a file name") }
+    mf.model.save_project(s.project, target)?
+    s.path = absolute_path(target)
+    s.saved = s.revision
+    s.note(.Info, "saved ${s.path}")
+}
+
+// ---- media ----
+
+fn probe(path: str) -> mf.model.MediaSource needs { mf.native.Machine } fails { mf.model.EditError } {
+    try { mf.media.probe_media(path)? } catch { mf.media.MediaError { message } => fail bad(message) }
+}
+
+/// Probes a file and adds it to the media pool.
+pub fn Session.import_media(mut s: Session, path: str) -> u64 needs { mf.native.Machine } fails { mf.model.EditError } {
+    let full = absolute_path(path)
+    let m = probe(full)?
+    let label = "import ${m.name}"
+    s.begin()
+    let id = s.project.add_media(m)?
+    s.commit(label)
+    s.note(.Info, "imported $full")
+    id
+}
+
+/// A file probed again.
+priv struct Update {
+    index: u64
+    probed: mf.model.MediaSource
+    /// The file changed, not just its first stamp.
+    content: bool
+}
+
+priv fn same_streams(a: mf.model.MediaSource, b: mf.model.MediaSource) -> bool {
+    a.kind == b.kind && a.duration == b.duration && a.width == b.width && a.height == b.height && a.fps == b.fps &&
+        a.has_video == b.has_video && a.has_audio == b.has_audio && a.sample_rate == b.sample_rate && a.channels == b.channels
+}
+
+/// Puts new facts in place, keeping the id, name and path; the transcript stays when the file is the same.
+priv fn put_update(mut p: mf.model.Project, move u: Update) {
+    let old = p.media[u.index].clone()
+    p.media[u.index] = u.probed
+    p.media[u.index].id = old.id
+    p.media[u.index].name = old.name
+    p.media[u.index].path = old.path
+    if !u.content { p.media[u.index].transcript = old.transcript }
+}
+
+/// Probes media files again whose size or time changed since import, as one undo step, and drops
+/// their decoded data and transcripts. With `force`, probes every file. Returns the names it
+/// updated. `open` and `tick` (at most once a second) call it.
+pub fn Session.refresh_media(mut s: Session, force: bool) -> Vec<str> needs { mf.native.Machine } {
+    s.media_checked = std.sys.Clock.now()
+    let changed: Vec<Update> = []
+    let names: Vec<str> = []
+    let warnings: Vec<str> = []
+    for i in 0..s.project.media.len() {
+        let m = s.project.media[i]
+        let .Some(stamp) = mf.media.file_stamp(m.path) else { continue }
+        if !force && m.file_size == stamp.0 && m.file_time == stamp.1 { continue }
+        let probed = try { probe(m.path)? } catch { mf.model.EditError { message } => {
+            warnings.push("cannot probe ${m.name} again: $message")
+            continue
+        } }
+        // An older project has no stamp: when the probe agrees, only record the stamp.
+        let content = force || m.file_size >= 0 || !same_streams(probed, m)
+        changed.push(Update { index: i, probed, content })
+    }
+    for w in warnings { s.note(.Warn, w) }
+    let updates: Vec<Update> = []
+    for u in move changed {
+        // Stamps alone are no edit: no undo step, saved with the next change.
+        if u.content { updates.push(u) } else { put_update(mut s.project, u) }
+    }
+    if updates.is_empty() { return names }
+    for u in updates {
+        let m = s.project.media[u.index]
+        s.cache.forget(m.path)
+        names.push(m.name.clone())
+        let dropped = if m.transcript.is_some() { " and dropped its transcript" } else { "" }
+        let line = "${m.name} changed on disk; probed it again$dropped"
+        s.note(.Info, line)
+    }
+    s.begin()
+    for u in move updates { put_update(mut s.project, u) }
+    s.commit("refresh media")
+    names
+}
+
+// ---- transport and background work ----
+
+pub fn Session.time(s: Session) -> f64 needs { std.sys.Clock } { s.player.time() }
+
+pub fn Session.play(mut s: Session) needs { mf.native.Machine } {
+    s.sync()
+    s.player.play(s.evaluator.project.duration())
+}
+
+/// Whether `tick` has work to do right now, so the caller should not wait.
+pub fn Session.working(s: Session) -> bool {
+    if s.export.running { return true }
+    for p in s.pending { if p.work.steps() { return true } }
+    false
+}
+
+/// Moves playback and background work on. Returns the replies that became ready.
+pub fn Session.tick(mut s: Session) -> Vec<Answer> needs { mf.native.Machine } {
+    if s.batch.is_none() && std.sys.Clock.now() - s.media_checked > 1000000000 { let _ = s.refresh_media(false) }
+    if s.player.playing {
+        s.sync()
+        s.player.update(s.evaluator.project.duration())
+    }
+    if s.export.running { let _ = s.export.step() }
+    let out: Vec<Answer> = []
+    for item in move std.mem.replace(mut s.pending, std.Vec.new_linear()) {
+        let Pending { to, work } = move item
+        let step = try s.advance(move work)
+        match move step {
+            .Ok(.Waiting(w)) => s.pending.push_linear(Pending { to, work: w })
+            .Ok(.Ready(result)) => out.push(to.answer(good_reply(result)))
+            .Err(e) => {
+                s.abandon()
+                out.push(to.answer(bad_reply(e.message)))
+            }
+        }
+    }
+    s.pull_logs()
+    out
+}

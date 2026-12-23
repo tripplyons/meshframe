@@ -1,0 +1,100 @@
+namespace mf.session
+
+fn ask(mut s: Session, line: str) -> mf.core.Json needs { mf.native.Machine } { s.run_sync(request_from_words(split_words(line), "")) }
+
+/// The result of a command that must work.
+fn done(mut s: Session, line: str) -> mf.core.Json needs { mf.native.Machine } {
+    let r = ask(mut s, line)
+    assert r.text_or("error", "") == ""
+    own(r.get("result"))
+}
+
+fn error_of(mut s: Session, line: str) -> str needs { mf.native.Machine } { ask(mut s, line).text_or("error", "") }
+
+test "each edit is one undo step and failed edits leave nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let empty = mf.model.project_to_json(s.project).dump()
+        let _ = done(mut s, "clip.add solid V1 0 5 bg")
+        let _ = done(mut s, "prop.set bg x 4")
+        let full = mf.model.project_to_json(s.project).dump()
+        assert error_of(mut s, "clip.add text V1 0 2 props='{\"text\":\"a\",\"nope\":1}'") != ""
+        assert error_of(mut s, "track.ensure new:video,bad:nope") == "bad:nope: kind must be video or audio"
+        assert mf.model.project_to_json(s.project).dump() == full && s.revision == 3
+        assert s.undo_labels() == ["add clip", "set x"]
+        assert done(mut s, "undo").dump() == "true"
+        let _ = done(mut s, "undo")
+        assert mf.model.project_to_json(s.project).dump() == empty
+        assert done(mut s, "undo").dump() == "false"
+        let _ = done(mut s, "redo")
+        let _ = done(mut s, "redo")
+        assert mf.model.project_to_json(s.project).dump() == full
+        s.close()
+    }
+}
+
+test "a batch is one step, or nothing when a command fails" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let before = mf.model.project_to_json(s.project).dump()
+        let bad_batch = error_of(mut s, "batch '[{\"cmd\":\"marker.add\",\"argv\":[\"a\",\"1\"]},{\"cmd\":\"marker.add\",\"argv\":[\"a\",\"2\"]}]'")
+        assert bad_batch == "command 2 (marker.add) failed: a marker named 'a' exists; no changes were made"
+        assert mf.model.project_to_json(s.project).dump() == before && !s.dirty()
+        assert error_of(mut s, "batch '[{\"cmd\":\"undo\"}]'") == "command 1 (undo) cannot run in a batch"
+        let _ = done(mut s, "batch '[{\"cmd\":\"marker.add\",\"argv\":[\"a\",\"1\"]},{\"cmd\":\"marker.add\",\"argv\":[\"b\",\"2\"]}]' label=marks")
+        assert s.undo_labels() == ["marks"] && s.project.markers.len() == 2
+        let _ = done(mut s, "undo")
+        assert mf.model.project_to_json(s.project).dump() == before
+        s.close()
+    }
+}
+
+test "diff names what changed since a revision" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let _ = done(mut s, "clip.add solid V1 0 5 bg")
+        let _ = done(mut s, "prop.set bg x 4")
+        let d = done(mut s, "diff 2").dump()
+        assert d.contains("\"name\":\"bg\"") && d.contains("\"new\":4") && !d.contains("\"added\":[{")
+        assert done(mut s, "diff 1").dump().contains("\"added\":[{")
+        s.close()
+    }
+}
+
+test "wait answers from tick, and times out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let request = mf.core.Json.parse("{\"cmd\":\"wait\",\"args\":{\"timeout\":30},\"id\":\"w\"}")?
+        let s = Session.new()
+        assert s.run(request, 7).is_none() && s.owes(7)
+        assert s.tick().is_empty()
+        let _ = done(mut s, "marker.add a 1")
+        let answers = s.tick()
+        assert answers.len() == 1 && answers[0].client == 7 && answers[0].reply.text_or("id", "") == "w"
+        assert !s.owes(7)
+        assert done(mut s, "wait timeout=0.01").bool_or("timedOut", false)
+        s.close()
+    }
+}
+
+test "projects save, open and export" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        let file = std.path.join(dir.path(), "a.mfproj")
+        let s = Session.new()
+        let _ = done(mut s, "settings width=64 height=36 fps=10")
+        let _ = done(mut s, "clip.add solid V1 0 1 bg")
+        assert s.dirty()
+        let _ = done(mut s, "save '$file'")
+        assert !s.dirty() && s.path == absolute_path(file)
+        let video = std.path.join(dir.path(), "a.mp4")
+        let status = done(mut s, "export '$video' wait=true")
+        assert status.bool_or("finished", false) && !status.has("error") && exists(video)
+        let _ = done(mut s, "new")
+        assert s.project.clips.is_empty()
+        let _ = done(mut s, "open '$file'")
+        assert s.project.clips.len() == 1 && !s.dirty()
+        assert error_of(mut s, "open '$file.nope'").starts_with("cannot open")
+        s.close()
+        dir.close_quiet()
+    }
+}

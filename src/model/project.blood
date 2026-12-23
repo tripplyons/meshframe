@@ -1,0 +1,332 @@
+/// The project data model. Everything here is plain data, so a clone is an undo snapshot.
+namespace mf.model
+
+/// Ids at or above this value belong to clips the project script declares.
+pub const SCRIPT_ID_BASE: u64 = 1099511627776
+
+/// A property is a constant, a keyframed curve in clip-local seconds, or a Lua expression.
+@derive(Eq, Show)
+pub enum Property {
+    Constant(mf.core.Value)
+    Curve(mf.core.Curve)
+    Expr(str)
+}
+
+/// Properties by name, sorted by name.
+@derive(Eq, Show)
+pub struct Props {
+    pub names: Vec<str>
+    pub values: Vec<Property>
+}
+
+pub fn Props.new() -> Props { Props { names: [], values: [] } }
+
+priv fn props_bound(p: Props, name: str) -> u64 {
+    let i: u64 = 0
+    while i < p.names.len() && p.names[i] < name { i += 1 }
+    i
+}
+
+pub fn Props.get(p: Props, name: str) -> Option<view Property> {
+    let i = props_bound(p, name)
+    if i < p.names.len() && p.names[i] == name { p.values.get_view(i) } else { .None }
+}
+
+pub fn Props.has(p: Props, name: str) -> bool { p.get(name).is_some() }
+
+pub fn Props.set(mut p: Props, name: str, move value: Property) {
+    let i = props_bound(p, name)
+    if i < p.names.len() && p.names[i] == name {
+        p.values[i] = value
+    } else {
+        let _ = try p.names.insert(i, name.clone())
+        let _ = try p.values.insert(i, value)
+    }
+}
+
+pub fn Props.remove(mut p: Props, name: str) -> bool {
+    let i = props_bound(p, name)
+    if i >= p.names.len() || p.names[i] != name { return false }
+    let _ = try p.names.remove(i)
+    let _ = try p.values.remove(i)
+    true
+}
+
+pub fn Props.len(p: Props) -> u64 { p.names.len() }
+
+@derive(Copy, Eq, Show)
+pub enum MediaKind { Video, Audio, Image }
+
+pub fn media_kind_name(k: MediaKind) -> str {
+    match k {
+        .Video => "video"
+        .Audio => "audio"
+        .Image => "image"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Span {
+    pub text: str
+    pub start: f64
+    pub end: f64
+}
+
+/// Speech, with times in source seconds (media) or timeline seconds (the timeline transcript).
+@derive(Eq, Show)
+pub struct Transcript {
+    /// The model file it came from.
+    pub model: str
+    /// Phrases or sentences.
+    pub segments: Vec<Span>
+    pub words: Vec<Span>
+}
+
+@derive(Eq, Show)
+pub struct MediaSource {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub path: str = ""
+    pub kind: MediaKind = .Video
+    pub duration: f64 = 0.0
+    pub width: i64 = 0
+    pub height: i64 = 0
+    pub fps: f64 = 0.0
+    pub has_video: bool = false
+    pub has_audio: bool = false
+    pub sample_rate: i64 = 0
+    pub channels: i64 = 0
+    pub transcript: Option<Transcript> = .None
+    /// Size in bytes and modification time in nanoseconds when probed; the size is -1 when unknown.
+    pub file_size: i64 = -1
+    pub file_time: i64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum TrackKind { Video, Audio }
+
+pub fn track_kind_name(k: TrackKind) -> str {
+    match k {
+        .Video => "video"
+        .Audio => "audio"
+    }
+}
+
+@derive(Eq, Show)
+pub struct Track {
+    pub id: u64 = 0
+    pub name: str = ""
+    pub kind: TrackKind = .Video
+    pub muted: bool = false
+    pub hidden: bool = false
+    pub locked: bool = false
+    /// Audio tracks: a static gain in dB on the track's mix, then a peak limiter with this
+    /// ceiling in dBFS when set.
+    pub gain: f64 = 0.0
+    pub limit: Option<f64> = .None
+}
+
+/// A group draws nothing; clips that name it as `parent` move with it.
+@derive(Copy, Eq, Show)
+pub enum ClipKind { Media, Text, Solid, Generator, Synth, Path, Group }
+
+pub fn clip_kind_name(k: ClipKind) -> str {
+    match k {
+        .Media => "media"
+        .Text => "text"
+        .Solid => "solid"
+        .Generator => "generator"
+        .Synth => "synth"
+        .Path => "path"
+        .Group => "group"
+    }
+}
+
+pub fn parse_clip_kind(s: str) -> Option<ClipKind> {
+    if s == "media" { return .Some(.Media) }
+    if s == "text" { return .Some(.Text) }
+    if s == "solid" { return .Some(.Solid) }
+    if s == "generator" { return .Some(.Generator) }
+    if s == "synth" { return .Some(.Synth) }
+    if s == "path" { return .Some(.Path) }
+    if s == "group" { return .Some(.Group) }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct Effect {
+    pub id: u64 = 0
+    pub kind: str = ""
+    pub enabled: bool = true
+    pub props: Props = Props.new()
+}
+
+@derive(Eq, Show)
+pub struct Clip {
+    pub id: u64 = 0
+    pub track: u64 = 0
+    pub kind: ClipKind = .Media
+    pub name: str = ""
+    pub media: u64 = 0
+    /// Timeline seconds.
+    pub start: f64 = 0.0
+    pub duration: f64 = 1.0
+    /// Source offset in seconds.
+    pub source_in: f64 = 0.0
+    pub speed: f64 = 1.0
+    /// Clips sharing a nonzero link move together.
+    pub link: u64 = 0
+    pub props: Props = Props.new()
+    pub video_effects: Vec<Effect> = []
+    pub audio_effects: Vec<Effect> = []
+}
+
+pub fn Clip.end(c: Clip) -> f64 { c.start + c.duration }
+pub fn Clip.script_owned(c: Clip) -> bool { c.id >= SCRIPT_ID_BASE }
+
+/// Blends the end of clip A into the start of clip B across the cut, centered on B's start.
+@derive(Eq, Show)
+pub struct Transition {
+    pub id: u64 = 0
+    pub clip_a: u64 = 0
+    pub clip_b: u64 = 0
+    pub kind: str = "crossfade"
+    pub duration: f64 = 1.0
+    pub curve: mf.core.Curve
+    pub props: Props = Props.new()
+}
+
+@derive(Eq, Show)
+pub struct SignalDef {
+    pub id: u64
+    pub name: str
+    pub value: Property
+}
+
+/// A named time on the timeline. With a title it also starts a chapter in exports.
+@derive(Eq, Show)
+pub struct Marker {
+    pub id: u64
+    pub name: str
+    pub time: f64
+    pub title: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Settings {
+    pub width: i64 = 1920
+    pub height: i64 = 1080
+    pub fps: f64 = 30.0
+    pub sample_rate: i64 = 48000
+    pub background: mf.core.Color = mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+}
+
+@derive(Eq, Show)
+pub struct Project {
+    pub name: str = "untitled"
+    pub settings: Settings = Settings {}
+    pub media: Vec<MediaSource> = []
+    /// Index 0 draws at the bottom.
+    pub tracks: Vec<Track> = []
+    pub clips: Vec<Clip> = []
+    pub transitions: Vec<Transition> = []
+    pub signals: Vec<SignalDef> = []
+    /// Sorted by time.
+    pub markers: Vec<Marker> = []
+    pub master_audio: Vec<Effect> = []
+    pub script: str = ""
+    /// Words heard on the timeline, from `timeline.transcribe`.
+    pub timeline_transcript: Option<Transcript> = .None
+    pub next_id: u64 = 1
+}
+
+pub fn Project.new_id(mut p: Project) -> u64 {
+    p.next_id += 1
+    p.next_id - 1
+}
+
+pub fn Project.duration(p: Project) -> f64 {
+    let end: f64 = 0.0
+    for c in p.clips { end = std.f64.max(end, c.end()) }
+    end
+}
+
+pub fn Project.media_index(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.media.len() { if p.media[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Project.media_named(p: Project, name: str) -> Option<u64> {
+    for i in 0..p.media.len() { if p.media[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Project.track_index(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.tracks.len() { if p.tracks[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Project.track_named(p: Project, name: str) -> Option<u64> {
+    for i in 0..p.tracks.len() { if p.tracks[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Project.clip_index(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.clips.len() { if p.clips[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Project.transition_index(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.transitions.len() { if p.transitions[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Project.signal_named(p: Project, name: str) -> Option<u64> {
+    for i in 0..p.signals.len() { if p.signals[i].name == name { return .Some(i) } }
+    .None
+}
+pub fn Project.marker_index(p: Project, id: u64) -> Option<u64> {
+    for i in 0..p.markers.len() { if p.markers[i].id == id { return .Some(i) } }
+    .None
+}
+pub fn Project.marker_named(p: Project, name: str) -> Option<u64> {
+    for i in 0..p.markers.len() { if p.markers[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Where an effect sits: a clip's video or audio chain, or the master chain.
+@derive(Copy, Eq, Show)
+pub enum EffectPlace {
+    Video { clip: u64, index: u64 }
+    Audio { clip: u64, index: u64 }
+    Master(u64)
+}
+
+pub fn Project.effect_place(p: Project, id: u64) -> Option<EffectPlace> {
+    for c in 0..p.clips.len() {
+        for i in 0..p.clips[c].video_effects.len() {
+            if p.clips[c].video_effects[i].id == id { return .Some(.Video { clip: c, index: i }) }
+        }
+        for i in 0..p.clips[c].audio_effects.len() {
+            if p.clips[c].audio_effects[i].id == id { return .Some(.Audio { clip: c, index: i }) }
+        }
+    }
+    for i in 0..p.master_audio.len() {
+        if p.master_audio[i].id == id { return .Some(.Master(i)) }
+    }
+    .None
+}
+
+/// A new project: two audio tracks, three video tracks and a sample script.
+pub fn Project.make_default() -> Project {
+    let p = Project {}
+    for name in ["A1", "A2", "V1", "V2", "V3"] {
+        let id = p.new_id()
+        p.tracks.push(Track { id, name: name.clone(), kind: if name.starts_with("A") { .Audio } else { .Video } })
+    }
+    p.script = """
+        -- Project script. Runs again whenever it changes.
+        -- mf.signal(name, fn) defines a reactive signal; read it as sig.name.
+        -- Read time as t. See the meshframe skill for the full API.
+
+        mf.signal("pulse", function()
+          return 0.5 + 0.5 * math.sin(t * math.pi * 2)
+        end)
+
+        """
+    p
+}

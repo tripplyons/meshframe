@@ -1,0 +1,171 @@
+/// Measurements of clips, the mix and transcripts.
+namespace mf.session
+
+/// Where a video clip draws, in project pixels from the frame's top-left corner.
+@derive(Copy)
+pub struct ClipBounds {
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    /// Fraction of the covered pixels inside the frame.
+    pub in_frame: f64
+    /// Content reaches past the margin rendered around the frame.
+    pub truncated: bool
+}
+
+/// Inside the central 90% of the frame.
+pub fn ClipBounds.title_safe(b: ClipBounds, s: mf.model.Settings) -> bool {
+    let w = s.width.to_f64()
+    let h = s.height.to_f64()
+    b.left >= w * 0.05 && b.top >= h * 0.05 && b.right <= w - w * 0.05 && b.bottom <= h - h * 0.05
+}
+
+/// Renders the clip alone at `scale` of the project size (smaller is faster and coarser) and finds
+/// the pixels it covers, after effects. None when it shows nothing.
+pub fn Session.measure_clip(mut s: Session, clip: u64, t: f64, scale: f64) -> Option<ClipBounds> needs { mf.native.Machine } {
+    s.sync()
+    let st = s.evaluator.project.settings
+    let w = std.num.max(2, mf.core.lround(st.width.to_f64() * scale))
+    let h = std.num.max(2, mf.core.lround(st.height.to_f64() * scale))
+    let pad_x = w / 2
+    let pad_y = h / 2
+    let img = s.frames.render_clip(mut s.evaluator, mut s.cache, clip, t, scale, pad_x, pad_y)
+    let x0 = img.w
+    let y0 = img.h
+    let x1: i64 = -1
+    let y1: i64 = -1
+    let covered: i64 = 0
+    let inside: i64 = 0
+    let i: u64 = 3
+    for y in 0..img.h {
+        for x in 0..img.w {
+            // At least 3% opaque counts as covered.
+            if img.px[i] >= 8 {
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x)
+                y0 = std.num.min(y0, y)
+                y1 = y
+                covered += 1
+                if x >= pad_x && x < pad_x + w && y >= pad_y && y < pad_y + h { inside += 1 }
+            }
+            i += 4
+        }
+    }
+    if covered == 0 { return .None }
+    let unit = w.to_f64() / st.width.to_f64()
+    .Some(ClipBounds {
+        left: (x0 - pad_x).to_f64() / unit,
+        top: (y0 - pad_y).to_f64() / unit,
+        right: (x1 + 1 - pad_x).to_f64() / unit,
+        bottom: (y1 + 1 - pad_y).to_f64() / unit,
+        in_frame: inside.to_f64() / covered.to_f64(),
+        truncated: x0 == 0 || y0 == 0 || x1 == img.w - 1 || y1 == img.h - 1,
+    })
+}
+
+/// Frames mixed at a time.
+priv const MIX_CHUNK: i64 = 4096
+
+/// Measures the timeline mix from start to end.
+pub fn Session.analyze_mix(mut s: Session, start: f64, end: f64, options: mf.audio.AnalysisOptions) -> mf.audio.Analysis needs { mf.native.Machine } {
+    s.sync()
+    let rate = s.evaluator.project.settings.sample_rate
+    let first = mf.core.lround(start * rate.to_f64())
+    let frames = std.num.max(0, mf.core.lround(end * rate.to_f64()) - first)
+    let analyzer = mf.audio.Analyzer.new(rate, first.to_f64() / rate.to_f64(), frames, options)
+    let mixer = mf.engine.Mixer.new()
+    let block = std.Vec.filled<f32>((MIX_CHUNK * 2).to_u64(), 0.0)
+    let done: i64 = 0
+    while done < frames {
+        let n = std.num.min(frames - done, MIX_CHUNK)
+        block.truncate((n * 2).to_u64())
+        mixer.render(mut s.evaluator, mut s.cache, (first + done).to_f64() / rate.to_f64(), mut block)
+        analyzer.push(block)
+        done += n
+    }
+    mixer.reset()
+    analyzer.finish()
+}
+
+/// Lowercase letters, digits and apostrophes, so "Demo," matches "demo".
+priv fn normal_word(w: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) }
+        else if (c >= 'a' && c <= 'z') || mf.core.is_digit(c) || c == '\'' || c >= 128 { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Whether the clip is the picture of a linked pair, which is reported through its audio clip.
+priv fn paired_with_audio(p: mf.model.Project, c: mf.model.Clip) -> bool {
+    if c.link == 0 || on_audio_track(p, c) { return false }
+    for o in p.clips { if o.id != c.id && o.link == c.link && o.media == c.media && on_audio_track(p, o) { return true } }
+    false
+}
+
+priv fn on_audio_track(p: mf.model.Project, c: mf.model.Clip) -> bool {
+    if p.track_index(c.track) is .Some(i) { p.tracks[i].kind == .Audio } else { false }
+}
+
+/// Where the source range [start, end) of a media file plays on the timeline.
+priv fn timeline_uses(p: mf.model.Project, media: u64, start: f64, end: f64) -> mf.core.Json {
+    let out = mf.core.Json.list()
+    for c in p.clips {
+        if c.kind != .Media || c.media != media || c.speed <= 0.0 || paired_with_audio(p, c) { continue }
+        let a = std.f64.max(start, c.source_in)
+        let b = std.f64.min(end, c.source_in + c.duration * c.speed)
+        if b <= a { continue }
+        let j = obj([
+            ("clip", mf.core.Json.count(c.id)),
+            ("name", text(c.name)),
+            ("start", .Num(c.start + (a - c.source_in) / c.speed)),
+            ("end", .Num(c.start + (b - c.source_in) / c.speed)),
+        ])
+        if a > start || b < end { j.put_bool("partial", true) }
+        out.push(j)
+    }
+    out
+}
+
+priv fn words_match(words: Vec<str>, at: u64, query: Vec<str>) -> bool {
+    for k in 0..query.len() { if words[at + k] != query[k] { return false } }
+    true
+}
+
+/// Finds words in media transcripts, ignoring case and punctuation. Each match has the media, the
+/// words as spoken, source start and end, and where it plays on the timeline.
+pub fn find_speech(p: mf.model.Project, wanted: str, media: Option<u64>) -> mf.core.Json {
+    let query: Vec<str> = []
+    for part in wanted.replace("\t", " ").replace("\n", " ").split(" ") {
+        let w = normal_word(part)
+        if !w.is_empty() { query.push(w) }
+    }
+    let out = mf.core.Json.list()
+    if query.is_empty() { return out }
+    for m in p.media {
+        if media is .Some(id) && id != m.id { continue }
+        let .Some(t) = m.transcript else { continue }
+        let words = [normal_word(w.text) for w in t.words]
+        let i: u64 = 0
+        while i + query.len() <= words.len() {
+            if words_match(words, i, query) {
+                let start = t.words[i].start
+                let end = t.words[i + query.len() - 1].end
+                let spoken = std.text.join([t.words[k].text.clone() for k in i..i + query.len()], " ")
+                out.push(obj([
+                    ("media", mf.core.Json.count(m.id)),
+                    ("mediaName", text(m.name)),
+                    ("text", .Text(spoken)),
+                    ("start", .Num(start)),
+                    ("end", .Num(end)),
+                    ("timeline", timeline_uses(p, m.id, start, end)),
+                ]))
+            }
+            i += 1
+        }
+    }
+    out
+}

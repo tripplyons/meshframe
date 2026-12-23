@@ -1,0 +1,96 @@
+/// Waveform pictures of an audio analysis.
+namespace mf.render
+
+pub struct WaveMark {
+    pub time: f64
+    pub name: str
+}
+
+priv fn paint_box(mut img: Image, ax: i64, ay: i64, bx: i64, by: i64, c: mf.core.Color) {
+    let x0 = std.num.clamp(ax, 0, img.w)
+    let x1 = std.num.clamp(bx, 0, img.w)
+    let y0 = std.num.clamp(ay, 0, img.h)
+    let y1 = std.num.clamp(by, 0, img.h)
+    let r = (c.r * 255.0).to_u8()
+    let g = (c.g * 255.0).to_u8()
+    let b = (c.b * 255.0).to_u8()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = img.at(x, y)
+            img.px[i] = r
+            img.px[i + 1] = g
+            img.px[i + 2] = b
+            img.px[i + 3] = 255
+        }
+    }
+}
+
+priv const TICKS: [f64; 18] = [0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]
+
+/// Draws an analysis's waveform columns over a time axis. Silent ranges are shaded, clipping is
+/// red, and marks are labeled lines.
+pub fn draw_waveform(a: mf.audio.Analysis, height: i64, marks: Vec<WaveMark>, mut fonts: Fonts) -> Image needs { mf.native.Ft } {
+    let w = a.columns.len().to_i64()
+    if w == 0 || a.duration <= 0.0 { return Image.new(0, 0) }
+    let px: f32 = 12.0
+    let axis: i64 = 21
+    let h = std.num.max(16, height)
+    let out = Image.new(w, h + axis)
+    let start = a.start
+    let scale = a.duration
+    paint_box(mut out, 0, 0, w, h + axis, mf.core.Color.gray(0.08))
+    for s in a.silence {
+        let x0 = wave_x(s.start, start, scale, w)
+        paint_box(mut out, x0, 0, std.num.max(wave_x(s.end, start, scale, w), x0 + 1), h, mf.core.Color.gray(0.15))
+    }
+    paint_box(mut out, 0, h / 2, w, h / 2 + 1, mf.core.Color.gray(0.25))
+    for x in 0..w {
+        let c = a.columns[x.to_u64()]
+        paint_box(mut out, x, wave_y(c.hi, h), x + 1, wave_y(c.lo, h) + 1, mf.core.Color.gray(0.75))
+    }
+    let red = mf.core.Color { r: 0.9, g: 0.25, b: 0.25 }
+    for c in a.clipping {
+        let x0 = wave_x(c.start, start, scale, w)
+        let x1 = std.num.max(wave_x(c.end, start, scale, w), x0 + 1)
+        paint_box(mut out, x0, 0, x1, 4, red)
+        paint_box(mut out, x0, h - 4, x1, h, red)
+    }
+    let face = fonts.sans()
+    for m in marks {
+        let x = wave_x(m.time, start, scale, w)
+        if x < 0 || x >= w { continue }
+        paint_box(mut out, x, 0, x + 1, h, mf.core.Color.gray(0.55))
+        if face is .Some(id) {
+            let tw = fonts.measure(id, m.name, px).ceil().to_i64()
+            paint_box(mut out, x + 1, 6, x + tw + 7, 24, mf.core.Color.gray(0.55))
+            draw_text(mut out, mut fonts, id, m.name, (x + 4).to_f32(), 6.0 + px * 0.15, px, mf.core.Color.gray(0.05))
+        }
+    }
+    // Labeled ticks about 100 px apart.
+    paint_box(mut out, 0, h, w, h + 1, mf.core.Color.gray(0.3))
+    let step = TICKS[17]
+    for s in TICKS {
+        if s / scale * w.to_f64() >= 100.0 {
+            step = s
+            break
+        }
+    }
+    let t = (start / step).ceil() * step
+    while t <= start + scale + 1e-9 {
+        let x = wave_x(t, start, scale, w)
+        paint_box(mut out, x, h, x + 1, h + axis / 3, mf.core.Color.gray(0.5))
+        if face is .Some(id) && x + 3 < w {
+            let whole = t.to_i64()
+            let label = if step < 1.0 { mf.core.fixed(t, 2) } else { "${whole / 60}:${mf.core.pad2(whole % 60)}" }
+            draw_text(mut out, mut fonts, id, label, (x + 3).to_f32(), (h + 2).to_f32(), px, mf.core.Color.gray(0.7))
+        }
+        t += step
+    }
+    out
+}
+
+priv fn wave_x(t: f64, start: f64, duration: f64, w: i64) -> i64 { ((t - start) / duration * w.to_f64()).floor().to_i64() }
+
+priv fn wave_y(v: f32, h: i64) -> i64 {
+    mf.core.lround(((1.0 - std.f32.clamp(v, -1.0, 1.0)) * 0.5 * (h - 1).to_f32()).to_f64())
+}

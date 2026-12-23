@@ -1,0 +1,709 @@
+/// Compositing layers, video effects and transitions.
+///
+/// The pixel loops use `@overflow(wrap)`: slice indexes are still checked, and leaving out the
+/// overflow checks lets the compiler vectorize.
+namespace mf.render
+
+@derive(Copy, Eq, Show)
+pub enum Blend { Normal, Add, Multiply, Screen }
+
+pub fn parse_blend(s: str) -> Blend {
+    if s == "add" { return .Add }
+    if s == "multiply" { return .Multiply }
+    if s == "screen" { return .Screen }
+    .Normal
+}
+
+/// Where a layer goes: its center at (cx, cy), scaled by sx and sy, then turned clockwise by
+/// `rotation` radians, with y down.
+@derive(Copy, Eq, Show)
+pub struct Placement {
+    pub cx: f64 = 0.0
+    pub cy: f64 = 0.0
+    pub sx: f64 = 1.0
+    pub sy: f64 = 1.0
+    pub rotation: f64 = 0.0
+}
+
+/// The part of a layer that holds the clip, inside any margin added for effects.
+@derive(Copy, Eq, Show)
+pub struct PixelBox {
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub w: i64 = 0
+    pub h: i64 = 0
+}
+
+@inline
+priv fn unit32(v: f32) -> f32 { if !(v > 0.0) { 0.0 } else if v > 1.0 { 1.0 } else { v } }
+
+/// Blends one premultiplied pixel with channels in 0..1 into `d` at byte `i`.
+@inline
+@overflow(wrap)
+priv fn blend_pixel(mut d: [u8], i: u64, sr: f32, sg: f32, sb: f32, sa: f32, mode: Blend) {
+    let dr = d[i].to_f32() / 255.0
+    let dg = d[i + 1].to_f32() / 255.0
+    let db = d[i + 2].to_f32() / 255.0
+    let da = d[i + 3].to_f32() / 255.0
+    let k = 1.0 - sa
+    let r = sr + dr * k
+    let g = sg + dg * k
+    let b = sb + db * k
+    let a = sa + da * k
+    match mode {
+        .Normal => ()
+        .Add => {
+            r = sr + dr
+            g = sg + dg
+            b = sb + db
+            a = sa + da
+        }
+        .Multiply => {
+            r = sr * dr + sr * (1.0 - da) + dr * k
+            g = sg * dg + sg * (1.0 - da) + dg * k
+            b = sb * db + sb * (1.0 - da) + db * k
+        }
+        .Screen => {
+            r = sr + dr - sr * dr
+            g = sg + dg - sg * dg
+            b = sb + db - sb * db
+        }
+    }
+    d[i] = to_byte(r * 255.0)
+    d[i + 1] = to_byte(g * 255.0)
+    d[i + 2] = to_byte(b * 255.0)
+    d[i + 3] = to_byte(a * 255.0)
+}
+
+/// The destination pixels a layer covers: x0, y0, x1, y1.
+pub struct Bounds { x0: i64, y0: i64, x1: i64, y1: i64 }
+
+priv fn layer_bounds(dst_w: i64, dst_h: i64, w: i64, h: i64, at: Placement) -> Bounds {
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    let hw = w.to_f64() / 2.0
+    let hh = h.to_f64() / 2.0
+    let minx: f64 = 1e30
+    let maxx: f64 = -1e30
+    let miny: f64 = 1e30
+    let maxy: f64 = -1e30
+    let us: [f64; 4] = [0.0 - hw, hw, hw, 0.0 - hw]
+    let vs: [f64; 4] = [0.0 - hh, 0.0 - hh, hh, hh]
+    for i in 0..4u64 {
+        let x = at.cx + us[i] * at.sx * cs - vs[i] * at.sy * sn
+        let y = at.cy + us[i] * at.sx * sn + vs[i] * at.sy * cs
+        minx = std.f64.min(minx, x)
+        maxx = std.f64.max(maxx, x)
+        miny = std.f64.min(miny, y)
+        maxy = std.f64.max(maxy, y)
+    }
+    let dw = dst_w.to_f64()
+    let dh = dst_h.to_f64()
+    Bounds {
+        x0: mf.core.clamp(minx.floor(), 0.0, dw).to_i64()
+        y0: mf.core.clamp(miny.floor(), 0.0, dh).to_i64()
+        x1: mf.core.clamp(maxx.ceil(), 0.0, dw).to_i64()
+        y1: mf.core.clamp(maxy.ceil(), 0.0, dh).to_i64()
+    }
+}
+
+priv fn is_aligned(at: Placement, ox: f64, oy: f64) -> bool {
+    at.rotation == 0.0 && at.sx == 1.0 && at.sy == 1.0 && ox == ox.floor() && oy == oy.floor()
+}
+
+/// Composites `src` onto `dst` with bilinear sampling.
+pub fn draw_layer(mut dst: Image, src: Image, at: Placement, opacity: f32, blend: Blend) needs { std.tasks.Tasks } {
+    if src.is_empty() || dst.is_empty() || !(opacity > 0.0) || at.sx == 0.0 || at.sy == 0.0 { return }
+    let b = layer_bounds(dst.w, dst.h, src.w, src.h, at)
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { return }
+    let w = dst.w
+    let h = dst.h
+    let chunk = row_chunk(w, h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    let ox = at.cx - src.w.to_f64() / 2.0
+    let oy = at.cy - src.h.to_f64() / 2.0
+    if is_aligned(at, ox, oy) {
+        let sx = ox.to_i64()
+        let sy = oy.to_i64()
+        std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+            copy_rows(mut rows, ci.to_i64() * chunk_rows, w, src, b, sx, sy, opacity, blend)
+        })
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        sample_rows(mut rows, ci.to_i64() * chunk_rows, w, src, b, at, opacity, blend)
+    })
+}
+
+/// Rows of an unscaled layer that lands on whole pixels.
+@overflow(wrap)
+priv fn copy_rows(mut rows: [u8], y_first: i64, w: i64, src: Image, b: Bounds, ox: i64, oy: i64, opacity: f32, blend: Blend) {
+    let count = rows.len().to_i64() / (w * 4)
+    let s: [u8] = src.px
+    for r in 0..count {
+        let y = y_first + r
+        if y < b.y0 || y >= b.y1 { continue }
+        let d = ((r * w + b.x0) * 4).to_u64()
+        let i = src.at(b.x0 - ox, y - oy)
+        for _ in b.x0..b.x1 {
+            let a = s[i + 3]
+            if a == 255 && opacity == 1.0 && blend is .Normal {
+                rows[d] = s[i]
+                rows[d + 1] = s[i + 1]
+                rows[d + 2] = s[i + 2]
+                rows[d + 3] = 255
+            } else if a > 0 {
+                let k = opacity / 255.0
+                blend_pixel(mut rows, d, s[i].to_f32() * k, s[i + 1].to_f32() * k, s[i + 2].to_f32() * k, a.to_f32() * k, blend)
+            }
+            d += 4
+            i += 4
+        }
+    }
+}
+
+/// Rows of a scaled, turned or fractionally placed layer. Texels outside the source are clear.
+@overflow(wrap)
+priv fn sample_rows(mut rows: [u8], y_first: i64, w: i64, src: Image, b: Bounds, at: Placement, opacity: f32, blend: Blend) {
+    let count = rows.len().to_i64() / (w * 4)
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    let hw = src.w.to_f64() / 2.0
+    let hh = src.h.to_f64() / 2.0
+    let sw = src.w
+    let sh = src.h
+    let s: [u8] = src.px
+    let k = opacity / 255.0
+    for r in 0..count {
+        let y = y_first + r
+        if y < b.y0 || y >= b.y1 { continue }
+        let d = ((r * w + b.x0) * 4).to_u64()
+        let py = y.to_f64() + 0.5 - at.cy
+        for x in b.x0..b.x1 {
+            let px = x.to_f64() + 0.5 - at.cx
+            let u = (px * cs + py * sn) / at.sx + hw - 0.5
+            let v = (py * cs - px * sn) / at.sy + hh - 0.5
+            if u > -1.0 && v > -1.0 && u < sw.to_f64() && v < sh.to_f64() {
+                let fx = u.floor()
+                let fy = v.floor()
+                let iu = fx.to_i64()
+                let iv = fy.to_i64()
+                let fu = (u - fx).to_f32()
+                let fv = (v - fy).to_f32()
+                let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                let left = iu >= 0
+                let right = iu + 1 < sw
+                if iv >= 0 {
+                    let i = (iv * sw + iu) * 4
+                    if left { add_texel(mut sum, s, i.to_u64(), (1.0 - fu) * (1.0 - fv)) }
+                    if right { add_texel(mut sum, s, (i + 4).to_u64(), fu * (1.0 - fv)) }
+                }
+                if iv + 1 < sh {
+                    let i = ((iv + 1) * sw + iu) * 4
+                    if left { add_texel(mut sum, s, i.to_u64(), (1.0 - fu) * fv) }
+                    if right { add_texel(mut sum, s, (i + 4).to_u64(), fu * fv) }
+                }
+                if sum[3] > 0.0 {
+                    blend_pixel(mut rows, d, sum[0] * k, sum[1] * k, sum[2] * k, sum[3] * k, blend)
+                }
+            }
+            d += 4
+        }
+    }
+}
+
+@inline
+priv fn add_texel(mut sum: [f32; 4], s: [u8], i: u64, weight: f32) {
+    sum[0] += s[i].to_f32() * weight
+    sum[1] += s[i + 1].to_f32() * weight
+    sum[2] += s[i + 2].to_f32() * weight
+    sum[3] += s[i + 3].to_f32() * weight
+}
+
+/// Composites a w x h layer of one color without building it. Returns false, drawing nothing, when
+/// the placement scales, turns or lands between pixels, so the caller can build the image instead.
+pub fn draw_solid(mut dst: Image, at: Placement, w: i64, h: i64, c: mf.core.Color, opacity: f32, blend: Blend) -> bool needs { std.tasks.Tasks } {
+    if dst.is_empty() || w <= 0 || h <= 0 || !(opacity > 0.0) || at.sx == 0.0 || at.sy == 0.0 { return true }
+    let p = color_bytes(c)
+    if p[3] == 0 { return true }
+    if !is_aligned(at, at.cx - w.to_f64() / 2.0, at.cy - h.to_f64() / 2.0) { return false }
+    let b = layer_bounds(dst.w, dst.h, w, h, at)
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { return true }
+    let dw = dst.w
+    let chunk = row_chunk(dw, dst.h)
+    let chunk_rows = chunk.to_i64() / (dw * 4)
+    let opaque = p[3] == 255 && opacity == 1.0 && blend is .Normal
+    let k = opacity / 255.0
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (dw * 4)
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            if y < b.y0 || y >= b.y1 { continue }
+            let d = ((r * dw + b.x0) * 4).to_u64()
+            for _ in b.x0..b.x1 {
+                if opaque {
+                    rows[d] = p[0]
+                    rows[d + 1] = p[1]
+                    rows[d + 2] = p[2]
+                    rows[d + 3] = p[3]
+                } else {
+                    blend_pixel(mut rows, d, p[0].to_f32() * k, p[1].to_f32() * k, p[2].to_f32() * k, p[3].to_f32() * k, blend)
+                }
+                d += 4
+            }
+        }
+    })
+    true
+}
+
+/// A color change applied to straight-alpha pixels.
+pub enum Tone {
+    Contrast { bright: f32, contrast: f32 }
+    Saturation(f32)
+    Invert(f32)
+    Tint { r: f32, g: f32, b: f32, amount: f32 }
+    Vignette { cx: f32, cy: f32, max: f32, inner: f32, amount: f32 }
+    Threshold(f32)
+}
+
+@inline
+priv fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+priv fn tone_image(mut img: Image, tone: Tone) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        tone_rows(mut rows, ci.to_i64() * chunk_rows, w, tone)
+    })
+}
+
+@overflow(wrap)
+priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
+    let count = p.len().to_i64() / (w * 4)
+    let i: u64 = 0
+    for row in 0..count {
+        let y = y_first + row
+        for x in 0..w {
+            let at = i
+            i += 4
+            if p[at + 3] == 0 { continue }
+            let a = p[at + 3].to_f32() / 255.0
+            let r = p[at].to_f32() / 255.0 / a
+            let g = p[at + 1].to_f32() / 255.0 / a
+            let b = p[at + 2].to_f32() / 255.0 / a
+            match tone {
+                .Contrast { bright, contrast } => {
+                    r = (r - 0.5) * contrast + 0.5 + bright
+                    g = (g - 0.5) * contrast + 0.5 + bright
+                    b = (b - 0.5) * contrast + 0.5 + bright
+                }
+                .Saturation(amount) => {
+                    let l = luma(r, g, b)
+                    r = l + (r - l) * amount
+                    g = l + (g - l) * amount
+                    b = l + (b - l) * amount
+                }
+                .Invert(mix) => {
+                    r += (1.0 - 2.0 * r) * mix
+                    g += (1.0 - 2.0 * g) * mix
+                    b += (1.0 - 2.0 * b) * mix
+                }
+                .Tint { r: tr, g: tg, b: tb, amount } => {
+                    let l = luma(r, g, b)
+                    r += (l * tr - r) * amount
+                    g += (l * tg - g) * amount
+                    b += (l * tb - b) * amount
+                }
+                .Vignette { cx, cy, max, inner, amount } => {
+                    let dx = x.to_f32() + 0.5 - cx
+                    let dy = y.to_f32() + 0.5 - cy
+                    let d = (dx * dx + dy * dy).sqrt() / max
+                    let t = unit32((d - inner) / (1.0 - inner + 0.000001))
+                    let f = 1.0 - amount * t * t * (3.0 - 2.0 * t)
+                    if f == 1.0 { continue }
+                    r *= f
+                    g *= f
+                    b *= f
+                }
+                .Threshold(level) => {
+                    let v: f32 = if luma(r, g, b) >= level { 1.0 } else { 0.0 }
+                    r = v
+                    g = v
+                    b = v
+                }
+            }
+            p[at] = to_byte(unit32(r) * a * 255.0)
+            p[at + 1] = to_byte(unit32(g) * a * 255.0)
+            p[at + 2] = to_byte(unit32(b) * a * 255.0)
+        }
+    }
+}
+
+/// How much of each pixel an effect keeps.
+pub enum Cover {
+    Crop { l: f64, r: f64, t: f64, b: f64 }
+    Mask { cx: f64, cy: f64, hw: f64, hh: f64, feather: f64, ellipse: bool, outside: bool }
+}
+
+priv fn overlap(i: i64, lo: f64, hi: f64) -> f32 {
+    let a = i.to_f64()
+    mf.core.clamp(std.f64.min(hi, a + 1.0) - std.f64.max(lo, a), 0.0, 1.0).to_f32()
+}
+
+priv fn cover_at(c: Cover, x: i64, y: i64) -> f32 {
+    match c {
+        .Crop { l, r, t, b } => overlap(x, l, r) * overlap(y, t, b)
+        .Mask { cx, cy, hw, hh, feather, ellipse, outside } => {
+            let px = x.to_f64() + 0.5 - cx
+            let py = y.to_f64() + 0.5 - cy
+            let d: f64 = 0.0
+            if ellipse {
+                // Distance to the ellipse, scaled near its edge by the smaller radius.
+                let rx = std.f64.max(hw, 1e-6)
+                let ry = std.f64.max(hh, 1e-6)
+                d = (std.f64.hypot(px / rx, py / ry) - 1.0) * std.f64.min(rx, ry)
+            } else {
+                let qx = px.abs() - hw
+                let qy = py.abs() - hh
+                d = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.f64.min(std.f64.max(qx, qy), 0.0)
+            }
+            let k = mf.core.clamp(0.5 - d / feather, 0.0, 1.0).to_f32()
+            if outside { 1.0 - k } else { k }
+        }
+    }
+}
+
+priv fn cover_image(mut img: Image, c: Cover) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        let i: u64 = 0
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            for x in 0..w {
+                let k = cover_at(c, x, y)
+                if k < 1.0 {
+                    for ch in 0..4u64 { rows[i + ch] = to_byte(rows[i + ch].to_f32() * k) }
+                }
+                i += 4
+            }
+        }
+    })
+}
+
+priv fn blur_rows(src: Image, mut dst: Image, r: i64) needs { std.tasks.Tasks } {
+    let w = src.w
+    let chunk = row_chunk(w, src.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    let norm = 1.0 / (2 * r + 1).to_f32()
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        for row in 0..count {
+            let from = src.at(0, ci.to_i64() * chunk_rows + row)
+            let base = (row * w * 4).to_u64()
+            blur_row(src.px[from..from + (w * 4).to_u64()], mut rows[base..base + (w * 4).to_u64()], r, norm)
+        }
+    })
+}
+
+/// A running sum per channel. All four advance together, which is much faster than one at a time.
+@overflow(wrap)
+priv fn blur_row(s: [u8], mut d: [u8], r: i64, norm: f32) {
+    let last = s.len().to_i64() / 4 - 1
+    let a: i32 = 0
+    let b: i32 = 0
+    let c: i32 = 0
+    let e: i32 = 0
+    for x in 0 - r..r + 1 {
+        let i = (clamp_i(x, 0, last) * 4).to_u64()
+        a += s[i].to_i32()
+        b += s[i + 1].to_i32()
+        c += s[i + 2].to_i32()
+        e += s[i + 3].to_i32()
+    }
+    for x in 0..last + 1 {
+        let i = (x * 4).to_u64()
+        d[i] = (a.to_f32() * norm + 0.5).to_u8()
+        d[i + 1] = (b.to_f32() * norm + 0.5).to_u8()
+        d[i + 2] = (c.to_f32() * norm + 0.5).to_u8()
+        d[i + 3] = (e.to_f32() * norm + 0.5).to_u8()
+        let add = (std.num.min(x + r + 1, last) * 4).to_u64()
+        let sub = (std.num.max(x - r, 0) * 4).to_u64()
+        a += s[add].to_i32() - s[sub].to_i32()
+        b += s[add + 1].to_i32() - s[sub + 1].to_i32()
+        c += s[add + 2].to_i32() - s[sub + 2].to_i32()
+        e += s[add + 3].to_i32() - s[sub + 3].to_i32()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn clamp_i(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// Each chunk of rows starts its own running sums, so chunks do not depend on each other.
+@overflow(wrap)
+priv fn blur_cols(src: Image, mut dst: Image, r: i64) needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let rows_each = if h / 16 + 1 < 32 { 32 } else { h / 16 + 1 }
+    let norm = 1.0 / (2 * r + 1).to_f32()
+    let n = (w * 4).to_u64()
+    std.tasks.par_for_chunks_mut(mut dst.px, rows_each.to_u64() * n, { ci, mut rows =>
+        let first = ci.to_i64() * rows_each
+        let count = rows.len().to_i64() / (w * 4)
+        let sum: Vec<i32> = Vec.filled(n, 0)
+        let s: [u8] = src.px
+        for y in first - r..first + r + 1 {
+            let at = src.at(0, clamp_i(y, 0, h - 1))
+            for c in 0..n { sum[c] += s[at + c].to_i32() }
+        }
+        for row in 0..count {
+            let y = first + row
+            let base = row.to_u64() * n
+            let add = src.at(0, clamp_i(y + r + 1, 0, h - 1))
+            let sub = src.at(0, clamp_i(y - r, 0, h - 1))
+            for c in 0..n {
+                rows[base + c] = (sum[c].to_f32() * norm + 0.5).to_u8()
+                sum[c] += s[add + c].to_i32() - s[sub + c].to_i32()
+            }
+        }
+    })
+}
+
+/// The reach of each box pass for a blur radius.
+priv fn box_radius(radius: f64) -> i64 { mf.core.lround(mf.core.clamp(radius / 2.0, 0.0, 16384.0)) }
+
+/// Three box passes each way, which approximate a gaussian with sigma near radius / 2.
+priv fn blur(mut img: Image, r: i64) needs { std.tasks.Tasks } {
+    if r < 1 || img.is_empty() { return }
+    let tmp = Image.new(img.w, img.h)
+    for _ in 0..3u64 {
+        blur_rows(img, mut tmp, r)
+        std.mem.swap(mut img, mut tmp)
+    }
+    for _ in 0..3u64 {
+        blur_cols(img, mut tmp, r)
+        std.mem.swap(mut img, mut tmp)
+    }
+}
+
+/// Draws `src` over `out`, moved by whole pixels.
+priv fn shift_into(mut out: Image, src: Image, dx: i64, dy: i64) needs { std.tasks.Tasks } {
+    let at = Placement { cx: dx.to_f64() + src.w.to_f64() / 2.0, cy: dy.to_f64() + src.h.to_f64() / 2.0 }
+    draw_layer(mut out, src, at, 1.0, .Normal)
+}
+
+/// Pixels an effect draws past the clip's edges, so the layer can be padded first.
+pub fn effect_margin(kind: str, p: mf.core.Params, unit: f64) -> i64 {
+    if kind != "drop_shadow" { return 0 }
+    let offset = std.f64.max(p.num("x", 6.0).abs(), p.num("y", 6.0).abs())
+    ((offset + 1.5 * std.f64.max(0.0, p.num("blur", 8.0))) * unit).ceil().to_i64() + 1
+}
+
+/// A shadow of the layer's alpha, `alpha` strong, blurred and moved by whole pixels.
+pub struct Shadow {
+    color: mf.core.Color
+    alpha: f32
+    blur: i64
+    dx: i64
+    dy: i64
+}
+
+/// A video effect with its settings read and converted to image pixels. The CPU and the GPU both
+/// run these.
+pub enum EffectStep {
+    /// The settings change nothing, or the kind is unknown.
+    Nothing
+    Tone(Tone)
+    Cover(Cover)
+    Blur(i64)
+    Shadow(Shadow)
+}
+
+/// Reads an effect's settings. `unit` converts project pixels to image pixels. Crop, mask and
+/// vignette measure from `content`.
+pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> EffectStep {
+    let bx = content.x.to_f64()
+    let by = content.y.to_f64()
+    let bw = content.w.to_f64()
+    let bh = content.h.to_f64()
+    if kind == "brightness_contrast" {
+        let bright = p.num("brightness", 0.0).to_f32()
+        let contrast = p.num("contrast", 1.0).to_f32()
+        if bright != 0.0 || contrast != 1.0 { return .Tone(.Contrast { bright, contrast }) }
+    } else if kind == "saturation" {
+        let amount = p.num("amount", 1.0).to_f32()
+        if amount != 1.0 { return .Tone(.Saturation(amount)) }
+    } else if kind == "blur" {
+        let r = box_radius(p.num("radius", 4.0) * unit)
+        if r >= 1 { return .Blur(r) }
+    } else if kind == "invert" {
+        let mix = p.num("mix", 1.0).to_f32()
+        if mix != 0.0 { return .Tone(.Invert(mix)) }
+    } else if kind == "tint" {
+        let c = p.color("color", mf.core.Color { r: 1.0, g: 0.8, b: 0.6 })
+        let amount = p.num("amount", 0.5).to_f32()
+        if amount != 0.0 { return .Tone(.Tint { r: c.r, g: c.g, b: c.b, amount }) }
+    } else if kind == "vignette" {
+        let amount = p.num("amount", 0.5).to_f32()
+        let soft = mf.core.clamp(p.num("softness", 0.5), 0.01, 1.0).to_f32()
+        if amount != 0.0 {
+            return .Tone(.Vignette {
+                cx: (bx + bw / 2.0).to_f32(), cy: (by + bh / 2.0).to_f32()
+                max: std.f64.hypot(bw / 2.0, bh / 2.0).to_f32(), inner: 1.0 - soft, amount
+            })
+        }
+    } else if kind == "threshold" {
+        return .Tone(.Threshold(p.num("level", 0.5).to_f32()))
+    } else if kind == "drop_shadow" {
+        let color = p.color("color", mf.core.Color.gray(0.0))
+        let alpha = mf.core.clamp(p.num("opacity", 0.6), 0.0, 1.0).to_f32() * color.a
+        if alpha != 0.0 {
+            return .Shadow(Shadow {
+                color, alpha, blur: box_radius(p.num("blur", 8.0) * unit)
+                dx: mf.core.lround(p.num("x", 6.0) * unit), dy: mf.core.lround(p.num("y", 6.0) * unit)
+            })
+        }
+    } else if kind == "crop" {
+        return .Cover(.Crop {
+            l: bx + mf.core.clamp(p.num("left", 0.0), 0.0, 1.0) * bw
+            r: bx + (1.0 - mf.core.clamp(p.num("right", 0.0), 0.0, 1.0)) * bw
+            t: by + mf.core.clamp(p.num("top", 0.0), 0.0, 1.0) * bh
+            b: by + (1.0 - mf.core.clamp(p.num("bottom", 0.0), 0.0, 1.0)) * bh
+        })
+    } else if kind == "mask" {
+        return .Cover(.Mask {
+            cx: bx + bw / 2.0 + p.num("x", 0.0) * unit
+            cy: by + bh / 2.0 + p.num("y", 0.0) * unit
+            hw: std.f64.max(0.0, p.num("width", 400.0)) * unit / 2.0
+            hh: std.f64.max(0.0, p.num("height", 300.0)) * unit / 2.0
+            feather: std.f64.max(1.0, p.num("feather", 0.0) * unit)
+            ellipse: p.text("shape") == "ellipse", outside: p.text("keep") == "outside"
+        })
+    }
+    .Nothing
+}
+
+/// Runs an effect on the CPU, in place.
+pub fn apply_effect(mut img: Image, step: EffectStep) needs { std.tasks.Tasks } {
+    match step {
+        .Nothing => ()
+        .Tone(t) => tone_image(mut img, t)
+        .Cover(c) => cover_image(mut img, c)
+        .Blur(r) => blur(mut img, r)
+        .Shadow(s) => drop_shadow(mut img, s)
+    }
+}
+
+priv fn drop_shadow(mut img: Image, s: Shadow) needs { std.tasks.Tasks } {
+    let shadow = Image.new(img.w, img.h)
+    let c = s.color
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        let k = img.px[i + 3].to_f32() / 255.0 * s.alpha
+        shadow.px[i] = to_byte(c.r * k * 255.0)
+        shadow.px[i + 1] = to_byte(c.g * k * 255.0)
+        shadow.px[i + 2] = to_byte(c.b * k * 255.0)
+        shadow.px[i + 3] = to_byte(k * 255.0)
+        i += 4
+    }
+    blur(mut shadow, s.blur)
+    let out = Image.new(img.w, img.h)
+    shift_into(mut out, shadow, s.dx, s.dy)
+    shift_into(mut out, img, 0, 0)
+    img = out
+}
+
+@derive(Copy, Eq)
+pub enum MixKind { Fade, Wipe, Dip, Slide }
+
+/// A transition at one moment, with its settings read. The CPU and the GPU both run these.
+pub struct Mix {
+    kind: MixKind
+    /// 0 is all A, 1 is all B.
+    k: f32
+    /// The way the motion goes: 0 left, 1 right, 2 up, 3 down.
+    side: u32
+    soft: f32
+    color: [u8; 4]
+    /// How far a slide moves A and B, in pixels.
+    a_x: i64
+    a_y: i64
+    b_x: i64
+    b_y: i64
+}
+
+/// Reads a transition's settings for frames of w x h.
+pub fn transition_step(kind: str, m: f64, p: mf.core.Params, w: i64, h: i64) -> Mix {
+    let k = mf.core.clamp(m, 0.0, 1.0).to_f32()
+    let dir = p.text("direction")
+    let side: u32 = if dir == "right" { 1 } else if dir == "up" { 2 } else if dir == "down" { 3 } else { 0 }
+    let dx: f32 = if side == 0 { 1.0 } else if side == 1 { -1.0 } else { 0.0 }
+    let dy: f32 = if side == 2 { 1.0 } else if side == 3 { -1.0 } else { 0.0 }
+    // B enters from the side the motion comes from and pushes A out.
+    Mix {
+        kind: if kind == "wipe" { .Wipe } else if kind == "dip" { .Dip } else if kind == "slide" { .Slide } else { .Fade }
+        k, side, soft: p.num("softness", 0.02).to_f32(), color: color_bytes(p.color("color", mf.core.Color.gray(0.0)))
+        a_x: 0 - mf.core.lround((dx * k * w.to_f32()).to_f64()), a_y: 0 - mf.core.lround((dy * k * h.to_f32()).to_f64())
+        b_x: mf.core.lround((dx * (1.0 - k) * w.to_f32()).to_f64()), b_y: mf.core.lround((dy * (1.0 - k) * h.to_f32()).to_f64())
+    }
+}
+
+/// Mixes two frames of one size on the CPU.
+pub fn mix_transition(a: Image, b: Image, m: Mix) -> Image needs { std.tasks.Tasks } {
+    let out = Image.new(a.w, a.h)
+    if out.is_empty() { return out }
+    if m.kind is .Slide {
+        shift_into(mut out, a, m.a_x, m.a_y)
+        shift_into(mut out, b, m.b_x, m.b_y)
+        return out
+    }
+    let wipe = m.kind is .Wipe
+    let dip = m.kind is .Dip
+    let k = m.k
+    let solid = m.color
+    let side = m.side
+    let soft = m.soft
+    let w = out.w
+    let h = out.h
+    let chunk = row_chunk(w, h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        let pa: [u8] = a.px
+        let pb: [u8] = b.px
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            let from = (y * w * 4).to_u64()
+            let base = (r * w * 4).to_u64()
+            for x in 0..w {
+                let i = (x * 4).to_u64()
+                let t = k
+                if wipe {
+                    // s is how far along the wipe this pixel lies; B covers pixels with s < m.
+                    let s = if side == 1 { (x.to_f32() + 0.5) / w.to_f32() }
+                        else if side == 2 { 1.0 - (y.to_f32() + 0.5) / h.to_f32() }
+                        else if side == 3 { (y.to_f32() + 0.5) / h.to_f32() }
+                        else { 1.0 - (x.to_f32() + 0.5) / w.to_f32() }
+                    t = if soft > 0.0 { unit32((k * (1.0 + soft) - s) / soft) } else if s < k { 1.0 } else { 0.0 }
+                }
+                for c in 0..4u64 {
+                    let va = pa[from + i + c].to_f32()
+                    let vb = pb[from + i + c].to_f32()
+                    if dip {
+                        let vs = solid[c].to_f32()
+                        rows[base + i + c] = if k < 0.5 { to_byte(va + (vs - va) * (k * 2.0)) } else { to_byte(vs + (vb - vs) * (k * 2.0 - 1.0)) }
+                    } else {
+                        rows[base + i + c] = to_byte(va + (vb - va) * t)
+                    }
+                }
+            }
+        }
+    })
+    out
+}

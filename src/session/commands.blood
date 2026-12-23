@@ -1,0 +1,242 @@
+/// Commands over a Session. Requests are `{"cmd", "args", "argv", "cwd", "id"}`; positional `argv`
+/// words fill the declared arguments in order. Replies are `{"ok": true, "result": ...}` or
+/// `{"ok": false, "error": "..."}`, plus the request's `id` when it has one.
+namespace mf.session
+
+/// What a command came to: a result now, or work that `tick` finishes.
+enum Outcome {
+    Done(mf.core.Json)
+    Later(Work)
+}
+
+/// The command's row in the table. `quit` exists only in served sessions.
+priv fn Session.find_command(s: Session, name: str) -> Option<CommandSpec> {
+    if name == "quit" && !s.served { return .None }
+    for c in COMMANDS { if c.name == name { return .Some(c.clone()) } }
+    .None
+}
+
+/// Runs one request for a client. None when the reply comes later, from `tick`.
+pub fn Session.run(mut s: Session, request: mf.core.Json, client: u64) -> Option<mf.core.Json> needs { mf.native.Machine } {
+    let to = ReplyTo { client, id: own(request.get("id")) }
+    let result = try s.perform(request)
+    s.pull_logs()
+    match move result {
+        .Ok(.Done(j)) => .Some(to.answer(good_reply(j)).reply)
+        .Ok(.Later(work)) => {
+            s.pending.push_linear(Pending { to, work })
+            .None
+        }
+        .Err(e) => {
+            s.abandon()
+            .Some(to.answer(bad_reply(e.message)).reply)
+        }
+    }
+}
+
+/// Runs one request to its end. Nothing else may be pending.
+pub fn Session.run_sync(mut s: Session, request: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } {
+    if s.run(request, 0) is .Some(reply) { return reply }
+    loop {
+        for a in move s.tick() { return a.reply }
+        if !s.working() { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+priv fn Session.perform(mut s: Session, request: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let .Some(.Text(name)) = request.get("cmd") else { fail bad("request needs a string 'cmd'") }
+    let .Some(spec) = s.find_command(name) else { fail bad("unknown command '$name'; run 'help' for the list") }
+    let cwd = request.text_or("cwd", "")
+    let a = read_args(spec, request, cwd, s.project)?
+    match spec.name {
+        "wait" => s.wait(a)?
+        "export" => s.start_export(a)?
+        "media.transcribe" => s.transcribe_media(a)?
+        "timeline.transcribe" => s.transcribe_timeline(a)?
+        _ => .Done(s.command(spec.name, a, cwd)?)
+    }
+}
+
+/// Runs a command that answers at once.
+priv fn Session.command(mut s: Session, name: str, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    match name {
+        "help" => s.help(a)?
+        "schema" => schema(a)?
+        "batch" => s.run_batch(a, cwd)?
+        "diff" => s.revision_diff(a.int_or("since", 0))?
+        "status" => s.status()
+        "show" => s.show(a)?
+        "new" => { s.new_project(); .Null }
+        "open" => { s.open(arg_text(a, "path"))?; text(s.path) }
+        "save" => { s.save(arg_text(a, "path"))?; text(s.path) }
+        "settings" => s.settings(a)?
+        "undo" => .Bool(s.undo())
+        "redo" => .Bool(s.redo())
+        "history" => obj([("undo", texts(s.undo_labels())), ("redo", texts(s.redo_labels()))])
+        "select" => s.select(a)?
+        "log" => s.show_log(a)
+        "quit" => { s.quit = true; .Null }
+
+        "media.import" => s.media_import(a)?
+        "media.refresh" => obj([("refreshed", texts(s.refresh_media(a.bool_or("force", false))))])
+        "media.list" => s.media_list()
+        "media.inspect" => s.media_inspect(a)?
+        "media.speech" => s.media_speech(a)?
+        "media.remove" => s.media_remove(a)?
+        "timeline.transcript" => s.timeline_transcript(a)?
+        "transcript.get" => s.transcript_get(a)?
+        "transcript.find" => s.transcript_find(a)?
+        "captions" => s.captions(a)?
+        "chapters" => s.chapters(a)?
+
+        "track.add" => s.track_add(a)?
+        "track.ensure" => s.track_ensure(a)?
+        "track.remove" => s.track_remove(a)?
+        "track.set" => s.track_set(a)?
+        "track.loudness" => s.track_loudness(a)?
+        "track.move" => s.track_move(a)?
+
+        "clip.add" => s.clip_add(a)?
+        "clip.media" => s.clip_media(a)?
+        "clip.move" => s.clip_move(a)?
+        "clip.trim" => s.clip_trim(a)?
+        "clip.split" => s.clip_split(a)?
+        "clip.remove" => s.clip_remove(a)?
+        "clip.rename" => s.clip_rename(a)?
+        "clip.speed" => s.clip_speed(a)?
+        "clip.unlink" => s.clip_unlink(a)?
+        "clip.get" => s.clip_get(a)?
+        "clip.bounds" => s.clip_bounds(a)?
+        "path.import" => s.path_import(a)?
+        "close-gaps" => s.close_gaps(a)?
+        "text.measure" => s.text_measure(a)?
+
+        "prop.set" => s.prop_set(a)?
+        "prop.expr" => s.prop_expr(a)?
+        "prop.key" => s.prop_key(a)?
+        "prop.unkey" => s.prop_unkey(a)?
+        "prop.get" => s.prop_get(a)?
+        "effect.add" => s.effect_add(a)?
+        "effect.remove" => s.effect_remove(a)?
+        "effect.move" => s.effect_move(a)?
+        "effect.enable" => s.effect_enable(a)?
+        "transition.add" => s.transition_add(a)?
+        "transition.remove" => s.transition_remove(a)?
+        "transition.set" => s.transition_set(a)?
+        "transition.curve" => s.transition_curve(a)?
+
+        "marker.add" => s.marker_add(a)?
+        "marker.move" => s.marker_move(a)?
+        "marker.rename" => s.marker_rename(a)?
+        "marker.title" => s.marker_title(a)?
+        "marker.remove" => s.marker_remove(a)?
+        "signal.set" => s.signal_set(a)?
+        "signal.remove" => s.signal_remove(a)?
+        "script.get" => s.script_get()
+        "script.set" => s.script_set(a, cwd)?
+        "eval" => s.eval(a)?
+        "graph" => s.graph(a)
+        "errors" => s.errors_at(s.time())
+
+        "seek" => { s.player.seek(arg_num(a, "time")); .Num(s.time()) }
+        "play" => { s.play(); .Num(s.time()) }
+        "pause" => { s.player.pause(); .Num(s.time()) }
+        "toggle" => s.toggle()
+        "time" => s.show_time()
+        "levels" => levels()
+        "frame" => s.frame(a)?
+        "sheet" => s.sheet(a)?
+        "check" => s.check(a)?
+        "audio.analyze" => s.audio_analyze(a)?
+        "export.status" => s.export_status()
+        "export.cancel" => { s.export.cancel(); .Null }
+        _ => fail bad("unknown command '$name'; run 'help' for the list")
+    }
+}
+
+/// Commands that change files, history or playback, or reply later.
+priv const NOT_IN_BATCH: Vec<str> = [
+    "batch", "undo", "redo", "new", "open", "save", "export", "export.cancel", "play", "pause", "toggle",
+    "media.transcribe", "timeline.transcribe", "wait",
+]
+
+/// Runs commands as one undo step. If one fails, none take effect.
+priv fn Session.run_batch(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let .List(list) = arg(a, "commands")? else { fail bad("commands must be a list") }
+    let requests: Vec<mf.core.Json> = []
+    for item in list {
+        let r = if item is .Text(line) { request_from_words(split_words(line), cwd) } else { item.clone() }
+        if r.is_object() && !r.has("cwd") { r.put_text("cwd", cwd) }
+        requests.push(r)
+    }
+    for i in 0..requests.len() {
+        let name = requests[i].text_or("cmd", "")
+        if NOT_IN_BATCH.contains(name) || name.starts_with("ui.") { fail bad("command ${i + 1} ($name) cannot run in a batch") }
+    }
+    s.begin_batch()
+    let results: Vec<mf.core.Json> = []
+    for i in 0..requests.len() {
+        let r = s.run_sync(requests[i])
+        if !r.bool_or("ok", false) {
+            s.rollback_batch()
+            let name = requests[i].text_or("cmd", "")
+            fail bad("command ${i + 1} ($name) failed: ${r.text_or("error", "unknown error")}; no changes were made")
+        }
+        results.push(own(r.get("result")))
+    }
+    let label = a.text_or("label", "batch")
+    let edited = s.commit_batch(label)
+    obj([("results", .List(results)), ("undo", if edited { .Text(label) } else { .Null })])
+}
+
+// ---- help ----
+
+priv fn Session.help(s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    if a.get("command") is .Some(.Text(name)) {
+        let .Some(spec) = s.find_command(name) else { fail bad("unknown command '$name'") }
+        return spec.to_json()
+    }
+    .List([
+        obj([("name", text(c.name)), ("usage", .Text(c.usage())), ("summary", text(c.summary))])
+        for c in COMMANDS if c.name != "quit" || s.served
+    ])
+}
+
+/// Plain text for a `help` result: the command list, or one command's usage, summary and arguments.
+pub fn help_text(r: mf.core.Json) -> str {
+    if r is .List(commands) {
+        let out = """
+            usage: meshframe-cli [options] COMMAND [ARGS...]   (meshframe-cli --help for options)
+            <arg> is required, [arg] optional. Pass args in order or as name=value.
+            Run "help COMMAND" for its arguments, or add --json for JSON.
+
+            commands:
+
+            """
+        for c in commands { out.push("  ${c.text_or("usage", "")}\n      ${c.text_or("summary", "")}\n") }
+        return out
+    }
+    let out = "usage: meshframe-cli ${r.text_or("usage", "")}\n\n${r.text_or("summary", "")}\n"
+    let .Some(.List(args)) = r.get("args") else { return out }
+    if args.is_empty() { return out }
+    out.push("\narguments:\n")
+    let width: u64 = 0
+    let times = false
+    for a in args {
+        let kind = a.text_or("type", "")
+        width = std.num.max(width, a.text_or("name", "").len() + kind.len() + 3)
+        if kind == "time" || kind == "keytime" { times = true }
+    }
+    for a in args {
+        let head = "${a.text_or("name", "")} (${a.text_or("type", "")})"
+        head.push(std.text.repeat(" ", width - head.len()))
+        let help = a.text_or("help", "")
+        if a.bool_or("required", false) { help = if help.is_empty() { "required" } else { "required; $help" } }
+        out.push("  $head  $help\n")
+    }
+    if times {
+        out.push("\nA time is seconds (2.5), frames (90f), a clock (1:15.5), a timecode (00:00:03:12),\n")
+        out.push("a marker (@intro, @intro+12f), or a clip edge (bg.end, bg.start-0.5).\n")
+    }
+    out
+}

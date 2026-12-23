@@ -1,0 +1,230 @@
+/// Commands about properties, effects and transitions.
+namespace mf.session
+
+priv fn Session.target_arg(s: Session, a: mf.core.Json) -> u64 fails { mf.model.EditError } { resolve_target(s.project, arg(a, "target")?)? }
+
+priv fn prop_of(p: mf.model.Project, target: u64, name: str) -> view mf.model.Property fails { mf.model.EditError } {
+    let props = p.props_of(target)?
+    let .Some(prop) = props.get(name) else { fail bad("no property '$name'") }
+    prop
+}
+
+/// The clip an effect or clip id belongs to.
+priv fn owner_clip(p: mf.model.Project, target: u64) -> Option<u64> {
+    if p.clip_index(target) is .Some(i) { return .Some(i) }
+    match p.effect_place(target) {
+        .Some(.Video { clip, .. }) => .Some(clip)
+        .Some(.Audio { clip, .. }) => .Some(clip)
+        _ => .None
+    }
+}
+
+/// Where a clip-local time of the target begins on the timeline: its clip's start, its
+/// transition's window, or 0.
+priv fn local_start(p: mf.model.Project, target: u64) -> f64 {
+    if owner_clip(p, target) is .Some(i) { return p.clips[i].start }
+    if p.transition_index(target) is .Some(i) { return mf.engine.transition_window(p, p.transitions[i]).0 }
+    0.0
+}
+
+/// A key time in clip-local seconds. Markers and clip edges are timeline times.
+fn key_time(p: mf.model.Project, target: u64, v: mf.core.Json) -> f64 {
+    if v.get("timeline") is .Some(t) { (t.as_num() ?? 0.0) - local_start(p, target) } else { v.as_num() ?? 0.0 }
+}
+
+/// A property's value at a time, in the effective project.
+priv fn Session.evaluated_prop(mut s: Session, target: u64, name: str, t: f64) -> mf.core.Value needs { mf.native.Machine } {
+    s.sync()
+    s.evaluator.set_time(t)
+    let p = s.evaluator.project
+    if p.clip_index(target).is_some() { return s.evaluator.prop(target, name) }
+    if p.transition_index(target) is .Some(i) {
+        let kind = p.transitions[i].kind.clone()
+        return s.evaluator.effect_params(target, kind, .Transition).get(name)
+    }
+    let (kind, set): (str, mf.model.EffectSet) = match p.effect_place(target) {
+        .Some(.Video { clip, index }) => (p.clips[clip].video_effects[index].kind.clone(), .Video)
+        .Some(.Audio { clip, index }) => (p.clips[clip].audio_effects[index].kind.clone(), .Audio)
+        .Some(.Master(index)) => (p.master_audio[index].kind.clone(), .Audio)
+        .None => return .None
+    }
+    s.evaluator.effect_params(target, kind, set).get(name)
+}
+
+/// The playhead if the target is active then, otherwise the start of the span where it is.
+priv fn Session.active_time(mut s: Session, target: u64) -> f64 needs { mf.native.Machine } {
+    s.sync()
+    let p = s.evaluator.project
+    let t = s.time()
+    let span: (f64, f64) = if owner_clip(p, target) is .Some(i) { (p.clips[i].start, p.clips[i].end()) }
+        else if p.transition_index(target) is .Some(i) { mf.engine.transition_window(p, p.transitions[i]) }
+        else { return t }
+    if t >= span.0 && t < span.1 { t } else { span.0 }
+}
+
+fn Session.prop_set(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.target_arg(a)?
+    let name = arg_text(a, "name")
+    s.begin()
+    s.project.set_prop_constant(id, name, mf.model.value_from_json(arg(a, "value")?)?)?
+    s.commit("set $name")
+    mf.model.property_to_json(prop_of(s.project, id, name)?)
+}
+
+fn Session.prop_expr(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let id = s.target_arg(a)?
+    let name = arg_text(a, "name")
+    s.begin()
+    s.project.set_prop_expr(id, name, arg_text(a, "expr"))?
+    s.commit("expression $name")
+    // Evaluate it once while its clip is active, so its errors show now.
+    let at = s.active_time(id)
+    let _ = s.evaluated_prop(id, name, at)
+    obj([("errors", s.errors_at(s.time()))])
+}
+
+fn Session.prop_key(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.target_arg(a)?
+    let name = arg_text(a, "name")
+    let t = key_time(s.project, id, arg(a, "time")?)
+    let ease = arg_text(a, "ease")
+    let interp = mf.core.parse_interp(ease)
+    let preset = mf.core.find_ease(if interp.is_some() { "" } else { ease })
+    if !ease.is_empty() && interp.is_none() && preset.is_none() { fail bad("unknown ease '$ease'") }
+    s.begin()
+    let index = s.project.set_keyframe(id, name, t, arg_num(a, "value"), if preset.is_some() { .Some(.Bezier) } else { interp })?
+    if preset is .Some(e) { s.project.set_keyframe_ease(id, name, index, .Bezier, e.x1, e.y1, e.x2, e.y2)? }
+    s.commit("keyframe $name")
+    mf.model.property_to_json(prop_of(s.project, id, name)?)
+}
+
+fn Session.prop_unkey(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.target_arg(a)?
+    let t = key_time(s.project, id, arg(a, "time")?)
+    s.begin()
+    s.project.remove_keyframe(id, arg_text(a, "name"), t)?
+    s.commit("remove keyframe")
+    .Null
+}
+
+priv fn mode_name(p: mf.model.Property) -> str {
+    match p {
+        .Constant(_) => "constant"
+        .Curve(_) => "curve"
+        .Expr(_) => "expr"
+    }
+}
+
+fn Session.prop_get(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let id = resolve_target(s.evaluator.project, arg(a, "target")?)?
+    let name = arg_text(a, "name")
+    let prop = prop_of(s.evaluator.project, id, name)?.to_owned()
+    let t = a.num_or("time", s.time())
+    let value = s.evaluated_prop(id, name, t)
+    obj([
+        ("mode", text(mode_name(prop))),
+        ("property", mf.model.property_to_json(prop)),
+        ("time", .Num(t)),
+        ("value", mf.model.value_to_json(value)),
+    ])
+}
+
+// ---- effects ----
+
+/// An id argument that takes no names.
+priv fn number_arg(a: mf.core.Json, what: str) -> u64 fails { mf.model.EditError } {
+    let v = arg(a, what)?
+    if !v.is_number() { fail bad("$what needs an id") }
+    id_of(v) ?? 0
+}
+
+fn Session.effect_add(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let kind = arg_text(a, "type")
+    let clip = if arg_text(a, "target") == "master" { 0 } else { resolve_clip(s.project, arg(a, "target")?)? }
+    let audio = mf.model.find_effect(.Audio, kind).is_some()
+    if !audio && mf.model.find_effect(.Video, kind).is_none() { fail bad("unknown effect '$kind'") }
+    s.begin()
+    let id = s.project.add_effect(clip, audio, kind, a.int_or("index", -1))?
+    s.commit("add $kind")
+    match s.project.effect_place(id) {
+        .Some(.Video { clip: c, index }) => mf.model.effect_to_json(s.project.clips[c].video_effects[index])
+        .Some(.Audio { clip: c, index }) => mf.model.effect_to_json(s.project.clips[c].audio_effects[index])
+        .Some(.Master(index)) => mf.model.effect_to_json(s.project.master_audio[index])
+        .None => .Null
+    }
+}
+
+fn Session.effect_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "effect")?
+    s.begin()
+    s.project.remove_effect(id)?
+    s.commit("remove effect")
+    .Null
+}
+
+fn Session.effect_move(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "effect")?
+    s.begin()
+    s.project.move_effect(id, a.int_or("delta", 0))?
+    s.commit("move effect")
+    .Null
+}
+
+fn Session.effect_enable(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "effect")?
+    let on = a.bool_or("enabled", true)
+    s.begin()
+    s.project.set_effect_enabled(id, on)?
+    s.commit(if on { "enable effect" } else { "bypass effect" })
+    .Null
+}
+
+// ---- transitions ----
+
+priv fn Session.transition_json(s: Session, id: u64) -> mf.core.Json {
+    mf.model.transition_to_json(s.project.transitions[s.project.transition_index(id) ?? 0])
+}
+
+fn Session.transition_add(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let from = resolve_clip(s.project, arg(a, "a")?)?
+    let to = resolve_clip(s.project, arg(a, "b")?)?
+    s.begin()
+    let id = s.project.add_transition(from, to, a.text_or("type", "crossfade"), a.num_or("duration", 1.0))?
+    s.commit("add transition")
+    s.transition_json(id)
+}
+
+fn Session.transition_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "transition")?
+    s.begin()
+    s.project.remove_transition(id)?
+    s.commit("remove transition")
+    .Null
+}
+
+fn Session.transition_set(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "transition")?
+    let kind: Option<str> = if a.has("type") { .Some(arg_text(a, "type")) } else { .None }
+    let duration: Option<f64> = if a.has("duration") { .Some(arg_num(a, "duration")) } else { .None }
+    s.begin()
+    s.project.set_transition(id, kind, duration)?
+    s.commit("transition settings")
+    s.transition_json(id)
+}
+
+/// An ease name, or a list of keys.
+priv fn curve_arg(v: mf.core.Json) -> mf.core.Curve fails { mf.model.EditError } {
+    let .Text(name) = v else { return mf.model.curve_from_json(v)? }
+    if mf.core.find_ease(name).is_none() && mf.core.parse_interp(name).is_none() { fail bad("unknown ease '$name'") }
+    mf.core.Curve.ramp(name)
+}
+
+fn Session.transition_curve(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = number_arg(a, "transition")?
+    let curve = curve_arg(arg(a, "curve")?)?
+    s.begin()
+    s.project.set_transition_curve(id, curve)?
+    s.commit("transition curve")
+    s.transition_json(id)
+}

@@ -1,0 +1,184 @@
+/// Commands about tracks.
+namespace mf.session
+
+priv fn Session.track_arg(s: Session, a: mf.core.Json) -> u64 fails { mf.model.EditError } { resolve_track(s.project, arg(a, "track")?)? }
+
+priv fn Session.track_json(s: Session, id: u64) -> mf.core.Json {
+    mf.model.track_to_json(s.project.tracks[s.project.track_index(id) ?? 0])
+}
+
+priv fn parse_track_kind(s: str) -> Option<mf.model.TrackKind> {
+    if s == "video" { return .Some(.Video) }
+    if s == "audio" { return .Some(.Audio) }
+    .None
+}
+
+fn Session.track_add(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let .Some(kind) = parse_track_kind(arg_text(a, "kind")) else { fail bad("track kind must be video or audio") }
+    s.begin()
+    let id = s.project.add_track(kind, a.text_or("name", ""))
+    s.commit("add track")
+    s.track_json(id)
+}
+
+priv struct WantedTrack {
+    name: str
+    kind: Option<mf.model.TrackKind>
+}
+
+priv fn wanted_tracks(entries: Vec<str>) -> Vec<WantedTrack> fails { mf.model.EditError } {
+    let out: Vec<WantedTrack> = []
+    for entry in entries {
+        let w = WantedTrack { name: entry.clone(), kind: .None }
+        if (try entry.find(":")).ok() is .Some(colon) {
+            w.name = entry[0..colon].clone()
+            w.kind = parse_track_kind(entry[colon + 1..])
+            if w.kind.is_none() { fail bad("$entry: kind must be video or audio") }
+        }
+        if w.name.is_empty() { fail bad("$entry: no track name") }
+        for other in out { if other.name == w.name { fail bad("${w.name} is listed twice") } }
+        out.push(w)
+    }
+    out
+}
+
+/// Adds the missing tracks and, with `order`, moves the listed ones to the bottom in list order.
+/// Returns the names added and whether any track moved.
+priv fn ensure_tracks(mut p: mf.model.Project, wants: Vec<WantedTrack>, order: bool) -> (Vec<str>, bool) fails { mf.model.EditError } {
+    let added: Vec<str> = []
+    for w in wants {
+        if p.track_named(w.name) is .Some(i) {
+            let kind = p.tracks[i].kind
+            if w.kind is .Some(k) && k != kind {
+                fail bad("${w.name} is an ${mf.model.track_kind_name(kind)} track, not ${mf.model.track_kind_name(k)}")
+            }
+            continue
+        }
+        let .Some(kind) = w.kind else { fail bad("no track ${w.name}; give its kind as ${w.name}:video or ${w.name}:audio") }
+        let _ = p.add_track(kind, w.name)
+        added.push(w.name.clone())
+    }
+    let moved = false
+    if order {
+        for i in 0..wants.len() {
+            let at = p.track_named(wants[i].name) ?? 0
+            if at != i {
+                p.move_track(p.tracks[at].id, i.to_i64())?
+                moved = true
+            }
+        }
+    }
+    (added, moved)
+}
+
+fn Session.track_ensure(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let wants = wanted_tracks(name_list(arg(a, "tracks")?, "tracks")?)?
+    s.begin()
+    let (added, moved) = ensure_tracks(mut s.project, wants, a.bool_or("order", true))?
+    // Only a change makes an undo step, so repeated calls leave no trace.
+    if !added.is_empty() || moved { s.commit("ensure tracks") } else { s.abandon() }
+    obj([("added", texts(added)), ("tracks", .List([mf.model.track_to_json(t) for t in s.project.tracks]))])
+}
+
+fn Session.track_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.track_arg(a)?
+    s.begin()
+    s.project.remove_track(id)?
+    s.commit("remove track")
+    .Null
+}
+
+priv fn optional_bool(a: mf.core.Json, name: str) -> Option<bool> { if a.get(name) is .Some(v) { v.as_bool() } else { .None } }
+
+/// A ceiling in dBFS, or `off`.
+priv fn limit_arg(v: mf.core.Json, what: str) -> Option<f64> fails { mf.model.EditError } {
+    if v is .Text(s) && s == "off" { return .None }
+    let .Some(n) = v.as_num() else { fail bad("$what must be a number of dBFS or off") }
+    .Some(n)
+}
+
+fn Session.track_set(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.track_arg(a)?
+    let f = mf.model.TrackFlags {
+        name: if a.has("name") { .Some(arg_text(a, "name")) } else { .None },
+        muted: optional_bool(a, "muted"),
+        hidden: optional_bool(a, "hidden"),
+        locked: optional_bool(a, "locked"),
+        gain: if a.has("gain") { .Some(arg_num(a, "gain")) } else { .None },
+        limit: if a.get("limit") is .Some(v) { .Some(limit_arg(v, "limit")?) } else { .None },
+    }
+    s.begin()
+    s.project.set_track(id, f)?
+    s.commit("track settings")
+    s.track_json(id)
+}
+
+fn Session.track_loudness(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let id = s.track_arg(a)?
+    let at = s.project.track_index(id) ?? 0
+    let name = s.project.tracks[at].name.clone()
+    if s.project.tracks[at].kind != .Audio { fail bad("$name is not an audio track") }
+    // Measure the track alone, before its own gain and limiter and the master chain.
+    let solo = s.project.clone()
+    for t in mut solo.tracks { if t.kind == .Audio { t.muted = t.id != id } }
+    solo.tracks[at].gain = 0.0
+    solo.tracks[at].limit = .None
+    solo.master_audio.clear()
+    let e = mf.engine.Evaluator.new()
+    let levels = try measure_track(mut e, mut solo, id, name, a)
+    e.close()
+    let l = levels?
+    s.begin()
+    s.project.set_track(id, mf.model.TrackFlags { gain: .Some(l.gain), limit: .Some(l.limit) })?
+    s.commit("track loudness")
+    let j = s.track_json(id)
+    j.put_num("measuredLufs", l.measured)
+    j.put_num("start", l.start)
+    j.put_num("end", l.end)
+    j
+}
+
+@derive(Copy)
+priv struct TrackLevels {
+    measured: f64
+    gain: f64
+    limit: Option<f64>
+    start: f64
+    end: f64
+}
+
+/// Finds the gain that brings a track to the loudness target.
+priv fn measure_track(mut e: mf.engine.Evaluator, mut solo: mf.model.Project, id: u64, name: str, a: mf.core.Json) -> TrackLevels needs { mf.native.Machine } fails { mf.model.EditError } {
+    e.set_project(solo)
+    let .Some(span) = clips_span(e.project, [id]) else { fail bad("$name has no clips") }
+    let start = a.num_or("start", span.0)
+    let end = a.num_or("end", span.1)
+    if end <= start { fail bad("end must be after start") }
+    let .Some(measured) = mf.engine.measure_mix_loudness(mut e, start, end, 0.0, .None) else {
+        fail bad("$name is silent from ${mf.core.shortest(start)} to ${mf.core.shortest(end)}")
+    }
+    let target = arg_num(a, "lufs")
+    let limit: Option<f64> = if a.get("peak") is .Some(v) { limit_arg(v, "peak")? } else { .Some(-1.0) }
+    let gain = mf.core.clamp(target - measured, -60.0, 40.0)
+    let at = solo.track_index(id) ?? 0
+    // The limiter can take some loudness off; measure with it and make that up.
+    if limit.is_some() {
+        for _ in 0..2 {
+            solo.tracks[at].gain = gain
+            solo.tracks[at].limit = limit
+            e.set_project(solo)
+            let .Some(limited) = mf.engine.measure_mix_loudness(mut e, start, end, 0.0, .None) else { break }
+            if (target - limited).abs() < 0.1 { break }
+            gain = mf.core.clamp(gain + target - limited, -60.0, 40.0)
+        }
+    }
+    TrackLevels { measured, gain, limit, start, end }
+}
+
+fn Session.track_move(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.track_arg(a)?
+    s.begin()
+    s.project.move_track(id, a.int_or("index", 0))?
+    s.commit("move track")
+    .Null
+}

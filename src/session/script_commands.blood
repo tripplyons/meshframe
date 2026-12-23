@@ -1,0 +1,179 @@
+/// Commands about markers, signals, the script and evaluation.
+namespace mf.session
+
+priv fn Session.marker_arg(s: Session, a: mf.core.Json) -> u64 fails { mf.model.EditError } { resolve_marker(s.project, arg(a, "marker")?)? }
+
+priv fn Session.marker_json(s: Session, id: u64) -> mf.core.Json {
+    mf.model.marker_to_json(s.project.markers[s.project.marker_index(id) ?? 0])
+}
+
+fn Session.marker_add(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { std.sys.Clock } fails { mf.model.EditError } {
+    let t = a.num_or("time", s.time())
+    s.begin()
+    let id = s.project.add_marker(arg_text(a, "name"), t, arg_text(a, "title"))?
+    s.commit("add marker")
+    s.marker_json(id)
+}
+
+fn Session.marker_move(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.marker_arg(a)?
+    s.begin()
+    s.project.move_marker(id, arg_num(a, "time"))?
+    s.commit("move marker")
+    s.marker_json(id)
+}
+
+fn Session.marker_rename(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.marker_arg(a)?
+    s.begin()
+    s.project.rename_marker(id, arg_text(a, "name"))?
+    s.commit("rename marker")
+    s.marker_json(id)
+}
+
+fn Session.marker_title(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.marker_arg(a)?
+    s.begin()
+    s.project.set_marker_title(id, arg_text(a, "title"))?
+    s.commit("title marker")
+    s.marker_json(id)
+}
+
+fn Session.marker_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    let id = s.marker_arg(a)?
+    s.begin()
+    s.project.remove_marker(id)?
+    s.commit("remove marker")
+    .Null
+}
+
+fn Session.signal_set(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    if a.has("value") == a.has("expr") { fail bad("give exactly one of value or expr") }
+    let value: mf.model.Property = if a.has("expr") { .Expr(arg_text(a, "expr")) } else { .Constant(mf.model.value_from_json(arg(a, "value")?)?) }
+    let name = arg_text(a, "name")
+    s.begin()
+    s.project.set_signal(name, value)?
+    s.commit("signal $name")
+    obj([("errors", s.errors_at(s.time()))])
+}
+
+fn Session.signal_remove(mut s: Session, a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    s.begin()
+    s.project.remove_signal(arg_text(a, "name"))?
+    s.commit("remove signal")
+    .Null
+}
+
+/// What the script declares, and where it failed.
+priv fn script_json(out: mf.engine.ScriptOutput) -> mf.core.Json {
+    let j = obj([
+        ("signals", texts(out.signals)),
+        ("generators", texts(out.generators)),
+        ("synths", texts(out.synths)),
+        ("clips", mf.core.Json.count(out.clip_count)),
+    ])
+    if out.error is .Some(e) { j.set("error", obj([("line", .Int(e.line)), ("message", text(e.message))])) }
+    j
+}
+
+fn Session.script_get(mut s: Session) -> mf.core.Json needs { mf.native.Machine } {
+    s.sync()
+    let j = script_json(s.evaluator.script)
+    j.put_text("source", s.project.script)
+    j
+}
+
+priv fn read_source(path: str) -> str needs { std.sys.Fs } fails { mf.model.EditError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bad("cannot read $path") }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// `path` as seen from `folder`; none when it is outside.
+priv fn path_inside(path: str, folder: str) -> Option<str> {
+    if folder.is_empty() { return .None }
+    let rel = std.path.relative(folder, path)
+    if rel == ".." || rel.starts_with("../") { .None } else { .Some(rel) }
+}
+
+/// Reads script files and joins them. Each is named by its path from the client's folder when it
+/// is inside it, else from the project's folder, else in full.
+priv fn Session.read_scripts(s: Session, v: mf.core.Json, cwd: str) -> str needs { std.sys.Fs } fails { mf.model.EditError } {
+    let list: Vec<str> = []
+    match v {
+        .List(items) => for item in items {
+            let .Text(path) = item else { fail bad("files must be a list of paths") }
+            list.push(path.clone())
+        }
+        .Text(names) => list = split_names(names)
+        _ => fail bad("files must be a list of paths")
+    }
+    if list.is_empty() { fail bad("files is empty") }
+    let here = if cwd.is_empty() { working_dir() } else { cwd.clone() }
+    let home = if s.path.is_empty() { "" } else { std.path.parent(s.path) ?? "" }
+    let files: Vec<(str, str)> = []
+    for item in list {
+        let path = tidy_path(if item.starts_with("/") { item.clone() } else { std.path.join(here, item) })
+        let name = path_inside(path, here) ?? (path_inside(path, home) ?? path.clone())
+        files.push((name, read_source(path)?))
+    }
+    mf.engine.bundle_script_files(files)
+}
+
+fn Session.script_set(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    if a.len() != 1 { fail bad("give exactly one of source, file, or files") }
+    let source = if a.has("file") { read_source(arg_text(a, "file"))? }
+        else if a.get("files") is .Some(v) { s.read_scripts(v, cwd)? }
+        else { arg_text(a, "source") }
+    s.begin()
+    s.project.set_script(source)
+    s.commit("edit script")
+    s.sync()
+    let out = s.evaluator.script
+    let j = script_json(out)
+    if !out.files.is_empty() { j.set("files", texts(out.files)) }
+    let failure = ""
+    if out.error is .Some(e) {
+        failure = e.message.clone()
+        if !e.file.is_empty() {
+            j.set("error", obj([("line", .Int(e.line)), ("message", text(e.message)), ("file", text(e.file))]))
+        }
+    }
+    let clip_errors = mf.core.Json.list()
+    for e in s.evaluator.errors() {
+        if e.key != "script" || (out.error.is_some() && e.message == failure) { continue }
+        let line = obj([("message", text(e.message))])
+        if e.line != 0 { line.put_int("line", e.line) }
+        if !e.file.is_empty() { line.put_text("file", e.file) }
+        clip_errors.push(line)
+    }
+    if clip_errors.len() > 0 { j.set("clipErrors", clip_errors) }
+    j
+}
+
+fn Session.eval(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    s.evaluator.set_time(a.num_or("time", s.time()))
+    let v = try { s.evaluator.eval(arg_text(a, "code"))? } catch { mf.engine.ScriptFailure { message } => fail bad(message) }
+    mf.model.value_to_json(v)
+}
+
+fn Session.graph(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } {
+    s.sync()
+    s.evaluator.set_time(a.num_or("time", s.time()))
+    s.evaluator.refresh_outputs()
+    let nodes = s.evaluator.graph.nodes
+    let out = mf.core.Json.list()
+    for n in nodes {
+        let j = obj([
+            ("key", text(n.key)),
+            ("kind", text(mf.engine.node_kind_name(n.kind))),
+            ("value", mf.model.value_to_json(n.value)),
+            ("deps", .List([text(nodes[d].key) for d in n.deps])),
+            ("evals", mf.core.Json.count(n.eval_count)),
+        ])
+        if !n.label.is_empty() { j.put_text("label", n.label) }
+        if !n.error.is_empty() { j.put_text("error", n.error) }
+        out.push(j)
+    }
+    out
+}

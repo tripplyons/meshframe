@@ -1,0 +1,579 @@
+/// Projects as JSON, and the project files that hold it.
+namespace mf.model
+
+priv const FORMAT_VERSION: i64 = 1
+
+pub fn value_to_json(v: mf.core.Value) -> mf.core.Json {
+    match v {
+        .None => .Null
+        .Number(d) => .Num(d)
+        .Color(c) => .Text(mf.core.format_color(c))
+        .Text(s) => .Text(s.clone())
+    }
+}
+
+/// Numbers, booleans (1 or 0), text, and lists of 3 or 4 color channels; anything else is no value.
+pub fn value_from_json(j: mf.core.Json) -> mf.core.Value fails { EditError } {
+    match j {
+        .Int(n) => .Number(n.to_f64())
+        .Num(n) => .Number(n)
+        .Bool(b) => .Number(if b { 1.0 } else { 0.0 })
+        .Text(s) => .Text(s.clone())
+        .List(v) => {
+            if v.len() != 3 && v.len() != 4 { return .None }
+            let c = mf.core.Color {}
+            c.r = channel(v[0])?
+            c.g = channel(v[1])?
+            c.b = channel(v[2])?
+            if v.len() == 4 { c.a = channel(v[3])? }
+            .Color(c)
+        }
+        _ => .None
+    }
+}
+
+/// A number, or a boolean as 1 or 0.
+priv fn channel(j: mf.core.Json) -> f32 fails { EditError } {
+    if j is .Bool(b) { return if b { 1.0 } else { 0.0 } }
+    need_num(j)?.to_f32()
+}
+
+pub fn curve_to_json(c: mf.core.Curve) -> mf.core.Json {
+    let keys = mf.core.Json.list()
+    for k in c.keys {
+        let jk = mf.core.Json.object()
+        jk.put_num("t", k.t)
+        jk.put_num("v", k.v)
+        jk.put_text("interp", mf.core.interp_name(k.interp))
+        if k.interp == .Bezier {
+            jk.set("bezier", .List([.Num(k.x1.to_f64()), .Num(k.y1.to_f64()), .Num(k.x2.to_f64()), .Num(k.y2.to_f64())]))
+        }
+        keys.push(jk)
+    }
+    keys
+}
+
+priv fn key_from_json(jk: mf.core.Json) -> mf.core.Keyframe fails { EditError } {
+    let k = mf.core.Keyframe {}
+    if jk.is_list() && jk.len() >= 2 {
+        k.t = need_num(need_item(jk, 0)?)?
+        k.v = need_num(need_item(jk, 1)?)?
+        return k
+    }
+    k.t = need_num(need_key(jk, "t")?)?
+    k.v = need_num(need_key(jk, "v")?)?
+    if jk.get("interp") is .Some(v) {
+        let name = need_text(v)?
+        match mf.core.parse_interp(name) {
+            .Some(i) => { k.interp = i }
+            .None => fail EditError { message: "unknown interp $name" }
+        }
+    }
+    if jk.get("ease") is .Some(v) {
+        let name = need_text(v)?
+        match mf.core.find_ease(name) {
+            .Some(e) => {
+                k.interp = .Bezier
+                k.x1 = e.x1
+                k.y1 = e.y1
+                k.x2 = e.x2
+                k.y2 = e.y2
+            }
+            .None => fail EditError { message: "unknown ease $name" }
+        }
+    }
+    if jk.get("bezier") is .Some(b) {
+        k.x1 = channel(need_item(b, 0)?)?
+        k.y1 = channel(need_item(b, 1)?)?
+        k.x2 = channel(need_item(b, 2)?)?
+        k.y2 = channel(need_item(b, 3)?)?
+        k.interp = .Bezier
+    }
+    k
+}
+
+/// Keys are `[t, v]`, or objects with `t`, `v` and an optional `interp`, `ease` or `bezier`.
+pub fn curve_from_json(j: mf.core.Json) -> mf.core.Curve fails { EditError } {
+    let c = mf.core.Curve.new()
+    match j {
+        .List(keys) => { for jk in keys { c.keys.push(key_from_json(jk)?) } }
+        _ => fail EditError { message: "curve must be an array of keys" }
+    }
+    c.sort()
+    c
+}
+
+/// A constant is a plain value, a curve is `{"curve": [...]}`, an expression `{"expr": "..."}`.
+pub fn property_to_json(p: Property) -> mf.core.Json {
+    match p {
+        .Constant(v) => value_to_json(v)
+        .Curve(c) => {
+            let j = mf.core.Json.object()
+            j.set("curve", curve_to_json(c))
+            j
+        }
+        .Expr(e) => {
+            let j = mf.core.Json.object()
+            j.put_text("expr", e)
+            j
+        }
+    }
+}
+
+pub fn property_from_json(j: mf.core.Json) -> Property fails { EditError } {
+    if !j.is_object() { return .Constant(value_from_json(j)?) }
+    if j.get("curve") is .Some(c) { return .Curve(curve_from_json(c)?) }
+    if j.get("expr") is .Some(e) { return .Expr(need_text(e)?) }
+    if j.get("value") is .Some(v) { return .Constant(value_from_json(v)?) }
+    fail EditError { message: "property object needs 'curve', 'expr', or 'value'" }
+}
+
+priv fn props_to_json(p: Props) -> mf.core.Json {
+    let o = mf.core.Json.object()
+    for i in 0..p.names.len() { o.set(p.names[i], property_to_json(p.values[i])) }
+    o
+}
+
+/// The properties under `props`; none when it is missing or not an object.
+priv fn props_from_json(owner: mf.core.Json) -> Props fails { EditError } {
+    let p = Props.new()
+    if owner.get("props") is .Some(j) {
+        if j is .Object(o) {
+            for i in 0..o.keys.len() { p.set(o.keys[i], property_from_json(o.values[i])?) }
+        }
+    }
+    p
+}
+
+/// Converts constants to their spec's type, replacing those that cannot convert, and fills defaults.
+priv fn coerce_props(mut p: Props, specs: Vec<PropSpec>) {
+    for i in 0..p.names.len() {
+        let fixed: Option<mf.core.Value> = .None
+        if p.values[i] is .Constant(v) {
+            if find_spec(specs, p.names[i]) is .Some(s) {
+                fixed = .Some(s.coerce(v) catch { EditError { .. } => s.def.clone() })
+            }
+        }
+        if fixed is .Some(v) { p.values[i] = .Constant(v.clone()) }
+    }
+    apply_defaults(mut p, specs)
+}
+
+priv fn effect_from_json(j: mf.core.Json, audio: bool) -> Effect fails { EditError } {
+    let id = need_id(need_key(j, "id")?)?
+    let kind = need_text(need_key(j, "type")?)?
+    let enabled = read_bool(j, "enabled", true)?
+    let props = props_from_json(j)?
+    if find_effect(if audio { .Audio } else { .Video }, kind) is .Some(s) { coerce_props(mut props, s.props) }
+    Effect { id, kind, enabled, props }
+}
+
+pub fn effect_to_json(e: Effect) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", e.id)
+    j.put_text("type", e.kind)
+    j.put_bool("enabled", e.enabled)
+    j.set("props", props_to_json(e.props))
+    j
+}
+
+priv fn effects_to_json(chain: Vec<Effect>) -> mf.core.Json {
+    let out: Vec<mf.core.Json> = []
+    for e in chain { out.push(effect_to_json(e)) }
+    .List(out)
+}
+
+pub fn clip_to_json(c: Clip) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", c.id)
+    j.put_id("track", c.track)
+    j.put_text("kind", clip_kind_name(c.kind))
+    j.put_text("name", c.name)
+    j.put_num("start", c.start)
+    j.put_num("duration", c.duration)
+    j.put_num("in", c.source_in)
+    j.put_num("speed", c.speed)
+    j.set("props", props_to_json(c.props))
+    if c.kind == .Media { j.put_id("media", c.media) }
+    if c.link != 0 { j.put_id("link", c.link) }
+    if !c.video_effects.is_empty() { j.set("videoEffects", effects_to_json(c.video_effects)) }
+    if !c.audio_effects.is_empty() { j.set("audioEffects", effects_to_json(c.audio_effects)) }
+    if c.script_owned() { j.put_bool("script", true) }
+    j
+}
+
+pub fn transition_to_json(t: Transition) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", t.id)
+    j.put_id("clipA", t.clip_a)
+    j.put_id("clipB", t.clip_b)
+    j.put_text("type", t.kind)
+    j.put_num("duration", t.duration)
+    j.set("curve", curve_to_json(t.curve))
+    j.set("props", props_to_json(t.props))
+    j
+}
+
+pub fn track_to_json(t: Track) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", t.id)
+    j.put_text("name", t.name)
+    j.put_text("kind", track_kind_name(t.kind))
+    j.put_bool("muted", t.muted)
+    j.put_bool("hidden", t.hidden)
+    j.put_bool("locked", t.locked)
+    if t.gain != 0.0 { j.put_num("gain", t.gain) }
+    if t.limit is .Some(l) { j.put_num("limit", l) }
+    j
+}
+
+/// Without the transcript or file stamp, which only project files hold.
+pub fn media_to_json(m: MediaSource) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", m.id)
+    j.put_text("name", m.name)
+    j.put_text("path", m.path)
+    j.put_text("kind", media_kind_name(m.kind))
+    j.put_num("duration", m.duration)
+    j.put_int("width", m.width)
+    j.put_int("height", m.height)
+    j.put_num("fps", m.fps)
+    j.put_bool("hasVideo", m.has_video)
+    j.put_bool("hasAudio", m.has_audio)
+    j.put_int("sampleRate", m.sample_rate)
+    j.put_int("channels", m.channels)
+    j
+}
+
+pub fn settings_to_json(s: Settings) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_int("width", s.width)
+    j.put_int("height", s.height)
+    j.put_num("fps", s.fps)
+    j.put_int("sampleRate", s.sample_rate)
+    j.put_text("background", mf.core.format_color(s.background))
+    j
+}
+
+/// `base` with the settings that `j` names replaced.
+pub fn settings_from_json(j: mf.core.Json, base: Settings) -> Settings fails { EditError } {
+    let s = base
+    s.width = read_int(j, "width", s.width)?
+    s.height = read_int(j, "height", s.height)?
+    s.fps = read_num(j, "fps", s.fps)?
+    s.sample_rate = read_int(j, "sampleRate", s.sample_rate)?
+    if j.get("background") is .Some(b) { s.background = mf.core.as_color(value_from_json(b)?, s.background) }
+    s
+}
+
+/// Spans are `[text, start, end]`, which keeps long transcripts compact.
+priv fn spans_to_json(spans: Vec<Span>) -> mf.core.Json {
+    let out: Vec<mf.core.Json> = []
+    for s in spans { out.push(.List([.Text(s.text.clone()), .Num(s.start), .Num(s.end)])) }
+    .List(out)
+}
+
+pub fn transcript_to_json(t: Transcript) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_text("model", t.model)
+    j.set("segments", spans_to_json(t.segments))
+    j.set("words", spans_to_json(t.words))
+    j
+}
+
+priv fn spans_from_json(j: mf.core.Json, key: str) -> Vec<Span> fails { EditError } {
+    let out: Vec<Span> = []
+    for s in read_items(j, key)? {
+        out.push(Span {
+            text: need_text(need_item(s, 0)?)?,
+            start: need_num(need_item(s, 1)?)?,
+            end: need_num(need_item(s, 2)?)?,
+        })
+    }
+    out
+}
+
+pub fn transcript_from_json(j: mf.core.Json) -> Transcript fails { EditError } {
+    let model = read_text(j, "model", "")?
+    let segments = spans_from_json(j, "segments")?
+    let words = spans_from_json(j, "words")?
+    Transcript { model, segments, words }
+}
+
+pub fn marker_to_json(m: Marker) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", m.id)
+    j.put_text("name", m.name)
+    j.put_num("time", m.time)
+    if !m.title.is_empty() { j.put_text("title", m.title) }
+    j
+}
+
+priv fn signal_to_json(s: SignalDef) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_id("id", s.id)
+    j.put_text("name", s.name)
+    j.set("value", property_to_json(s.value))
+    j
+}
+
+/// Everything about a media source that a project file holds.
+priv fn media_record(m: MediaSource) -> mf.core.Json {
+    let j = media_to_json(m)
+    if m.transcript is .Some(t) { j.set("transcript", transcript_to_json(t)) }
+    if m.file_size >= 0 {
+        j.put_int("fileSize", m.file_size)
+        j.put_int("fileTime", m.file_time)
+    }
+    j
+}
+
+/// The project around an already written media list.
+priv fn project_record(p: Project, move media: Vec<mf.core.Json>) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_text("format", "meshframe")
+    j.put_int("version", FORMAT_VERSION)
+    j.put_text("name", p.name)
+    j.set("settings", settings_to_json(p.settings))
+    j.put_id("nextId", p.next_id)
+    j.set("media", .List(media))
+    let tracks: Vec<mf.core.Json> = []
+    for t in p.tracks { tracks.push(track_to_json(t)) }
+    j.set("tracks", .List(tracks))
+    let clips: Vec<mf.core.Json> = []
+    for c in p.clips { clips.push(clip_to_json(c)) }
+    j.set("clips", .List(clips))
+    let transitions: Vec<mf.core.Json> = []
+    for t in p.transitions { transitions.push(transition_to_json(t)) }
+    j.set("transitions", .List(transitions))
+    let signals: Vec<mf.core.Json> = []
+    for s in p.signals { signals.push(signal_to_json(s)) }
+    j.set("signals", .List(signals))
+    let markers: Vec<mf.core.Json> = []
+    for m in p.markers { markers.push(marker_to_json(m)) }
+    j.set("markers", .List(markers))
+    j.set("masterAudio", effects_to_json(p.master_audio))
+    j.put_text("script", p.script)
+    if p.timeline_transcript is .Some(t) { j.set("timelineTranscript", transcript_to_json(t)) }
+    j
+}
+
+pub fn project_to_json(p: Project) -> mf.core.Json {
+    let media: Vec<mf.core.Json> = []
+    for m in p.media { media.push(media_record(m)) }
+    project_record(p, media)
+}
+
+priv fn media_from_json(j: mf.core.Json) -> MediaSource fails { EditError } {
+    let m = MediaSource {}
+    m.id = need_id(need_key(j, "id")?)?
+    m.name = read_text(j, "name", "")?
+    m.path = read_text(j, "path", "")?
+    let kind = read_text(j, "kind", "video")?
+    m.kind = if kind == "audio" { .Audio } else if kind == "image" { .Image } else { .Video }
+    m.duration = read_num(j, "duration", 0.0)?
+    m.width = read_int(j, "width", 0)?
+    m.height = read_int(j, "height", 0)?
+    m.fps = read_num(j, "fps", 0.0)?
+    m.has_video = read_bool(j, "hasVideo", false)?
+    m.has_audio = read_bool(j, "hasAudio", false)?
+    m.sample_rate = read_int(j, "sampleRate", 0)?
+    m.channels = read_int(j, "channels", 0)?
+    if j.get("transcript") is .Some(t) { m.transcript = .Some(transcript_from_json(t)?) }
+    m.file_size = read_i64(j, "fileSize", -1)?
+    m.file_time = read_i64(j, "fileTime", 0)?
+    m
+}
+
+priv fn track_from_json(j: mf.core.Json) -> Track fails { EditError } {
+    let t = Track {}
+    t.id = need_id(need_key(j, "id")?)?
+    t.name = read_text(j, "name", "")?
+    t.kind = if read_text(j, "kind", "video")? == "audio" { .Audio } else { .Video }
+    t.muted = read_bool(j, "muted", false)?
+    t.hidden = read_bool(j, "hidden", false)?
+    t.locked = read_bool(j, "locked", false)?
+    t.gain = read_num(j, "gain", 0.0)?
+    if j.get("limit") is .Some(l) { t.limit = l.as_num() }
+    t
+}
+
+priv fn clip_from_json(p: Project, j: mf.core.Json) -> Clip fails { EditError } {
+    let c = Clip {}
+    c.id = need_id(need_key(j, "id")?)?
+    c.track = need_id(need_key(j, "track")?)?
+    match parse_clip_kind(read_text(j, "kind", "media")?) {
+        .Some(k) => { c.kind = k }
+        .None => fail EditError { message: "unknown clip kind" }
+    }
+    c.name = read_text(j, "name", "")?
+    c.media = read_id(j, "media", 0)?
+    c.start = read_num(j, "start", 0.0)?
+    c.duration = read_num(j, "duration", 1.0)?
+    c.source_in = read_num(j, "in", 0.0)?
+    c.speed = read_num(j, "speed", 1.0)?
+    c.link = read_id(j, "link", 0)?
+    let props = props_from_json(j)?
+    for e in read_items(j, "videoEffects")? { c.video_effects.push(effect_from_json(e, false)?) }
+    for e in read_items(j, "audioEffects")? { c.audio_effects.push(effect_from_json(e, true)?) }
+    coerce_props(mut props, clip_prop_specs(c.kind, track_kind_of(p, c)))
+    c.props = props
+    c
+}
+
+priv fn transition_from_json(j: mf.core.Json) -> Transition fails { EditError } {
+    let id = need_id(need_key(j, "id")?)?
+    let clip_a = need_id(need_key(j, "clipA")?)?
+    let clip_b = need_id(need_key(j, "clipB")?)?
+    let kind = read_text(j, "type", "crossfade")?
+    let duration = read_num(j, "duration", 1.0)?
+    let curve = mf.core.Curve.ramp("ease-in-out")
+    if j.get("curve") is .Some(c) { curve = curve_from_json(c)? }
+    let props = props_from_json(j)?
+    if find_effect(.Transition, kind) is .Some(s) { coerce_props(mut props, s.props) }
+    Transition { id, clip_a, clip_b, kind, duration, curve, props }
+}
+
+/// The largest id in use, so a hand-edited file cannot hand out an id twice.
+priv fn largest_id(p: Project) -> u64 {
+    let top: u64 = 0
+    for m in p.media { top = std.num.max(top, m.id) }
+    for t in p.tracks { top = std.num.max(top, t.id) }
+    for c in p.clips {
+        top = std.num.max(top, std.num.max(c.id, c.link))
+        for e in c.video_effects { top = std.num.max(top, e.id) }
+        for e in c.audio_effects { top = std.num.max(top, e.id) }
+    }
+    for t in p.transitions { top = std.num.max(top, t.id) }
+    for s in p.signals { top = std.num.max(top, s.id) }
+    for m in p.markers { top = std.num.max(top, m.id) }
+    for e in p.master_audio { top = std.num.max(top, e.id) }
+    top
+}
+
+/// Reads a project, filling defaults and replacing constants of the wrong type.
+pub fn project_from_json(j: mf.core.Json) -> Project fails { EditError } {
+    if read_text(j, "format", "")? != "meshframe" { fail EditError { message: "not a meshframe project" } }
+    if read_int(j, "version", 0)? > FORMAT_VERSION { fail EditError { message: "project was saved by a newer meshframe" } }
+    let p = Project {}
+    p.name = read_text(j, "name", "untitled")?
+    if j.get("settings") is .Some(s) { p.settings = settings_from_json(s, p.settings)? }
+    p.next_id = read_id(j, "nextId", 1)?
+    for m in read_items(j, "media")? { p.media.push(media_from_json(m)?) }
+    for t in read_items(j, "tracks")? { p.tracks.push(track_from_json(t)?) }
+    for c in read_items(j, "clips")? {
+        let clip = clip_from_json(p, c)?
+        p.clips.push(clip)
+    }
+    for t in read_items(j, "transitions")? { p.transitions.push(transition_from_json(t)?) }
+    for s in read_items(j, "signals")? {
+        let id = read_id(s, "id", 0)?
+        let name = need_text(need_key(s, "name")?)?
+        let value = property_from_json(need_key(s, "value")?)?
+        p.signals.push(SignalDef { id, name, value })
+    }
+    for m in read_items(j, "markers")? {
+        let id = need_id(need_key(m, "id")?)?
+        let name = need_text(need_key(m, "name")?)?
+        let time = read_num(m, "time", 0.0)?
+        let title = read_text(m, "title", "")?
+        p.markers.push(Marker { id, name, time, title })
+    }
+    sort_markers(mut p)
+    for e in read_items(j, "masterAudio")? { p.master_audio.push(effect_from_json(e, true)?) }
+    p.script = read_text(j, "script", "")?
+    if j.get("timelineTranscript") is .Some(t) { p.timeline_transcript = .Some(transcript_from_json(t)?) }
+    p.next_id = std.num.max(p.next_id, largest_id(p) + 1)
+    p
+}
+
+/// The folder a project file is in; `.` for a bare name.
+priv fn folder_of(path: str) -> str {
+    let dir = std.path.parent(path) ?? "."
+    if dir.is_empty() { "." } else { dir }
+}
+
+/// Media paths are stored relative to the project file, so a project and its media can move
+/// together. The absolute path is stored too, so a project file moved without its media still
+/// finds them.
+priv fn stored_media(m: MediaSource, base: str) -> mf.core.Json needs { std.sys.Fs } {
+    let j = media_record(m)
+    if m.path.starts_with("/") {
+        if (try std.sys.Fs.resolve(m.path)).ok() is .Some(real) {
+            j.put_text("path", std.path.relative(base, real))
+            j.put_text("absolutePath", m.path)
+        }
+    }
+    j
+}
+
+/// Writes a file with the usual permissions; `Fs.write` would make it private.
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let written = try std.sys.Fs.write_all(fd, std.bytes.of_str(text))
+    std.sys.Fs.close(move fd)?
+    written?
+}
+
+/// Writes `path.tmp`, then renames it over `path`, so a failed save leaves the old file.
+pub fn save_project(p: Project, path: str) needs { std.sys.Fs } fails { EditError } {
+    let media: Vec<mf.core.Json> = []
+    let base = (try std.sys.Fs.resolve(folder_of(path))).ok()
+    for m in p.media {
+        media.push(if base is .Some(b) { stored_media(m, b) } else { media_record(m) })
+    }
+    let text = project_record(p, media).pretty(2)
+    text.push("\n")
+    let tmp = "$path.tmp"
+    try {
+        write_file(tmp, text)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => fail EditError { message: "cannot write $path" }
+    }
+}
+
+/// Whether a file stands at `path`, following links.
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return false }
+    std.sys.Fs.exists(real) catch { std.sys.IoError { .. } => false }
+}
+
+/// A stored media path as an absolute one: the relative path if the file is there, else the stored
+/// absolute path if that file exists.
+priv fn found_media(stored: str, absolute: str, base: str) -> str needs { std.sys.Fs } {
+    if stored.is_empty() || stored.starts_with("/") { return stored.clone() }
+    let near = std.path.normalize(std.path.join(base, stored))
+    if file_exists(near) || absolute.is_empty() || !file_exists(absolute) { return near }
+    absolute.clone()
+}
+
+/// Parses the text of a project file; `path` is only for messages.
+priv fn parse_file(path: str, bytes: Vec<u8>) -> mf.core.Json fails { EditError } {
+    let text = std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail EditError { message: "$path: invalid JSON: ill-formed UTF-8" }
+    }
+    mf.core.Json.parse(text) catch {
+        mf.core.BadJson { message } => fail EditError { message: "$path: invalid JSON: $message" }
+    }
+}
+
+pub fn load_project(path: str) -> Project needs { std.sys.Fs } fails { EditError } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail EditError { message: "cannot open $path" } }
+    let j = parse_file(path, bytes)?
+    let p = project_from_json(j)?
+    let base = folder_of(path)
+    if !base.starts_with("/") {
+        let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
+        base = std.path.join(here, base)
+    }
+    if j.get("media") is .Some(list) {
+        if list.is_list() {
+            for i in 0..p.media.len() {
+                let absolute = read_text(need_item(list, i)?, "absolutePath", "")?
+                p.media[i].path = found_media(p.media[i].path, absolute, base)
+            }
+        }
+    }
+    p
+}

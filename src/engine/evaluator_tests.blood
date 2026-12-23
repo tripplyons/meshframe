@@ -1,0 +1,91 @@
+namespace mf.engine
+
+priv fn one_clip(kind: mf.model.ClipKind) -> mf.model.Project fails { mf.model.EditError } {
+    let p = mf.model.Project.make_default()
+    p.script = ""
+    let _ = p.add_clip(mf.model.Clip { track: 3, kind, name: "a", start: 1.0, duration: 4.0 })?
+    p
+}
+
+test "expressions read time, signals, other clips and helpers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = one_clip(.Solid)?
+        let id = p.clips[0].id
+        p.script = "function twice(x) return x * 2 end\nmf.signal('beat', function() return t * 10 end)\nmf.signal('fixed', 7)"
+        p.set_signal("mine", .Expr("sig.beat + 1"))?
+        p.set_prop_expr(id, "x", "twice(lt) + sig.mine")?
+        p.set_prop_expr(id, "y", "prop('a', 'x') + sig.fixed + progress")?
+        p.set_prop_expr(id, "color", "rgb(1, 0.5, 0)")?
+        p.set_prop_expr(id, "opacity", "nope.x")?
+        let e = Evaluator.new()
+        e.set_project(p)
+        e.set_time(3.0)
+        assert e.num(id, "x", 0.0) == 35.0
+        assert e.num(id, "y", 0.0) == 42.5
+        assert e.color(id, "color", mf.core.Color {}) == mf.core.Color { r: 1.0, g: 0.5 }
+        assert e.num(id, "opacity", 0.0) == 1.0
+        e.set_time(4.0)
+        assert e.num(id, "x", 0.0) == 47.0
+        let errors = e.errors()
+        assert errors.len() == 1 && errors[0].message.starts_with("expr:1: attempt to index global 'nope'")
+        assert (try e.eval("ease('ease-in-out', 0.5)")).ok() == .Some(mf.core.Value.Number(0.5))
+        assert (try e.eval("error('x')")).ok().is_none()
+        e.close()
+    }
+}
+
+test "cycles and endless loops are reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = one_clip(.Solid)?
+        let id = p.clips[0].id
+        p.set_prop_expr(id, "x", "prop('a', 'y')")?
+        p.set_prop_expr(id, "y", "prop('a', 'x')")?
+        p.set_prop_expr(id, "scale", "(function() while true do end end)()")?
+        let e = Evaluator.new()
+        e.set_project(p)
+        let _ = e.num(id, "x", 0.0)
+        assert e.errors()[0].message.starts_with("dependency cycle through prop:")
+        let _ = e.num(id, "scale", 0.0)
+        assert e.errors().any { x => x.message.ends_with("time budget exceeded (infinite loop?)") }
+        assert e.num(id, "opacity", 0.0) == 1.0
+        e.close()
+    }
+}
+
+test "scripts declare clips, generators and synths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.script = bundle_script_files([("a.lua", "mf.generator('g', function(g) g:clear('#102030'); g:rect(0, 0, g.w, 10); g:text('hi', 1, 2); g:poly({0,0, 1,0, 1,1}, 0.5) end)\nmf.synth('s', function(time) return time, sig.level end)\nmf.signal('level', 0.25)\nprint('hello', 1)"), ("b.lua", "local h = mf.clip{track = 'V1', generator = 'g', start = 1, duration = 2, effects = {{type = 'blur', radius = function() return lt end}}}\nmf.clip{synth = 's', duration = 1}\nmf.clip{text = 'x', parent = h, x = {curve = {{0, 0}, {1, 10, 'ease-out'}}}}\nmf.clip{text = 'y', nope = 1}")])
+        let e = Evaluator.new()
+        e.set_project(p)
+        assert e.script.error.is_none() && e.script.clip_count == 4 && e.script.files.len() == 2 && e.logs == ["hello\t1"]
+        assert e.project.clips.len() == 3
+        let errors = e.errors()
+        assert errors.len() == 1 && errors[0].message == "mf.clip #4: text clips have no property 'nope'" && errors[0].file == "b.lua" && errors[0].line == 4
+        let id = e.project.clips[0].id
+        e.set_time(1.5)
+        let cmds = e.draw_generator(id)?
+        assert cmds.len() == 4
+        assert e.parent_of(e.project.clips[2].id) == .Some(id)
+        let fx = e.project.clips[0].video_effects[0].id
+        assert e.effect_params(fx, "blur", .Video).num("radius", 0.0) == 0.5
+        let out: Vec<f32> = Vec.filled(8, 9.0)
+        e.render_synth(e.project.clips[1].id, 1.0, mut out)?
+        assert out[0] == 1.0 && out[1] == 0.25 && out[2] > 1.0
+        e.close()
+    }
+}
+
+test "script errors name the file and line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        let e = Evaluator.new()
+        p.script = "\nmf.signal(nil, 1)"
+        e.set_project(p)
+        assert e.script.error == .Some(ScriptError { line: 2, message: "bad argument #1 to 'signal' (string expected, got nil)", source_line: 2 })
+        p.script = "local a = 1\nlocal m = measure('hi', {size = 50})\nassert(m.width > 10 and m.height > 40 and #m.lines == 1)\nassert(measure('hi').width > m.width)\nmf.generator('g', function() while true do local x = sig.pulse end end)\nmf.signal('pulse', function() return t end)\nx = y.z"
+        e.set_project(p)
+        assert (e.script.error ?? ScriptError { message: "" }).line == 7
+        e.close()
+    }
+}

@@ -1,0 +1,289 @@
+/// Audio effects over interleaved stereo.
+namespace mf.audio
+
+pub fn db_to_gain(db: f64) -> f64 { if db <= -96.0 { 0.0 } else { std.f64.pow(10.0, db / 20.0) } }
+pub fn gain_to_db(gain: f64) -> f64 { if gain <= 1e-5 { -100.0 } else { 20.0 * std.f64.log10(gain) } }
+
+/// Balance pan: -1 is left only, 1 is right only, 0 leaves both at unity.
+pub fn pan_gains(pan: f64) -> (f32, f32) {
+    ((if pan > 0.0 { 1.0 - pan } else { 1.0 }).to_f32(), (if pan < 0.0 { 1.0 + pan } else { 1.0 }).to_f32())
+}
+
+/// A brickwall peak limiter: no sample leaves above the ceiling. Gain drops at once on a peak and
+/// recovers over `release` seconds.
+@derive(Copy)
+pub struct Limiter {
+    pub rate: f64
+    pub gain: f64 = 1.0
+}
+
+pub fn Limiter.run(mut l: Limiter, mut s: [f32], ceiling_db: f64, release: f64) {
+    let ceiling = db_to_gain(std.f64.min(0.0, ceiling_db))
+    let coeff = std.f64.exp(-1.0 / (std.f64.max(1e-3, release) * l.rate))
+    for i in 0..s.len() / 2 {
+        let peak = std.f32.max(s[i * 2].abs(), s[i * 2 + 1].abs()).to_f64()
+        let target = if peak > ceiling { ceiling / peak } else { 1.0 }
+        l.gain = if target < l.gain { target } else { target + (l.gain - target) * coeff }
+        let g = l.gain.to_f32()
+        s[i * 2] *= g
+        s[i * 2 + 1] *= g
+    }
+}
+
+/// The RNNoise model the denoise effect uses when it names none: $MESHFRAME_RNNOISE_MODEL, else
+/// the first .rnnn file in ~/.cache/meshframe/rnnoise, else empty.
+pub fn default_rnnoise_model() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("MESHFRAME_RNNOISE_MODEL") is .Some(m) { return m }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    let dir = "$home/.cache/meshframe/rnnoise"
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    let best: str = ""
+    for e in entries {
+        if e.name.ends_with(".rnnn") && (best.is_empty() || e.name < best) { best = e.name.clone() }
+    }
+    if best.is_empty() { "" } else { "$dir/$best" }
+}
+
+priv struct FilterFx { q: Biquad, set: bool, a: f64, b: f64, c: f64 }
+priv struct DelayFx { line: Vec<f32>, pos: u64 }
+priv struct DenoiseFx {
+    graph: u64
+    model: str
+    mix: f64
+    ready: Vec<f32>
+    error: str
+}
+
+priv enum FxState {
+    Gain
+    Pan
+    LowPass(FilterFx)
+    HighPass(FilterFx)
+    Eq(FilterFx)
+    Delay(DelayFx)
+    Compressor(f64)
+    Limiter(Limiter)
+    Denoise(DenoiseFx)
+}
+
+/// An audio effect and what it remembers between blocks.
+pub struct AudioFx {
+    pub kind: str
+    rate: i64
+    state: FxState
+}
+
+priv fn fresh_state(kind: str, rate: i64) -> Option<FxState> {
+    let filter = FilterFx { q: Biquad {}, set: false, a: 0.0, b: 0.0, c: 0.0 }
+    if kind == "gain" { return .Some(.Gain) }
+    if kind == "pan" { return .Some(.Pan) }
+    if kind == "lowpass" { return .Some(.LowPass(filter)) }
+    if kind == "highpass" { return .Some(.HighPass(filter)) }
+    if kind == "eq" { return .Some(.Eq(filter)) }
+    if kind == "delay" { return .Some(.Delay(DelayFx { line: Vec.filled((rate * 4 + 2).to_u64(), 0.0), pos: 0 })) }
+    if kind == "compressor" { return .Some(.Compressor(0.0)) }
+    if kind == "limiter" { return .Some(.Limiter(Limiter { rate: rate.to_f64() })) }
+    if kind == "denoise" { return .Some(.Denoise(DenoiseFx { graph: 0, model: "", mix: 1.0, ready: [], error: "" })) }
+    .None
+}
+
+/// None for an unknown kind.
+pub fn AudioFx.new(kind: str, rate: i64) -> Option<AudioFx> {
+    match fresh_state(kind, rate) {
+        .Some(state) => .Some(AudioFx { kind: kind.clone(), rate, state })
+        .None => .None
+    }
+}
+
+/// Frees what the effect holds in FFmpeg and forgets its state.
+pub fn AudioFx.reset(mut fx: AudioFx) needs { mf.native.Av } {
+    if fx.state is .Denoise(d) { if d.graph != 0 { mf.native.Av.dn_close(d.graph) } }
+    if fresh_state(fx.kind, fx.rate) is .Some(s) { fx.state = s }
+}
+
+priv fn run_biquad(mut q: Biquad, mut s: [f32]) {
+    for i in 0..s.len() / 2 {
+        s[i * 2] = q.left(s[i * 2].to_f64()).to_f32()
+        s[i * 2 + 1] = q.right(s[i * 2 + 1].to_f64()).to_f32()
+    }
+}
+
+/// RBJ cookbook low and high pass.
+priv fn pass_filter(mut f: FilterFx, high: bool, cutoff: f64, q: f64, rate: f64) {
+    if f.set && f.a == cutoff && f.b == q { return }
+    let w = 2.0 * std.f64.PI * cutoff / rate
+    let cw = w.cos()
+    let alpha = w.sin() / (2.0 * q)
+    let a0 = 1.0 + alpha
+    f.q.b0 = (if high { 1.0 + cw } else { 1.0 - cw }) / 2.0 / a0
+    f.q.b1 = (if high { 0.0 - (1.0 + cw) } else { 1.0 - cw }) / a0
+    f.q.b2 = f.q.b0
+    f.q.a1 = -2.0 * cw / a0
+    f.q.a2 = (1.0 - alpha) / a0
+    f.set = true
+    f.a = cutoff
+    f.b = q
+}
+
+/// RBJ peaking EQ: boosts or cuts `gain` dB around `freq` with bandwidth `q`.
+priv fn peak_filter(mut f: FilterFx, freq: f64, gain: f64, q: f64, rate: f64) {
+    if f.set && f.a == freq && f.b == gain && f.c == q { return }
+    let amp = std.f64.pow(10.0, gain / 40.0)
+    let w = 2.0 * std.f64.PI * freq / rate
+    let cw = w.cos()
+    let alpha = w.sin() / (2.0 * q)
+    let a0 = 1.0 + alpha / amp
+    f.q.b0 = (1.0 + alpha * amp) / a0
+    f.q.b1 = -2.0 * cw / a0
+    f.q.b2 = (1.0 - alpha * amp) / a0
+    f.q.a1 = -2.0 * cw / a0
+    f.q.a2 = (1.0 - alpha / amp) / a0
+    f.set = true
+    f.a = freq
+    f.b = gain
+    f.c = q
+}
+
+/// Processes one block in place. Returns why the effect passes audio through unchanged, such as a
+/// missing model, or an empty string.
+pub fn AudioFx.run(mut fx: AudioFx, mut s: [f32], p: mf.core.Params) -> str needs { std.sys.Fs, std.sys.Env, mf.native.Av } {
+    let rate = fx.rate.to_f64()
+    let error: str = ""
+    let state = std.mem.replace(mut fx.state, FxState.Gain)
+    fx.state = match move state {
+        .Gain => {
+            let g = db_to_gain(p.num("gain", 0.0)).to_f32()
+            for i in 0..s.len() { s[i] *= g }
+            .Gain
+        }
+        .Pan => {
+            let g = pan_gains(mf.core.clamp(p.num("pan", 0.0), -1.0, 1.0))
+            for i in 0..s.len() / 2 {
+                s[i * 2] *= g.0
+                s[i * 2 + 1] *= g.1
+            }
+            .Pan
+        }
+        .LowPass(old) => {
+            let f = old
+            pass_filter(mut f, false, mf.core.clamp(p.num("cutoff", 2000.0), 10.0, rate * 0.45), std.f64.max(0.05, p.num("q", 0.707)), rate)
+            run_biquad(mut f.q, mut s)
+            .LowPass(f)
+        }
+        .HighPass(old) => {
+            let f = old
+            pass_filter(mut f, true, mf.core.clamp(p.num("cutoff", 200.0), 10.0, rate * 0.45), std.f64.max(0.05, p.num("q", 0.707)), rate)
+            run_biquad(mut f.q, mut s)
+            .HighPass(f)
+        }
+        .Eq(old) => {
+            let f = old
+            peak_filter(mut f, mf.core.clamp(p.num("freq", 1000.0), 10.0, rate * 0.45), p.num("gain", 0.0), std.f64.max(0.05, p.num("q", 1.0)), rate)
+            run_biquad(mut f.q, mut s)
+            .Eq(f)
+        }
+        .Delay(old) => {
+            let d = old
+            run_delay(mut d, mut s, p, rate)
+            .Delay(d)
+        }
+        .Compressor(reduction) => .Compressor(run_compressor(reduction, mut s, p, rate))
+        .Limiter(old) => {
+            let l = old
+            l.run(mut s, p.num("ceiling", -1.0), p.num("release", 0.06))
+            .Limiter(l)
+        }
+        .Denoise(old) => {
+            let d = old
+            run_denoise(mut d, mut s, p, fx.rate)
+            error = d.error.clone()
+            .Denoise(d)
+        }
+    }
+    error
+}
+
+priv fn run_delay(mut d: DelayFx, mut s: [f32], p: mf.core.Params, rate: f64) {
+    let len = d.line.len() / 2
+    let back = std.num.clamp((p.num("time", 0.25) * rate).to_i64(), 1, (len - 1).to_i64()).to_u64()
+    let feedback = mf.core.clamp(p.num("feedback", 0.35), 0.0, 0.95).to_f32()
+    let mix = mf.core.clamp(p.num("mix", 0.3), 0.0, 1.0).to_f32()
+    for i in 0..s.len() / 2 {
+        let rd = (d.pos + len - back) % len
+        for c in 0..2u64 {
+            let dry = s[i * 2 + c]
+            let wet = d.line[rd * 2 + c]
+            d.line[d.pos * 2 + c] = dry + wet * feedback
+            s[i * 2 + c] = dry + (wet - dry) * mix
+        }
+        d.pos = (d.pos + 1) % len
+    }
+}
+
+/// Stereo-linked peak compressor. Takes and returns the smoothed gain reduction in dB.
+priv fn run_compressor(start: f64, mut s: [f32], p: mf.core.Params, rate: f64) -> f64 {
+    let reduction = start
+    let threshold = p.num("threshold", -18.0)
+    let ratio = std.f64.max(1.0, p.num("ratio", 4.0))
+    let attack = std.f64.exp(-1.0 / (std.f64.max(1e-4, p.num("attack", 0.01)) * rate))
+    let release = std.f64.exp(-1.0 / (std.f64.max(1e-3, p.num("release", 0.15)) * rate))
+    let makeup = db_to_gain(p.num("makeup", 0.0))
+    for i in 0..s.len() / 2 {
+        let over = gain_to_db(std.f32.max(s[i * 2].abs(), s[i * 2 + 1].abs()).to_f64()) - threshold
+        let target = if over > 0.0 { over * (1.0 - 1.0 / ratio) } else { 0.0 }
+        reduction = target + (reduction - target) * (if target > reduction { attack } else { release })
+        let g = (db_to_gain(0.0 - reduction) * makeup).to_f32()
+        s[i * 2] *= g
+        s[i * 2 + 1] *= g
+    }
+    reduction
+}
+
+/// RNNoise. Output trails input by the filter's frame, about 10 ms; the first samples are silent.
+priv fn run_denoise(mut d: DenoiseFx, mut s: [f32], p: mf.core.Params, rate: i64) needs { std.sys.Fs, std.sys.Env, mf.native.Av } {
+    let named = match p.get("model") {
+        .Text(t) => t.clone()
+        _ => ""
+    }
+    let mix = mf.core.clamp(p.num("mix", 1.0), 0.0, 1.0)
+    let model = if named.is_empty() { default_rnnoise_model() } else { named }
+    if d.graph == 0 || model != d.model {
+        if d.graph != 0 { mf.native.Av.dn_close(d.graph) }
+        d.graph = 0
+        d.ready.clear()
+        d.error = ""
+        d.mix = mix
+        if model.is_empty() {
+            d.error = "denoise needs an RNNoise model: set model=PATH.rnnn, $$MESHFRAME_RNNOISE_MODEL, or put one in ~/.cache/meshframe/rnnoise"
+        } else if !((try std.sys.Fs.exists(model)).ok() ?? false) {
+            d.error = "no RNNoise model at $model"
+        } else {
+            d.graph = mf.native.Av.dn_open(rate.to_i32(), mf.native.c_text(model), mix)
+            if d.graph == 0 { d.error = "cannot load the RNNoise model $model" }
+        }
+        d.model = model
+    }
+    if d.graph == 0 { return }
+    if mix != d.mix {
+        d.mix = mix
+        mf.native.Av.dn_mix(d.graph, mix)
+    }
+    if mf.native.Av.dn_push(d.graph, s) == 0 {
+        d.error = "cannot feed the denoise filter"
+        mf.native.Av.dn_close(d.graph)
+        d.graph = 0
+        return
+    }
+    loop {
+        let n = mf.native.Av.dn_next(d.graph)
+        if n <= 0 { break }
+        let part: Vec<f32> = Vec.filled(n.to_u64(), 0.0)
+        mf.native.Av.dn_take(d.graph, mut part)
+        d.ready.append_copy(part)
+    }
+    let have = std.num.min(s.len(), d.ready.len())
+    let silent = s.len() - have
+    for i in 0..silent { s[i] = 0.0 }
+    for i in 0..have { s[silent + i] = d.ready[i] }
+    d.ready.drop_front(have)
+}

@@ -1,0 +1,566 @@
+/// meshframe-cli: runs editor commands in a running meshframe session over its Unix socket, or
+/// headless on a project file.
+namespace mf
+
+priv const USAGE: str = r#"usage: meshframe-cli [options] COMMAND [ARGS...]
+       meshframe-cli [options] -
+       meshframe-cli sessions
+       meshframe-cli [--idle-timeout SEC] serve FILE
+
+Runs a command in a running meshframe session, or headless on a project file.
+ARGS are positional values or name=value pairs. Run "help" for the command
+list and "help COMMAND" for one command's arguments; both work without a
+session, and --json prints them as JSON.
+
+With "-", reads one request per line from stdin: words as on the command line,
+or a JSON object {"cmd": ..., "args": {...}}. Prints one JSON reply per line.
+With "--batch -", sends all stdin lines as one batch: one undo step, and no
+changes if any command fails. Prints one JSON reply.
+
+"serve FILE" starts a headless session on FILE in the background and prints
+its pid and socket once it is ready. It saves FILE after each change, so
+separate calls share one undo history. Stop it with the "quit" command; it
+also stops after --idle-timeout seconds without requests (default 1800, 0
+never). While a session has FILE open, "--project FILE" sends commands to it.
+
+options:
+  --session PID     use the session of this meshframe process
+  --socket PATH     use the session listening on this socket
+  --project FILE    run on FILE: in the running session that has it open, or
+                    else headless (created if missing), saving FILE after
+                    changes.
+                    Without --project, --session, or --socket, the CLI uses
+                    $MESHFRAME_PROJECT, else the one running session, else
+                    the one .mfproj file in the working directory.
+  --no-save         with --project, do not save
+  --json            print the full JSON reply
+  --batch           with "-", run stdin as one batch
+  --idle-timeout SEC  with serve, stop after SEC seconds without requests
+  --timeout SEC     seconds to wait for a reply (default 120, 0 waits forever)
+  -h, --help        show this help
+
+exit status: 0 on success, 1 when a command fails, 2 for usage or connection errors.
+"#
+
+/// Ends the program with a message, for wrong usage and failed connections.
+struct UsageError { message: str }
+
+struct Options {
+    session: Option<i64> = .None
+    socket: str = ""
+    project: str = ""
+    no_save: bool = false
+    json: bool = false
+    /// Read commands from stdin.
+    lines: bool = false
+    batch: bool = false
+    help: bool = false
+    timeout: f64 = 120.0
+    idle_timeout: f64 = 1800.0
+    words: Vec<str> = []
+}
+
+/// Starts a session in this process, for `serve`. Not for people: it is how `serve` runs itself.
+priv const SERVE_CHILD: str = "--serve-child"
+
+bundle Sockets = { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let args = std.os.args()
+        try { run(args)? } catch {
+            UsageError { message } => {
+                std.sys.Stdio.eprintln("meshframe-cli: $message\n(see meshframe-cli --help)")
+                2
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    if args.len() == 3 && args[0] == SERVE_CHILD { return serve_loop(args[1], mf.core.number_prefix(args[2]) ?? 1800.0) }
+    let o = parse_options(args)?
+    if o.help {
+        print(USAGE)
+        return 0
+    }
+    if !o.lines && o.project.is_empty() {
+        if o.words.len() == 1 && o.words[0] == "sessions" { return show_sessions(o) }
+        if o.words[0] == "serve" { return serve(o)? }
+    }
+    if !o.project.is_empty() { return run_headless(o)? }
+    if o.session.is_some() || !o.socket.is_empty() { return run_remote(o, find_socket(o)?)? }
+    run_default(o)?
+}
+
+priv fn print(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+
+/// The whole number at the start of `s`, as `std::stoi` reads it.
+fn int_prefix(s: str) -> Option<i64> {
+    let t = s.trim_start()
+    let end: u64 = if t.starts_with("-") || t.starts_with("+") { 1 } else { 0 }
+    let from: u64 = if t.starts_with("+") { 1 } else { 0 }
+    while end < t.len() && mf.core.is_digit(t.byte(end)) { end += 1 }
+    let digits: view str = t[from..end]
+    let read: Option<i64> = try std.num.parse_i64(digits)
+    let .Some(n) = read else { return .None }
+    if n > 2147483647 || n < -2147483648 { .None } else { .Some(n) }
+}
+
+priv fn option_value(args: Vec<str>, i: u64) -> str fails { UsageError } {
+    if i + 1 >= args.len() { fail UsageError { message: "${args[i]} needs a value" } }
+    args[i + 1].clone()
+}
+
+priv fn seconds(args: Vec<str>, i: u64) -> f64 fails { UsageError } {
+    let .Some(n) = mf.core.number_prefix(option_value(args, i)?.trim_start()) else {
+        fail UsageError { message: "${args[i]} needs a number of seconds" }
+    }
+    n
+}
+
+fn parse_options(args: Vec<str>) -> Options fails { UsageError } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        // Options with a value take two arguments.
+        let taken: u64 = 1
+        match a {
+            "-h" | "--help" => {
+                o.help = true
+                return o
+            }
+            "--session" => {
+                let .Some(pid) = int_prefix(option_value(args, i)?) else { fail UsageError { message: "--session needs a process id" } }
+                o.session = .Some(pid)
+                taken = 2
+            }
+            "--socket" => {
+                o.socket = option_value(args, i)?
+                taken = 2
+            }
+            "--project" => {
+                o.project = option_value(args, i)?
+                taken = 2
+            }
+            "--timeout" => {
+                o.timeout = seconds(args, i)?
+                taken = 2
+            }
+            "--idle-timeout" => {
+                o.idle_timeout = seconds(args, i)?
+                taken = 2
+            }
+            "--no-save" => o.no_save = true
+            "--json" => o.json = true
+            "--batch" => o.batch = true
+            "-" => o.lines = true
+            _ => {
+                if a.starts_with("--") { fail UsageError { message: "unknown option $a" } }
+                break
+            }
+        }
+        i += taken
+    }
+    while i < args.len() {
+        o.words.push(args[i].clone())
+        i += 1
+    }
+    if o.lines && !o.words.is_empty() { fail UsageError { message: "\"-\" reads commands from stdin; do not also pass a command" } }
+    if !o.lines && o.words.is_empty() { fail UsageError { message: "no command" } }
+    if o.batch && !o.lines { fail UsageError { message: "--batch reads commands from stdin; pass \"-\"" } }
+    if !o.project.is_empty() && (o.session.is_some() || !o.socket.is_empty()) {
+        fail UsageError { message: "--project runs headless; do not combine it with --session or --socket" }
+    }
+    o
+}
+
+// ---- choosing where commands go ----
+
+priv fn find_socket(o: Options) -> str needs { mf.native.Machine } fails { UsageError } {
+    if !o.socket.is_empty() { return o.socket.clone() }
+    let sessions = mf.session.list_sessions(mf.session.runtime_dir())
+    if o.session is .Some(pid) {
+        for s in sessions { if s.pid == pid { return s.socket.clone() } }
+        fail UsageError { message: "no meshframe session with process id $pid (run \"meshframe-cli sessions\")" }
+    }
+    if sessions.is_empty() {
+        fail UsageError { message: "no running meshframe session; start meshframe, use --project FILE, set MESHFRAME_PROJECT, or run in a folder with one .mfproj file" }
+    }
+    if sessions.len() > 1 {
+        let pids = ""
+        for s in sessions { pids.push(" ${s.pid}") }
+        fail UsageError { message: "several sessions are running (process ids:$pids); choose one with --session PID" }
+    }
+    sessions[0].socket.clone()
+}
+
+/// Without --session, --socket or --project: $$MESHFRAME_PROJECT, else the one running session,
+/// else the one .mfproj file in the working directory.
+priv fn run_default(o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    if std.sys.Env.var_non_empty("MESHFRAME_PROJECT") is .Some(file) {
+        return run_headless(Options { project: file, ..o.clone() })?
+    }
+    let alone = mf.session.list_sessions(mf.session.runtime_dir()).len() == 1
+    if !alone {
+        let file = sole_project()
+        if !file.is_empty() { return run_headless(Options { project: file, ..o.clone() })? }
+        // help and schema describe this build, so they need no session.
+        if !o.lines && (o.words[0] == "help" || o.words[0] == "schema") {
+            let s = mf.session.Session.new()
+            let status = try run_all(mut s, o)
+            s.close()
+            return status?
+        }
+    }
+    run_remote(o, find_socket(o)?)?
+}
+
+/// The one .mfproj file in the working directory; empty when there are none or several.
+priv fn sole_project() -> str needs { std.sys.Fs } {
+    let dir = mf.session.working_dir()
+    let found = ""
+    for entry in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if mf.session.extension(entry.name) != ".mfproj" { continue }
+        let path = std.path.join(dir, entry.name)
+        let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+        let .Ok(st) = try std.sys.Fs.stat(real) else { continue }
+        if !(st.kind is .File) { continue }
+        if !found.is_empty() { return "" }
+        found = path
+    }
+    found
+}
+
+// ---- running requests ----
+
+/// The requests of one run: the command line's, or stdin's. Prints the replies.
+priv struct Feed {
+    options: Options
+    cwd: str
+    /// Bytes of stdin not yet used.
+    input: std.bytes.Bytes
+    ended: bool = false
+    status: u8 = 0
+}
+
+priv fn Feed.new(o: Options) -> Feed needs { std.sys.Fs } {
+    Feed { options: o.clone(), cwd: mf.session.working_dir(), input: std.bytes.Bytes.new() }
+}
+
+/// A line of stdin without its newline, or none at the end.
+priv fn Feed.line(mut f: Feed) -> Option<str> needs { std.sys.Stdio } {
+    let seen: u64 = 0
+    loop {
+        let end = f.input.view_of().find_byte(seen, f.input.len(), '\n')
+        if end < f.input.len() {
+            let line = std.text.from_utf8_lossy(f.input.view_range(0, end))
+            f.input.consume(end + 1)
+            return .Some(line)
+        }
+        seen = f.input.len()
+        if f.ended || ((try std.sys.Stdio.read_in(mut f.input)).ok() ?? 0) == 0 {
+            f.ended = true
+            if seen == 0 { return .None }
+            let line = std.text.from_utf8_lossy(f.input.view_of())
+            f.input.clear()
+            return .Some(line)
+        }
+    }
+}
+
+/// Whether the next line can be read without waiting.
+priv fn Feed.ready(f: Feed) -> bool needs { std.sys.Poll } {
+    if f.ended || !f.options.lines || f.input.view_of().find_byte(0, f.input.len(), '\n') < f.input.len() { return true }
+    // A regular file cannot be polled everywhere, and never waits.
+    (try stdin_ready()).ok() ?? true
+}
+
+priv fn stdin_ready() -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let watching = try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    let count = if watching is .Ok(_) { try std.sys.Poll.wait(mut poller, mut events, .Some(0)) } else { std.Result.Ok<u64, std.sys.IoError>(1) }
+    let _ = try std.sys.Poll.close(mut poller)
+    count? > 0
+}
+
+/// The next request, or none when all are done.
+priv fn Feed.next(mut f: Feed) -> Option<mf.core.Json> needs { std.sys.Stdio } fails { UsageError } {
+    if f.ended { return .None }
+    if !f.options.lines {
+        f.ended = true
+        return .Some(mf.session.request_from_words(f.options.words, f.cwd))
+    }
+    let batch = mf.core.Json.list()
+    while f.line() is .Some(line) {
+        if line.trim().is_empty() || line.starts_with("#") { continue }
+        match (try request_from_line(line, f.cwd)) {
+            .Ok(r) => {
+                if !f.options.batch { return .Some(r) }
+                batch.push(r)
+            }
+            .Err(e) => {
+                if f.options.batch { fail UsageError { message: "line \"$line\": ${e.message}" } }
+                let failed = mf.core.Json.object()
+                failed.put_bool("ok", false)
+                failed.put_text("error", e.message)
+                f.show(failed)
+            }
+        }
+    }
+    if !f.options.batch { return .None }
+    let args = mf.core.Json.object()
+    args.set("commands", batch)
+    let r = mf.core.Json.object()
+    r.put_text("cmd", "batch")
+    r.set("args", args)
+    r.put_text("cwd", f.cwd)
+    .Some(r)
+}
+
+/// A request from a stdin line: a JSON object, or words.
+priv fn request_from_line(line: str, cwd: str) -> mf.core.Json fails { mf.model.EditError } {
+    if !line.trim_start().starts_with("{") { return mf.session.request_from_words(mf.session.split_words(line), cwd) }
+    let r = try { mf.core.Json.parse(line)? } catch { mf.core.BadJson { .. } => fail mf.model.EditError { message: "request is not valid JSON" } }
+    if !r.has("cwd") { r.put_text("cwd", cwd) }
+    r
+}
+
+/// Prints a reply as the options ask, and keeps the exit status.
+priv fn Feed.show(mut f: Feed, reply: mf.core.Json) needs { std.sys.Stdio } {
+    let ok = reply.bool_or("ok", false)
+    if !ok { f.status = 1 }
+    if f.options.json || f.options.lines {
+        print("${reply.dump()}\n")
+        return
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("error: ${reply.text_or("error", "unknown error")}")
+        return
+    }
+    let .Some(r) = reply.get("result") else { return }
+    if f.options.words[0] == "help" {
+        print(mf.session.help_text(r))
+        return
+    }
+    match r {
+        .Null => {}
+        .Text(s) => print("$s\n")
+        _ => print("${r.pretty(2)}\n")
+    }
+}
+
+priv fn run_remote(o: Options, socket: str) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    let client = try { mf.session.Client.connect(socket)? } catch { mf.session.ClientError { message } => fail UsageError { message } }
+    let status = try call_all(mut client, o)
+    client.close()
+    status?
+}
+
+priv fn call_all(mut client: mf.session.Client, o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    let f = Feed.new(o)
+    while f.next()? is .Some(request) {
+        f.show(try { client.call(request, o.timeout)? } catch { mf.session.ClientError { message } => fail UsageError { message } })
+    }
+    f.status
+}
+
+priv fn run_all(mut s: mf.session.Session, o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    let f = Feed.new(o)
+    loop {
+        // An export runs between requests: a step before each one, and more while none has come.
+        if s.working() { let _ = s.tick() }
+        while s.working() && !f.ready() { let _ = s.tick() }
+        let .Some(request) = f.next()? else { return f.status }
+        f.show(s.run_sync(request))
+    }
+}
+
+priv fn run_headless(o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    // Another process writing the same file would lose one side's edits.
+    if !o.no_save { if session_with_file(o.project) is .Some(s) { return run_remote(o, s.socket)? } }
+    let s = mf.session.Session.new()
+    let status = try open_and_run(mut s, o)
+    // This also finishes a running export.
+    s.close()
+    status?
+}
+
+priv fn open_and_run(mut s: mf.session.Session, o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    if mf.session.exists(o.project) {
+        try { s.open(o.project)? } catch { mf.model.EditError { message } => fail UsageError { message } }
+    }
+    let status = run_all(mut s, o)?
+    if o.no_save || !s.dirty() { return status }
+    let path = if s.path.is_empty() { o.project.clone() } else { s.path.clone() }
+    try {
+        s.save(path)?
+        status
+    } catch { mf.model.EditError { message } => {
+        std.sys.Stdio.eprintln("meshframe-cli: cannot save $path: $message")
+        2
+    } }
+}
+
+// ---- sessions ----
+
+/// What a running session says about itself.
+priv fn ask_status(socket: str) -> mf.core.Json needs { mf.native.Machine, Sockets } fails { mf.session.ClientError } {
+    let client = mf.session.Client.connect(socket)?
+    let request = mf.core.Json.object()
+    request.put_text("cmd", "status")
+    let reply = try client.call(request, 5.0)
+    client.close()
+    let j = reply?
+    if !j.bool_or("ok", false) { fail mf.session.ClientError { message: j.text_or("error", "") } }
+    if j.get("result") is .Some(r) { r.to_owned() } else { mf.core.Json.object() }
+}
+
+priv fn show_sessions(o: Options) -> u8 needs { mf.native.Machine, Sockets } {
+    let out = mf.core.Json.list()
+    for s in mf.session.list_sessions(mf.session.runtime_dir()) {
+        let entry = session_json(s)
+        match (try ask_status(s.socket)) {
+            .Ok(status) => for key in ["path", "name", "dirty", "time", "playing"] {
+                if status.get(key) is .Some(v) { entry.set(key, v.to_owned()) }
+            }
+            .Err(e) => entry.put_text("error", e.message)
+        }
+        out.push(entry)
+    }
+    print(if !o.json && out.len() == 0 { "No running sessions.\n" } else { "${out.pretty(2)}\n" })
+    0
+}
+
+priv fn session_json(s: mf.session.SessionInfo) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.put_int("pid", s.pid)
+    j.put_text("kind", s.kind)
+    j.put_text("socket", s.socket)
+    j
+}
+
+/// `path` with its symbolic links resolved as far as it exists.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    let whole = mf.session.absolute_path(path)
+    if (try std.sys.Fs.resolve(whole)) is .Ok(real) { return real }
+    let parent = std.path.parent(whole) ?? whole.clone()
+    if parent == whole { return whole }
+    std.path.join(real_path(parent), mf.session.file_name(whole))
+}
+
+/// The running session whose project file is `path`.
+priv fn session_with_file(path: str) -> Option<mf.session.SessionInfo> needs { mf.native.Machine, Sockets } {
+    let wanted = real_path(path)
+    for s in move mf.session.list_sessions(mf.session.runtime_dir()) {
+        let .Ok(status) = try ask_status(s.socket) else { continue }
+        let open = status.text_or("path", "")
+        if !open.is_empty() && real_path(open) == wanted { return .Some(s) }
+    }
+    .None
+}
+
+// ---- serve ----
+
+priv const NANOS: f64 = 1e9
+
+/// Starts a session on a file in the background and reports its socket.
+priv fn serve(o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    if o.words.len() != 2 { fail UsageError { message: "usage: meshframe-cli serve FILE" } }
+    let file = mf.session.absolute_path(o.words[1])
+    if session_with_file(file) is .Some(s) {
+        let j = session_json(s)
+        j.put_text("path", file)
+        j.put_bool("running", true)
+        print("${j.dump()}\n")
+        return 0
+    }
+    let r = try { start_child(file, o.idle_timeout)? } catch {
+        std.sys.IoError { kind, .. } => fail UsageError { message: "fork: ${std.sys.IoKind.message(kind)}" }
+    }
+    if !r.bool_or("ok", false) {
+        std.sys.Stdio.eprintln("meshframe-cli: cannot serve $file: ${r.text_or("error", "the session exited before it was ready")}")
+        return 2
+    }
+    let _ = r.remove("ok")
+    print("${r.dump()}\n")
+    0
+}
+
+/// Runs this program again, detached from the terminal, and returns the line it writes when ready;
+/// null when there is none.
+priv fn start_child(file: str, idle: f64) -> mf.core.Json needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    for a in [SERVE_CHILD.clone(), file.clone(), mf.core.shortest(idle)] { std.sys.arg(mut cmd, a) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true,
+    })?
+    let out = std.bytes.Bytes.new()
+    while ((try child.read_stdout_some(mut out)).ok() ?? 0) > 0 {
+        if out.view_of().find_byte(0, out.len(), '\n') < out.len() { break }
+    }
+    // It can only fail on Windows.
+    if move child.detach() is .Err(e) {
+        let std.sys.IoDetachError { child: stuck, .. } = move e
+        stuck.abort()
+    }
+    (try mf.core.Json.parse(std.text.from_utf8_lossy(out.view_of()))).ok() ?? .Null
+}
+
+/// Runs a session on `file` until `quit` or the idle timeout. Writes one JSON line once it takes
+/// requests, or with the error that stopped it.
+priv fn serve_loop(file: str, idle_timeout: f64) -> u8 needs { mf.native.Machine, Sockets } {
+    std.sys.Process.ignore_sigpipe()
+    let s = mf.session.Session.new()
+    s.served = true
+    let started = try {
+        if mf.session.exists(file) { s.open(file)? } else { s.save(file)? }
+        mf.session.Server.start(mf.session.runtime_dir(), "headless")?
+    }
+    match move started {
+        .Err(e) => {
+            let j = mf.core.Json.object()
+            j.put_bool("ok", false)
+            j.put_text("error", e.message)
+            print("${j.dump()}\n")
+            s.close()
+            2
+        }
+        .Ok(server) => {
+            let j = mf.core.Json.object()
+            j.put_bool("ok", true)
+            j.put_int("pid", std.sys.Process.pid().to_i64())
+            j.put_text("socket", server.path)
+            j.put_text("path", s.path)
+            print("${j.dump()}\n")
+            let v = server
+            serve_requests(mut v, mut s, idle_timeout)
+            v.stop()
+            s.close()
+            0
+        }
+    }
+}
+
+priv fn serve_requests(mut server: mf.session.Server, mut s: mf.session.Session, idle_timeout: f64) needs { mf.native.Machine, Sockets } {
+    let last = std.sys.Clock.now()
+    while !s.quit {
+        let busy = !s.pending.is_empty_linear() || s.export.running
+        // Work that only `tick` moves on leaves no time to wait.
+        let wait: u64 = if s.working() { 0 } else if busy { 5000000 } else { 500000000 }
+        if server.poll(mut s, wait) > 0 { last = std.sys.Clock.now() }
+        let answers = s.tick()
+        save_changes(mut s)
+        server.answer(s, answers)
+        let idle = (std.sys.Clock.now() - last).to_f64() > idle_timeout * NANOS
+        if idle_timeout > 0.0 && idle && s.pending.is_empty_linear() && !s.export.running { return }
+    }
+}
+
+priv fn save_changes(mut s: mf.session.Session) needs { std.sys.Fs } {
+    if !s.dirty() { return }
+    let path = s.path.clone()
+    try { s.save(path)? } catch { mf.model.EditError { message } => s.note(.Error, "cannot save: $message") }
+}

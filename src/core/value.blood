@@ -1,0 +1,160 @@
+/// Values that flow through the evaluator or sit in a property: numbers, colors and text.
+namespace mf.core
+
+/// A straight-alpha color with channels in 0..1.
+@derive(Copy, Eq, Show)
+pub struct Color {
+    pub r: f32 = 0.0
+    pub g: f32 = 0.0
+    pub b: f32 = 0.0
+    pub a: f32 = 1.0
+}
+
+pub fn Color.gray(v: f32) -> Color { Color { r: v, g: v, b: v, a: 1.0 } }
+
+@derive(Eq, Show)
+pub enum Value {
+    None
+    Number(f64)
+    Color(Color)
+    Text(str)
+}
+
+/// A named parameter of an effect or transition, already evaluated.
+@derive(Eq, Show)
+pub struct Param {
+    pub name: str
+    pub value: Value
+}
+
+/// The evaluated parameters of one effect or transition.
+pub struct Params { pub items: Vec<Param> }
+
+pub fn Params.new() -> Params { Params { items: [] } }
+
+pub fn Params.set(mut p: Params, name: str, move value: Value) {
+    for i in 0..p.items.len() {
+        if p.items[i].name == name {
+            p.items[i].value = value
+            return
+        }
+    }
+    p.items.push(Param { name: name.clone(), value })
+}
+
+pub fn Params.get(p: Params, name: str) -> Value {
+    for x in p.items {
+        if x.name == name { return x.value.clone() }
+    }
+    .None
+}
+
+pub fn Params.num(p: Params, name: str, fallback: f64) -> f64 {
+    for x in p.items {
+        if x.name == name { return as_number(x.value, fallback) }
+    }
+    fallback
+}
+
+pub fn Params.color(p: Params, name: str, fallback: Color) -> Color {
+    for x in p.items {
+        if x.name == name { return as_color(x.value, fallback) }
+    }
+    fallback
+}
+
+/// The parameter as text, `-` when it is unset (as `describe` prints it).
+pub fn Params.text(p: Params, name: str) -> str {
+    for x in p.items {
+        if x.name == name { return as_text(x.value) }
+    }
+    "-"
+}
+
+priv fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u32()) }
+    if c >= 'a' && c <= 'f' { return .Some((c - 'a').to_u32() + 10) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A').to_u32() + 10) }
+    .None
+}
+
+/// Parses `#rrggbb` or `#rrggbbaa`; the `#` is optional.
+pub fn parse_color(text: str) -> Option<Color> {
+    let from: u64 = if text.starts_with("#") { 1 } else { 0 }
+    let n = text.len() - from
+    if n != 6 && n != 8 { return .None }
+    let ch: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    for i in 0..n / 2 {
+        let hi = hex_digit(text.byte(from + i * 2))?
+        let lo = hex_digit(text.byte(from + i * 2 + 1))?
+        ch[i] = (hi * 16 + lo).to_f32() / 255.0
+    }
+    .Some(Color { r: ch[0], g: ch[1], b: ch[2], a: ch[3] })
+}
+
+priv fn color_byte(v: f32) -> u64 { (std.f32.clamp(v, 0.0, 1.0) * 255.0 + 0.5).to_u64() }
+
+/// `#rrggbb`, or `#rrggbbaa` when the color is not opaque.
+pub fn format_color(c: Color) -> str {
+    let s: str = "#"
+    push_hex2(mut s, color_byte(c.r))
+    push_hex2(mut s, color_byte(c.g))
+    push_hex2(mut s, color_byte(c.b))
+    if color_byte(c.a) != 255 { push_hex2(mut s, color_byte(c.a)) }
+    s
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+pub fn push_hex2(mut s: str, v: u64) {
+    let hi = (v >> 4) & 15
+    let lo = v & 15
+    s.push(HEX[hi..hi + 1])
+    s.push(HEX[lo..lo + 1])
+}
+
+pub fn type_name(v: Value) -> str {
+    match v {
+        .None => "none"
+        .Number(_) => "number"
+        .Color(_) => "color"
+        .Text(_) => "string"
+    }
+}
+
+pub fn as_number(v: Value, fallback: f64) -> f64 {
+    match v {
+        .Number(d) => d
+        .Text(s) => number_prefix(s) ?? fallback
+        _ => fallback
+    }
+}
+
+pub fn as_color(v: Value, fallback: Color) -> Color {
+    match v {
+        .Color(c) => c
+        .Text(s) => parse_color(s) ?? fallback
+        .Number(d) => Color.gray(std.f64.clamp(if d.is_nan() { 0.0 } else { d }, 0.0, 1.0).to_f32())
+        .None => fallback
+    }
+}
+
+pub fn as_text(v: Value) -> str {
+    match v {
+        .Text(s) => s.clone()
+        _ => describe(v)
+    }
+}
+
+/// A short form for people: whole numbers without a point, others to 4 significant digits.
+pub fn describe(v: Value) -> str {
+    match v {
+        .None => "-"
+        .Number(d) => {
+            if (d - d.round()).abs() < 0.000000001 && d.abs() < 1000000000000.0 { "${d.round().to_i64()}" }
+            else { general(d, 4) }
+        }
+        .Color(c) => format_color(c)
+        .Text(s) => s.clone()
+    }
+}

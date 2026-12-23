@@ -1,0 +1,448 @@
+/// Imports paths from SVG files and plain path data.
+namespace mf.render
+
+pub struct ImportedPath {
+    pub name: str
+    pub d: str
+    pub fill: mf.core.Color = mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    pub stroke: mf.core.Color = mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    pub stroke_width: f64 = 1.0
+    pub fill_rule: str = "nonzero"
+    pub linecap: str = "round"
+    pub linejoin: str = "round"
+    pub miter_limit: f64 = 4.0
+}
+
+/// An affine map: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+priv struct Affine { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+priv fn affine_mul(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+
+priv fn parse_transform(text: str) -> Affine fails { PathError } {
+    let r = PathReader.open(text)?
+    let out = Affine {}
+    while !r.end() {
+        let from = r.i
+        while r.i < r.s.len() && is_alpha(r.s.byte(r.i)) { r.i += 1 }
+        let name = r.s[from..r.i].clone()
+        r.space()
+        if r.i == r.s.len() || r.s.byte(r.i) != '(' { fail path_error("invalid SVG transform") }
+        r.i += 1
+        let v: Vec<f64> = []
+        loop {
+            r.space()
+            if r.i < r.s.len() && r.s.byte(r.i) == ')' {
+                r.i += 1
+                break
+            }
+            if v.len() == 6 { fail path_error("invalid SVG transform arguments") }
+            v.push(r.num()?)
+        }
+        let n = v.len()
+        let m = Affine {}
+        if name == "matrix" && n == 6 {
+            m = Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+        } else if name == "translate" && (n == 1 || n == 2) {
+            m = Affine { e: v[0], f: if n == 2 { v[1] } else { 0.0 } }
+        } else if name == "scale" && (n == 1 || n == 2) {
+            m = Affine { a: v[0], d: v[n - 1] }
+        } else if name == "rotate" && (n == 1 || n == 3) {
+            let a = v[0] * std.f64.PI / 180.0
+            m = Affine { a: a.cos(), b: a.sin(), c: 0.0 - a.sin(), d: a.cos() }
+            if n == 3 {
+                m = affine_mul(affine_mul(Affine { e: v[1], f: v[2] }, m), Affine { e: 0.0 - v[1], f: 0.0 - v[2] })
+            }
+        } else if name == "skewX" && n == 1 {
+            m = Affine { c: (v[0] * std.f64.PI / 180.0).tan() }
+        } else if name == "skewY" && n == 1 {
+            m = Affine { b: (v[0] * std.f64.PI / 180.0).tan() }
+        } else {
+            fail path_error("unsupported SVG transform")
+        }
+        out = affine_mul(out, m)
+    }
+    out
+}
+
+/// Attributes sorted by name.
+priv struct Attrs { names: Vec<str>, values: Vec<str> }
+
+priv fn Attrs.new() -> Attrs { Attrs { names: [], values: [] } }
+
+priv fn Attrs.set(mut a: Attrs, name: str, value: str) {
+    let i: u64 = 0
+    while i < a.names.len() && a.names[i] < name { i += 1 }
+    if i < a.names.len() && a.names[i] == name {
+        a.values[i] = value.clone()
+    } else {
+        let _ = try a.names.insert(i, name.clone())
+        let _ = try a.values.insert(i, value.clone())
+    }
+}
+
+priv fn Attrs.get(a: Attrs, name: str) -> Option<str> {
+    for i in 0..a.names.len() { if a.names[i] == name { return .Some(a.values[i].clone()) } }
+    .None
+}
+
+priv fn Attrs.num(a: Attrs, name: str, fallback: f64) -> f64 fails { PathError } {
+    match a.get(name) {
+        .Some(s) => svg_scalar(s)?
+        .None => fallback
+    }
+}
+
+priv struct SvgNode {
+    tag: str
+    attrs: Attrs
+    children: Vec<SvgNode>
+}
+
+/// Splits `style` into attributes, which win over the element's own.
+priv fn apply_style(mut a: Attrs, style: str) fails { PathError } {
+    for part in style.split(";") {
+        match (try part.find(":")).ok() {
+            .Some(k) => a.set(part[0..k].trim(), part[k + 1..].trim())
+            .None => { if !part.trim().is_empty() { fail path_error("invalid SVG style") } }
+        }
+    }
+}
+
+priv fn read_xml(source: str) -> SvgNode fails { PathError } {
+    let s = xml.Scanner.new()
+    s.push(source)
+    s.finish()
+    let stack: Vec<SvgNode> = []
+    let root: Option<SvgNode> = .None
+    loop {
+        let step = try { s.next()? } catch { _ => fail path_error("invalid SVG XML") }
+        let .Token(token) = step else { break }
+        let buf = s.buffer()
+        match token.kind {
+            .Declaration => fail path_error("SVG document types are unsupported")
+            .Cdata => fail path_error("unsupported XML node")
+            .Pi => {
+                let target = std.text.from_utf8_lossy(token.qualified(buf))
+                if target != "xml" { fail path_error("unsupported XML node") }
+            }
+            .StartTag | .EmptyTag => {
+                if stack.len() > 65 { fail path_error("SVG nesting exceeds 64") }
+                let attrs = Attrs.new()
+                let style: str = ""
+                let it = token.attrs(buf)
+                while it.next(buf) is .Some(attr) {
+                    let whole = std.text.from_utf8_lossy(attr.qualified(buf))
+                    if whole == "xmlns" || whole.starts_with("xmlns:") { continue }
+                    let name = std.text.from_utf8_lossy(attr.local(buf))
+                    if name == "style" { style = attr.value(buf) } else { attrs.set(name, attr.value(buf)) }
+                }
+                apply_style(mut attrs, style)?
+                let node = SvgNode { tag: std.text.from_utf8_lossy(token.local(buf)), attrs, children: [] }
+                if token.kind is .StartTag { stack.push(node) }
+                else if stack.is_empty() {
+                    if root.is_some() { fail path_error("invalid SVG XML") }
+                    root = .Some(node)
+                }
+                else {
+                    let top = stack.len() - 1
+                    stack[top].children.push(node)
+                }
+            }
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                let node = try { stack.pop()? } catch { std.NotFound { .. } => fail path_error("invalid SVG XML") }
+                if node.tag != name { fail path_error("invalid SVG XML") }
+                if stack.is_empty() {
+                    if root.is_some() { fail path_error("invalid SVG XML") }
+                    root = .Some(node)
+                } else {
+                    let top = stack.len() - 1
+                    stack[top].children.push(node)
+                }
+            }
+            .Text | .Comment => ()
+        }
+    }
+    if !stack.is_empty() { fail path_error("invalid SVG XML") }
+    match move root {
+        .Some(n) => n
+        .None => fail path_error("invalid SVG XML")
+    }
+}
+
+priv fn svg_scalar(s: str) -> f64 fails { PathError } {
+    let r = PathReader.open(s)?
+    let v = r.num()?
+    r.space()
+    if r.i + 2 == r.s.len() && r.s.ends_with("px") { r.i += 2 }
+    if !r.end() { fail path_error("SVG lengths require plain numbers or px") }
+    v
+}
+
+priv fn svg_paint(s: str) -> mf.core.Color fails { PathError } {
+    if s == "none" { return mf.core.Color { a: 0.0 } }
+    if s == "black" { return mf.core.Color {} }
+    if s == "white" { return mf.core.Color.gray(1.0) }
+    if s == "red" { return mf.core.Color { r: 1.0 } }
+    if s == "green" { return mf.core.Color { g: 0.50196 } }
+    if s == "blue" { return mf.core.Color { b: 1.0 } }
+    let t = s.clone()
+    if s.len() == 4 && s.starts_with("#") {
+        t = "#"
+        for i in 1..4u64 {
+            t.push(s[i..i + 1])
+            t.push(s[i..i + 1])
+        }
+    }
+    match mf.core.parse_color(t) {
+        .Some(c) => c
+        .None => fail path_error("unsupported SVG paint: $s")
+    }
+}
+
+priv struct Viewport { map: Affine, cx: f64, cy: f64 }
+
+priv fn read_viewport(a: Attrs) -> Viewport fails { PathError } {
+    let .Some(vb) = a.get("viewBox") else {
+        let cx = a.num("width", 0.0)? / 2.0
+        let cy = a.num("height", 0.0)? / 2.0
+        if cx < 0.0 || cy < 0.0 { fail path_error("SVG viewport dimensions must be positive") }
+        if a.get("preserveAspectRatio").is_some() { fail path_error("preserveAspectRatio requires viewBox") }
+        return Viewport { map: Affine {}, cx, cy }
+    }
+    let r = PathReader.open(vb)?
+    let x = r.num()?
+    let y = r.num()?
+    let w = r.num()?
+    let h = r.num()?
+    if !r.end() || w <= 0.0 || h <= 0.0 { fail path_error("invalid SVG viewBox") }
+    let vw = a.num("width", w)?
+    let vh = a.num("height", h)?
+    if vw <= 0.0 || vh <= 0.0 { fail path_error("SVG viewport dimensions must be positive") }
+    let sx = vw / w
+    let sy = vh / h
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let aspect = (a.get("preserveAspectRatio") ?? "xMidYMid meet").trim()
+    if aspect != "none" {
+        let words = split_words(aspect)
+        if words.len() > 2 || words.is_empty() { fail path_error("invalid preserveAspectRatio") }
+        let mode = if words.len() == 2 { words[1].clone() } else { "meet" }
+        let align = words[0]
+        if (mode != "meet" && mode != "slice") || align.len() != 8 || align.byte(0) != 'x' || align.byte(4) != 'Y' {
+            fail path_error("unsupported preserveAspectRatio")
+        }
+        let ax = align_offset(align[1..4])?
+        let ay = align_offset(align[5..8])?
+        let s = if mode == "meet" { std.f64.min(sx, sy) } else { std.f64.max(sx, sy) }
+        sx = s
+        sy = s
+        tx = (vw - w * s) * ax
+        ty = (vh - h * s) * ay
+    }
+    Viewport { map: Affine { a: sx, d: sy, e: tx - x * sx, f: ty - y * sy }, cx: vw / 2.0, cy: vh / 2.0 }
+}
+
+priv fn align_offset(s: str) -> f64 fails { PathError } {
+    if s == "Min" { return 0.0 }
+    if s == "Mid" { return 0.5 }
+    if s == "Max" { return 1.0 }
+    fail path_error("unsupported SVG viewport alignment")
+}
+
+priv const INHERITED: [str; 9] = ["fill", "stroke", "stroke-width", "fill-rule", "fill-opacity", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit"]
+priv const KNOWN: [str; 23] = ["id", "transform", "opacity", "display", "visibility", "d", "x", "y", "x1", "x2", "y1", "y2", "width", "height", "cx", "cy", "r", "rx", "ry", "points", "viewBox", "version", "preserveAspectRatio"]
+
+priv fn one_of(names: [str], s: str) -> bool {
+    for n in names { if n == s { return true } }
+    false
+}
+
+priv struct SvgImport {
+    view: Viewport
+    nodes: u64
+    points: u64
+    out: Vec<ImportedPath>
+}
+
+priv fn walk_svg(mut imp: SvgImport, node: SvgNode, parent: Affine, above: Attrs, depth: u64) fails { PathError } {
+    if depth > 64 { fail path_error("SVG nesting exceeds 64") }
+    imp.nodes += 1
+    if imp.nodes > 4096 { fail path_error("SVG has too many elements") }
+    let tag = node.tag
+    let a = node.attrs
+    let m = parent
+    if a.get("transform") is .Some(t) { m = affine_mul(m, parse_transform(t)?) }
+    let inherited = above.clone()
+    let group = tag == "svg" || tag == "g"
+    for i in 0..a.names.len() {
+        let k = a.names[i]
+        let v = a.values[i]
+        if one_of(INHERITED, k) { inherited.set(k, v) }
+        else if k == "opacity" && group && svg_scalar(v)? != 1.0 { fail path_error("SVG group opacity is unsupported") }
+        else if k == "display" && v != "inline" { fail path_error("SVG display is unsupported") }
+        else if k == "visibility" && v != "visible" { fail path_error("SVG visibility is unsupported") }
+        else if !one_of(KNOWN, k) { fail path_error("unsupported SVG attribute: $k") }
+    }
+    if group {
+        if tag == "svg" && depth > 0 { fail path_error("nested SVG is unsupported") }
+        for c in node.children { walk_svg(mut imp, c, m, inherited, depth + 1)? }
+        return
+    }
+    if tag == "title" || tag == "desc" || tag == "metadata" { return }
+    let p = svg_shape(tag, a)?
+    for i in 0..p.contours.len() {
+        for j in 0..p.contours[i].points.len() {
+            imp.points += 1
+            if imp.points > MAX_POINTS { fail path_error("SVG has too many points") }
+            let q = p.contours[i].points[j]
+            let x = m.a * q.x + m.c * q.y + m.e - imp.view.cx
+            let y = m.b * q.x + m.d * q.y + m.f - imp.view.cy
+            if !x.is_finite() || !y.is_finite() || x.abs() > 1e8 || y.abs() > 1e8 { fail path_error("excessive SVG transform") }
+            p.contours[i].points[j] = PathPoint { x, y }
+        }
+    }
+    imp.out.push(svg_item(tag, a, inherited, m, path_data(p), imp.out.len() + 1)?)
+}
+
+priv fn svg_shape(tag: str, a: Attrs) -> VectorPath fails { PathError } {
+    if tag == "path" {
+        let .Some(d) = a.get("d") else { fail path_error("SVG path missing d") }
+        return parse_path(d)?
+    }
+    if tag == "rect" {
+        let w = a.num("width", 0.0)?
+        let h = a.num("height", 0.0)?
+        let rx = a.num("rx", a.num("ry", 0.0)?)?
+        let ry = a.num("ry", rx)?
+        if rx < 0.0 || ry < 0.0 { fail path_error("negative rectangle radius") }
+        return moved(rect_path(w, h, std.f64.min(rx, w / 2.0), std.f64.min(ry, h / 2.0))?, a.num("x", 0.0)? + w / 2.0, a.num("y", 0.0)? + h / 2.0)
+    }
+    if tag == "ellipse" || tag == "circle" {
+        let rx = a.num(if tag == "circle" { "r" } else { "rx" }, 0.0)?
+        let ry = if tag == "circle" { rx } else { a.num("ry", 0.0)? }
+        return moved(shape_path("ellipse", rx * 2.0, ry * 2.0)?, a.num("cx", 0.0)?, a.num("cy", 0.0)?)
+    }
+    if tag == "line" {
+        let from = PathPoint { x: a.num("x1", 0.0)?, y: a.num("y1", 0.0)? }
+        let to = PathPoint { x: a.num("x2", 0.0)?, y: a.num("y2", 0.0)? }
+        return VectorPath { contours: [Contour { points: [from, to], closed: false }] }
+    }
+    if tag == "polyline" || tag == "polygon" {
+        let r = PathReader.open(a.get("points") ?? "")?
+        let points: Vec<PathPoint> = []
+        while !r.end() {
+            let x = r.num()?
+            let y = r.num()?
+            points.push(PathPoint { x, y })
+            if points.len() > MAX_POINTS { fail path_error("too many polygon points") }
+        }
+        if points.len() < 2 { fail path_error("SVG polygon needs points") }
+        return VectorPath { contours: [Contour { points, closed: tag == "polygon" }] }
+    }
+    fail path_error("unsupported SVG element: $tag")
+}
+
+priv fn moved(move p: VectorPath, dx: f64, dy: f64) -> VectorPath {
+    for i in 0..p.contours.len() {
+        for j in 0..p.contours[i].points.len() {
+            let q = p.contours[i].points[j]
+            p.contours[i].points[j] = PathPoint { x: q.x + dx, y: q.y + dy }
+        }
+    }
+    p
+}
+
+/// A quarter turn from the pen to `to`.
+priv fn round_to(mut g: PathPen, to: PathPoint, rx: f64, ry: f64) fails { PathError } {
+    let from = g.at
+    add_arc(mut g, from, to, rx, ry, 0.0, false, true)?
+}
+
+priv fn rect_path(w: f64, h: f64, rx: f64, ry: f64) -> VectorPath fails { PathError } {
+    if rx <= 0.0 || ry <= 0.0 { return shape_path("rectangle", w, h)? }
+    let x = w / 2.0
+    let y = h / 2.0
+    let g = PathPen { path: VectorPath { contours: [] }, at: PathPoint { x: 0.0, y: 0.0 }, total: 0 }
+    let l = 0.0 - x
+    let t = 0.0 - y
+    g.move_to(PathPoint { x: l + rx, y: t })?
+    g.add(PathPoint { x: x - rx, y: t })?
+    round_to(mut g, PathPoint { x, y: t + ry }, rx, ry)?
+    g.add(PathPoint { x, y: y - ry })?
+    round_to(mut g, PathPoint { x: x - rx, y }, rx, ry)?
+    g.add(PathPoint { x: l + rx, y })?
+    round_to(mut g, PathPoint { x: l, y: y - ry }, rx, ry)?
+    g.add(PathPoint { x: l, y: t + ry })?
+    round_to(mut g, PathPoint { x: l + rx, y: t }, rx, ry)?
+    let p = g.path
+    p.contours[0].closed = true
+    p
+}
+
+priv fn svg_item(tag: str, a: Attrs, inh: Attrs, m: Affine, move d: str, number: u64) -> ImportedPath fails { PathError } {
+    let item = ImportedPath { name: a.get("id") ?? "$tag$number", d }
+    if inh.get("fill") is .Some(s) { item.fill = svg_paint(s)? }
+    if inh.get("stroke") is .Some(s) { item.stroke = svg_paint(s)? }
+    item.stroke_width = inh.num("stroke-width", item.stroke_width)?
+    if item.stroke_width < 0.0 { fail path_error("negative stroke width") }
+    item.fill.a *= mf.core.clamp(inh.num("fill-opacity", 1.0)?, 0.0, 1.0).to_f32()
+    item.stroke.a *= mf.core.clamp(inh.num("stroke-opacity", 1.0)?, 0.0, 1.0).to_f32()
+    item.fill_rule = inh.get("fill-rule") ?? "nonzero"
+    if item.fill_rule != "nonzero" && item.fill_rule != "evenodd" { fail path_error("unsupported SVG fill rule") }
+    let sx = std.f64.hypot(m.a, m.b)
+    let sy = std.f64.hypot(m.c, m.d)
+    let skewed = (m.a * m.c + m.b * m.d).abs() > 1e-6 * std.f64.max(1.0, sx * sy)
+    if item.stroke.a > 0.0 && ((sx - sy).abs() > 1e-6 * std.f64.max(1.0, std.f64.max(sx, sy)) || skewed) {
+        fail path_error("SVG stroked transforms require uniform scale")
+    }
+    item.stroke_width *= sx
+    item.linecap = inh.get("stroke-linecap") ?? "butt"
+    item.linejoin = inh.get("stroke-linejoin") ?? "miter"
+    item.miter_limit = inh.num("stroke-miterlimit", 4.0)?
+    if item.linecap != "butt" && item.linecap != "round" && item.linecap != "square" { fail path_error("unsupported SVG stroke cap") }
+    if item.linejoin != "miter" && item.linejoin != "round" && item.linejoin != "bevel" { fail path_error("unsupported SVG stroke join") }
+    if item.miter_limit < 1.0 || item.miter_limit > 100.0 { fail path_error("SVG miter limit must be 1..100") }
+    if a.get("opacity") is .Some(s) {
+        let opacity = mf.core.clamp(svg_scalar(s)?, 0.0, 1.0)
+        if item.fill.a > 0.0 && item.stroke.a > 0.0 && opacity != 1.0 {
+            fail path_error("SVG combined fill/stroke opacity is unsupported; use fill-opacity/stroke-opacity")
+        }
+        item.fill.a *= opacity.to_f32()
+        item.stroke.a *= opacity.to_f32()
+    }
+    if item.d.len() > 1024 * 1024 { fail path_error("flattened SVG path exceeds 1 MiB") }
+    item
+}
+
+/// The paths in an SVG document, around its viewport's center.
+pub fn read_svg(source: str) -> Vec<ImportedPath> fails { PathError } {
+    let root = read_xml(source)?
+    if root.tag != "svg" { fail path_error("expected SVG root") }
+    let view = read_viewport(root.attrs)?
+    let map = view.map
+    let imp = SvgImport { view, nodes: 0, points: 0, out: [] }
+    walk_svg(mut imp, root, map, Attrs.new(), 0)?
+    if imp.out.is_empty() { fail path_error("SVG contains no supported geometry") }
+    imp.out
+}
+
+/// Reads a .svg, .path or .txt file.
+pub fn import_paths(filename: str) -> Vec<ImportedPath> needs { std.sys.Fs } fails { PathError } {
+    let bytes = try { std.sys.Fs.read(filename)? } catch { std.sys.IoError { .. } => fail path_error("cannot open $filename") }
+    if bytes.len() > 1024 * 1024 { fail path_error("file exceeds 1 MiB") }
+    let source = std.text.from_utf8_lossy(bytes)
+    let lower = std.text.lower(filename)
+    if lower.ends_with(".path") || lower.ends_with(".txt") {
+        return [ImportedPath { name: "path", d: path_data(parse_path(source)?) }]
+    }
+    if !lower.ends_with(".svg") { fail path_error("supported imports: .svg, .path, .txt") }
+    read_svg(source)?
+}

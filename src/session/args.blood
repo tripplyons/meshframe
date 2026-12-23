@@ -1,0 +1,383 @@
+/// Command arguments: their types, how requests spell them, and how names become ids.
+namespace mf.session
+
+@derive(Copy, Eq)
+pub enum ArgKind {
+    /// A number, or a name looked up later.
+    Id
+    Number
+    Int
+    Bool
+    Text
+    /// JSON if it parses, else text.
+    Value
+    Json
+    /// Resolved against the client's working directory.
+    Path
+    /// Seconds, `90f`, a timecode, a clock, `@marker` or a clip edge.
+    Time
+    /// A clip-local time. A marker or clip edge becomes `{"timeline": t}`, for `key_time`.
+    KeyTime
+}
+
+pub fn arg_kind_name(k: ArgKind) -> str {
+    match k {
+        .Id => "id"
+        .Number => "number"
+        .Int => "int"
+        .Bool => "bool"
+        .Text => "string"
+        .Value => "value"
+        .Json => "json"
+        .Path => "path"
+        .Time => "time"
+        .KeyTime => "keytime"
+    }
+}
+
+pub struct ArgSpec {
+    pub name: str
+    pub kind: ArgKind
+    pub required: bool
+    pub help: str
+}
+
+pub struct CommandSpec {
+    pub name: str
+    pub summary: str
+    pub args: Vec<ArgSpec>
+}
+
+fn req(name: str, kind: ArgKind, help: str = "") -> ArgSpec {
+    ArgSpec { name: name.clone(), kind, required: true, help: help.clone() }
+}
+
+fn opt(name: str, kind: ArgKind, help: str = "") -> ArgSpec {
+    ArgSpec { name: name.clone(), kind, required: false, help: help.clone() }
+}
+
+fn command(name: str, summary: str, move args: Vec<ArgSpec>) -> CommandSpec {
+    CommandSpec { name: name.clone(), summary: summary.clone(), args }
+}
+
+pub fn CommandSpec.usage(c: CommandSpec) -> str {
+    let out = c.name.clone()
+    for a in c.args { out.push(if a.required { " <${a.name}>" } else { " [${a.name}]" }) }
+    out
+}
+
+pub fn CommandSpec.to_json(c: CommandSpec) -> mf.core.Json {
+    let args = [
+        obj([
+            ("name", text(a.name)),
+            ("type", text(arg_kind_name(a.kind))),
+            ("required", .Bool(a.required)),
+            ("help", text(a.help)),
+        ])
+        for a in c.args
+    ]
+    obj([("name", text(c.name)), ("summary", text(c.summary)), ("usage", text(c.usage())), ("args", .List(args))])
+}
+
+fn bad(message: str) -> mf.model.EditError { mf.model.EditError { message: message.clone() } }
+
+/// An object from its members.
+fn obj(move members: Vec<(str, mf.core.Json)>) -> mf.core.Json {
+    let out = mf.core.Json.object()
+    for m in move members {
+        let (key, value) = m
+        out.set(key, value)
+    }
+    out
+}
+
+fn text(s: str) -> mf.core.Json { .Text(s.clone()) }
+
+fn texts(list: Vec<str>) -> mf.core.Json { .List([text(s) for s in list]) }
+
+fn ids_json(ids: Vec<u64>) -> mf.core.Json { .List([mf.core.Json.count(id) for id in ids]) }
+
+/// Text as it is, anything else as JSON.
+fn plain(j: mf.core.Json) -> str { j.as_text() ?? j.dump() }
+
+// ---- ids ----
+
+/// The id a value spells: a number, `12` or `#12`.
+fn id_of(v: mf.core.Json) -> Option<u64> {
+    match v {
+        .Int(n) => .Some(if n < 0 { 0u64.wrapping_sub((0 - n).to_u64()) } else { n.to_u64() })
+        .Num(n) => .Some(n.to_u64())
+        .Text(s) => {
+            let from: u64 = 0
+            while from < s.len() && s.byte(from) == '#' { from += 1 }
+            if from == s.len() { return .None }
+            for i in from..s.len() { if !mf.core.is_digit(s.byte(i)) { return .None } }
+            let digits: view str = s[from..]
+            (try std.num.parse_u64(digits)).ok()
+        }
+        _ => .None
+    }
+}
+
+/// A clip's id from its id or name.
+pub fn resolve_clip(p: mf.model.Project, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    if id_of(v) is .Some(id) {
+        if p.clip_index(id).is_some() { return id }
+        fail bad("no clip $id")
+    }
+    let name = plain(v)
+    let found: u64 = 0
+    for c in p.clips {
+        if c.name != name { continue }
+        if found != 0 { fail bad("clip name '$name' is ambiguous; use an id") }
+        found = c.id
+    }
+    if found == 0 { fail bad("no clip named '$name'") }
+    found
+}
+
+pub fn resolve_track(p: mf.model.Project, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    if id_of(v) is .Some(id) {
+        if p.track_index(id).is_some() { return id }
+        fail bad("no track $id")
+    }
+    let name = plain(v)
+    if p.track_named(name) is .Some(i) { return p.tracks[i].id }
+    fail bad("no track named '$name'")
+}
+
+/// By id, name, path or file name.
+pub fn resolve_media(p: mf.model.Project, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    if id_of(v) is .Some(id) {
+        if p.media_index(id).is_some() { return id }
+        fail bad("no media $id")
+    }
+    let name = plain(v)
+    if p.media_named(name) is .Some(i) { return p.media[i].id }
+    for m in p.media { if m.path == name || file_name(m.path) == name { return m.id } }
+    fail bad("no media named '$name'")
+}
+
+/// By id, name or `@name`.
+pub fn resolve_marker(p: mf.model.Project, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    if id_of(v) is .Some(id) {
+        if p.marker_index(id).is_some() { return id }
+        fail bad("no marker $id")
+    }
+    let given = plain(v)
+    let name: str = if given.starts_with("@") { given[1..].clone() } else { given.clone() }
+    if p.marker_named(name) is .Some(i) { return p.markers[i].id }
+    fail bad("no marker named '$name'")
+}
+
+/// A property owner: a clip by id or name, or an effect or transition by id.
+pub fn resolve_target(p: mf.model.Project, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    if id_of(v) is .Some(id) {
+        if p.clip_index(id).is_some() || p.transition_index(id).is_some() || p.effect_place(id).is_some() { return id }
+        fail bad("no clip, effect, or transition $id")
+    }
+    resolve_clip(p, v)?
+}
+
+// ---- times ----
+
+/// Adds the signed offset that starts at `s[sign]` to `base`.
+priv fn offset_time(s: str, sign: u64, base: f64, fps: f64) -> f64 fails { mf.model.EditError } {
+    let .Some(offset) = mf.core.parse_time(s[sign + 1..], fps) else { fail bad("bad offset in '$s'") }
+    if s.byte(sign) == '-' { base - offset } else { base + offset }
+}
+
+/// `@name`, `@name+2f` or `@name-0:01` in timeline seconds; none without the `@`.
+priv fn marker_time(s: str, p: mf.model.Project) -> Option<f64> fails { mf.model.EditError } {
+    if !s.starts_with("@") { return .None }
+    let sign: u64 = 1
+    while sign < s.len() && s.byte(sign) != '+' && s.byte(sign) != '-' { sign += 1 }
+    let name = s[1..sign].clone()
+    let .Some(i) = p.marker_named(name) else { fail bad("no marker named '$name'") }
+    let at = p.markers[i].time
+    if sign == s.len() { return .Some(at) }
+    .Some(offset_time(s, sign, at, p.settings.fps)?)
+}
+
+/// `NAME.start` or `NAME.end`, with an optional offset such as `bg.end+12f`; none without the suffix.
+priv fn clip_time(s: str, p: mf.model.Project) -> Option<f64> fails { mf.model.EditError } {
+    for edge in [".end", ".start"] {
+        let .Some(pos) = (try std.text.rfind(s, edge)).ok() else { continue }
+        if pos == 0 { continue }
+        let after = pos + edge.len()
+        if after < s.len() && s.byte(after) != '+' && s.byte(after) != '-' { continue }
+        let id = resolve_clip(p, text(s[0..pos].clone()))?
+        let c = p.clips[p.clip_index(id) ?? 0]
+        let t = if edge == ".end" { c.end() } else { c.start }
+        if after == s.len() { return .Some(t) }
+        return .Some(offset_time(s, after, t, p.settings.fps)?)
+    }
+    .None
+}
+
+/// An argument in the form its command reads.
+priv fn coerce_arg(a: ArgSpec, v: mf.core.Json, cwd: str, p: mf.model.Project) -> mf.core.Json fails { mf.model.EditError } {
+    match a.kind {
+        .Number => {
+            if v.is_number() { return v.clone() }
+            if v is .Text(s) { if mf.core.parse_number(s) is .Some(d) { return .Num(d) } }
+        }
+        .Int => {
+            if v is .Int(n) { return .Int(n) }
+            if v is .Num(n) { return .Int(n.to_i64()) }
+            if v is .Text(s) {
+                if mf.core.parse_number(s) is .Some(d) && d == d.to_i64().to_f64() { return .Int(d.to_i64()) }
+            }
+        }
+        .Time | .KeyTime => {
+            if v.is_number() { return v.clone() }
+            if v is .Text(s) {
+                if mf.core.parse_time(s, p.settings.fps) is .Some(t) { return .Num(t) }
+                let named = marker_time(s, p)?
+                if named.is_none() { named = clip_time(s, p)? }
+                if named is .Some(t) { return if a.kind == .Time { .Num(t) } else { obj([("timeline", .Num(t))]) } }
+            }
+        }
+        .Bool => {
+            if v is .Bool(b) { return .Bool(b) }
+            if v.as_num() is .Some(n) { return .Bool(n != 0.0) }
+            if v is .Text(s) {
+                if s == "true" || s == "1" || s == "yes" || s == "on" { return .Bool(true) }
+                if s == "false" || s == "0" || s == "no" || s == "off" { return .Bool(false) }
+            }
+        }
+        .Text => return text(plain(v))
+        .Path => {
+            if v is .Text(s) {
+                return .Text(tidy_path(if s.starts_with("/") || cwd.is_empty() { s.clone() } else { std.path.join(cwd, s) }))
+            }
+        }
+        .Value | .Json => {
+            let .Text(s) = v else { return v.clone() }
+            if (try mf.core.Json.parse(s)).ok() is .Some(j) { return j }
+            if a.kind == .Value { return v.clone() }
+        }
+        .Id => {
+            if id_of(v) is .Some(id) { return if id.to_i64().to_u64() == id { mf.core.Json.count(id) } else { v.clone() } }
+            if v.is_text() { return v.clone() }
+        }
+    }
+    fail bad("argument ${a.name}: expected ${arg_kind_name(a.kind)}, got ${plain(v)}")
+}
+
+priv fn find_arg(c: CommandSpec, name: str) -> Option<u64> {
+    for i in 0..c.args.len() { if c.args[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// A request's named arguments and positional words as one object of checked values.
+fn read_args(c: CommandSpec, request: mf.core.Json, cwd: str, p: mf.model.Project) -> mf.core.Json fails { mf.model.EditError } {
+    let raw = mf.core.Json.object()
+    if request.get("args") is .Some(given) {
+        if !given.is_object() { fail bad("args must be an object") }
+        raw = given.to_owned()
+    }
+    if request.get("argv") is .Some(words) {
+        let next: u64 = 0
+        for i in 0..words.len() {
+            let .Some(w) = words.at(i) else { continue }
+            let word = plain(w)
+            // key=value fills a named argument when the command declares the key.
+            if (try word.find("=")).ok() is .Some(eq) && eq > 0 {
+                let key = word[0..eq].clone()
+                if find_arg(c, key).is_some() {
+                    raw.set(key, text(word[eq + 1..].clone()))
+                    continue
+                }
+            }
+            while next < c.args.len() && raw.has(c.args[next].name) { next += 1 }
+            if next >= c.args.len() { fail bad("too many arguments; usage: ${c.usage()}") }
+            raw.set(c.args[next].name, w.to_owned())
+            next += 1
+        }
+    }
+    let out = mf.core.Json.object()
+    if raw is .Object(o) {
+        for i in 0..o.keys.len() {
+            let .Some(at) = find_arg(c, o.keys[i]) else { fail bad("unknown argument '${o.keys[i]}'; usage: ${c.usage()}") }
+            out.set(o.keys[i], coerce_arg(c.args[at], o.values[i], cwd, p)?)
+        }
+    }
+    for a in c.args {
+        if a.required && !out.has(a.name) { fail bad("missing argument '${a.name}'; usage: ${c.usage()}") }
+    }
+    out
+}
+
+// ---- reading checked arguments ----
+
+/// A required argument; `read_args` has checked that it is there.
+fn arg(a: mf.core.Json, name: str) -> view mf.core.Json fails { mf.model.EditError } {
+    let .Some(v) = a.get(name) else { fail bad("missing argument '$name'") }
+    v
+}
+
+fn arg_num(a: mf.core.Json, name: str) -> f64 { a.num_or(name, 0.0) }
+fn arg_text(a: mf.core.Json, name: str) -> str { a.text_or(name, "") }
+
+/// A list of names from a JSON list or comma-separated text.
+fn name_list(v: mf.core.Json, what: str) -> Vec<str> fails { mf.model.EditError } {
+    let out: Vec<str> = []
+    match v {
+        .List(items) => for item in items {
+            let .Text(s) = item else { fail bad("$what must be a list of names") }
+            out.push(s.clone())
+        }
+        .Text(s) => out = split_names(s)
+        _ => fail bad("$what must be a list of names")
+    }
+    if out.is_empty() { fail bad("$what is empty") }
+    out
+}
+
+/// The parts between commas, without the empty ones.
+fn split_names(s: str) -> Vec<str> { [part.clone() for part in s.split(",") if !part.is_empty()] }
+
+// ---- requests ----
+
+/// A request from command-line words: the command, then positional values and key=value pairs.
+pub fn request_from_words(words: Vec<str>, cwd: str) -> mf.core.Json {
+    let argv = [text(words[i]) for i in 1..std.num.max(1, words.len())]
+    obj([("cmd", text(if words.is_empty() { "" } else { words[0] })), ("argv", .List(argv)), ("cwd", text(cwd))])
+}
+
+/// Splits a line into words. Quotes group words; a backslash escapes the next character outside
+/// single quotes.
+pub fn split_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let in_word = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        i += 1
+        if c == '\\' && i < line.len() && quote != '\'' {
+            word.push_byte(line.byte(i))
+            i += 1
+            in_word = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            in_word = true
+        } else if mf.render.is_space(c) {
+            if in_word { out.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+            in_word = false
+        } else {
+            word.push_byte(c)
+            in_word = true
+        }
+    }
+    if in_word { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+/// A copy of a value, or null when it is missing.
+fn own(v: Option<view mf.core.Json>) -> mf.core.Json { if v is .Some(j) { j.to_owned() } else { .Null } }

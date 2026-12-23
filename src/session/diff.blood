@@ -1,0 +1,162 @@
+/// What changed between two versions of a project.
+namespace mf.session
+
+/// A project kept for comparison. Transcripts are reduced to their sizes, so it stays small.
+pub struct Snapshot {
+    project: mf.model.Project
+    /// Segments and words of each media source's transcript.
+    spoken: Vec<(u64, u64)>
+}
+
+/// Copies a project without its transcripts' text. `p` is the same afterwards.
+pub fn take_snapshot(mut p: mf.model.Project) -> Snapshot {
+    let kept: Vec<Option<mf.model.Transcript>> = []
+    let spoken: Vec<(u64, u64)> = []
+    for m in mut p.media {
+        let full = std.mem.replace(mut m.transcript, .None)
+        if full is .Some(t) {
+            spoken.push((t.segments.len(), t.words.len()))
+            m.transcript = .Some(mf.model.Transcript { model: t.model.clone(), segments: [], words: [] })
+        } else {
+            spoken.push((0, 0))
+        }
+        kept.push(full)
+    }
+    let timeline = std.mem.replace(mut p.timeline_transcript, .None)
+    let project = p.clone()
+    p.timeline_transcript = timeline
+    let i: u64 = 0
+    for t in move kept {
+        p.media[i].transcript = t
+        i += 1
+    }
+    Snapshot { project, spoken }
+}
+
+fn Snapshot.to_json(s: Snapshot) -> mf.core.Json {
+    let j = mf.model.project_to_json(s.project)
+    let media = [mf.model.media_to_json(m) for m in s.project.media]
+    for i in 0..media.len() {
+        let .Some(t) = s.project.media[i].transcript else { continue }
+        media[i].set("transcript", obj([
+            ("model", text(t.model)),
+            ("segments", mf.core.Json.count(s.spoken[i].0)),
+            ("words", mf.core.Json.count(s.spoken[i].1)),
+        ]))
+    }
+    j.set("media", .List(media))
+    j
+}
+
+/// Lists compared by id: the project key, what an entry is called, and its naming field.
+priv const LISTS: [(str, str, str); 7] = [
+    ("tracks", "track", "name"),
+    ("clips", "clip", "name"),
+    ("media", "media", "name"),
+    ("transitions", "transition", "type"),
+    ("signals", "signal", "name"),
+    ("markers", "marker", "name"),
+    ("masterAudio", "masterEffect", "type"),
+]
+
+priv fn has_ids(a: mf.core.Json) -> bool {
+    let .List(items) = a else { return false }
+    for e in items { if !e.has("id") { return false } }
+    true
+}
+
+/// Where each id is in a list; the first wins.
+priv fn index_ids(a: mf.core.Json) -> Map<i64, u64> {
+    let out = Map.new<i64, u64>()
+    for i in 0..a.len() {
+        if a.at(i) is .Some(e) {
+            let id = e.int_or("id", 0)
+            if !out.contains(id) { out.insert(id, i) }
+        }
+    }
+    out
+}
+
+priv fn join_path(path: str, key: str) -> str { if path.is_empty() { key.clone() } else { "$path.$key" } }
+
+/// Adds each leaf that differs under `path` to `out`. Objects compare by key and lists of objects
+/// with ids by id; anything else compares whole.
+priv fn diff_values(path: str, a: mf.core.Json, b: mf.core.Json, mut out: mf.core.Json) {
+    if a == b { return }
+    if a is .Object(x) && b is .Object(y) {
+        for i in 0..x.keys.len() {
+            let at = join_path(path, x.keys[i])
+            if b.get(x.keys[i]) is .Some(other) { diff_values(at, x.values[i], other, mut out) }
+            else { diff_values(at, x.values[i], .Null, mut out) }
+        }
+        for i in 0..y.keys.len() {
+            if !a.has(y.keys[i]) { diff_values(join_path(path, y.keys[i]), .Null, y.values[i], mut out) }
+        }
+        return
+    }
+    if has_ids(a) && has_ids(b) {
+        let old_index = index_ids(a)
+        let new_index = index_ids(b)
+        for i in 0..a.len() {
+            let .Some(e) = a.at(i) else { continue }
+            let id = e.int_or("id", 0)
+            let at = "$path[$id]"
+            if b.at(new_index.lookup(id) ?? b.len()) is .Some(other) { diff_values(at, e, other, mut out) }
+            else { diff_values(at, e, .Null, mut out) }
+        }
+        for i in 0..b.len() {
+            let .Some(e) = b.at(i) else { continue }
+            let id = e.int_or("id", 0)
+            if !old_index.contains(id) { diff_values("$path[$id]", .Null, e, mut out) }
+        }
+        return
+    }
+    out.set(path, obj([("old", a.clone()), ("new", b.clone())]))
+}
+
+priv fn diff_entry(kind: str, object: mf.core.Json, name_field: str) -> mf.core.Json {
+    let e = obj([("kind", text(kind)), ("id", .Int(object.int_or("id", 0)))])
+    if object.get(name_field) is .Some(name) { e.set("name", name.to_owned()) }
+    e
+}
+
+/// Compares two versions. Returns `{"added", "removed", "changed"}`: entries have kind, id and
+/// name, and changed ones `fields`, a map from a path such as `props.opacity` to old and new
+/// values. Changes of the project's name, settings and script have kind `project` and no id.
+pub fn diff_projects(before: Snapshot, after: Snapshot) -> mf.core.Json {
+    let a = before.to_json()
+    let b = after.to_json()
+    let none: mf.core.Json = .Null
+    let added: Vec<mf.core.Json> = []
+    let removed: Vec<mf.core.Json> = []
+    let changed: Vec<mf.core.Json> = []
+    let fields = mf.core.Json.object()
+    for key in ["name", "settings", "script"] {
+        if a.get(key) is .Some(x) && b.get(key) is .Some(y) { diff_values(key, x, y, mut fields) }
+    }
+    if fields.len() > 0 { changed.push(obj([("kind", text("project")), ("fields", fields)])) }
+    for list in LISTS {
+        let old_list: view mf.core.Json = if a.get(list.0) is .Some(x) { x } else { none }
+        let new_list: view mf.core.Json = if b.get(list.0) is .Some(x) { x } else { none }
+        let old_index = index_ids(old_list)
+        let new_index = index_ids(new_list)
+        for i in 0..old_list.len() {
+            let .Some(o) = old_list.at(i) else { continue }
+            let .Some(n) = new_list.at(new_index.lookup(o.int_or("id", 0)) ?? new_list.len()) else {
+                removed.push(diff_entry(list.1, o, list.2))
+                continue
+            }
+            let found = mf.core.Json.object()
+            diff_values("", o, n, mut found)
+            if found.len() == 0 { continue }
+            let e = diff_entry(list.1, n, list.2)
+            e.set("fields", found)
+            changed.push(e)
+        }
+        for i in 0..new_list.len() {
+            let .Some(n) = new_list.at(i) else { continue }
+            if !old_index.contains(n.int_or("id", 0)) { added.push(diff_entry(list.1, n, list.2)) }
+        }
+    }
+    obj([("added", .List(added)), ("removed", .List(removed)), ("changed", .List(changed))])
+}

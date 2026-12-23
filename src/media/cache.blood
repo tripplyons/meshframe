@@ -1,0 +1,154 @@
+/// Decoded media shared by the renderer and the mixer: recent video frames, a few decoders per
+/// file, and whole decoded audio.
+namespace mf.media
+
+priv const DECODERS_PER_FILE: u64 = 2
+/// Seconds a decoder may run forward instead of seeking.
+priv const FORWARD_REACH: f64 = 2.0
+
+priv struct CachedFrame {
+    path: str
+    index: i64
+    image: mf.render.Image
+    used: u64
+}
+
+priv struct DecoderSlot {
+    path: str
+    decoder: VideoDecoder
+    used: u64
+}
+
+priv struct AudioEntry {
+    path: str
+    buffer: AudioBuffer
+}
+
+pub struct MediaCache {
+    budget: u64
+    bytes: u64
+    clock: u64
+    frames: Vec<CachedFrame>
+    decoders: Vec<DecoderSlot>
+    audio: Vec<AudioEntry>
+    errors: std.Map<str, str>
+}
+
+pub fn MediaCache.new(budget: u64) -> MediaCache {
+    MediaCache { budget, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], errors: std.Map.new() }
+}
+
+/// Decodes the frame shown at source time t, scaled to fit max_w x max_h. The answer is for
+/// `image`, and holds until the next call. None when the file cannot be decoded or t is past the end.
+pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, max_w: i64, max_h: i64) -> Option<u64> needs { mf.native.Av } {
+    if !m.has_video || m.path.is_empty() { return .None }
+    let fps = if m.fps > 0.0 { m.fps } else { 30.0 }
+    let still = m.kind is .Image
+    let t = if still || time < 0.0 { 0.0 } else { time }
+    let size = if m.width > 0 && m.height > 0 { output_size(m.width, m.height, max_w, max_h) } else { (max_w, max_h) }
+    let index = if still { 0 } else { (t * fps + 1e-4).floor().to_i64() }
+    c.clock += 1
+    for i in 0..c.frames.len() {
+        let f = c.frames[i]
+        if f.index == index && f.image.w == size.0 && f.image.h == size.1 && f.path == m.path {
+            c.frames[i].used = c.clock
+            return .Some(i)
+        }
+    }
+    if c.errors.contains_str(m.path) { return .None }
+    let .Some(slot) = c.decoder_for(m.path, size.0, size.1, max_w, max_h, t) else { return .None }
+    c.decoders[slot].used = c.clock
+    let .Some(image) = c.decoders[slot].decoder.frame_at(if still { 0.0 } else { (index.to_f64() + 0.5) / fps }) else { return .None }
+    c.bytes += image.px.len()
+    while c.bytes > c.budget && !c.frames.is_empty() {
+        let oldest: u64 = 0
+        for i in 1..c.frames.len() { if c.frames[i].used < c.frames[oldest].used { oldest = i } }
+        c.bytes -= c.frames[oldest].image.px.len()
+        let _ = try c.frames.swap_remove(oldest)
+    }
+    c.frames.push(CachedFrame { path: m.path.clone(), index, image, used: c.clock })
+    .Some(c.frames.len() - 1)
+}
+
+/// A frame `frame` found.
+pub fn MediaCache.image(c: MediaCache, i: u64) -> view mf.render.Image { c.frames[i].image }
+
+priv fn MediaCache.decoder_for(mut c: MediaCache, path: str, w: i64, h: i64, max_w: i64, max_h: i64, t: f64) -> Option<u64> needs { mf.native.Av } {
+    let best: Option<u64> = .None
+    let best_at: f64 = 0.0
+    let oldest: Option<u64> = .None
+    let oldest_use: u64 = 0
+    let count: u64 = 0
+    for i in 0..c.decoders.len() {
+        let s = c.decoders[i]
+        if s.decoder.w != w || s.decoder.h != h || s.path != path { continue }
+        count += 1
+        let at = s.decoder.position
+        if t + 1e-6 >= at && t <= at + FORWARD_REACH && (best.is_none() || at > best_at) {
+            best = .Some(i)
+            best_at = at
+        }
+        if oldest.is_none() || s.used < oldest_use {
+            oldest = .Some(i)
+            oldest_use = s.used
+        }
+    }
+    if best.is_some() { return best }
+    if count >= DECODERS_PER_FILE { return oldest }
+    let opened = try VideoDecoder.open(path, max_w, max_h)
+    match move opened {
+        .Ok(decoder) => {
+            c.decoders.push(DecoderSlot { path: path.clone(), decoder, used: 0 })
+            .Some(c.decoders.len() - 1)
+        }
+        .Err(e) => {
+            c.errors.insert(path.clone(), e.message.clone())
+            .None
+        }
+    }
+}
+
+/// Decodes a file's audio, or finds it decoded. The answer is for `buffer`, and holds until `forget`.
+pub fn MediaCache.audio(mut c: MediaCache, m: mf.model.MediaSource, rate: i64) -> Option<u64> needs { mf.native.Av } {
+    if !m.has_audio || m.path.is_empty() { return .None }
+    for i in 0..c.audio.len() {
+        if c.audio[i].buffer.rate == rate && c.audio[i].path == m.path { return .Some(i) }
+    }
+    if c.errors.contains_str(m.path) { return .None }
+    let decoded = try decode_audio(m.path, rate)
+    match move decoded {
+        .Ok(buffer) => {
+            c.audio.push(AudioEntry { path: m.path.clone(), buffer })
+            .Some(c.audio.len() - 1)
+        }
+        .Err(e) => {
+            c.errors.insert(m.path.clone(), e.message.clone())
+            .None
+        }
+    }
+}
+
+pub fn MediaCache.buffer(c: MediaCache, i: u64) -> view AudioBuffer { c.audio[i].buffer }
+
+/// The last decode error for a path, or empty.
+pub fn MediaCache.error(c: MediaCache, path: str) -> str { c.errors.get_cloned_str(path) ?? "" }
+
+/// Drops everything decoded from one file, so the next request reads it again.
+pub fn MediaCache.forget(mut c: MediaCache, path: str) needs { mf.native.Av } {
+    c.frames.retain { f => f.path != path }
+    c.bytes = 0
+    for f in c.frames { c.bytes += f.image.px.len() }
+    for i in 0..c.decoders.len() { if c.decoders[i].path == path { c.decoders[i].decoder.close() } }
+    c.decoders.retain { s => s.path != path }
+    c.audio.retain { a => a.path != path }
+    let _ = c.errors.remove(path)
+}
+
+pub fn MediaCache.clear(mut c: MediaCache) needs { mf.native.Av } {
+    for i in 0..c.decoders.len() { c.decoders[i].decoder.close() }
+    c.decoders.clear()
+    c.frames.clear()
+    c.audio.clear()
+    c.errors.clear()
+    c.bytes = 0
+}

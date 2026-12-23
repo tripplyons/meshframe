@@ -1,0 +1,226 @@
+/// Captions from the speech heard on the timeline, as SubRip or WebVTT text.
+namespace mf.model
+
+/// One caption on screen: one or two lines from start to end, in timeline time.
+@derive(Eq, Show)
+pub struct Caption {
+    pub start: f64
+    pub end: f64
+    pub lines: Vec<str>
+}
+
+/// A whole word to respell, such as VLLM to vLLM.
+@derive(Eq, Show)
+pub struct Respelling {
+    pub from: str
+    pub to: str
+}
+
+pub struct CaptionOptions {
+    /// Most characters on a line; a caption has up to two lines.
+    pub line_length: i64 = 42
+    pub replace: Vec<Respelling> = []
+}
+
+priv struct HeardWord { text: str, start: f64, end: f64 }
+
+/// Words from `a` up to `b`.
+@derive(Copy)
+priv struct WordRange { a: u64, b: u64 }
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || mf.core.is_digit(c) || c >= 128
+}
+
+/// Replaces `from` where it stands as a whole word, so "VLLM's" and "VLLM," change but "VLLMs"
+/// does not.
+priv fn respell_one(word: str, r: Respelling) -> str {
+    let w = word.clone()
+    if r.from.is_empty() { return w }
+    let from = 0u64
+    while (try w.find_from(r.from, from)).ok() is .Some(at) {
+        let end = at + r.from.len()
+        let before = at == 0 || (!is_word_byte(w.byte(at - 1)) && w.byte(at - 1) != '.')
+        let after = end == w.len() || !is_word_byte(w.byte(end))
+        if before && after {
+            let head: view str = w[0..at]
+            let tail: view str = w[end..]
+            let next: str = "$head${r.to}$tail"
+            w = next
+            from = at + r.to.len()
+        } else {
+            from = end
+        }
+    }
+    w
+}
+
+priv fn respell(word: str, replace: Vec<Respelling>) -> str {
+    let w = word.clone()
+    for r in replace { w = respell_one(w, r) }
+    w
+}
+
+priv fn last_byte(s: str) -> u8 { s.byte(s.len() - 1) }
+
+priv fn is_clause_end(c: u8) -> bool { c == ',' || c == ';' || c == ':' }
+
+/// Length of words `a` up to `b` joined by spaces.
+priv fn words_length(ws: Vec<HeardWord>, a: u64, b: u64) -> u64 {
+    let n: u64 = if b > a { b - a - 1 } else { 0 }
+    for i in a..b { n += ws[i].text.len() }
+    n
+}
+
+priv fn join_words(ws: Vec<HeardWord>, a: u64, b: u64) -> str {
+    let out: str = ""
+    for i in a..b {
+        if i > a { out.push(" ") }
+        out.push(ws[i].text)
+    }
+    out
+}
+
+/// The words as one line, or two split where the longer line is shortest; empty when they don't fit.
+priv fn fit_lines(ws: Vec<HeardWord>, a: u64, b: u64, width: u64) -> Vec<str> {
+    if words_length(ws, a, b) <= width { return [join_words(ws, a, b)] }
+    let best: u64 = 0
+    let shortest = width + 1
+    for i in a + 1..b {
+        let longest = std.num.max(words_length(ws, a, i), words_length(ws, i, b))
+        if longest < shortest { best = i; shortest = longest }
+    }
+    if shortest > width { return [] }
+    [join_words(ws, a, best), join_words(ws, best, b)]
+}
+
+/// Splits words `a` up to `b` into `n` parts of about equal length, ending a part early at a comma
+/// once it is most of the way there. Returns where each part ends.
+priv fn split_evenly(ws: Vec<HeardWord>, a: u64, b: u64, n: u64) -> Vec<u64> {
+    let target = words_length(ws, a, b).to_f64() / n.to_f64()
+    let ends: Vec<u64> = []
+    let from = a
+    for i in a..b {
+        if i > from && ends.len() + 1 < n {
+            let size = words_length(ws, from, i).to_f64()
+            let full = size + ws[i].text.len().to_f64() > target * 1.15
+            if full || (size >= target * 0.7 && is_clause_end(last_byte(ws[i - 1].text))) {
+                ends.push(i)
+                from = i
+            }
+        }
+    }
+    ends.push(b)
+    ends
+}
+
+/// The words each media clip on an unmuted audio track plays, in timeline time and order.
+priv fn heard_words(p: Project, replace: Vec<Respelling>) -> Vec<HeardWord> {
+    let words: Vec<HeardWord> = []
+    for c in p.clips {
+        if c.kind != .Media || c.speed <= 0.0 { continue }
+        let .Some(t) = p.track_index(c.track) else { continue }
+        let .Some(m) = p.media_index(c.media) else { continue }
+        if p.tracks[t].kind != .Audio || p.tracks[t].muted { continue }
+        if p.media[m].transcript is .Some(speech) {
+            let from = c.source_in
+            let to = c.source_in + c.duration * c.speed
+            for w in speech.words {
+                let mid = (w.start + w.end) / 2.0
+                if mid < from || mid >= to { continue }
+                let text = respell(w.text, replace)
+                if text.is_empty() { continue }
+                words.push(HeardWord {
+                    text,
+                    start: c.start + (mf.core.clamp(w.start, from, to) - from) / c.speed,
+                    end: c.start + (mf.core.clamp(w.end, from, to) - from) / c.speed,
+                })
+            }
+        }
+    }
+    words.sort_by { a, b => order(a.start, b.start) }
+    words
+}
+
+/// Sentences end at `.`, `?` or `!`, or at a pause; a pause inside a clause must be longer.
+priv fn sentences_of(words: Vec<HeardWord>) -> Vec<WordRange> {
+    let out: Vec<WordRange> = []
+    let a: u64 = 0
+    for i in 0..words.len() {
+        let last = i + 1 == words.len()
+        let end = last_byte(words[i].text)
+        let gap = if last { 0.0 } else { words[i + 1].start - words[i].end }
+        // As in the C++ version, a pause after a comma counts sooner than one without.
+        let pause: f64 = if is_clause_end(end) { 0.5 } else { 1.0 }
+        if last || end == '.' || end == '?' || end == '!' || gap > pause {
+            out.push(WordRange { a, b: i + 1 })
+            a = i + 1
+        }
+    }
+    out
+}
+
+/// A sentence as `n` captions, or none when some part doesn't fit on two lines.
+priv fn sentence_parts(words: Vec<HeardWord>, r: WordRange, n: u64, width: u64) -> Option<Vec<Caption>> {
+    let parts: Vec<Caption> = []
+    let from = r.a
+    for e in split_evenly(words, r.a, r.b, n) {
+        let lines = fit_lines(words, from, e, width)
+        if lines.is_empty() {
+            // A single word too long for a line still gets a caption.
+            if e - from > 1 { return .None }
+            lines.push(join_words(words, from, e))
+        }
+        parts.push(Caption { start: words[from].start, end: words[e - 1].end, lines })
+        from = e
+    }
+    .Some(parts)
+}
+
+/// Captions for the transcript words of each media clip on an unmuted audio track, placed where
+/// the clip plays them. A long sentence splits into even parts, at a comma when one is near.
+pub fn timeline_captions(p: Project, o: CaptionOptions) -> Vec<Caption> {
+    let replace = o.replace.clone()
+    replace.sort_by { a, b => a.from.cmp(b.from) }
+    let words = heard_words(p, replace)
+    let width: u64 = if o.line_length > 8 { o.line_length.to_u64() } else { 8 }
+    let out: Vec<Caption> = []
+    for r in sentences_of(words) {
+        let n: u64 = 1
+        loop {
+            if sentence_parts(words, r, n, width) is .Some(parts) {
+                for c in parts { out.push(c.clone()) }
+                break
+            }
+            n += 1
+        }
+    }
+    for i in 0..out.len() {
+        let held = out[i].end + 0.3
+        out[i].end = if i + 1 < out.len() { std.f64.min(held, out[i + 1].start) } else { held }
+    }
+    out
+}
+
+priv fn pad3(n: i64) -> str { if n < 10 { "00$n" } else if n < 100 { "0$n" } else { "$n" } }
+
+priv fn caption_stamp(t: f64, vtt: bool) -> str {
+    let ms = mf.core.lround(std.f64.max(0.0, t) * 1000.0)
+    let point: str = if vtt { "." } else { "," }
+    "${mf.core.pad2(ms / 3600000)}:${mf.core.pad2(ms / 60000 % 60)}:${mf.core.pad2(ms / 1000 % 60)}$point${pad3(ms % 1000)}"
+}
+
+/// SubRip text, or WebVTT when `vtt` is set.
+pub fn format_captions(captions: Vec<Caption>, vtt: bool) -> str {
+    let out: str = if vtt { "WEBVTT\n\n" } else { "" }
+    for i in 0..captions.len() {
+        if !vtt { out.push("${i + 1}\n") }
+        out.push("${caption_stamp(captions[i].start, vtt)} --> ${caption_stamp(captions[i].end, vtt)}\n")
+        for line in captions[i].lines {
+            out.push(line)
+            out.push("\n")
+        }
+        out.push("\n")
+    }
+    out
+}

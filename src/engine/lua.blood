@@ -1,0 +1,245 @@
+/// The LuaJIT state: calls into the prelude, values in and out, and coroutines to run code in.
+namespace mf.engine
+
+priv const REGISTRY: i32 = -10000
+priv const LUA_NUMBER: i32 = 3
+priv const LUA_STRING: i32 = 4
+priv const LUA_TABLE: i32 = 5
+priv const LUA_FUNCTION: i32 = 6
+
+/// Status of a resumed coroutine.
+pub const LUA_DONE: i32 = 0
+pub const LUA_YIELDED: i32 = 1
+
+priv struct LuaThread {
+    co: u64
+    ref_id: i32
+}
+
+pub struct LuaState {
+    pub l: u64
+    /// Registry slots of the prelude's table, its time context and the current script's functions.
+    driver: i32
+    ctx: i32
+    fns: i32
+    /// Coroutines by nesting depth, reused between calls.
+    threads: Vec<LuaThread>
+    depth: u64
+    jit: bool
+}
+
+/// An argument for a prelude function.
+pub enum LuaArg {
+    Nil
+    Num(f64)
+    Flag(bool)
+    Text(str)
+    /// A function by its number in the current script.
+    Fn(i64)
+}
+
+pub fn LuaState.new() -> LuaState needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    let l = mf.native.Lua.newstate()
+    mf.native.Lua.openlibs(l)
+    let s = LuaState { l, driver: 0, ctx: 0, fns: 0, threads: [], depth: 0, jit: true }
+    let rc = mf.native.Lua.loadbuffer(l, PRELUDE, mf.native.c_text("=prelude"))
+    // The prelude is part of the program, so it always loads.
+    assert rc == 0 && mf.native.Lua.pcall(l, 0, 1, 0) == 0
+    mf.native.Lua.pushvalue(l, -1)
+    s.driver = mf.native.Lua.ref_top(l, REGISTRY)
+    mf.native.Lua.getfield(l, -1, mf.native.c_text("ctx"))
+    s.ctx = mf.native.Lua.ref_top(l, REGISTRY)
+    mf.native.Lua.getfield(l, -1, mf.native.c_text("fns"))
+    s.fns = mf.native.Lua.ref_top(l, REGISTRY)
+    mf.native.Lua.settop(l, 0)
+    for e in move mf.core.ease_presets() {
+        let _ = try s.call("add_ease", [.Text(e.name.clone()), .Num(e.x1.to_f64()), .Num(e.y1.to_f64()), .Num(e.x2.to_f64()), .Num(e.y2.to_f64())], 0)
+    }
+    s
+}
+
+pub fn LuaState.close(mut s: LuaState) needs { mf.native.Lua } {
+    if s.l != 0 { mf.native.Lua.close(s.l) }
+    s.l = 0
+    s.threads.clear()
+}
+
+/// The string at a stack index, or empty.
+pub fn lua_text(l: u64, i: i32) -> str needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    let len: [u64; 1] = [0]
+    let p = mf.native.Lua.tolstring(l, i, mut len)
+    if p == 0 || len[0] == 0 { return "" }
+    let v = Vec.zeroed_u8(len[0])
+    let _ = mf.native.Mem.copy_out(mut v, p, len[0])
+    std.text.from_utf8_lossy(v)
+}
+
+/// A color channel from the table at `i`: field `name`, else item `at`.
+priv fn lua_channel(l: u64, i: i32, name: [u8], at: i32) -> Option<f32> needs { mf.native.Lua } {
+    mf.native.Lua.getfield(l, i, name)
+    if mf.native.Lua.kind(l, -1) == 0 {
+        mf.native.Lua.settop(l, -2)
+        mf.native.Lua.rawgeti(l, i, at)
+    }
+    let v: Option<f32> = if mf.native.Lua.kind(l, -1) == LUA_NUMBER { .Some(mf.native.Lua.tonumber(l, -1).to_f32()) } else { .None }
+    mf.native.Lua.settop(l, -2)
+    v
+}
+
+/// The value at a positive stack index.
+pub fn lua_value(l: u64, i: i32) -> mf.core.Value needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    let k = mf.native.Lua.kind(l, i)
+    if k == LUA_NUMBER { return .Number(mf.native.Lua.tonumber(l, i)) }
+    if k == 1 { return .Number(if mf.native.Lua.toboolean(l, i) != 0 { 1.0 } else { 0.0 }) }
+    if k == LUA_STRING { return .Text(lua_text(l, i)) }
+    if k == LUA_TABLE {
+        let r = lua_channel(l, i, ['r', 0], 1)
+        let g = lua_channel(l, i, ['g', 0], 2)
+        let b = lua_channel(l, i, ['b', 0], 3)
+        let a = lua_channel(l, i, ['a', 0], 4)
+        if r is .Some(cr) && g is .Some(cg) && b is .Some(cb) { return .Color(mf.core.Color { r: cr, g: cg, b: cb, a: a ?? 1.0 }) }
+        return .Text("<table>")
+    }
+    .None
+}
+
+pub fn lua_push(l: u64, v: mf.core.Value) needs { mf.native.Lua } {
+    match v {
+        .None => mf.native.Lua.pushnil(l)
+        .Number(d) => mf.native.Lua.pushnumber(l, d)
+        .Text(s) => mf.native.Lua.pushlstring(l, s)
+        .Color(c) => {
+            mf.native.Lua.createtable(l, 0, 4)
+            mf.native.Lua.pushnumber(l, c.r.to_f64())
+            mf.native.Lua.setfield(l, -2, ['r', 0])
+            mf.native.Lua.pushnumber(l, c.g.to_f64())
+            mf.native.Lua.setfield(l, -2, ['g', 0])
+            mf.native.Lua.pushnumber(l, c.b.to_f64())
+            mf.native.Lua.setfield(l, -2, ['b', 0])
+            mf.native.Lua.pushnumber(l, c.a.to_f64())
+            mf.native.Lua.setfield(l, -2, ['a', 0])
+        }
+    }
+}
+
+priv fn LuaState.push_arg(s: LuaState, l: u64, a: LuaArg) needs { mf.native.Lua } {
+    match a {
+        .Nil => mf.native.Lua.pushnil(l)
+        .Num(d) => mf.native.Lua.pushnumber(l, d)
+        .Flag(b) => mf.native.Lua.pushboolean(l, if b { 1 } else { 0 })
+        .Text(t) => mf.native.Lua.pushlstring(l, t)
+        .Fn(n) => {
+            mf.native.Lua.rawgeti(l, REGISTRY, s.fns)
+            mf.native.Lua.rawgeti(l, -1, n.to_i32())
+            mf.native.Lua.remove(l, -2)
+        }
+    }
+}
+
+/// Calls a prelude function on the main thread. Its results are on the main stack from index 1.
+pub fn LuaState.call(s: LuaState, name: str, args: Vec<LuaArg>, results: i32) needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } fails { ScriptFailure } {
+    let l = s.l
+    mf.native.Lua.settop(l, 0)
+    mf.native.Lua.rawgeti(l, REGISTRY, s.driver)
+    mf.native.Lua.getfield(l, 1, mf.native.c_text(name))
+    mf.native.Lua.remove(l, 1)
+    for a in args { s.push_arg(l, a) }
+    if mf.native.Lua.pcall(l, args.len().to_i32(), results, 0) != 0 { fail ScriptFailure { message: lua_text(l, -1) } }
+}
+
+/// Starts a new script environment and forgets the old one's functions.
+pub fn LuaState.begin_script(mut s: LuaState) needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    let _ = try s.call("begin_script", [], 0)
+    mf.native.Lua.unref(s.l, REGISTRY, s.fns)
+    mf.native.Lua.rawgeti(s.l, REGISTRY, s.driver)
+    mf.native.Lua.getfield(s.l, -1, mf.native.c_text("fns"))
+    s.fns = mf.native.Lua.ref_top(s.l, REGISTRY)
+    mf.native.Lua.settop(s.l, 0)
+}
+
+/// Calls a loader (`compile`, `load` or `load_chunk`): the function's number.
+pub fn LuaState.load(s: LuaState, loader: str, args: Vec<LuaArg>) -> i64 needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } fails { ScriptFailure } {
+    s.call(loader, args, 2)?
+    if mf.native.Lua.kind(s.l, 1) != LUA_NUMBER { fail ScriptFailure { message: lua_text(s.l, 2) } }
+    mf.native.Lua.tonumber(s.l, 1).to_i64()
+}
+
+/// A declared function's number: `list` is signals, generators or synths.
+pub fn LuaState.find(s: LuaState, list: str, name: str) -> Option<i64> needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    if (try s.call("find", [.Text(list.clone()), .Text(name.clone())], 1)).ok().is_none() { return .None }
+    if mf.native.Lua.kind(s.l, 1) != LUA_NUMBER { return .None }
+    .Some(mf.native.Lua.tonumber(s.l, 1).to_i64())
+}
+
+/// A coroutine to run code in, with an empty stack. Give it back with `release`.
+pub fn LuaState.acquire(mut s: LuaState) -> u64 needs { mf.native.Lua } {
+    if s.depth == s.threads.len() {
+        let co = mf.native.Lua.newthread(s.l)
+        let ref_id = mf.native.Lua.ref_top(s.l, REGISTRY)
+        s.threads.push(LuaThread { co, ref_id })
+    }
+    s.depth += 1
+    s.threads[s.depth - 1].co
+}
+
+/// `alive` is false after an error or an abandoned call, which leave the coroutine unusable.
+pub fn LuaState.release(mut s: LuaState, alive: bool) needs { mf.native.Lua } {
+    s.depth -= 1
+    if alive {
+        mf.native.Lua.settop(s.threads[s.depth].co, 0)
+        return
+    }
+    // Deeper coroutines are idle, so they can go as well.
+    while s.threads.len() > s.depth {
+        if s.threads.try_pop() is .Some(t) { mf.native.Lua.unref(s.l, REGISTRY, t.ref_id) }
+    }
+}
+
+/// Pushes a value or function from the current script. False when it is a plain value.
+pub fn LuaState.push_fn(s: LuaState, co: u64, n: i64) -> bool needs { mf.native.Lua } {
+    s.push_arg(co, .Fn(n))
+    mf.native.Lua.kind(co, -1) == LUA_FUNCTION
+}
+
+pub fn LuaState.push_driver(s: LuaState, co: u64, name: str) needs { mf.native.Lua } {
+    mf.native.Lua.rawgeti(co, REGISTRY, s.driver)
+    mf.native.Lua.getfield(co, -1, mf.native.c_text(name))
+    mf.native.Lua.remove(co, -2)
+}
+
+/// Resumes a coroutine with a time context and a limit in seconds. Only interpreted code checks the
+/// limit, so `jit` is for code that is worth compiling. Returns its status and whether it read the
+/// time.
+pub fn LuaState.resume(mut s: LuaState, co: u64, args: i32, time: [f64; 3], seconds: f64, jit: bool) -> (i32, bool) needs { mf.native.Lua } {
+    let l = s.l
+    if s.jit != jit {
+        mf.native.Lua.jit(l, if jit { 1 } else { 0 })
+        s.jit = jit
+    }
+    mf.native.Lua.rawgeti(l, REGISTRY, s.ctx)
+    for i in 0..3u64 {
+        mf.native.Lua.pushnumber(l, time[i])
+        mf.native.Lua.rawseti(l, -2, i.to_i32() + 1)
+    }
+    mf.native.Lua.pushboolean(l, 0)
+    mf.native.Lua.rawseti(l, -2, 4)
+    mf.native.Lua.budget(l, seconds)
+    let rc = mf.native.Lua.resume(co, args)
+    mf.native.Lua.budget(l, 0.0)
+    mf.native.Lua.rawgeti(l, -1, 4)
+    let read = mf.native.Lua.toboolean(l, -1) != 0
+    mf.native.Lua.settop(l, -3)
+    (rc, read)
+}
+
+/// The log lines printed since the last call.
+pub fn LuaState.take_logs(s: LuaState) -> Vec<str> needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+    let out: Vec<str> = []
+    if (try s.call("take_logs", [], 2)).ok().is_none() { return out }
+    for i in 0..mf.native.Lua.tonumber(s.l, 2).to_i32() {
+        mf.native.Lua.rawgeti(s.l, 1, i + 1)
+        out.push(lua_text(s.l, -1))
+        mf.native.Lua.settop(s.l, -2)
+    }
+    out
+}
