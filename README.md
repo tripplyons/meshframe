@@ -1,6 +1,6 @@
-<img src="assets/icon.svg" width="64" height="64" alt="">
-
 # meshframe
+
+https://github.com/user-attachments/assets/1a89d097-63ba-4649-a87b-7ae118956c0e
 
 meshframe edits video and vector animation from the command line, built on
 reactive values. Every property is a constant, a keyframe curve, or a Lua
@@ -13,9 +13,8 @@ render, and export videos. This branch is written in
 has the C++ version with the editor.
 
 An agent can also write a whole video as one Lua script, with scenes, transitions,
-textures, and a generated soundtrack.
-[`examples/opus-intro.lua`](examples/opus-intro.lua) is a 38-second intro made
-that way:
+textures, and a generated soundtrack. The video above comes from
+[`examples/opus-intro.lua`](examples/opus-intro.lua):
 
 ```sh
 meshframe-cli build examples/opus-intro.lua
