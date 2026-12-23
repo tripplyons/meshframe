@@ -13,9 +13,7 @@ pub enum DrawCmd {
     Rect { x: f32, y: f32, w: f32, h: f32, color: mf.core.Color }
     Circle { x: f32, y: f32, r: f32, color: mf.core.Color }
     Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: mf.core.Color }
-    /// `align` is how much of the text's width lies left of x: 0, 0.5 or 1. No face is the plain font.
-    /// Text with a turn, in radians around (x, y), may also start between pixels.
-    Text { text: str, x: f32, y: f32, size: f32, color: mf.core.Color, face: Option<u64>, align: f32, turn: Option<f32> }
+    Text(TextRun)
     /// A line through flat x, y pairs, with round corners and ends.
     Stroke { points: Vec<f32>, width: f32, closed: bool, color: mf.core.Color }
     /// A rectangle with rounded corners.
@@ -29,6 +27,35 @@ pub enum DrawCmd {
     Poly { points: Vec<f32>, color: mf.core.Color }
     /// A polygon with a figure's shade, texture and soft edge.
     Textured { points: Vec<f32>, figure: Figure }
+    Picture(Picture)
+    /// Commands drawn as one layer, which then goes over what is there.
+    Group { cmds: Vec<DrawCmd>, opacity: f32, clip: Option<Box4> }
+}
+
+/// Left, top, right and bottom.
+@derive(Copy)
+pub struct Box4 {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+}
+
+/// One line of text in a generator.
+pub struct TextRun {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub size: f32
+    pub color: mf.core.Color
+    /// None is the plain font.
+    pub face: Option<u64> = .None
+    /// How much of the text's width lies left of x: 0, 0.5 or 1.
+    pub align: f32 = 0.0
+    pub tracking: f32 = 0.0
+    pub anchor: TextAnchor = .Top
+    /// Radians around (x, y). Text with a turn, even of 0, may start between pixels.
+    pub turn: Option<f32> = .None
 }
 
 /// Signed-area coverage over a clipped box, as font-rs does it.
@@ -164,27 +191,41 @@ pub fn fill_polygon(mut dst: Image, pts: Vec<Vec2>, color: mf.core.Color) {
     cov.fill(mut dst, color)
 }
 
-/// Averages runs of 2r + 1 values along rows or columns, taking what is outside as 0.
-priv fn box_blur(mut m: Vec<f32>, w: u64, h: u64, r: u64, rows: bool) {
-    let n = if rows { w } else { h }
-    let step: u64 = if rows { 1 } else { w }
+/// Values in rows of `w` that threads can share, at least 8 rows each.
+priv fn value_chunk(w: u64, h: u64) -> u64 { std.num.max(8, h / 48 + 1) * w }
+
+/// Averages runs of 2r + 1 values along rows, taking what is outside as 0.
+priv fn mean_rows(mut m: Vec<f32>, w: u64, h: u64, r: u64) needs { std.tasks.Tasks } {
     let k = 1.0 / (2 * r + 1).to_f32()
-    let line: Vec<f32> = Vec.filled(n, 0.0)
-    for j in 0..if rows { h } else { w } {
-        let base = if rows { j * w } else { j }
-        for i in 0..n { line[i] = m[base + i * step] }
-        let sum: f32 = 0.0
-        for i in 0..std.num.min(r, n) { sum += line[i] }
-        for i in 0..n {
-            if i + r < n { sum += line[i + r] }
-            if i > r { sum -= line[i - r - 1] }
-            m[base + i * step] = sum * k
+    std.tasks.par_for_chunks_mut(mut m, value_chunk(w, h), { ci, mut part =>
+        let line: Vec<f32> = Vec.filled(w, 0.0)
+        for j in 0..part.len() / w {
+            let base = j * w
+            for i in 0..w { line[i] = part[base + i] }
+            let sum: f32 = 0.0
+            for i in 0..std.num.min(r, w) { sum += line[i] }
+            for i in 0..w {
+                if i + r < w { sum += line[i + r] }
+                if i > r { sum -= line[i - r - 1] }
+                part[base + i] = sum * k
+            }
         }
-    }
+    })
+}
+
+/// Rows as columns.
+priv fn flipped(m: Vec<f32>, w: u64, h: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    let chunk = value_chunk(h, w)
+    std.tasks.par_for_chunks_mut(mut out, chunk, { ci, mut part =>
+        let first = ci * chunk / h
+        for x in 0..part.len() / h { for y in 0..h { part[x * h + y] = m[y * w + first + x] } }
+    })
+    out
 }
 
 /// Fills a polygon with a figure's shade. Its edge may be soft.
-priv fn paint_polygon(mut dst: Image, pts: Vec<Vec2>, f: Figure) {
+priv fn paint_polygon(mut dst: Image, pts: Vec<Vec2>, f: Figure) needs { std.tasks.Tasks } {
     if pts.len() < 3 || dst.is_empty() { return }
     let p = f.p
     let lo = pts[0]
@@ -214,19 +255,31 @@ priv fn paint_polygon(mut dst: Image, pts: Vec<Vec2>, f: Figure) {
         }
     }
     if r > 0 {
-        for pass in 0..6u64 { box_blur(mut mask, cw, ch, r.to_u64(), pass % 2 == 0) }
+        for _ in 0..3u64 {
+            mean_rows(mut mask, cw, ch, r.to_u64())
+            let turned = flipped(mask, cw, ch)
+            mean_rows(mut turned, ch, cw, r.to_u64())
+            mask = flipped(turned, ch, cw)
+        }
     }
-    for y in 0..c.h {
-        let py = c.y0 + y
-        if py < 0 || py >= dst.h { continue }
-        for x in 0..c.w {
-            let px = c.x0 + x
-            if px < 0 || px >= dst.w { continue }
+    let dw = dst.w
+    let chunk = row_chunk(dw, dst.h)
+    let chunk_rows = chunk.to_i64() / (dw * 4)
+    let at = Bounds { x0: c.x0, y0: c.y0, x1: c.x0 + c.w, y1: c.y0 + c.h }
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows => mask_rows(mut rows, ci.to_i64() * chunk_rows, dw, mask, at, f) })
+}
+
+/// Lays a figure's shade over the rows of an image from `first` on, by how much of each pixel `mask` covers.
+priv fn mask_rows(mut rows: [u8], first: i64, w: i64, mask: Vec<f32>, b: Bounds, f: Figure) {
+    let p = f.p
+    let last = std.num.min(b.y1, first + rows.len().to_i64() / (w * 4))
+    for py in std.num.max(b.y0, first)..last {
+        for px in std.num.max(b.x0, 0)..std.num.min(b.x1, w) {
             let cx = px.to_f32() + 0.5
             let cy = py.to_f32() + 0.5
             let cut = std.f32.max(std.f32.max(p[8] - cx, cx - p[10]), std.f32.max(p[9] - cy, cy - p[11]))
-            let cov = mask[(y * c.w + x).to_u64()] * unit32(0.5 - cut)
-            if cov > 0.002 { shade_pixel(mut dst, dst.at(px, py), p, px, py, cov) }
+            let cov = mask[((py - b.y0) * (b.x1 - b.x0) + px - b.x0).to_u64()] * unit32(0.5 - cut)
+            if cov > 0.002 { shade_pixel(mut rows, (((py - first) * w + px) * 4).to_u64(), p, px, py, cov) }
         }
     }
 }
@@ -378,23 +431,27 @@ fn line_points(x1: f32, y1: f32, x2: f32, y2: f32, width: f32) -> Vec<Vec2> {
 }
 
 /// Draws a generator's commands, scaling project coordinates by `s`.
-pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, s: f32) needs { mf.native.Ft } {
+pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft } {
     for cmd in cmds {
         match cmd {
             .Clear(c) => fill(mut dst, c)
             .Rect { x, y, w, h, color } => fill_rect(mut dst, x * s, y * s, w * s, h * s, color)
             .Circle { x, y, r, color } => fill_polygon(mut dst, circle_points(x * s, y * s, r * s), color)
             .Line { x1, y1, x2, y2, width, color } => fill_polygon(mut dst, line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s), color)
-            .Text { text, x, y, size, color, face, align, turn } => {
-                if (if face is .Some(_) { face } else { fonts.sans() }) is .Some(id) {
-                    if turn is .Some(a) {
-                        draw_turned_text(mut dst, mut fonts, id, text, x * s, y * s, size * s, align, a, color)
-                        continue
-                    }
-                    let shift = if align > 0.0 { fonts.measure(id, text, size * s) * align } else { 0.0 }
-                    draw_text(mut dst, mut fonts, id, text, x * s - shift, y * s, size * s, color)
+            .Text(r) => {
+                let .Some(id) = (if r.face is .Some(_) { r.face } else { fonts.sans() }) else { continue }
+                let px = r.size * s
+                let tracking = r.tracking * s
+                if r.turn is .Some(a) {
+                    draw_turned_text(mut dst, mut fonts, id, r.text, r.x * s, r.y * s, px, r.align, tracking, r.anchor, a, r.color)
+                    continue
                 }
+                let shift = if r.align > 0.0 { fonts.measure(id, r.text, px, tracking) * r.align } else { 0.0 }
+                let top = if r.anchor is .Top { 0.0 } else { fonts.line_top(id, px, fonts.metrics(id, px).ascent, r.anchor) }
+                draw_text(mut dst, mut fonts, id, r.text, r.x * s - shift, r.y * s + top, px, r.color, tracking)
             }
+            .Picture(p) => if p.order < pictures.of.len() { if pictures.of[p.order] is .Some(at) { draw_picture(mut dst, pictures.images[at], p, s) } }
+            .Group { cmds: inner, opacity, clip } => draw_group(mut dst, mut fonts, inner, pictures, opacity, clip, s)
             .Stroke { points, width, closed, color } => stroke_points(mut dst, points, width * s, closed, color, s)
             .Round { x, y, w, h, r, color } => fill_polygon(mut dst, round_points(x * s, y * s, w * s, h * s, r * s), color)
             .Shade { x, y, w, h, paint } => paint_rect(mut dst, x * s, y * s, w * s, h * s, paint.scaled(s))

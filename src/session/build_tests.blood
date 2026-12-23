@@ -94,6 +94,114 @@ test "a scene, a shape and a later call each override the shared settings, and o
     }
 }
 
+priv const DRAWN: str = r#"
+mf.project{width = 320, height = 180, fps = 10}
+local pic = mf.import('PICTURE')
+local function scene(name, fn) mf.scene({name = name, duration = 1, color = '#000', camera = false}, function(s) s:draw(fn) end) end
+scene('tracking', function(g)
+  local wide = measure('II', {size = 40, tracking = 100}).width - measure('II', {size = 40}).width
+  assert(math.abs(wide - 100) < 0.01)
+  g:text('II', 20, 20, 40, '#fff', {tracking = 100})
+end)
+scene('cap', function(g)
+  local m = measure('H', 100)
+  assert(m.capHeight > 60 and m.capHeight < 80 and m.ascent > m.capHeight and m.baseline == m.ascent + 1)
+  g:at(100, 90, {scale = 0.5}, function() g:text('H', 0, 0, 200, '#fff', {anchor = 'cap'}) end)
+  g:text('H', 220, 90, 100, '#fff', {anchor = 'cap'})
+end)
+scene('clip', function(g)
+  g:clip(40, 20, 200, 60)
+  g:text('HHHHHHHHHH', 0, 0, 100, '#fff') g:rrect(0, 60, 320, 60, 10, '#fff') g:glow(240, 80, 60, '#fff')
+  g:at(0, 0, {}, function() g:clip(0, 0, 320, 40) g:text('HHHHHHHHHH', 0, 0, 100, '#fff') g:unclip() g:polyline({0, 0, 320, 180}, 9, '#fff') end)
+  g:unclip()
+  g:rect(300, 170, 9, 9, '#fff')
+end)
+scene('fade', function(g)
+  g:at(160, 90, {opacity = 0.5}, function() g:circle(-20, 0, 40, '#fff') g:circle(20, 0, 40, '#fff') end)
+  g:at(20, 20, {opacity = 0.5}, function() g:rect(-10, -10, 20, 20, '#fff') end)
+end)
+scene('image', function(g)
+  g:image(pic, 0, 0, 80, 40)
+  g:image(pic, 100, 0, 80, 40, {crop = {20, 0, 20, 10}, radius = 10})
+  g:clip(200, 0, 40, 180) g:image('PICTURE', 160, 0, 80) g:unclip()
+  g:image(pic, 0, 100, 40, 40, {fit = 'contain'})
+end)
+scene('callbacks', function(g)
+  local words = {'wide word', 'i', 'some'}
+  table.sort(words, function(a, b) return measure(a, 20).width < measure(b, 20).width end)
+  assert(table.concat(words, ',') == 'i,some,wide word')
+  local out, n = ('a b'):gsub('%a', function(c) return measure(c, 20).height > 9 and c:upper() end)
+  assert(out == 'A B' and n == 2)
+end)
+mf.scene({name = 'sync', duration = 1, camera = false, transition = {'push', duration = 0.4}}, function(s)
+  s:video(pic, {['in'] = 1, name = 'free'}) s:video(pic, {['in'] = 1, sync = true, speed = 2, name = 'synced'}) s:video(pic, {['in'] = 1, sync = true, at = 0.5, name = 'later'})
+end)
+"#
+
+test "canvas text, clips, fades and images draw where they should" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        // Red on the left and blue on the right.
+        let half = mf.render.Image.new(40, 20)
+        for y in 0..20i64 {
+            for x in 0..40i64 {
+                half.px[half.at(x, y) + (if x < 20 { 0 } else { 2 })] = 255
+                half.px[half.at(x, y) + 3] = 255
+            }
+        }
+        let path = "/tmp/meshframe-blood-picture-${std.sys.Process.pid()}.png"
+        std.sys.Fs.write(path, mf.render.encode_png(half)?)?
+        let name = path[5..path.len()].clone()
+        let s = Session.new()
+        let r = build_text(mut s, DRAWN.replace("PICTURE", name))
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        // The columns with ink at a height, as a range.
+        let img = s.render_frame(0.5, 320, 180)
+        let seen = columns(img, 45)
+        assert seen.0 < 30 && seen.1 > 125 && seen.1 < 150
+        let cap = s.render_frame(1.5, 320, 180)
+        for x in [100i64, 220] {
+            let span = rows(cap, x, x + 90)
+            assert "$x ${span.0 + span.1}" == if (span.0 + span.1 - 179).abs() <= 2 { "$x ${span.0 + span.1}" } else { "$x 179" }
+            assert span.1 - span.0 > 60 && span.1 - span.0 < 80
+        }
+        let cut = s.render_frame(2.5, 320, 180)
+        assert rows(cut, 0, 290) == (20, 79) && columns(cut, 50).0 >= 40 && columns(cut, 70) == (40, 239)
+        assert cut.px[cut.at(304, 174)] == 255
+        let fade = s.render_frame(3.5, 320, 180)
+        for at in [(130i64, 90i64), (160, 90), (190, 90), (20, 20)] { assert (fade.px[fade.at(at.0, at.1)].to_i64() - 128).abs() <= 1 }
+        let pic = s.render_frame(4.5, 320, 180)
+        // Color at each place: red, blue or none.
+        let found = ""
+        for at in [(5i64, 20i64), (75, 20), (100, 20), (179, 20), (101, 1), (195, 20), (205, 20), (239, 39), (241, 20), (5, 102), (5, 120), (35, 120)] {
+            let i = pic.at(at.0, at.1)
+            found = "$found${if pic.px[i] > 200 { "r" } else if pic.px[i + 2] > 200 { "b" } else { "-" }}"
+        }
+        assert found == "rbbb--bb--rb"
+        let _ = s.render_frame(5.5, 320, 180)
+        assert s.evaluator.errors().is_empty()
+        for c in s.evaluator.project.clips {
+            let want = if c.name == "synced" { 0.6 } else { 1.0 }
+            if c.kind is .Media { assert "${c.name} ${(c.source_in - want).abs() < 1e-6}" == "${c.name} true" }
+        }
+        s.close()
+        std.sys.Fs.remove(path)?
+    }
+}
+
+/// The first and last column with ink in a row of an image.
+priv fn columns(img: mf.render.Image, y: i64) -> (i64, i64) {
+    let out: (i64, i64) = (img.w, -1)
+    for x in 0..img.w { if img.px[img.at(x, y)] > 20 { out = (std.num.min(out.0, x), x) } }
+    out
+}
+
+/// The first and last row with ink between two columns.
+priv fn rows(img: mf.render.Image, x0: i64, x1: i64) -> (i64, i64) {
+    let out: (i64, i64) = (img.h, -1)
+    for y in 0..img.h { for x in x0..x1 { if img.px[img.at(x, y)] > 20 { out = (std.num.min(out.0, y), y) } } }
+    out
+}
+
 test "build names the line of a mistake and what would have been right" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
         let s = Session.new()
@@ -110,7 +218,10 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.texture('grain', {sise = 2})", "use texture, size")
             ("mf.texture('paper', {size = 2})", "needs texture = one of")
             ("mf.scene({name = 'a', duration = 1}, function() end)\nmf.scene({name = 'b', duration = 1, transition = {'dots', dir = 'up'}}, function(s) end)", "size, angle, softness, spread")
-            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:at(0, 0, {rotate = 3}, function() end) end) end)", "scale, turn, from")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:at(0, 0, {rotate = 3}, function() end) end) end)", "scale, turn, from, opacity")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:text('a', 0, 0, 20, '#fff', {anchor = 'middle'}) end) end)", "script:2: text has no anchor 'middle'; use top, cap, baseline")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:clip(0, 0, 9, 9) g:text('a', 0, 0, 20, '#fff', {spacing = 2}) end) end)", "script:2: text has no option 'spacing'")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:image('no.png', 0, 0) end) end)", "script:2: no media named 'no.png'")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:circle(0, 0, lerp(1, nil, 0)) end) end)", "script:2: lerp needs")
         ]
         for w in wrong {

@@ -14,6 +14,67 @@ test "a polygon that starts left of the image still fills" {
     for i in 0..16u64 { assert img.px[i * 4 + 3] == 255 }
 }
 
+test "a group draws what its commands draw, and fades and cuts them as one" {
+    provide { std.tasks.PoolTasks, mf.native.Ft } {
+        let ink = mf.core.Color { r: 1.0, g: 0.5, b: 0.2 }
+        let half = mf.core.Color { r: 0.2, g: 0.5, b: 1.0, a: 0.5 }
+        let paint = paint_over("linear", ink, half, 30.0, 200.0, 20.0, 60.0, 40.0)
+        let shaded: [f32; 32] = [300.0, 60.0, 30.0, 20.0, 0.8, 0.6, 4.0, 1.0, -1e6, -1e6, 1e6, 1e6, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 1.0, 0.01, 0.0, 0.5, 1.0, 1.5, 0.7071, 0.7071, 7.0, 0.35, 1.0, 20.0, 0.0]
+        // One of each, alone, so that a box around it that is too small cuts it.
+        let kinds: Vec<DrawCmd> = [
+            .Rect { x: 60.0, y: 60.0, w: -30.5, h: 20.2, color: ink }, .Circle { x: 100.0, y: 100.0, r: 40.3, color: half }
+            .Line { x1: 20.0, y1: 180.0, x2: 160.0, y2: 120.0, width: 13.0, color: ink }, .Round { x: 20.0, y: 20.0, w: 90.0, h: 50.0, r: 20.0, color: ink }
+            .Shade { x: 200.0, y: 20.0, w: 60.0, h: 40.0, paint }, .Glow { x: 200.0, y: 100.0, r: 60.0, color: ink }
+            .Figure(Figure { p: shaded }), .Textured { points: [250.0, 40.0, 350.0, 50.0, 300.0, 120.0], figure: Figure { p: shaded } }
+            .Poly { points: [10.0, 10.0, 90.0, 30.0, 40.0, 90.0], color: half }, .Stroke { points: [20.0, 150.0, 90.0, 120.0, 150.0, 190.0], width: 15.0, closed: true, color: ink }
+            .Text(TextRun { text: "Wide gj", x: 200.0, y: 100.0, size: 50.0, color: ink, align: 0.5, tracking: 9.0, anchor: .Baseline })
+            .Text(TextRun { text: "Turned", x: 200.0, y: 100.0, size: 40.0, color: ink, align: 1.0, tracking: -2.0, anchor: .Cap, turn: .Some(2.0) })
+            .Picture(Picture { media: 0, x: 200.0, y: 100.0, w: 90.0, h: 60.0, turn: 0.5, radius: 9.0 })
+        ]
+        let picture = Image.new(3, 2)
+        fill(mut picture, ink)
+        let pictures = Pictures { images: [picture], of: [.Some(0)] }
+        let fonts = Fonts.new()
+        for i in 0..kinds.len() {
+            for s in [1.0f32, 0.5] {
+                let plain = Image.new(400, 200)
+                draw_list(mut plain, mut fonts, [kinds[i].clone()], pictures, s)
+                let grouped = Image.new(400, 200)
+                draw_list(mut grouped, mut fonts, [.Group { cmds: [kinds[i].clone()], opacity: 1.0, clip: .None }], pictures, s)
+                assert plain.px.contains(255) || plain.px.contains(127) || plain.px.contains(128)
+                let far: i64 = 0
+                for k in 0..plain.px.len() { far = std.num.max(far, (plain.px[k].to_i64() - grouped.px[k].to_i64()).abs()) }
+                assert "$i ${far <= 1}" == "$i true"
+            }
+        }
+        let img = Image.new(400, 200)
+        let two: Vec<DrawCmd> = [.Rect { x: 0.0, y: 0.0, w: 60.0, h: 60.0, color: ink }, .Rect { x: 30.0, y: 0.0, w: 60.0, h: 60.0, color: ink }]
+        draw_list(mut img, mut fonts, [.Group { cmds: two, opacity: 0.5, clip: .Some(Box4 { x0: 10.0, y0: 0.0, x1: 80.5, y1: 300.0 }) }], pictures, 1.0)
+        assert pixel(img, 20, 20)[3] == 128 && pixel(img, 40, 20)[3] == 128 && pixel(img, 80, 20)[3] == 64
+        assert pixel(img, 9, 20)[3] == 0 && pixel(img, 81, 20)[3] == 0
+    }
+}
+
+test "a picture shows its crop without the pixels around it" {
+    provide { std.tasks.PoolTasks } {
+        // Four columns: red, green, green, blue.
+        let src = Image.new(4, 2)
+        let columns: [[u8; 4]; 4] = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]]
+        for y in 0..2i64 { for x in 0..4i64 { for c in 0..4u64 { src.px[src.at(x, y) + c] = columns[x.to_u64()][c] } } }
+        let whole = Image.new(4, 2)
+        draw_picture(mut whole, src, Picture { media: 0, x: 2.0, y: 1.0, w: 4.0, h: 2.0 }, 1.0)
+        assert whole == src
+        let part = Image.new(40, 40)
+        let p = Picture { media: 0, x: 20.0, y: 20.0, w: 30.0, h: 30.0, crop: Box4 { x0: 0.25, y0: 0.0, x1: 0.75, y1: 1.0 }, radius: 10.0 }
+        draw_picture(mut part, src, p, 1.0)
+        assert pixel(part, 5, 20) == [0, 255, 0, 255] && pixel(part, 34, 20) == [0, 255, 0, 255]
+        assert pixel(part, 4, 20)[3] == 0 && pixel(part, 6, 6)[3] == 0
+        // Decoded no larger than needed, and never smaller.
+        let near = p.source_size(4000, 2000, 1.0)
+        assert near.0 >= 60 && near.0 < 72 && p.source_size(40, 20, 1.0) == (40, 20)
+    }
+}
+
 test "text measures, wraps and draws" {
     provide { mf.native.Ft } {
         let f = Fonts.new()

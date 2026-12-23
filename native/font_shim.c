@@ -3,6 +3,7 @@
 #include FT_FREETYPE_H
 #include FT_MULTIPLE_MASTERS_H
 #include FT_TRUETYPE_TABLES_H
+#include FT_OUTLINE_H
 #include <stdint.h>
 #include <string.h>
 
@@ -54,6 +55,21 @@ void mf_font_weight(void *face, int64_t weight) {
     FT_Set_Var_Design_Coordinates(f, n, at);
     FT_Done_MM_Var(library(), mm);
 }
+
+// Height of the capitals in parts of the font's size, or 0 when the font does not tell.
+double mf_font_cap(void *face) {
+    FT_Face f = face;
+    if (!FT_IS_SCALABLE(f) || !f->units_per_EM) return 0;
+    FT_UInt index = FT_Get_Char_Index(f, 'H');
+    if (index && !FT_Load_Glyph(f, index, FT_LOAD_NO_SCALE) && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+        FT_BBox box;
+        FT_Outline_Get_CBox(&f->glyph->outline, &box);
+        if (box.yMax > 0) return (double)box.yMax / f->units_per_EM;
+    }
+    const TT_OS2 *os2 = FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    return os2 && os2->version >= 2 && os2->sCapHeight > 0 ? (double)os2->sCapHeight / f->units_per_EM : 0;
+}
+
 // Sets the size in 1/64 pixels and returns ascender, descender and line height, also in 1/64.
 void mf_font_size(void *face, int64_t size, int64_t *out) {
     FT_Face f = face;

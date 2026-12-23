@@ -519,6 +519,31 @@ priv fn pad_image(move img: mf.render.Image, margin: i64) -> mf.render.Image {
     out
 }
 
+/// Decodes the images that a generator's commands show, once each. `known` holds the media, size and
+/// time of each.
+priv fn find_pictures(p: mf.model.Project, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
+    for cmd in cmds {
+        if cmd is .Group { cmds: inner, .. } { find_pictures(p, mut cache, inner, mut out, mut known, zoom) }
+        let .Picture(pic) = cmd else { continue }
+        // In the order of the draw list, so each finds its image by its place.
+        while out.of.len() <= pic.order { out.of.push(.None) }
+        let m = p.media[pic.media]
+        if !m.has_video || m.width <= 0 || m.height <= 0 { continue }
+        let size = pic.source_size(m.width, m.height, zoom)
+        let last = m.duration - 1.0 / (if m.fps > 0.0 { m.fps } else { 30.0 })
+        let at = if m.kind is .Image { 0.0 } else { mf.core.clamp(pic.time, 0.0, std.f64.max(0.0, last)) }
+        let found: Option<u64> = .None
+        for k in 0..known.len() { if known[k].0 == pic.media && known[k].1 == size.0 && known[k].2 == size.1 && known[k].3 == at { found = .Some(k) } }
+        if found.is_none() {
+            let .Some(f) = cache.frame(m, at, size.0, size.1) else { continue }
+            out.images.push(cache.image(f).to_owned())
+            known.push((pic.media, size.0, size.1, at))
+            found = .Some(known.len() - 1)
+        }
+        out.of[pic.order] = found
+    }
+}
+
 /// Draws a layer's pixels with its effects. Without effects, a solid stays one color, and media
 /// stays in its cache unless the GPU needs it.
 priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move source: Source, mut layer: Layer, plan: EffectPlan, unit: f64, on_gpu: bool) -> Source needs { mf.native.Machine } {
@@ -552,7 +577,10 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
                 made = r.gpu.rasterize(list, layer.w, layer.h)
             } else {
                 layer.image = mf.render.Image.new(layer.w, layer.h)
-                mf.render.draw_list(mut layer.image, mut e.fonts, cmds, zoom)
+                let pictures = mf.render.Pictures.new()
+                let known: Vec<(u64, i64, i64, f64)> = []
+                find_pictures(e.project, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
+                mf.render.draw_list(mut layer.image, mut e.fonts, cmds, pictures, zoom)
             }
         }
     }

@@ -71,19 +71,28 @@ fn dither(x: i64, y: i64) -> f32 {
 
 /// Fills a rectangle of whole pixels, blending over what is there.
 @overflow(wrap)
-pub fn paint_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, p: Paint) {
+pub fn paint_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, p: Paint) needs { std.tasks.Tasks } {
     let .Some(b) = touched(x, y, x + w, y + h, dst.w, dst.h) else { return }
-    for py in b.y0..b.y1 {
-        let i = dst.at(b.x0, py)
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows => rect_rows(mut rows, ci.to_i64() * chunk_rows, w, b, p) })
+}
+
+@overflow(wrap)
+priv fn rect_rows(mut rows: [u8], first: i64, w: i64, b: Bounds, p: Paint) {
+    let last = std.num.min(b.y1, first + rows.len().to_i64() / (w * 4))
+    for py in std.num.max(b.y0, first)..last {
+        let i = (((py - first) * w + b.x0) * 4).to_u64()
         for px in b.x0..b.x1 {
             let c = p.color(px.to_f32() + 0.5, py.to_f32() + 0.5)
             let inv = 1.0 - c.a
             let k = c.a * 255.0
             let n = dither(px, py)
-            dst.px[i] = to_byte(c.r * k + dst.px[i].to_f32() * inv + n)
-            dst.px[i + 1] = to_byte(c.g * k + dst.px[i + 1].to_f32() * inv + n)
-            dst.px[i + 2] = to_byte(c.b * k + dst.px[i + 2].to_f32() * inv + n)
-            dst.px[i + 3] = to_byte(k + dst.px[i + 3].to_f32() * inv)
+            rows[i] = to_byte(c.r * k + rows[i].to_f32() * inv + n)
+            rows[i + 1] = to_byte(c.g * k + rows[i + 1].to_f32() * inv + n)
+            rows[i + 2] = to_byte(c.b * k + rows[i + 2].to_f32() * inv + n)
+            rows[i + 3] = to_byte(k + rows[i + 3].to_f32() * inv)
             i += 4
         }
     }
@@ -91,13 +100,22 @@ pub fn paint_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, p: Paint) {
 
 /// A soft round light: full at its middle and gone at `r`.
 @overflow(wrap)
-pub fn paint_glow(mut dst: Image, x: f32, y: f32, r: f32, c: mf.core.Color) {
+pub fn paint_glow(mut dst: Image, x: f32, y: f32, r: f32, c: mf.core.Color) needs { std.tasks.Tasks } {
     if !(r > 0.0) || !(c.a > 0.0) { return }
     let .Some(b) = touched(x - r, y - r, x + r, y + r, dst.w, dst.h) else { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows => glow_rows(mut rows, ci.to_i64() * chunk_rows, w, b, x, y, r, c) })
+}
+
+@overflow(wrap)
+priv fn glow_rows(mut rows: [u8], first: i64, w: i64, b: Bounds, x: f32, y: f32, r: f32, c: mf.core.Color) {
     let inv_r = 1.0 / (r * r)
-    for py in b.y0..b.y1 {
+    let last = std.num.min(b.y1, first + rows.len().to_i64() / (w * 4))
+    for py in std.num.max(b.y0, first)..last {
         let dy = py.to_f32() + 0.5 - y
-        let i = dst.at(b.x0, py)
+        let i = (((py - first) * w + b.x0) * 4).to_u64()
         for px in b.x0..b.x1 {
             let dx = px.to_f32() + 0.5 - x
             let q = 1.0 - (dx * dx + dy * dy) * inv_r
@@ -106,10 +124,10 @@ pub fn paint_glow(mut dst: Image, x: f32, y: f32, r: f32, c: mf.core.Color) {
                 let inv = 1.0 - a
                 let k = a * 255.0
                 let n = dither(px, py)
-                dst.px[i] = to_byte(c.r * k + dst.px[i].to_f32() * inv + n)
-                dst.px[i + 1] = to_byte(c.g * k + dst.px[i + 1].to_f32() * inv + n)
-                dst.px[i + 2] = to_byte(c.b * k + dst.px[i + 2].to_f32() * inv + n)
-                dst.px[i + 3] = to_byte(k + dst.px[i + 3].to_f32() * inv + n)
+                rows[i] = to_byte(c.r * k + rows[i].to_f32() * inv + n)
+                rows[i + 1] = to_byte(c.g * k + rows[i + 1].to_f32() * inv + n)
+                rows[i + 2] = to_byte(c.b * k + rows[i + 2].to_f32() * inv + n)
+                rows[i + 3] = to_byte(k + rows[i + 3].to_f32() * inv + n)
             }
             i += 4
         }

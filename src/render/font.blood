@@ -24,6 +24,8 @@ pub struct Face {
     priv handle: u64
     priv size: i64
     priv metrics: Map<i64, FontMetrics>
+    /// Height of the capitals in parts of the size.
+    priv cap: f32
     glyphs: Map<u64, Glyph>
 }
 
@@ -52,7 +54,8 @@ fn Fonts.open(mut f: Fonts, path: str, index: i64, weight: i64) -> u64 needs { m
     let handle = mf.native.Ft.open(mf.native.c_text(path), index)
     if handle == 0 { fail FontError { message: "cannot load font $path" } }
     if weight > 0 { mf.native.Ft.weight(handle, weight) }
-    f.faces.push(Face { path: path.clone(), index, weight, handle, size: 0, metrics: Map.new(), glyphs: Map.new() })
+    let cap = mf.native.Ft.cap(handle).to_f32()
+    f.faces.push(Face { path: path.clone(), index, weight, handle, size: 0, metrics: Map.new(), cap: if cap > 0.0 { cap } else { 0.7 }, glyphs: Map.new() })
     f.faces.len() - 1
 }
 
@@ -86,6 +89,28 @@ pub fn Fonts.metrics(mut f: Fonts, face: u64, px: f32) -> FontMetrics needs { mf
     f.set_size(face, key)
     if f.faces[face].metrics.get_view(key) is .Some(m) { return FontMetrics { ascent: m.ascent, line_height: m.line_height } }
     FontMetrics { ascent: 0.0, line_height: 0.0 }
+}
+
+/// Height of a face's capitals at a size.
+pub fn Fonts.cap_height(f: Fonts, face: u64, px: f32) -> f32 { f.faces[face].cap * px }
+
+/// What of a line of text lies at the y it is drawn at.
+@derive(Copy, Eq)
+pub enum TextAnchor {
+    /// The top of the line, with the font's room above the capitals.
+    Top
+    /// The middle of the capitals.
+    Cap
+    Baseline
+}
+
+/// How far below its anchor the top of a line lies, for a font whose ascent is `ascent` there.
+fn Fonts.line_top(f: Fonts, face: u64, px: f32, ascent: f32, anchor: TextAnchor) -> f32 {
+    match anchor {
+        .Top => 0.0
+        .Cap => f.cap_height(face, px) / 2.0 - ascent
+        .Baseline => 0.0 - ascent
+    }
 }
 
 /// Makes sure a glyph is cached and returns its key.
@@ -137,8 +162,8 @@ fn cover_pixel(mut d: [u8], i: u64, c: mf.core.Color, cov: f32) {
     d[i + 3] = to_byte(k + d[i + 3].to_f32() * inv)
 }
 
-/// Draws one line of text with its top-left corner at (x, y).
-pub fn draw_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, c: mf.core.Color) needs { mf.native.Ft } {
+/// Draws one line of text with its top-left corner at (x, y), and `tracking` more pixels between letters.
+pub fn draw_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, c: mf.core.Color, tracking: f32 = 0.0) needs { mf.native.Ft } {
     let base = mf.core.lround((y + f.metrics(face, px).ascent).to_f64())
     let size = size_key(px)
     let pen = x
@@ -159,7 +184,7 @@ pub fn draw_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: 
                 if a > 0 { cover_pixel(mut dst.px, ((dy * w + dx) * 4).to_u64(), c, a.to_f32() / 255.0) }
             }
         }
-        pen += g.advance
+        pen += g.advance + tracking
     }
 }
 

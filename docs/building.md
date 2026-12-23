@@ -69,14 +69,11 @@ not finish. Both give the same pixels within rounding, usually 1 level per
 channel.
 
 On the GPU, a frame is one command buffer. `threshold` effects and generators
-that draw text or polygons still run on the CPU, which hands over the finished
+that draw text, images, polygons, or faded groups still run on the CPU, which hands over the finished
 layer. An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 
 ## Limits of scripts
 
-- `sig.NAME`, `prop()`, and `measure()` do not work inside a callback that
-  LuaJIT itself calls, such as a `table.sort` comparison or a `string.gsub`
-  replacement function. Read the value before the call.
 - Expressions and signals stop after 0.5 seconds. Generators run compiled and
   have no time limit, so a loop that never ends in one hangs the program.

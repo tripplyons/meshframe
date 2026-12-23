@@ -83,7 +83,7 @@ fn soft_step(v: f32, width: f32) -> f32 { if width > 1.0 { v * v * (3.0 - 2.0 * 
 
 /// Lays a figure's shade over one pixel.
 @inline
-fn shade_pixel(mut dst: Image, i: u64, p: [f32; 32], px: i64, py: i64, cov: f32) {
+fn shade_pixel(mut d: [u8], i: u64, p: [f32; 32], px: i64, py: i64, cov: f32) {
     let dx = px.to_f32() + 0.5 - p[0]
     let dy = py.to_f32() + 0.5 - p[1]
     let k = texture_at(p[23], unit32(dx * p[20] + dy * p[21] + p[22]), dx, dy, p[24], p[25], p[26], p[27].to_u32(), p[28], p[29])
@@ -93,20 +93,29 @@ fn shade_pixel(mut dst: Image, i: u64, p: [f32; 32], px: i64, py: i64, cov: f32)
     // The colors are mixed premultiplied, so a clear end leaves no fringe.
     for c in 0..3u64 {
         let v = p[12 + c] * p[15] + (p[16 + c] * p[19] - p[12 + c] * p[15]) * k
-        dst.px[i + c] = to_byte(v * cov * 255.0 + dst.px[i + c].to_f32() * inv + n)
+        d[i + c] = to_byte(v * cov * 255.0 + d[i + c].to_f32() * inv + n)
     }
-    dst.px[i + 3] = to_byte(a * 255.0 + dst.px[i + 3].to_f32() * inv)
+    d[i + 3] = to_byte(a * 255.0 + d[i + 3].to_f32() * inv)
 }
 
-pub fn paint_figure(mut dst: Image, f: Figure) {
+pub fn paint_figure(mut dst: Image, f: Figure) needs { std.tasks.Tasks } {
     let .Some(b) = f.bounds(dst.w, dst.h) else { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows => figure_rows(mut rows, ci.to_i64() * chunk_rows, w, b, f) })
+}
+
+/// The part of a figure in the rows of an image from `first` on.
+priv fn figure_rows(mut rows: [u8], first: i64, w: i64, b: Bounds, f: Figure) {
     let p = f.p
     let hx = p[6].cos()
     let hy = p[6].sin()
     let whole = p[6] >= 3.14159
     let round = if p[30] > 1.0 { std.f32.min(p[30] * 0.5, std.f32.min(p[2], p[3])) } else { 0.0 }
-    for py in b.y0..b.y1 {
-        let i = dst.at(b.x0, py)
+    let last = std.num.min(b.y1, first + rows.len().to_i64() / (w * 4))
+    for py in std.num.max(b.y0, first)..last {
+        let i = (((py - first) * w + b.x0) * 4).to_u64()
         let y = py.to_f32() + 0.5
         for px in b.x0..b.x1 {
             let x = px.to_f32() + 0.5
@@ -126,7 +135,7 @@ pub fn paint_figure(mut dst: Image, f: Figure) {
             }
             let cut = std.f32.max(std.f32.max(p[8] - x, x - p[10]), std.f32.max(p[9] - y, y - p[11]))
             let cov = soft_step(unit32(0.5 - away / p[30]), p[30]) * unit32(0.5 - cut)
-            if cov > 0.0 { shade_pixel(mut dst, i, p, px, py, cov) }
+            if cov > 0.0 { shade_pixel(mut rows, i, p, px, py, cov) }
             i += 4
         }
     }

@@ -142,6 +142,8 @@ it. `s:text(str, {role = 'title'})` is the same thing.
 - `s:stack({{'title', 'One'}, {'body', 'Two', gap = 40}}, {x = -860, align = 'left', gap = 26, stagger = 0.18})`
   puts lines in a column by their real heights.
 - `measure('words', {size = 90, font = '...', tracking = -3}).width` gives sizes before you place things.
+  It also has `height`, `lines`, `lineHeight`, `capHeight` (of the capitals), `ascent` (from the top of a
+  line to its baseline), and `baseline` (from the top of the block to the first baseline).
 
 ## Shapes and drawing
 
@@ -183,9 +185,10 @@ end, {at = 0})
 | `g:shade{x, y, r, inner, from, to, ...}` | A disc, ring, or sector with a print texture; see below |
 | `g:shade{x, y, w, h, turn, ...}` | The same for a box, from its middle |
 | `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
-| `g:text(str, x, y, size, color, {font, weight, align, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width |
-| `g:at(x, y, {scale, turn, from}, function() ... end)` | Moves, scales, and turns a whole drawing; see below |
-| `g:clip(x, y, w, h)`, `g:unclip()` | Cuts `rect`, `circle`, `line`, `poly`, and `shade` to a box |
+| `g:text(str, x, y, size, color, {font, weight, align, tracking, anchor, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width. With `anchor = 'cap'`, `y` is the middle of the capitals, which centers a label in a button, also one of several lines; with `'baseline'`, the first baseline |
+| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time})` | An imported image or video, from its top-left corner; see below |
+| `g:at(x, y, {scale, turn, from, opacity}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
+| `g:clip(x, y, w, h)`, `g:unclip()` | Cuts everything drawn between them to a box. Text that slides in from outside the box is a masked reveal |
 
 Colors here can be theme names as well. `build` does not look for overlaps inside `s:draw`, so check
 those on the sheet.
@@ -206,6 +209,27 @@ s:draw(function(g, u)
   end)
 end)
 ```
+
+`opacity` fades the drawing as one picture, so shapes that overlap do not show through each other. A box
+from `g:clip` outside `g:at` also cuts what is inside. `g:clip` cannot be turned, so call it outside a
+`g:at` that turns.
+
+`g:image` moves, turns, and is cut with the rest of the drawing:
+
+```lua
+local app = mf.import('app.png')
+s:draw(function(g, u)
+  g:at(g.cx, g.cy, {scale = lerp(1, 1.4, mf.ease('ease-out-expo', u))}, function()
+    g:image(app, -480, -300, 960, 600, {radius = 24})
+    g:image(app, 200, 80, 320, 200, {crop = {40, 900, 640, 400}, radius = 12})   -- a detail, enlarged
+  end)
+end)
+```
+
+`crop` is `{x, y, w, h}` in the image's own pixels. Leave out `h`, or both `w` and `h`, to keep the
+shape. When a box has another shape, `fit` is `'cover'` (cuts the image), `'contain'`, or `'stretch'`.
+A video plays from its start when the element appears; `time` picks another second of it. It has no
+sound here. Prefer `s:video` for footage that fills the frame.
 
 `g:shade` goes from `color` to `color2` along `angle` (90 is down) through a texture, so flat shapes
 look printed and not like a computer's gradient:
@@ -246,8 +270,14 @@ work inside them.
 ```lua
 mf.import('shots/app.png')                    -- a path from the script's folder
 s:image('app.png', {w = 1200, h = 700, fit = 'cover', radius = 0, enter = 'up'})
-s:video('clip.mp4', {w = 1920})
+s:video('clip.mp4', {w = 1920, ['in'] = 4, sync = true})   -- from 4 s into the file
 ```
+
+A transition shows a scene half its length before the scene starts, and a video that is there from
+the start plays from then on. So by the scene's first beat it is that much further along. With `sync =
+true`, the moment that `in` names lands on the start of the scene. Use it when a word or an action in
+the footage must land on a beat. During the transition it shows what comes before `in`, or holds the
+first frame.
 
 Real screenshots, photos, and recordings beat drawn imitations. Ask for them if they would help.
 

@@ -52,8 +52,9 @@ mf.clip{ track = "V3", kind = "text", text = "Hello", start = 4, duration = 3, p
 -- media(name) reads an imported file: width, height, duration, fps, kind,
 -- hasVideo, hasAudio (w, h, dur for short), or nil. The script reruns when media
 -- changes. measure(text, size, font) or measure(text, {size=, font=, wrap=,
--- lineHeight=, outline=}) returns the block a text clip draws: width, height,
--- lines, lineHeight, in pixels before scale. Use both to size layouts.
+-- lineHeight=, outline=, tracking=, weight=}) returns the block a text clip
+-- draws: width, height, lines, lineHeight, ascent, capHeight, baseline, in
+-- pixels before scale. Use both to size layouts.
 local photo = media("photo.png")
 local label = measure("Photo", 48)
 if photo then

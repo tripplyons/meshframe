@@ -270,9 +270,26 @@ priv fn find_arg(c: CommandSpec, name: str) -> Option<u64> {
     .None
 }
 
+/// What a word such as `t=0.5` says about a key that its command does not have, or nothing.
+priv fn unknown_key(c: CommandSpec, word: str) -> str {
+    let .Some(eq) = (try word.find("=")).ok() else { return "" }
+    let key = word[0..eq].clone()
+    if key.is_empty() || find_arg(c, key).is_some() { return "" }
+    for i in 0..key.len() { if mf.render.is_space(key.byte(i)) { return "" } }
+    let names: Vec<str> = [a.name.clone() for a in c.args]
+    let near = [n.clone() for n in names if n.starts_with(key)]
+    if near.is_empty() {
+        let close = mf.core.closest(key, names)
+        near = if close.is_empty() { names } else { [close] }
+    }
+    "no argument '$key'; use ${std.text.join(near, ", ")}"
+}
+
 /// A request's named arguments and positional words as one object of checked values.
 fn read_args(c: CommandSpec, request: mf.core.Json, cwd: str, p: mf.model.Project) -> mf.core.Json fails { mf.model.EditError } {
     let raw = mf.core.Json.object()
+    // What to say if a positional value turns out to be a misspelled name.
+    let slips: Vec<(str, str)> = []
     if request.get("args") is .Some(given) {
         if !given.is_object() { fail bad("args must be an object") }
         raw = given.to_owned()
@@ -291,7 +308,9 @@ fn read_args(c: CommandSpec, request: mf.core.Json, cwd: str, p: mf.model.Projec
                 }
             }
             while next < c.args.len() && raw.has(c.args[next].name) { next += 1 }
-            if next >= c.args.len() { fail bad("too many arguments; usage: ${c.usage()}") }
+            let slip = unknown_key(c, word)
+            if next >= c.args.len() { fail bad(if slip.is_empty() { "too many arguments; usage: ${c.usage()}" } else { slip }) }
+            if !slip.is_empty() { slips.push((c.args[next].name.clone(), slip)) }
             raw.set(c.args[next].name, w.to_owned())
             next += 1
         }
@@ -300,7 +319,13 @@ fn read_args(c: CommandSpec, request: mf.core.Json, cwd: str, p: mf.model.Projec
     if raw is .Object(o) {
         for i in 0..o.keys.len() {
             let .Some(at) = find_arg(c, o.keys[i]) else { fail bad("unknown argument '${o.keys[i]}'; usage: ${c.usage()}") }
-            out.set(o.keys[i], coerce_arg(c.args[at], o.values[i], cwd, p)?)
+            match (try coerce_arg(c.args[at], o.values[i], cwd, p)) {
+                .Ok(v) => out.set(o.keys[i], v)
+                .Err(why) => {
+                    for s in slips { if s.0 == o.keys[i] { fail bad(s.1) } }
+                    fail why
+                }
+            }
         }
     }
     for a in c.args {

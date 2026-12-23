@@ -2,14 +2,87 @@
 /// functions for the Blood half.
 ///
 /// A read that needs the evaluator (`sig.NAME`, `prop()`, `measure()`) yields a request, which the
-/// Blood half answers by resuming. So no callback runs Blood code from inside Lua. The one limit is
-/// that these reads fail inside callbacks of `table.sort` and `string.gsub`, which cannot yield.
+/// Blood half answers by resuming. So no callback runs Blood code from inside Lua. LuaJIT cannot
+/// yield from the callbacks of its own `table.sort` and `string.gsub`, so those are written in Lua
+/// here for calls that have one.
 namespace mf.engine
 
 priv const PRELUDE: str = r#"
 local yield, getinfo = coroutine.yield, debug.getinfo
 local type, tonumber, tostring, error, select, floor, min, max = type, tonumber, tostring, error, select, math.floor, math.min, math.max
 local concat, format, gsub, byte = table.concat, string.format, string.gsub, string.byte
+
+-- The sort of Lua 5.1, step for step, so equal values end up in the same order.
+local plain_sort = table.sort
+-- Returns true when the order makes no sense.
+local function quick(a, l, u, less)
+  while l < u do
+    if less(a[u], a[l]) then a[l], a[u] = a[u], a[l] end
+    if u - l == 1 then break end
+    local i = floor((l + u) / 2)
+    if less(a[i], a[l]) then a[i], a[l] = a[l], a[i]
+    elseif less(a[u], a[i]) then a[i], a[u] = a[u], a[i] end
+    if u - l == 2 then break end
+    local p = a[i]
+    a[i], a[u - 1] = a[u - 1], a[i]
+    local j
+    i, j = l, u - 1
+    while true do
+      i = i + 1
+      while less(a[i], p) do
+        if i >= u then return true end
+        i = i + 1
+      end
+      j = j - 1
+      while less(p, a[j]) do
+        if j <= l then return true end
+        j = j - 1
+      end
+      if j < i then break end
+      a[i], a[j] = a[j], a[i]
+    end
+    a[u - 1], a[i] = a[i], a[u - 1]
+    if i - l < u - i then j, i, l = l, i - 1, i + 1 else j, i, u = i + 1, u, i - 1 end
+    if quick(a, j, i, less) then return true end
+  end
+end
+function table.sort(a, less)
+  if type(a) ~= 'table' or type(less) ~= 'function' then return plain_sort(a, less) end
+  if quick(a, 1, #a, less) then error('invalid order function for sorting', 2) end
+end
+-- What stands for one match: the function gets its captures, or all of it when there are none.
+local function swapped(s, f, from, to, ...)
+  local whole = s:sub(from, to)
+  local v
+  if select('#', ...) == 0 then v = f(whole) else v = f(...) end
+  return v or whole
+end
+local function found(s, f, from, to, ...)
+  if not from then return end
+  return from, to, swapped(s, f, from, to, ...)
+end
+function string.gsub(s, pattern, f, most)
+  if type(f) ~= 'function' or type(s) ~= 'string' or type(pattern) ~= 'string' then return gsub(s, pattern, f, most) end
+  local out, at, n = {}, 1, 0
+  most = tonumber(most) or #s + 1
+  while n < most do
+    local from, to, v = found(s, f, s:find(pattern, at))
+    if not from then break end
+    if type(v) ~= 'string' and type(v) ~= 'number' then error('invalid replacement value (a ' .. type(v) .. ')', 2) end
+    n = n + 1
+    out[#out + 1], out[#out + 2] = s:sub(at, from - 1), v
+    if to >= from then at = to + 1
+    else
+      -- An empty match: the letter after it stays.
+      out[#out + 1] = s:sub(from, from)
+      at = from + 1
+      if from > #s then break end
+    end
+    if byte(pattern) == 94 then break end
+  end
+  out[#out + 1] = s:sub(at)
+  return concat(out), n
+end
 
 local D = {}
 -- Time, clip time and progress for the running call, then whether it read one of them.
@@ -189,18 +262,34 @@ local function plain(g, f, ...)
   f(g, ...)
   g.__m = m
 end
-local AT = {scale = 1, turn = 1, from = 1}
+-- Draws a group: what fn draws is one layer, seen through the clip box if there is one. Groups
+-- that follow one another with the same box become one.
+local function layered(g, opacity, box, fn, ...)
+  local list = g.__dl
+  if not list then error('canvas used outside its generator call', 3) end
+  if box and list.box == box and list.ended == list.n then list.n = list.n - 1
+  else put(g, 13, opacity, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0) end
+  local m = g.__m
+  g.__clip = nil
+  fn(g, ...)
+  g.__m, g.__clip = m, box
+  put(g, 14)
+  list.box, list.ended = box, list.n
+end
+local AT = {scale = 1, turn = 1, from = 1, opacity = 1}
 -- Draws what fn draws with its origin at (x, y), scaled and turned around it. from = {x, y} puts
--- that point of the drawing at (x, y) in place of its origin, as a camera does.
+-- that point of the drawing at (x, y) in place of its origin, as a camera does. opacity fades it as
+-- one picture.
 function canvas.at(g, x, y, o, fn)
   x, y = num(x, 1, 'at'), num(y, 2, 'at')
   if fn == nil and type(o) == 'function' then o, fn = {}, o end
   if type(o) ~= 'table' or type(fn) ~= 'function' then error('write g:at(x, y, {scale = 1.5, turn = 10}, function() ... end)', 2) end
-  for k in pairs(o) do if not AT[k] then error("at has no option '" .. tostring(k) .. "'; use scale, turn, from", 2) end end
+  for k in pairs(o) do if not AT[k] then error("at has no option '" .. tostring(k) .. "'; use scale, turn, from, opacity", 2) end end
   local s, turn = tonumber(o.scale or 1), tonumber(o.turn or 0)
-  if not s or not turn then error('at needs numbers for scale and turn', 2) end
-  if s <= 0 then return end
-  local old, box = g.__m, g.__clip
+  local seen = tonumber(o.opacity == nil and 1 or o.opacity)
+  if not s or not turn or not seen then error('at needs numbers for scale, turn and opacity', 2) end
+  if s <= 0 or not (seen > 0) then return end
+  local old, box, outer = g.__m, g.__clip, g.__outer
   if old then x, y = map(old, x, y); s = s * old[5]; turn = turn + old[6] end
   local c, d = s * math.cos(turn * math.pi / 180), s * math.sin(turn * math.pi / 180)
   local from = o.from
@@ -209,11 +298,15 @@ function canvas.at(g, x, y, o, fn)
     if not fx or not fy then error('at needs from = {x, y}', 2) end
     x, y = x - (c * fx - d * fy), y - (d * fx + c * fy)
   end
-  g.__m = {c, d, x, y, s, turn}
-  fn(g)
-  g.__m, g.__clip = old, box
+  g.__m, g.__outer = {c, d, x, y, s, turn}, box
+  if seen < 1 then
+    put(g, 13, seen, 0, 0, 0, 0, 0)
+    fn(g)
+    put(g, 14)
+  else fn(g) end
+  g.__m, g.__clip, g.__outer = old, box, outer
 end
--- Cuts what is drawn after it to a box, until g:unclip(). Text is not cut.
+-- Cuts what is drawn after it to a box, until g:unclip(). Inside g:at, a box set outside holds too.
 function canvas.clip(g, x, y, w, h)
   x, y, w, h = num(x, 1, 'clip'), num(y, 2, 'clip'), num(w, 3, 'clip'), num(h, 4, 'clip')
   local m = g.__m
@@ -222,9 +315,15 @@ function canvas.clip(g, x, y, w, h)
     x, y = map(m, x, y)
     w, h = w * m[5], h * m[5]
   end
-  g.__clip = {x, y, x + w, y + h}
+  local x1, y1, outer = x + w, y + h, g.__outer
+  if outer then
+    x, y = max(x, outer[1]), max(y, outer[2])
+    x1, y1 = max(x, min(x1, outer[3])), max(y, min(y1, outer[4]))
+  end
+  g.__clip = {x, y, x1, y1}
 end
-function canvas.unclip(g) g.__clip = nil end
+function canvas.unclip(g) g.__clip = g.__outer end
+local function inside(box, x, y, w, h) return x >= box[1] and y >= box[2] and x + w <= box[3] and y + h <= box[4] end
 -- A polygon cut to the clip box, one side at a time.
 local function cut(points, box)
   for side = 1, 4 do
@@ -310,19 +409,27 @@ function canvas.line(g, x1, y1, x2, y2, width, c)
   local r, gr, bl, al = color(c, 7, 1)
   put(g, 4, x1, y1, x2, y2, width, r, gr, bl, al)
 end
-local TEXT = {font = 1, weight = 1, align = 1, turn = 1, wrap = 1, lineHeight = 1}
+local TEXT = {font = 1, weight = 1, align = 1, turn = 1, wrap = 1, lineHeight = 1, tracking = 1, anchor = 1}
+local ANCHORS = {top = 0, cap = 1, baseline = 2}
+-- y is the top of the first line; with anchor 'cap' the middle of the capitals, from those of the
+-- first line to the last baseline, and with 'baseline' the first baseline.
 function canvas.text(g, text, x, y, size, c, o)
   text = str(text, 1, 'text', x ~= nil)
   x, y = num(x, 2, 'text'), num(y, 3, 'text')
   if size == nil then size = 48 else size = num(size, 4, 'text') end
   local r, gr, bl, al = color(c, 6, 1)
   if o ~= nil and type(o) ~= 'table' then bad(6, 'text', 'table like {align = "center"} expected, got ' .. type(o)) end
-  local font, weight, align = '', 0, 0
+  local font, weight, align, tracking, anchor = '', 0, 0, 0, 0
   if o then
     font, weight = tostring(o.font or ''), tonumber(o.weight) or 0
     align = o.align == 'center' and 0.5 or o.align == 'right' and 1 or 0
-    for k in pairs(o) do if not TEXT[k] then error("text has no option '" .. tostring(k) .. "'; use font, weight, align, turn, wrap, lineHeight", 2) end end
+    for k in pairs(o) do if not TEXT[k] then error("text has no option '" .. tostring(k) .. "'; use font, weight, align, turn, wrap, lineHeight, tracking, anchor", 2) end end
+    tracking = tonumber(o.tracking or 0)
+    if not tracking then error('text needs a number for tracking', 2) end
+    anchor = ANCHORS[o.anchor or 'top']
+    if not anchor then error("text has no anchor '" .. tostring(o.anchor) .. "'; use top, cap, baseline", 2) end
   end
+  if g.__clip then return layered(g, 1, g.__clip, canvas.text, text, x, y, size, {r, gr, bl, al}, o) end
   local turn, turned = o and tonumber(o.turn) or 0, o and o.turn ~= nil
   local m, tx, ty = g.__m, x, y
   if m then
@@ -333,17 +440,25 @@ function canvas.text(g, text, x, y, size, c, o)
   local texts = D.texts
   local function line(s, down)
     put(g, 5, #texts + 1, tx - math.sin(a) * down * k, ty + math.cos(a) * down * k, size * k, r, gr, bl, al, weight, align, turned and 1 or 0, a)
+    put(g, tracking * k, anchor)
     texts[#texts + 1] = s
     texts[#texts + 1] = font
   end
   if not (o and (o.wrap or o.lineHeight)) and not text:find('\n', 1, true) then return line(text, 0) end
-  local b = base.measure(text, {size = size, font = o and o.font, weight = weight, wrap = o and o.wrap or 0, lineHeight = o and o.lineHeight or 1})
-  for i, s in ipairs(b.lines) do line(s, (i - 1) * b.lineHeight) end
+  local b = base.measure(text, {size = size, font = o and o.font, weight = weight, wrap = o and o.wrap or 0, lineHeight = o and o.lineHeight or 1, tracking = tracking})
+  local up = anchor == 1 and (#b.lines - 1) / 2 or 0
+  for i, s in ipairs(b.lines) do line(s, (i - 1 - up) * b.lineHeight) end
 end
 function canvas.rrect(g, x, y, w, h, radius, c)
   x, y, w, h, radius = num(x, 1, 'rrect'), num(y, 2, 'rrect'), num(w, 3, 'rrect'), num(h, 4, 'rrect'), num(radius, 5, 'rrect')
   local r, gr, bl, al = color(c, 7, 1)
   local m = g.__m
+  local box = g.__clip
+  if box and not (m and m[6] % 360 ~= 0) then
+    local k, x0, y0 = m and m[5] or 1, x, y
+    if m then x0, y0 = map(m, x, y) end
+    if not inside(box, x0, y0, w * k, h * k) then return layered(g, 1, box, canvas.rrect, x, y, w, h, radius, {r, gr, bl, al}) end
+  end
   if m then
     if m[6] % 360 ~= 0 then
       local pts, k = {}, max(0, min(radius, w / 2, h / 2))
@@ -406,12 +521,14 @@ function canvas.polyline(g, points, width, c, closed)
     local o = closed
     for k in pairs(o) do if not LINE[k] then error("a line has no option '" .. tostring(k) .. "'; use closed, dash, gap, offset, from, to", 2) end end
     closed = o.closed
+    if g.__clip then return layered(g, 1, g.__clip, canvas.polyline, points, width, {r, gr, bl, al}, o) end
     if o.dash or o.from or o.to then
       local dash = tonumber(o.dash) or 0
       for _, p in ipairs(pieces(points, closed, tonumber(o.from) or 0, tonumber(o.to) or 1, dash, tonumber(o.gap) or dash, tonumber(o.offset) or 0)) do canvas.polyline(g, p, width, {r, gr, bl, al}) end
       return
     end
   end
+  if g.__clip then return layered(g, 1, g.__clip, canvas.polyline, points, width, {r, gr, bl, al}, closed) end
   local m = g.__m
   if m then points = map_all(m, points); width = width * m[5] end
   put(g, 10, width, closed and 1 or 0, n)
@@ -455,6 +572,10 @@ function canvas.ring(g, x, y, radius, width, c, from, to)
 end
 function canvas.glow(g, x, y, radius, c)
   x, y, radius = num(x, 1, 'glow'), num(y, 2, 'glow'), num(radius, 3, 'glow')
+  if g.__clip then
+    local r, gr, bl, al = color(c, 5, 1)
+    return layered(g, 1, g.__clip, canvas.glow, x, y, radius, {r, gr, bl, al})
+  end
   if g.__m then
     x, y = map(g.__m, x, y)
     radius = radius * g.__m[5]
@@ -597,6 +718,7 @@ function canvas.gradient(g, from, to, angle, x, y, w, h)
   local r2, g2, b2, a2 = color(to, 3, 0)
   local radial = angle == 'radial' and 1 or 0
   if radial == 1 then angle = 0 elseif angle == nil then angle = 90 else angle = num(angle, 3, 'gradient') end
+  if g.__clip then return layered(g, 1, g.__clip, canvas.gradient, {r, gr, bl, al}, {r2, g2, b2, a2}, radial == 1 and 'radial' or angle, x, y, w, h) end
   local m = g.__m
   if m and x ~= nil then
     x, y, w, h = tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h
@@ -608,6 +730,58 @@ function canvas.gradient(g, from, to, angle, x, y, w, h)
     w, h = w * m[5], h * m[5]
   end
   put(g, 8, tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h, angle, radial, r, gr, bl, al, r2, g2, b2, a2)
+end
+local IMAGE = {crop = 1, fit = 1, radius = 1, opacity = 1, time = 1}
+local FITS = {cover = 1, contain = 1, stretch = 1}
+-- An image or a video frame with its top left corner at (x, y). Without w or h it keeps its shape.
+-- crop = {x, y, w, h} shows that part, in the image's own pixels.
+function canvas.image(g, name, x, y, w, h, o)
+  if type(w) == 'table' and h == nil then w, o = nil, w end
+  if o == nil then o = {} end
+  if type(o) ~= 'table' then bad(6, 'image', 'table like {radius = 20} expected, got ' .. type(o)) end
+  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time", 2) end end
+  if type(name) == 'table' then name = name.name end
+  name = str(name, 1, 'image', x ~= nil)
+  local m = media[name]
+  if not m then error("no media named '" .. name .. "'; add it with mf.import(path)", 2) end
+  x, y = num(x or 0, 2, 'image'), num(y or 0, 3, 'image')
+  local function n(key, d) local v = o[key]; if v == nil then return d end; v = tonumber(v); if not v then error('image needs a number for ' .. key, 3) end return v end
+  local fit = o.fit or 'cover'
+  if not FITS[fit] then error("image has no fit '" .. tostring(fit) .. "'; use cover, contain, stretch", 2) end
+  if not (m.w > 0 and m.h > 0) then error("'" .. name .. "' has no picture", 2) end
+  local cx, cy, cw, ch = 0, 0, m.w, m.h
+  local crop = o.crop
+  if crop ~= nil then
+    if type(crop) ~= 'table' then error('image needs crop = {x, y, w, h}', 2) end
+    cx, cy, cw, ch = tonumber(crop.x or crop[1]), tonumber(crop.y or crop[2]), tonumber(crop.w or crop[3]), tonumber(crop.h or crop[4])
+    if not (cx and cy and cw and ch and cw > 0 and ch > 0) then error('image needs crop = {x, y, w, h}', 2) end
+    -- What lies outside the image is left out.
+    local x1, y1 = min(cx + cw, m.w), min(cy + ch, m.h)
+    cx, cy = max(cx, 0), max(cy, 0)
+    cw, ch = x1 - cx, y1 - cy
+    if cw <= 0 or ch <= 0 then error(format("this crop is outside '%s', which is %d x %d", name, m.w, m.h), 2) end
+  end
+  if w ~= nil then w = num(w, 4, 'image') end
+  if h ~= nil then h = num(h, 5, 'image') end
+  if not w and not h then w, h = cw, ch elseif not w then w = h * cw / ch elseif not h then h = w * ch / cw end
+  local seen = n('opacity', 1)
+  if w <= 0 or h <= 0 or not (seen > 0) then return end
+  local mx, my = x + w / 2, y + h / 2
+  if fit == 'cover' then
+    local k = max(w / cw, h / ch)
+    cx, cy = cx + (cw - w / k) / 2, cy + (ch - h / k) / 2
+    cw, ch = w / k, h / k
+  elseif fit == 'contain' then
+    local k = min(w / cw, h / ch)
+    w, h = cw * k, ch * k
+  end
+  local t, k, box = g.__m, 1, g.__clip
+  if t then mx, my = map(t, mx, my); k = t[5] end
+  local texts = D.texts
+  put(g, 15, #texts + 1, max(0, n('time', g.since or g.lt)), mx, my, w * k, h * k, t and t[6] * math.pi / 180 or 0)
+  put(g, cx / m.w, cy / m.h, (cx + cw) / m.w, (cy + ch) / m.h, n('radius', 0) * k, min(1, seen))
+  put(g, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0)
+  texts[#texts + 1] = name
 end
 function canvas.poly(g, points, c)
   if type(points) ~= 'table' then bad(1, 'poly', 'table expected, got ' .. kindof(points, c ~= nil)) end

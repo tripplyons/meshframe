@@ -1,0 +1,239 @@
+/// Images in a generator, and groups of its commands drawn as one layer.
+namespace mf.render
+
+/// An image or a video frame in a generator, in project pixels.
+@derive(Copy)
+pub struct Picture {
+    /// Its place among the pictures of its draw list.
+    pub order: u64 = 0
+    /// The index of the project's media, and the source time in seconds.
+    pub media: u64
+    pub time: f64 = 0.0
+    /// The middle.
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// Radians.
+    pub turn: f32 = 0.0
+    /// The part of the image that is shown, in parts of its size.
+    pub crop: Box4 = Box4 { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }
+    pub radius: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub clip: Option<Box4> = .None
+}
+
+/// The images of a draw list.
+pub struct Pictures {
+    pub images: Vec<Image>
+    /// Which image each picture shows, by its order. None draws nothing.
+    pub of: Vec<Option<u64>>
+}
+
+pub fn Pictures.new() -> Pictures { Pictures { images: [], of: [] } }
+
+/// Sizes an image is decoded at are its own, times a power of this. So an animated size needs few
+/// of them, and none is more than 1.19 times what is drawn.
+priv const STEP: f64 = 0.8408964152537145
+
+/// The size to decode a w x h image at to draw it as this picture, scaled by `s`.
+pub fn Picture.source_size(p: Picture, w: i64, h: i64, s: f64) -> (i64, i64) {
+    let across = p.w.to_f64() * s / std.f64.max(1e-6, (p.crop.x1 - p.crop.x0).to_f64()) / w.to_f64()
+    let down = p.h.to_f64() * s / std.f64.max(1e-6, (p.crop.y1 - p.crop.y0).to_f64()) / h.to_f64()
+    let wanted = std.f64.max(across, down)
+    let k: f64 = 1.0
+    while k * STEP >= wanted - 1e-6 && k > 0.01 { k *= STEP }
+    ((w.to_f64() * k - 1e-6).ceil().to_i64(), (h.to_f64() * k - 1e-6).ceil().to_i64())
+}
+
+pub fn Box4.scaled(b: Box4, s: f32) -> Box4 { Box4 { x0: b.x0 * s, y0: b.y0 * s, x1: b.x1 * s, y1: b.y1 * s } }
+
+/// How much of a pixel lies in a box.
+@inline
+priv fn Box4.cover(b: Box4, x: i64, y: i64) -> f32 {
+    let fx = x.to_f32()
+    let fy = y.to_f32()
+    let across = unit32(std.f32.min(fx + 1.0, b.x1) - std.f32.max(fx, b.x0))
+    across * unit32(std.f32.min(fy + 1.0, b.y1) - std.f32.max(fy, b.y0))
+}
+
+fn draw_picture(mut dst: Image, img: Image, p: Picture, s: f32) needs { std.tasks.Tasks } {
+    if img.is_empty() || dst.is_empty() || !(p.opacity > 0.0) || !(p.w > 0.0) || !(p.h > 0.0) { return }
+    let .Some(b) = Reach.new().with(p.reach(s)).within(p.clip, s).pixels(dst.w, dst.h) else { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        picture_rows(mut rows, ci.to_i64() * chunk_rows, w, img, b, p, s)
+    })
+}
+
+@overflow(wrap)
+priv fn picture_rows(mut rows: [u8], first: i64, w: i64, img: Image, b: Bounds, p: Picture, s: f32) {
+    let count = rows.len().to_i64() / (w * 4)
+    let co = p.turn.cos()
+    let si = p.turn.sin()
+    let hw = p.w * s / 2.0
+    let hh = p.h * s / 2.0
+    let r = std.f32.min(std.f32.max(0.0, p.radius * s), std.f32.min(hw, hh))
+    // The part shown, in the image's pixels. Sampling stays inside it, so no neighbor bleeds in.
+    let x0 = p.crop.x0 * img.w.to_f32()
+    let y0 = p.crop.y0 * img.h.to_f32()
+    let across = p.crop.x1 * img.w.to_f32() - x0
+    let down = p.crop.y1 * img.h.to_f32() - y0
+    let u_end = std.f32.max(x0, x0 + across - 1.0)
+    let v_end = std.f32.max(y0, y0 + down - 1.0)
+    let src: [u8] = img.px
+    for row in 0..count {
+        let y = first + row
+        if y < b.y0 || y >= b.y1 { continue }
+        let d = ((row * w + b.x0) * 4).to_u64()
+        let dy = y.to_f32() + 0.5 - p.y * s
+        for x in b.x0..b.x1 {
+            let dx = x.to_f32() + 0.5 - p.x * s
+            let lx = dx * co + dy * si
+            let ly = dy * co - dx * si
+            let qx = lx.abs() - hw + r
+            let qy = ly.abs() - hh + r
+            let far = std.f32.hypot(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)) + std.f32.min(std.f32.max(qx, qy), 0.0) - r
+            let k = unit32(0.5 - far) * p.opacity
+            if p.clip is .Some(c) { k *= c.scaled(s).cover(x, y) }
+            if k > 0.002 {
+                let u = clamp32(x0 + (lx / (2.0 * hw) + 0.5) * across - 0.5, x0, u_end)
+                let v = clamp32(y0 + (ly / (2.0 * hh) + 0.5) * down - 0.5, y0, v_end)
+                let iu = std.num.min(u.to_i64(), img.w - 1)
+                let iv = std.num.min(v.to_i64(), img.h - 1)
+                let fu = u - iu.to_f32()
+                let fv = v - iv.to_f32()
+                let i = img.at(iu, iv)
+                let j = img.at(iu, std.num.min(iv + 1, img.h - 1))
+                let right: u64 = if iu + 1 < img.w { 4 } else { 0 }
+                let inv = 1.0 - k * mix4(src, i, j, right, 3, fu, fv) / 255.0
+                for c in 0..4u64 { rows[d + c] = to_byte(mix4(src, i, j, right, c, fu, fv) * k + rows[d + c].to_f32() * inv) }
+            }
+            d += 4
+        }
+    }
+}
+
+/// One channel between four pixels: `i` and `j` start the upper and lower left ones.
+@inline
+@overflow(wrap)
+priv fn mix4(src: [u8], i: u64, j: u64, right: u64, c: u64, fu: f32, fv: f32) -> f32 {
+    let upper = src[i + c].to_f32() * (1.0 - fu) + src[i + right + c].to_f32() * fu
+    let lower = src[j + c].to_f32() * (1.0 - fu) + src[j + right + c].to_f32() * fu
+    upper * (1.0 - fv) + lower * fv
+}
+
+/// Draws commands on a clear image of their own, then puts that over `dst`.
+fn draw_group(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, opacity: f32, clip: Option<Box4>, s: f32) needs { std.tasks.Tasks, mf.native.Ft } {
+    if dst.is_empty() || !(opacity > 0.0) { return }
+    let .Some(b) = reach_of(mut fonts, cmds, dst.w, dst.h, s).within(clip, s).pixels(dst.w, dst.h) else { return }
+    let layer = Image.new(dst.w, dst.h)
+    draw_list(mut layer, mut fonts, cmds, pictures, s)
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        layer_rows(mut rows, ci.to_i64() * chunk_rows, w, layer, b, opacity, clip, s)
+    })
+}
+
+@overflow(wrap)
+priv fn layer_rows(mut rows: [u8], first: i64, w: i64, layer: Image, b: Bounds, opacity: f32, clip: Option<Box4>, s: f32) {
+    let count = rows.len().to_i64() / (w * 4)
+    let src: [u8] = layer.px
+    for row in 0..count {
+        let y = first + row
+        if y < b.y0 || y >= b.y1 { continue }
+        let d = ((row * w + b.x0) * 4).to_u64()
+        let i = layer.at(b.x0, y)
+        for x in b.x0..b.x1 {
+            if src[i + 3] > 0 {
+                let k = opacity
+                if clip is .Some(c) { k *= c.scaled(s).cover(x, y) }
+                let inv = 1.0 - k * src[i + 3].to_f32() / 255.0
+                for c in 0..4u64 { rows[d + c] = to_byte(src[i + c].to_f32() * k + rows[d + c].to_f32() * inv) }
+            }
+            d += 4
+            i += 4
+        }
+    }
+}
+
+/// A box around what commands draw. It may be larger, and never smaller.
+@derive(Copy)
+priv struct Reach { x0: f32, y0: f32, x1: f32, y1: f32 }
+
+priv fn Reach.new() -> Reach { Reach { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: -std.f32.INFINITY, y1: -std.f32.INFINITY } }
+
+/// A box around a middle.
+priv fn around(x: f32, y: f32, rx: f32, ry: f32) -> Reach { Reach { x0: x - rx, y0: y - ry, x1: x + rx, y1: y + ry } }
+
+priv fn Reach.with(a: Reach, b: Reach) -> Reach {
+    if b.x0.is_nan() || b.y0.is_nan() || b.x1.is_nan() || b.y1.is_nan() { return a }
+    Reach { x0: std.f32.min(a.x0, b.x0), y0: std.f32.min(a.y0, b.y0), x1: std.f32.max(a.x1, b.x1), y1: std.f32.max(a.y1, b.y1) }
+}
+
+priv fn Reach.within(a: Reach, clip: Option<Box4>, s: f32) -> Reach {
+    let .Some(c) = clip else { return a }
+    Reach { x0: std.f32.max(a.x0, c.x0 * s), y0: std.f32.max(a.y0, c.y0 * s), x1: std.f32.min(a.x1, c.x1 * s), y1: std.f32.min(a.y1, c.y1 * s) }
+}
+
+/// The pixels of a w x h image in it, with one more on each side.
+priv fn Reach.pixels(a: Reach, w: i64, h: i64) -> Option<Bounds> {
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let b = Bounds {
+        x0: clamp32(a.x0.floor() - 1.0, 0.0, fw).to_i64(), y0: clamp32(a.y0.floor() - 1.0, 0.0, fh).to_i64()
+        x1: clamp32(a.x1.ceil() + 1.0, 0.0, fw).to_i64(), y1: clamp32(a.y1.ceil() + 1.0, 0.0, fh).to_i64()
+    }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { .None } else { .Some(b) }
+}
+
+priv fn Picture.reach(p: Picture, s: f32) -> Reach {
+    let co = p.turn.cos().abs()
+    let si = p.turn.sin().abs()
+    around(p.x * s, p.y * s, (co * p.w + si * p.h) * s / 2.0, (si * p.w + co * p.h) * s / 2.0)
+}
+
+priv fn points_reach(points: Vec<f32>, more: f32, s: f32) -> Reach {
+    let r = Reach.new()
+    for i in 0..points.len() / 2 { r = r.with(around(points[i * 2] * s, points[i * 2 + 1] * s, more, more)) }
+    r
+}
+
+priv fn reach_of(mut fonts: Fonts, cmds: Vec<DrawCmd>, w: i64, h: i64, s: f32) -> Reach needs { mf.native.Ft } {
+    let all = Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
+    let r = Reach.new()
+    for cmd in cmds {
+        match cmd {
+            .Clear(_) => return all
+            .Rect { x, y, w: rw, h: rh, .. } => r = r.with(around((x + rw / 2.0) * s, (y + rh / 2.0) * s, rw.abs() * s / 2.0, rh.abs() * s / 2.0))
+            .Circle { x, y, r: radius, .. } => r = r.with(around(x * s, y * s, radius * s, radius * s))
+            .Line { x1, y1, x2, y2, width, .. } => r = r.with(points_reach([x1, y1, x2, y2], width * s / 2.0 + 1.0, s))
+            .Text(t) => {
+                let .Some(id) = (if t.face is .Some(_) { t.face } else { fonts.sans() }) else { continue }
+                let px = t.size * s
+                let long = fonts.measure(id, t.text, px, t.tracking * s)
+                // Letters may pass their line, and the anchor moves the line by about its height.
+                if t.turn is .Some(_) { r = r.with(around(t.x * s, t.y * s, long + px * 2.5, long + px * 2.5)) } else { r = r.with(around(t.x * s + long * (0.5 - t.align), t.y * s, long / 2.0 + px, px * 2.5)) }
+            }
+            .Stroke { points, width, .. } => r = r.with(points_reach(points, width * s / 2.0 + 1.0, s))
+            .Round { x, y, w: rw, h: rh, .. } => r = r.with(Reach { x0: x * s, y0: y * s, x1: (x + rw) * s, y1: (y + rh) * s })
+            .Shade { x, y, w: rw, h: rh, .. } => r = r.with(Reach { x0: x * s, y0: y * s, x1: (x + rw) * s, y1: (y + rh) * s })
+            .Glow { x, y, r: radius, .. } => r = r.with(around(x * s, y * s, radius * s, radius * s))
+            .Figure(f) => if f.scaled(s).bounds(w, h) is .Some(b) {
+                r = r.with(Reach { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32() })
+            }
+            .Poly { points, .. } => r = r.with(points_reach(points, 0.0, s))
+            .Textured { points, figure } => r = r.with(points_reach(points, figure.p[30] * s + 2.0, s))
+            .Picture(p) => r = r.with(p.reach(s).within(p.clip, s))
+            .Group { cmds: inner, clip, .. } => {
+                let part = reach_of(mut fonts, inner, w, h, s).within(clip, s)
+                if part.x0 < part.x1 && part.y0 < part.y1 { r = r.with(part) }
+            }
+        }
+    }
+    r
+}
