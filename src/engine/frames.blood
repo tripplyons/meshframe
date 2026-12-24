@@ -59,6 +59,8 @@ priv struct CachedLayer {
     /// The clip before its effects, for effects that move over pixels that do not.
     bare: bool
     key: std.bytes.Bytes
+    /// What a generator drew. Scripts can read anything, so only the result tells whether it changed.
+    cmds: Vec<mf.render.DrawCmd>
     layer: Layer
 }
 
@@ -339,11 +341,22 @@ priv fn fit_detail(detail: f64, size: f64) -> f64 {
     if size * detail <= 6000.0 { detail } else { std.f64.max(std.f64.min(detail, 1.0), (6000.0 / std.f64.max(1.0, size) * 4.0).floor() / 4.0) }
 }
 
-/// Everything a clip's own pixels depend on, so equal keys mean equal images. None for clips that
-/// are drawn again every frame: a generator can read anything in its script. The key's first bytes, as
-/// many as the number, are what the pixels depend on before effects.
-priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool) -> Option<(std.bytes.Bytes, u64)> needs { mf.native.Machine } {
-    if c.kind is .Generator { return .None }
+/// The pictures that commands show, which they name only by their places in lists.
+priv fn append_pictures(media: Vec<mf.model.MediaSource>, cmds: Vec<mf.render.DrawCmd>, mut key: std.bytes.Bytes) {
+    for cmd in cmds {
+        if cmd is .Group { cmds: inner, .. } { append_pictures(media, inner, mut key) }
+        if cmd is .Treated(t) { append_pictures(media, t.cmds, mut key) }
+        if cmd is .Picture(p) {
+            key.push_str(media[p.media].path)
+            key.push_byte(31)
+        }
+    }
+}
+
+/// Everything a clip's own pixels depend on besides `cmds`, what a generator drew, so equal keys and
+/// commands mean equal images. The key's first bytes, as many as the number, are what the pixels
+/// depend on before effects.
+priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool, cmds: Vec<mf.render.DrawCmd>) -> Option<(std.bytes.Bytes, u64)> needs { mf.native.Machine } {
     let key = std.bytes.Bytes.new()
     key.push_byte(if on_gpu { 1 } else { 0 })
     for v in [unit, detail, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
@@ -354,7 +367,15 @@ priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, 
         key.push_str(e.project.media[i].path)
         key.push_byte(31)
     }
-    e.append_props(c.id, PLACEMENT, mut key)
+    if c.kind is .Generator {
+        append_pictures(e.project.media, cmds, mut key)
+        for look in e.looks {
+            key.push_u64_le(look.len())
+            for v in look { key.push_u64_le(std.f64.to_bits(v)) }
+        }
+    } else {
+        e.append_props(c.id, PLACEMENT, mut key)
+    }
     let bare = key.len()
     for fx in c.effects {
         key.push_str(fx.1)
@@ -378,14 +399,14 @@ priv fn fully_opaque(img: mf.render.Image) -> bool {
     true
 }
 
-priv fn FrameRenderer.keep(mut r: FrameRenderer, clip: u64, bare: bool, move key: std.bytes.Bytes, move layer: Layer) {
+priv fn FrameRenderer.keep(mut r: FrameRenderer, clip: u64, bare: bool, move key: std.bytes.Bytes, move cmds: Vec<mf.render.DrawCmd>, move layer: Layer) {
     for i in 0..r.layers.len() {
         if r.layers[i].clip == clip && r.layers[i].bare == bare {
             r.drop_layer(i)
             break
         }
     }
-    let _ = try r.layers.insert(0, CachedLayer { clip, bare, key, layer })
+    let _ = try r.layers.insert(0, CachedLayer { clip, bare, key, cmds, layer })
     let bytes: u64 = 0
     let count: u64 = 0
     while count < r.layers.len() {
@@ -397,9 +418,9 @@ priv fn FrameRenderer.keep(mut r: FrameRenderer, clip: u64, bare: bool, move key
 }
 
 /// Finds a kept layer and moves it to the front.
-priv fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: view [u8]) -> bool {
+priv fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: view [u8], cmds: Vec<mf.render.DrawCmd>) -> bool {
     for i in 0..r.layers.len() {
-        if r.layers[i].clip == clip && r.layers[i].bare == bare && r.layers[i].key.view_of() == key {
+        if r.layers[i].clip == clip && r.layers[i].bare == bare && r.layers[i].key.view_of() == key && r.layers[i].cmds == cmds {
             if i > 0 { if (try r.layers.remove(i)).ok() is .Some(l) { let _ = try r.layers.insert(0, l) } }
             return true
         }
@@ -411,8 +432,8 @@ priv fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: v
 priv fn same_start(a: std.bytes.Bytes, b: std.bytes.Bytes, n: u64) -> bool { a.len() >= n && b.len() >= n && a.view_of()[0..n] == b.view_of()[0..n] }
 
 /// Whether the clip's kept layer differs from one with this key only in its effects.
-priv fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64) -> bool {
-    for i in 0..r.layers.len() { if r.layers[i].clip == clip && !r.layers[i].bare && r.layers[i].key.len() > bare { return same_start(r.layers[i].key, key, bare) } }
+priv fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64, cmds: Vec<mf.render.DrawCmd>) -> bool {
+    for i in 0..r.layers.len() { if r.layers[i].clip == clip && !r.layers[i].bare && r.layers[i].key.len() > bare { return same_start(r.layers[i].key, key, bare) && r.layers[i].cmds == cmds } }
     false
 }
 
@@ -758,12 +779,20 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
         return
     }
     let detail = r.detail_of(mut e, c)
-    let key = layer_key(mut e, c, unit, detail, w, h, t, dst.surface.is_some())
+    let on_gpu = dst.surface.is_some()
     let source: Source = .Nothing
     let layer = Layer.empty()
+    let cmds: Vec<mf.render.DrawCmd> = []
+    if c.kind is .Generator {
+        let made = content(mut e, mut cache, c, t, unit, detail, w, h)
+        layer = made.1
+        let .Commands(list) = made.0 else { return }
+        cmds = list
+    }
+    let key = layer_key(mut e, c, unit, detail, w, h, t, on_gpu, cmds)
     let kept = false
     if key is .Some(k) {
-        kept = r.recall(id, false, k.0.view_of())
+        kept = r.recall(id, false, k.0.view_of(), cmds)
         if kept { source = .Drawn }
     }
     if !kept {
@@ -771,12 +800,14 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
         let moving = false
         if key is .Some(k) {
             let bare = k.0.view_of()[0..k.1]
-            found = r.recall(id, true, bare)
-            moving = !found && r.effects_move(id, k.0, k.1)
+            found = r.recall(id, true, bare, cmds)
+            moving = !found && r.effects_move(id, k.0, k.1, cmds)
         }
         if found {
             layer = r.layers[0].layer.shape()
             source = .Kept
+        } else if c.kind is .Generator {
+            source = .Commands(cmds.clone())
         } else {
             let made = content(mut e, mut cache, c, t, unit, detail, w, h)
             source = made.0
@@ -784,8 +815,28 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
         }
         if source is .Nothing { return }
         if layer.w <= 0 || layer.h <= 0 { return }
+        let planned = try plan_effects(mut e, c, layer, unit)
+        let plan = match move planned {
+            .Ok(p) => p
+            .Err(why) => {
+                e.report_runtime_error("clip:$id:path", why.message)
+                return
+            }
+        }
+        if c.kind is .Generator {
+            let supported = true
+            for step in plan.steps { supported = supported && r.gpu.supports(step) }
+            if on_gpu && !supported {
+                // The CPU runs these effects, and what is kept is on the GPU.
+                moving = false
+                layer.surface = .None
+                source = .Commands(cmds.clone())
+            } else if moving {
+                source = r.draw_content(mut e, mut cache, source, mut layer, EffectPlan { margin: 0, steps: [] }, unit, on_gpu)
+            }
+        }
         if moving && source is .Drawn {
-            if dst.surface.is_some() {
+            if on_gpu && layer.surface.is_none() {
                 layer.surface = r.gpu.upload(layer.image)
                 if layer.surface.is_none() { return }
             }
@@ -793,23 +844,16 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
             if key is .Some(k) {
                 let bare = std.bytes.Bytes.new()
                 bare.push_bytes(k.0.view_of()[0..k.1])
-                r.keep(id, true, bare, layer)
+                r.keep(id, true, bare, cmds.clone(), layer)
             }
             layer = shape
             source = .Kept
         }
-        let planned = try plan_effects(mut e, c, layer, unit)
-        match move planned {
-            .Ok(plan) => { source = r.draw_content(mut e, mut cache, source, mut layer, plan, unit, dst.surface.is_some()) }
-            .Err(why) => {
-                e.report_runtime_error("clip:$id:path", why.message)
-                return
-            }
-        }
+        source = r.draw_content(mut e, mut cache, source, mut layer, plan, unit, on_gpu)
         if source is .Nothing { return }
         if source is .Drawn {
             if move key is .Some(k) {
-                r.keep(id, false, k.0, layer)
+                r.keep(id, false, k.0, cmds, layer)
                 layer = Layer.empty()
                 kept = true
             }
