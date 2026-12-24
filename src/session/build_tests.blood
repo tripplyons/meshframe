@@ -27,6 +27,25 @@ mf.scene({name = 'one', bars = 1, color = 'accent'}, function(s)
     g:rrect(150, 20, 40, 20, 6, 'accent') g:polyline({200, 20, 220, 40, 240, 20}, 3, '#fff')
   end)
 end)
+mf.effect('soft', {size = 4, ink = 'accent'}, function(o)
+  return {{type = 'branch', blend = 'behind', effects = {{type = 'fill', color = o.ink}, {type = 'blur', radius = o.size * 2}}}, 'sticker'}
+end)
+mf.transition('open', {duration = 0.4, far = 40}, function(a, z, o)
+  a.effects = {{type = 'soft', size = function(u) return 1 + 9 * u end}}
+  z.x = function(u) return o.far * (1 - u) end
+end)
+mf.scene({name = 'mid', beats = 1, transition = {'open', far = 20}, effects = {{type = 'glass', size = 20, mix = 0.5}}}, function(s)
+  s:text('Chain', {effects = {{type = 'soft', size = function() return 3 + 2 * sin(t) end, mix = 0.7, blend = 'multiply'}, {type = 'branch', from = 'start', effects = {'invert', {'stack', count = 3}}}}})
+  s:draw(function(g, u)
+    g:effects({{type = 'soft', size = 2 + u}, {type = 'halftone', tone = 'dark', color = 'ink'}, {type = 'blur', enabled = false}}, function() g:circle(50, 50, 20, 'accent') end)
+    g:blend('multiply', function() g:rect(0, 0, 30, 30, 'accent') end)
+    g:clip(0, 0, 90, 90)
+    g:at(60, 60, {scale = 2, opacity = 0.5, blend = 'overlay', effects = {'misprint', {type = 'grain', amount = 0.1}}}, function() g:clip(-5, -5, 9, 9) g:rect(-9, -9, 18, 18, 'ink') end)
+  end)
+end)
+for name, o in pairs{ripple = {size = 90}, glass = {pattern = 'tiles'}, twist = {}, liquid = {color = 'accent'}} do
+  mf.scene({name = name, beats = 1, transition = {name, duration = 0.3, size = name ~= 'twist' and 50 or nil}}, function(s) s:rect{w = 90, h = 90} end)
+end
 mf.scene({name = 'two', bars = 1, color = '#fff', transition = {'torn', duration = 0.4, size = 60, softness = 0.2, seed = 3, gain = -6}}, function(s)
   s:group({x = 20}, function(g) g:heading('Count ' .. KICKS, {}) end)
   s:sfx('knock', 0.5)
@@ -49,7 +68,7 @@ test "build runs a script of scenes, draws a sheet and reports no errors" {
         assert r.text_or("error", "") == ""
         let out = own(r.get("result"))
         assert own(out.get("errors")).dump() == "[]"
-        assert out.num_or("duration", 0.0) == 4.0 && own(out.get("scenes")).len() == 2
+        assert out.num_or("duration", 0.0) == 6.5 && own(out.get("scenes")).len() == 7
         let st = s.evaluator.project.settings
         assert st.width == 320 && st.height == 180 && st.fps == 10.0
         // One beat of the first bar rests, so three of its kicks are left, then two after a late start.
@@ -75,6 +94,42 @@ mf.scene({name = 'gray', duration = 1, color = '#000', camera = false, look = {s
 mf.texture('smooth', {shadow = {color = '#ff0'}})
 mf.scene({name = 'after', duration = 1, color = '#000', camera = false}, function(s) dot(s, {texture = 'smooth'}) end)
 "#
+
+priv const MOVING: str = r#"
+mf.project{width = 320, height = 180, fps = 10, background = '#000'}
+mf.sound(false)
+mf.effect('go', {far = 0, extra = 0}, function(o) return {{type = 'branch', blend = 'add', effects = {{type = 'fill', color = 'accent'}, {type = 'transform', x = o.far * t + o.extra}}}} end)
+mf.theme('studio', {accent = '#00ff00'})
+mf.scene({name = 'moves', duration = 3, color = '#000', camera = false}, function(s)
+  -- It reads the time itself, has an option that does, and is on a canvas.
+  s:rect{w = 20, h = 20, x = -120, y = -60, fill = '#ff0000', effects = {{type = 'go', far = 60}}}
+  s:rect{w = 20, h = 20, x = -120, y = 0, fill = '#ff0000', effects = {{type = 'go', extra = function() return 60 * t end}}}
+  s:draw(function(g) g:effects({{type = 'go', far = 60}}, function() g:rect(30, 140, 20, 20, '#ff0000') end) end)
+end)
+mf.theme('studio', {accent = '#0000ff'})
+mf.scene({name = 'last', duration = 1, camera = false}, function(s) end)
+"#
+
+test "a chain of the script's own follows the time and keeps its scene's colors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let r = build_text(mut s, MOVING)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        for i in 1..3i64 {
+            let img = s.render_frame(i.to_f64(), 320, 180)
+            let seen = ""
+            for y in [30i64, 90, 150] {
+                for x in [40i64, 40 + 60 * i, 40 + 60 * (3 - i)] {
+                    let at = img.at(x, y)
+                    for c in 0..3u64 { seen = "$seen${if img.px[at + c] > 200 { "1" } else { "0" }}" }
+                    seen = "$seen "
+                }
+            }
+            assert seen == "100 010 000 100 010 000 100 010 000 "
+        }
+        s.close()
+    }
+}
 
 test "a scene, a shape and a later call each override the shared settings, and only there" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
@@ -218,10 +273,18 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.texture('grain', {sise = 2})", "use texture, size")
             ("mf.texture('paper', {size = 2})", "needs texture = one of")
             ("mf.scene({name = 'a', duration = 1}, function() end)\nmf.scene({name = 'b', duration = 1, transition = {'dots', dir = 'up'}}, function(s) end)", "size, angle, softness, spread")
-            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:at(0, 0, {rotate = 3}, function() end) end) end)", "scale, turn, from, opacity")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:at(0, 0, {rotate = 3}, function() end) end) end)", "scale, turn, from, opacity, effects, blend")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:text('a', 0, 0, 20, '#fff', {anchor = 'middle'}) end) end)", "script:2: text has no anchor 'middle'; use top, cap, baseline")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:clip(0, 0, 9, 9) g:text('a', 0, 0, 20, '#fff', {spacing = 2}) end) end)", "script:2: text has no option 'spacing'")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:image('no.png', 0, 0) end) end)", "script:2: no media named 'no.png'")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:effects({{type = 'blur', radios = 3}}, function() end) end) end)", "script:2: effects: blur has no setting 'radios'; use radius")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:effects({'blurr'}, function() end) end) end)", "script:2: effects: unknown effect 'blurr'")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:at(0, 0, {effects = {{type = 'glass', pattern = 'rib'}}}, function() end) end) end)", "script:2: at: glass pattern is one of ribs, tiles, drops")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:blend('burn', function() end) end) end)", "script:2: blend: 'burn' is not a blend mode")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'sticker', wide = 3}}}) end)", "effects[1]: 'sticker' has no option 'wide'; it takes color, lift, shadow, width")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'branch', effects = {{type = 'fill'}}, into = 3}}}) end)", "a branch has no option 'into'; use effects, from, blend, mix")
+            ("mf.effect('blur', {}, function() return {} end)", "effect 'blur' is built in")
+            ("mf.transition('push', {}, function() end)", "transition 'push' is built in")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:circle(0, 0, lerp(1, nil, 0)) end) end)", "script:2: lerp needs")
         ]
         for w in wrong {

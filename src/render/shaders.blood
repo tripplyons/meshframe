@@ -34,6 +34,10 @@ float4 blend(float4 s, float4 d, uint mode) {
         case 2: return float4(s.rgb * d.rgb + s.rgb * (1.0f - d.a) + d.rgb * (1.0f - s.a),
                               s.a + d.a * (1.0f - s.a));
         case 3: return float4(s.rgb + d.rgb - s.rgb * d.rgb, s.a + d.a * (1.0f - s.a));
+        case 4: return float4(s.rgb * (1 - d.a) + d.rgb * (1 - s.a) + min(s.rgb * d.a, d.rgb * s.a), s.a + d.a * (1 - s.a));
+        case 5: return float4(s.rgb * (1 - d.a) + d.rgb * (1 - s.a) + max(s.rgb * d.a, d.rgb * s.a), s.a + d.a * (1 - s.a));
+        case 6: return float4(s.rgb + d.rgb - 2 * min(s.rgb * d.a, d.rgb * s.a), s.a + d.a * (1 - s.a));
+        case 7: return float4(s.rgb * (1 - d.a) + d.rgb * (1 - s.a) + select(s.a * d.a - 2 * (d.a - d.rgb) * (s.a - s.rgb), 2 * s.rgb * d.rgb, d.rgb * 2 <= d.a), s.a + d.a * (1 - s.a));
         default: return s + d * (1.0f - s.a);
     }
 }
@@ -89,6 +93,43 @@ kernel void draw_layer(device const uchar4* src [[buffer(0)]], device uchar4* ds
             dst[index] = pack(blend(s * p.props.x, unpack(dst[index]), uint(p.props.y)));
         }
     }
+}
+
+// Puts a branch of an effect chain over what it left. See compositor.blood for the modes.
+kernel void merge_image(device uchar4* under [[buffer(0)]], device const uchar4* over [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                        uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.x + xy.x, mode = p.z;
+    float k = as_type<float>(p.w);
+    float4 s = unpack(over[index]), d = unpack(under[index]);
+    float4 c;
+    if (mode < 8) c = blend(s * k, d, mode);
+    else if (mode == 8) c = d + s * (1 - d.a) * k;
+    else if (mode == 9) c = s * d.a * k + d * (1 - s.a * k);
+    else if (mode == 10) c = d * (1 - (1 - s.a) * k);
+    else if (mode == 11) c = d * (1 - s.a * k);
+    else c = mix(d, s, k);
+    under[index] = pack(c);
+}
+kernel void copy_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    dst[xy.y * p.x + xy.x] = src[xy.y * p.x + xy.x];
+}
+// Puts a group of drawing commands over the rest, inside a box.
+struct GroupParams {
+    uint4 sizes;
+    int4 at;
+    float4 box;
+    float4 props;
+};
+kernel void draw_group(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant GroupParams& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    int2 pos = p.at.xy + int2(xy), from = pos - p.at.zw;
+    float4 s = unpack(src[from.y * int(p.sizes.z) + from.x]);
+    if (s.a <= 0) return;
+    float2 at = float2(pos);
+    float2 k = clamp(min(at + 1, p.box.zw) - max(at, p.box.xy), 0.0f, 1.0f);
+    uint index = pos.y * p.sizes.x + pos.x;
+    dst[index] = pack(blend(s * (p.props.x * k.x * k.y), unpack(dst[index]), p.sizes.w));
 }
 
 kernel void transition_image(device const uchar4* a [[buffer(0)]], device const uchar4* b [[buffer(1)]],
@@ -247,9 +288,13 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
             float3 c = float3(raw.rgb) / 255.0f / a + noise * p.p0.x;
             result = pack(float4(clamp(c, 0.0f, 1.0f) * a, a));
         }
-    } else if (type >= 7) {
+    } else if (type == 7 || type == 8 || type == 13) {
         float k;
-        if (type == 7) {
+        if (type == 13) {
+            float s = p.p1.x > 0 ? length(pos - p.p0.xy) / p.p1.x : dot(pos, p.p0.xy) + p.p0.z;
+            k = clamp((s - p.p0.w) * p.p1.y, 0.0f, 1.0f);
+            k = k * k * (3 - 2 * k);
+        } else if (type == 7) {
             float x = clamp(min(p.p0.y, float(xy.x) + 1) - max(p.p0.x, float(xy.x)), 0.0f, 1.0f);
             float y = clamp(min(p.p0.w, float(xy.y) + 1) - max(p.p0.z, float(xy.y)), 0.0f, 1.0f);
             k = x * y;
@@ -283,6 +328,15 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
                       float t = clamp((d - p.p0.y) / (1 - p.p0.y + 1e-6f), 0.0f, 1.0f);
                       float f = 1 - p.p0.x * t * t * (3 - 2 * t);
                       if (f != 1) c *= f; changed = f != 1; break; }
+            case 10: c += (p.color.rgb - c) * p.p0.x; break;
+            case 11: c = floor(clamp(c, 0.0f, 1.0f) * p.p0.x + 0.5f) / p.p0.x; break;
+            case 12: { float l = clamp(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
+                       float3 from = p.p0.rgb, to = p.color.rgb;
+                       float middle = p.p1.w;
+                       if (middle > 0) {
+                           if (l < middle) { to = p.p1.rgb; l /= middle; } else { from = p.p1.rgb; l = (l - middle) / (1 - middle); }
+                       }
+                       c += (from + (to - from) * l - c) * p.p0.w; break; }
             case 6: c = float3(dot(c, float3(0.2126f, 0.7152f, 0.0722f)) >= p.p0.x ? 1 : 0); break;
         }
         if (changed || a != 1) {
@@ -540,6 +594,116 @@ float matteAt(constant float* p, float2 at) {
     float k = clamp(u - p[9] * s, 0.0f, 1.0f);
     return clamp((k * (1 + 1 / edge) - fineGrain(d, size, 5 + seed)) * edge, 0.0f, 1.0f);
 }
+float4 readIn(device const uchar4* src, constant uint4& sizes, float2 at) { return readAt(src, sizes, clamp(at, 0.5f, float2(sizes.xy) - 0.5f)); }
+float drift(float2 q, float detail, uint seed, uint k, float part) {
+    uint at = seed + k * 131u;
+    float n = softNoise(q, at) + detail * softNoise(q * 2.7f, at + 7);
+    if (part > 0) n += (softNoise(q, at + 131) + detail * softNoise(q * 2.7f, at + 138) - n) * part;
+    return n / (1 + detail) * 2 - 1;
+}
+float lensLight(float f) { return -0.4f * f * f * f; }
+// The kinds from 10 on. See warp.blood for what each number is.
+float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint2 xy) {
+    constant float* p = w.p;
+    float2 at = float2(xy) + 0.5f;
+    float4 here = float4(src[xy.y * w.sizes.x + xy.x]);
+    float2 mid = float2(p[0], p[1]), d = at - mid;
+    if (kind == 10) return readAt(src, w.sizes, float2(at.x * p[0] + at.y * p[1] + p[4], at.x * p[2] + at.y * p[3] + p[5]));
+    if (kind == 11) {
+        float4 out = 0;
+        float2 step = float2(cos(p[5]), sin(p[5])) * p[4], m = float2(1, 0);
+        float k = 1;
+        for (float i = 0; i < p[7]; i += 1) {
+            float2 q = d - float2(p[2], p[3]) * i;
+            out += readAt(src, w.sizes, mid + float2(q.x * m.x + q.y * m.y, q.y * m.x - q.x * m.y)) * ((1 - out.a / 255.0f) * k);
+            if (out.a > 254.5f) break;
+            m = float2(m.x * step.x - m.y * step.y, m.x * step.y + m.y * step.x);
+            k *= p[6];
+        }
+        return out;
+    }
+    if (kind == 12) {
+        if (here.a >= 255) return here;
+        float cover = 0, far = 0;
+        for (float i = 1; i <= p[2]; i += 1) {
+            float a = readAt(src, w.sizes, at - mid * i).a / 255.0f;
+            if (a > cover) {
+                if (cover < 0.5f) far = i / p[2];
+                cover = a;
+                if (cover > 0.998f) break;
+            }
+        }
+        return here + float4(mix(float3(p[3], p[4], p[5]), float3(p[7], p[8], p[9]), p[10] != 0 ? far : 0.0f), 1) * (cover * p[6] * (255 - here.a));
+    }
+    if (kind == 13) {
+        bool only = p[7] != 0;
+        if (here.a >= 255) return only ? float4(0) : here;
+        float cover = 0;
+        for (float ring = p[2]; ring >= 1 && cover < 0.998f; ring -= 1) {
+            float r = p[0] * ring / p[2];
+            for (float i = 0; i < p[1] && cover < 0.998f; i += 1) {
+                float a = i / p[1] * 6.2831855f;
+                cover = max(cover, readAt(src, w.sizes, at + float2(cos(a), sin(a)) * r).a / 255.0f);
+            }
+        }
+        return (only ? float4(0) : here) + float4(p[3], p[4], p[5], 1) * (cover * p[6] * (255 - here.a));
+    }
+    if (kind == 14) {
+        if (here.a <= 0) return here;
+        float4 far = readAt(src, w.sizes, at - mid), near = readAt(src, w.sizes, at + mid);
+        float slope = p[3] != 0 ? dot(far.rgb - near.rgb, float3(0.2126f, 0.7152f, 0.0722f)) : far.a - near.a;
+        return float4(clamp(here.rgb + slope * p[2] * here.a / 255.0f, 0.0f, here.a), here.a);
+    }
+    if (kind == 15) {
+        float2 q = (at - float2(p[5], p[6])) / p[1];
+        uint k = uint(int(floor(p[3]))), seed = 21 + uint(p[4]) * 977u;
+        float f = p[3] - floor(p[3]);
+        f = f * f * (3 - 2 * f);
+        return readIn(src, w.sizes, at + p[0] * float2(drift(q, p[2], seed, k, f), drift(q, p[2], seed + 53, k, f)));
+    }
+    if (kind == 16) {
+        float4 sum = 0;
+        float2 turn = float2(p[2], p[3]), middle = float2(p[5], p[6]);
+        for (int n = 0; n < 3; ++n) {
+            float2 e = at + turn * (float(n - 1) / 3) - middle, q = float2(dot(e, turn), e.y * turn.x - e.x * turn.y);
+            float2 v = q / p[1] + float2(p[8], 0), f = (v - floor(v)) * 2 - 1;
+            float light = lensLight(f.x);
+            if (p[0] == 0) q.x += f.x * p[4];
+            else if (p[0] == 1) {
+                q += f * p[4];
+                light = 0.7f * (light + lensLight(f.y));
+            } else {
+                float r = dot(f, f), inside = clamp((0.92f - sqrt(r)) * p[1] / 2 + 0.5f, 0.0f, 1.0f);
+                q += f * (r * p[4] * inside);
+                light = -0.45f * (f.x + f.y) * r * inside;
+            }
+            float4 c = readIn(src, w.sizes, middle + float2(q.x * turn.x - q.y * turn.y, q.x * turn.y + q.y * turn.x));
+            sum += float4(min(c.rgb * (1 + p[7] * light), c.a), c.a);
+        }
+        return sum / 3;
+    }
+    float r = length(d);
+    if (kind == 17) {
+        if (r >= p[2]) return here;
+        float k = clamp((1 - r / p[2]) / p[4], 0.0f, 1.0f);
+        return readIn(src, w.sizes, mid + d * (1 + (p[3] - 1) * k * k * (3 - 2 * k)));
+    }
+    if (kind == 18) {
+        float fall = 1 - r / p[5];
+        if (fall <= 0 || r < 0.001f) return here;
+        return readIn(src, w.sizes, at - d * (p[2] * sin((r / p[3] - p[4]) * 6.2831855f) * fall * fall / r));
+    }
+    if (kind == 19) {
+        float fall = 1 - r / p[2];
+        if (fall <= 0) return here;
+        float a = p[3] * fall * fall, c = cos(a), s = sin(a);
+        return readIn(src, w.sizes, mid + float2(d.x * c + d.y * s, d.y * c - d.x * s));
+    }
+    float v = (atan2(d.y, d.x) - p[3]) / (2 * p[2]), a = (v - floor(v)) * 2 * p[2];
+    if (a > p[2]) a = 2 * p[2] - a;
+    a += p[3] + p[4];
+    return readIn(src, w.sizes, mid + r * float2(cos(a), sin(a)));
+}
 kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
                        constant WarpParams& w [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
     constant float* p = w.p;
@@ -581,8 +745,10 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
     } else if (kind == 9) {
         float4 v = float4(src[xy.y * w.sizes.x + xy.x]);
         c = v * (grained(v.a / 255.0f, at, p[0], p[1], 7 + uint(p[2]) * 64) * 255.0f / max(v.a, 0.001f));
+    } else if (kind >= 10) {
+        c = movedAt(src, w, kind, xy);
     } else {
-        float2 half_size = float2(w.sizes.xy) / 2, d = at - half_size;
+        float2 half_size = float2(p[9], p[10]), d = at - half_size;
         float q = p[6] * d.x + p[7] * d.y + p[8];
         if (q > 0.0001f) {
             c = readAt(src, w.sizes, float2(p[0] * d.x + p[1] * d.y + p[2], p[3] * d.x + p[4] * d.y + p[5]) / q + half_size);

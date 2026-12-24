@@ -72,7 +72,8 @@ end
 -- Script clips take an effect chain. Types and parameters are the video or
 -- audio effects in `schema videoEffects` or `schema audioEffects`, chosen by
 -- the clip's track. Parameters
--- can be functions too; unset ones use their defaults.
+-- can be functions too; unset ones use their defaults. Branches, blends, and
+-- named chains work here as well: see "Effect chains" in scenes.md.
 mf.clip{ track = "V2", media = "photo.png", start = 0, duration = 4, effects = {
   { type = "drop_shadow", opacity = 0.4, x = 0, y = 12, blur = 24 },
   { type = "blur", radius = function() return 8 * (1 - progress) end },

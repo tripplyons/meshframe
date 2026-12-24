@@ -65,9 +65,26 @@ together are the look to avoid.
 - Stagger by a few hundredths of a second in lists, or by exact fractions of a beat.
 - Constant floating, pulsing, and drifting look like a screensaver. They are off unless you ask.
 
-- Give each transition a reason: a kick opens as a circle, a sweep turns like a clock hand, claps
-  close like blinds. Four kinds in one video is plenty.
+- Give each transition a reason: a kick opens as a ripple, a sweep turns like a clock hand, claps
+  close like blinds, reeds turn to fluted glass. Three to five kinds in one video, and plain cuts between them.
 - Export fast motion with `motionBlur=16`. It averages moments within each frame, as a camera does.
+
+## Effects
+
+They make a video rich when they belong to its idea, and cheap when they are laid over it.
+
+- **Take them from one workshop.** Choose a material and stay with it. A print shop has plates out of
+  register, overprinting, halftones, and solid shadows. Optics has lenses, fluted glass, and ripples. Paper has
+  torn edges, stickers, and shadows. Mixing all three looks like a menu.
+- **Strong, then gone.** Start an effect at a size that is clearly meant and let it settle to nothing, or
+  to a trace, in 0.3 to 0.6 s. One that is weak and always on looks like a fault.
+- **Build a chain in front of the viewer.** One effect a beat, each on top of the last, is a scene by itself.
+- **Different per item, same per family.** Four letters in four treatments, all in the same inks, beat four letters in one.
+- **Let the background take part.** Lines, dots, and a staff show a wave that a flat field hides.
+- **Behind text, go quieter**: darker inks, and an `outline` in the field's color around the words to hold them apart.
+- **Details to add when a scene feels empty**: an echo of its main shape cropped by the frame, a rule or a
+  scale with real marks, the shapes of earlier scenes small at the edge, a texture that answers the beat.
+- **Avoid** glow, chromatic fringes, and glitches as decoration, and coarse noise anywhere.
 
 ## Pacing
 
@@ -83,4 +100,7 @@ together are the look to avoid.
 - Cover the words. Can you still tell what it is about?
 - Shrink it. Is each scene different from its neighbors in color, scale, and layout?
 - Which scene would you skip? Fix it or cut it.
+- Which scenes are one shape on one color? Give each a second thing that reacts to the first.
+- Look at 8 frames of each scene (`build video.lua scene=NAME frames=8`). Does each frame hold something
+  that the last did not?
 - Would someone guess that a model made this? Say what gives it away, and change that.

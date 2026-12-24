@@ -191,6 +191,8 @@ from the same specs the commands use, so read it instead of guessing names.
     parent cycles.
 - **Effects** run in chain order. Audio effects can also go on `master`.
   Video effects work on any video clip, including text and images.
+  The effects between a `branch` and its `merge` change a copy, which `merge`
+  puts back by its `blend` (`behind`, `mask`, `multiply`, ...) and `mix`.
   `drop_shadow` draws a blurred, offset copy of the clip's shape behind it.
   `crop` removes edges as fractions of the clip (`left=0.1`). `mask` keeps
   the `inside` or `outside` of a `rectangle` or `ellipse` with a `feather`;

@@ -2,7 +2,9 @@
 --
 -- The idea: an opus is a composition, so the picture is the score. Every shape that moves follows a
 -- note that the soundtrack plays at that moment, and "meshframe" has nine letters, so it is a mesh
--- of 3 x 3 frames. Flat inks with a print's grain, dots and lines, and one typeface.
+-- of 3 x 3 frames. Flat inks with a print's grain, dots and lines, and one typeface. The effects are
+-- a print shop's too: plates out of register, echoes, solid sides, and fluted glass laid on top. Each
+-- is set off by a note and settles before the next.
 --
 -- meshframe-cli build examples/opus-intro.lua
 -- meshframe-cli --project examples/opus-intro.mfproj export opus-intro.mp4 wait=true lufs=-14 peak=-1.5 motionBlur=16 crf=24
@@ -42,12 +44,43 @@ mf.music{style = 'minimal', bpm = 126, key = 'D dorian', chords = 'i VII VI VII'
 }}
 mf.sound(false)
 
----------------------------------------------------------------- shapes
+---------------------------------------------------------------- effects
 
 local function settle(ago, length) return mf.ease('ease-out-expo', ago / (length or 0.35)) end
+-- Two more inks under a picture that land out of register and slide into place, `off` pixels away at first.
+mf.effect('plates', {at = 0, off = 60, rest = 0, time = 0.45, angle = 25, color = SKY, color2 = ORANGE}, function(o)
+  local d = o.rest + o.off * (1 - settle(t - o.at, o.time))
+  local x, y = d * cos(o.angle * pi / 180), d * sin(o.angle * pi / 180)
+  return {{'misprint', x = x, y = y, color = o.color, color2 = o.color2}}
+end)
+-- A wave that runs out from a point after `at` and dies away.
+mf.effect('knock', {at = 0, x = 0, y = 0, amount = 60, length = 260, speed = 3, fade = 3.2}, function(o)
+  local ago = t - o.at
+  return {{type = 'ripple', x = o.x, y = o.y, length = o.length, phase = o.speed * ago, radius = 1700, amount = ago > 0 and o.amount * exp(-ago * o.fade) * min(1, ago / 0.05) or 0}}
+end)
+-- Copies that open like a fan behind a picture, each in its own ink.
+mf.effect('fan', {turn = 14, x = 0, y = 0, inks = {ORANGE, SKY, GREEN}}, function(o)
+  local list = {}
+  for i, ink in ipairs(o.inks) do
+    list[i] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = ink}, {type = 'transform', rotation = o.turn * i, x = o.x * i, y = o.y * i}}}
+  end
+  return list
+end)
+
+-- Its outlines open up and down from a word until they fill the frame.
+mf.effect('echoes', {at = 0, gap = 336, width = 4, color = WHITE}, function(o)
+  local list, y = {}, o.gap * settle(t - o.at, 0.8)
+  for i, way in ipairs{-1, 1} do
+    list[i] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'outline', width = t < o.at and 0 or o.width, color = o.color, keep = 'outline'}, {type = 'repeat', count = 3, y = way * y}}}
+  end
+  return list
+end)
+
+---------------------------------------------------------------- shapes
+
 -- The texture that shapes are shaded with, the height of the frame they are in, and whether the
--- texture should stand out.
-local skin, tall, bold = 'grain', 1080, false
+-- texture should stand out. `solo` is on while one voice has the frame to itself.
+local skin, tall, bold, solo = 'grain', 1080, false, false
 local function shaded(g, color, o)
   o.color, o.color2 = color, SHADE[color]
   o.angle, o.start, o.stop = o.angle or 55, o.start or 0.15, o.stop or 1.15
@@ -77,7 +110,10 @@ function VOICE.upright(g, x, y, w, h, now, ink, second)
   local function turn(n) return n and (n.midi - 38) / 24 or 0 end
   local a = lerp(turn(before), turn(note), settle(ago, 0.4)) * 0.5 - 0.25
   local s = h * (0.2 + 0.018 * mf.hit('upright', now, 0.4))
-  for k = 4, 1, -1 do slice(g, x, y + h * 0.36, s * k, s * (k - 1), a - 0.25, a + 0.25, k % 2 == 0 and ink or second, k < 4 and false or nil) end
+  local function bow() for k = 4, 1, -1 do slice(g, 0, 0, s * k, s * (k - 1), a - 0.25, a + 0.25, k % 2 == 0 and ink or second, k < 4 and false or nil) end end
+  local trail = solo and (lerp(turn(before), turn(note), settle(ago - 0.05, 0.6)) - lerp(turn(before), turn(note), settle(ago, 0.4))) * 180 or 0
+  -- On its own it leaves flat copies where it was.
+  g:at(x, y + h * 0.36, {effects = abs(trail) > 0.1 and {{type = 'branch', blend = 'behind', effects = {{type = 'fill', color = WHITE}, {type = 'repeat', count = 5, rotation = trail / 3}}}} or nil}, bow)
 end
 function VOICE.clapping(g, x, y, w, h, now, ink, second)
   -- Two hands: halves of a disc that meet when the clap sounds, and part again.
@@ -87,6 +123,11 @@ function VOICE.clapping(g, x, y, w, h, now, ink, second)
   local reach = after and clamp((after.time - now + ago) / 0.36, 0.4, 1) or 1
   local open = min(mf.ease('ease-out-cubic', (ago - 0.06) / 0.14), after and clamp((after.time - now) / 0.05) or 1)
   local gap = h * 0.17 * reach * open - 0.5
+  local wave = clamp(ago / 0.4)
+  -- On their own they send out rings.
+  if solo and wave < 1 then
+    g:at(x, y, {effects = {{type = 'outline', width = 10 * (1 - wave), color = WHITE, keep = 'outline'}, {type = 'repeat', count = 8, scale = 1 + 0.24 * mf.ease('ease-out-cubic', wave)}}}, function() g:circle(0, 0, h * 0.4, WHITE) end)
+  end
   slice(g, x - gap, y, h * 0.4, 0, 0.25, 0.75, ink)
   slice(g, x + gap, y, h * 0.4, 0, -0.25, 0.25, second)
 end
@@ -189,7 +230,7 @@ local function letter_frame(s, i, at)
   local letter, c = ('meshframe'):sub(i, i), CELLS[i]
   s:draw(function(g) field(g, c[2], g.cx + cell[1], g.cy + cell[2], 640, 360, c[5]) end, {at = at})
   -- Letters with a stem reach higher, so they sit lower.
-  s:hero(letter, {size = 340, x = cell[1], y = cell[2] - ((letter == 'h' or letter == 'f') and 4 or 28), at = at, color = c[3], shadow = {opacity = SHADOW, x = 5, y = 8, blur = 18}, enter = 'none', fit = false})
+  s:hero(letter, {size = 340, x = cell[1], y = cell[2] - ((letter == 'h' or letter == 'f') and 4 or 28), at = at, color = c[3], effects = {{type = 'plates', at = s.start + at, off = 90, color = c[4], color2 = SHADE[c[2]]}}, shadow = {opacity = SHADOW, x = 5, y = 8, blur = 18}, enter = 'none', fit = false})
 end
 
 -- Every note of the first two bars leaves a disc where it was played, and the last one floods the frame.
@@ -203,11 +244,32 @@ mf.scene({name = 'first notes', bars = 2, camera = false}, function(s)
   for _, n in ipairs(mf.notes('marimba')) do if n.time < s:beat(7.2) then local x, y = place(n); last = {x, y, n.time} end end
   s:draw(function(g, u)
     skin, tall = 'grain', 900
+    -- Two staves of strings that every note plucks.
+    local waves, ago, _, at = {}, mf.last('marimba', g.t)
+    for k = max(1, (at or 0) - 2), at or 0 do
+      local n = mf.notes('marimba')[k]
+      if n and n.time <= g.t and n.time < mf.bar(2) then
+        local x, y = place(n)
+        waves[#waves + 1] = {type = 'knock', at = n.time, x = x - g.cx, y = y - g.cy, amount = 34, length = 150, speed = 5, fade = 5}
+      end
+    end
+    g:effects(waves, function()
+      for row = 0, 1 do
+        local out = mf.ease('ease-out-expo', (g.t - mf.bar(row) + 0.1) / 0.8)
+        for k = -2, 2 do g:rect(0, 250 + row * 290 + k * 34 - 1.5, g.w * out, 3, '#bfc5cc') end
+      end
+    end)
     for _, n in ipairs(mf.notes('marimba')) do
       if n.time > g.t or n.time >= mf.bar(2) then break end
       local x, y = place(n)
-      -- Each lands large.
-      disc(g, x, y, 53 * (1 + 2.4 * (1 - settle(g.t - n.time, 0.34))), n.midi % 12 == 2 and ORANGE or GREEN)
+      -- Each lands large, over two more inks that slide in under it and print over what they cross.
+      local k = 1 - settle(g.t - n.time, 0.4)
+      local r = 53 * (1 + 2.4 * (1 - settle(g.t - n.time, 0.34)))
+      if k > 0.01 then
+        g:blend('multiply', function() g:circle(x - 90 * k, y - 34 * k, r, SKY) end)
+        g:blend('multiply', function() g:circle(x + 90 * k, y + 34 * k, r, BLUSH) end)
+      end
+      disc(g, x, y, r, n.midi % 12 == 2 and ORANGE or GREEN)
     end
   end)
   say(s, 'Opus 5.6 wrote this video.', {size = 132, tracking = -5, y = 292, enter = {'mask', by = 'word', time = 0.5}})
@@ -218,15 +280,22 @@ mf.scene({name = 'first notes', bars = 2, camera = false}, function(s)
   end, {at = last[3]})
 end)
 
--- Letters too big for the frame, one to a beat, each on another texture.
-local letters = {{'O', GREEN, BLUSH, -240, 0, 'grain'}, {'p', ORANGE, WHITE, 170, -190, 'dots'}, {'u', SKY, GREEN, -170, -40, 'lines'}, {'s', INK, BLUSH, 220, -40, 'dots'}}
+-- Letters too big for the frame, one to a beat. Each is on another texture, and is printed another way.
+local letters = {
+  {'O', GREEN, BLUSH, -300, -30, 'grain', function(u) return {{'block', length = function() return 330 * settle(u(), 0.5) end, angle = 32, color = ORANGE, color2 = SHADE[ORANGE]}} end},
+  {'p', ORANGE, WHITE, 60, -190, 'dots', function(u) return {{'stack', count = 9, width = 7, color = WHITE, x = function() return 44 * settle(u(), 0.6) end, y = function() return -12 * settle(u(), 0.6) end}} end},
+  {'u', SKY, GREEN, -170, -40, 'lines', function(u) return {} end, function(u) return {{type = 'glass', size = 148, amount = function() return 330 - 280 * settle(u(), 0.55) end, shift = function() return 0.4 * u() end, shine = 0.35}} end},
+  {'s', INK, BLUSH, 150, -40, 'dots', function(u) return {{type = 'fan', turn = function() return -17 * settle(u(), 0.6) end}} end},
+}
 for i, l in ipairs(letters) do
-  mf.scene({name = l[1], beats = 1, camera = {{0, zoom = 1.18, x = -60}, {0.45, zoom = 1, x = 0, ease = 'ease-out-expo'}}}, function(s)
+  local from = mf.bar(2) + mf.beat(i - 1)
+  local function u() return t - from end
+  mf.scene({name = l[1], beats = 1, effects = l[8] and l[8](u), camera = {{0, zoom = 1.18, x = -60}, {0.45, zoom = 1, x = 0, ease = 'ease-out-expo'}}}, function(s)
     s:draw(function(g) field(g, l[2], g.cx, g.cy, g.w + 400, g.h + 300, l[6], i % 2 == 0 and 145 or 35) end)
-    s:hero(l[1], {size = 1420, x = l[4], y = l[5], color = l[3], color2 = l[3] == WHITE and '#e6e8ec' or SHADE[l[3]], gradientAngle = 60, shadow = LIFT, enter = 'none', fit = false})
+    s:hero(l[1], {size = 1420, x = l[4], y = l[5], color = l[3], color2 = l[3] == WHITE and '#e6e8ec' or SHADE[l[3]], gradientAngle = 60, effects = l[7](u), shadow = LIFT, enter = 'none', fit = false})
   end)
 end
-mf.scene({name = '5.6', beats = 2, camera = false}, function(s)
+mf.scene({name = '5.6', beats = 2, camera = false, effects = {{type = 'knock', at = mf.bar(3) + mf.beat(0.5), y = 316, amount = 120, length = 460, speed = 2.6, fade = 3.4}}}, function(s)
   s:draw(function(g) field(g, BLUSH, g.cx, g.cy, g.w, g.h, 'grain', 90) end)
   s:hero('5', {size = 1240, x = -560, y = -30, color = GREEN, color2 = SHADE[GREEN], gradientAngle = 60, shadow = LIFT, enter = 'none', fit = false})
   s:hero('6', {size = 1240, x = 560, y = -30, color = GREEN, color2 = SHADE[GREEN], gradientAngle = 60, shadow = LIFT, at = s:beat(1), enter = 'none', fit = false})
@@ -240,7 +309,8 @@ mf.scene({name = '5.6', beats = 2, camera = false}, function(s)
 end)
 mf.scene({name = 'Opus 5.6', beats = 2, color = ORANGE, camera = {{0, zoom = 1.3}, {0.5, zoom = 1, ease = 'ease-out-expo'}}}, function(s)
   s:draw(function(g) field(g, ORANGE, g.cx, g.cy, g.w + 600, g.h + 400, 'grain', 35) end)
-  s:hero('Opus 5.6', {size = 440, color = WHITE, shadow = {opacity = SHADOW, x = 8, y = 12, blur = 26}, enter = 'none', fit = 0.92, tracking = -18})
+  s:hero('Opus 5.6', {size = 440, color = WHITE, shadow = {opacity = SHADOW, x = 8, y = 12, blur = 26}, enter = 'none', fit = 0.92, tracking = -18,
+    effects = {{type = 'echoes', at = s.start}}})
 end)
 
 -- Nine letters, nine frames.
@@ -252,8 +322,8 @@ end)
 -- The voices as they join. Each takes the frame the way it moves, and then keeps a small one at the
 -- side. A name leaves before the next picture comes.
 local solos = {
-  {1, 'Kick', 2, 'iris', {x = 320}}, {5, 'Bass', 2, 'clock', {}},
-  {3, 'Claps', 4, 'blinds', {size = 960}}, {4, 'Reeds', 4, 'blinds', {angle = 90, size = 154}},
+  {1, 'Kick', 2, 'ripple', {x = 320, duration = 0.5, size = 260}}, {5, 'Bass', 2, 'clock', {}},
+  {3, 'Claps', 4, 'blinds', {size = 960}}, {4, 'Reeds', 4, 'glass', {duration = 0.5, size = 160}},
 }
 for i, v in ipairs(solos) do
   local c = CELLS[v[1]]
@@ -261,10 +331,24 @@ for i, v in ipairs(solos) do
   for k, x in pairs(v[5]) do cut[k] = x end
   mf.scene({name = v[2], beats = v[3], color = c[2], camera = false, transition = cut}, function(s)
     s:draw(function(g)
-      field(g, c[2], g.cx, g.cy, g.w, g.h, c[5])
-      if v[2] == 'Reeds' then g:clip(640, 0, g.w, g.h) end
-      VOICE[c[1]](g, v[2] == 'Bass' and 1390 or 1280, g.cy, 1280, g.h, g.t, c[3], c[4])
-      g:unclip()
+      if v[2] == 'Kick' then
+        -- The kick shakes the paper it is on.
+        local ago = mf.last('kick', g.t)
+        g:effects({{type = 'knock', at = g.t - ago, x = 320, amount = 46, length = 210, speed = 3.4, fade = 4}}, function()
+          field(g, c[2], g.cx, g.cy, g.w, g.h, 'grain')
+          for i = 0, 41 do g:rect(0, i * 26, g.w, 8, '#c3c8ce') end
+        end)
+      else field(g, c[2], g.cx, g.cy, g.w, g.h, c[5]) end
+      solo = true
+      local function voice() VOICE[c[1]](g, v[2] == 'Bass' and 1390 or 1280, g.cy, v[2] == 'Reeds' and 1500 or 1280, g.h, g.t, c[3], c[4]) end
+      if v[2] == 'Reeds' then
+        -- Breath bends the reeds.
+        local ago, note = mf.last('reeds', g.t)
+        g:clip(640, 0, g.w, g.h)
+        g:effects({{type = 'displace', size = 520, detail = 0.1, seed = 4, phase = g.t * 0.9, amount = 70 + 190 * (note and note.gain * 7 * min(1, ago / 0.06) * clamp(1.6 - ago / 0.28) or 0)}}, voice)
+        g:unclip()
+      else voice() end
+      solo = false
       for k = 1, i - 1 do
         -- The newest comes out from under the one above it.
         frame(g, CELLS[solos[k][1]], 160, 180 * (k - 0.5), 320, 180, nil, k == i - 1 and settle(g.t - s.start - 0.1, 0.3) or 1)
@@ -275,8 +359,19 @@ for i, v in ipairs(solos) do
 end
 
 mf.scene({name = 'every sound', bars = 1, color = INK, camera = false, transition = {'torn', duration = 0.3, angle = 8}}, function(s)
-  say(s, 'Every sound', {y = -120, size = 290, color = WHITE, tracking = -12})
-  say(s, 'is a shape.', {y = 160, size = 290, color = BLUSH, tracking = -12, at = s:beat(2)})
+  -- The words themselves, cut into wedges and mirrored, are one.
+  s:draw(function(g, u)
+    local open = settle(u, 0.9)
+    g:effects({{type = 'mirror', count = 10, rotation = -30 + 46 * open + 8 * u, angle = 6 * u}}, function()
+      for i = 0, 6 do
+        g:at(g.cx - 200 - 260 * open + (i % 2) * 130, g.cy - 720 + i * 222, {scale = lerp(0.5, 1, open)}, function() g:text('Every sound is a shape.', 0, 0, 270, ({GREEN, ORANGE, GREEN, SKY})[i % 4 + 1], {weight = 700, tracking = -11}) end)
+      end
+    end)
+  end, {at = s:beat(2)})
+  -- An edge of the paper's color keeps the lines apart from it.
+  local edge = {type = 'outline', width = 30, color = INK}
+  say(s, 'Every sound', {y = -120, size = 290, color = WHITE, tracking = -12, effects = {{type = 'plates', at = s.start, off = 150}, edge}})
+  say(s, 'is a shape.', {y = 160, size = 290, color = BLUSH, tracking = -12, at = s:beat(2), effects = {edge}})
 end)
 
 -- Out from one frame to nine and to eighty-one, over them, and back to nine, where they spell it.
@@ -290,44 +385,60 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
     -- The rows slide by a frame on each of four beats: the same nine in another order.
     local slide = 0
     for k = 3, 6 do slide = slide + settle((b - k) * mf.beat(1), 0.4) end
-    mesh(g, 1.5 + go / 2, 1.5 - go, g.w / 9 * zoom, g.h / 9 * zoom, nil, slide, b >= 7.2)
+    -- Between the slides, two beats put something over it: fluted glass, and a kaleidoscope.
+    local chain = {}
+    if b >= 4 and b < 5 then
+      local k = 1 - settle((b - 4) * mf.beat(1), 0.55)
+      chain = {{type = 'glass', size = 160, amount = 520 * k, shine = 0.6 * min(1, 3 * k), shift = -1.5 * (1 - k)}}
+    elseif b >= 6 and b < 7 then
+      chain = {{type = 'mirror', count = 6, rotation = 60 * settle((b - 6) * mf.beat(1), 0.8), angle = 30}}
+    end
+    g:effects(chain, function() mesh(g, 1.5 + go / 2, 1.5 - go, g.w / 9 * zoom, g.h / 9 * zoom, nil, slide, b >= 7.2) end)
   end, {scale = function() return 1 + 1.6 * lean() end, y = function() return 40 * lean() end, effects = {
-    {type = 'tilt', x = function() return 46 * lean() end, y = 0, depth = 1.1}}, rotation = function() return -10 * lean() end})
+    {type = 'tilt', x = function() return 46 * lean() end, y = 0, depth = 1.1}, {type = 'tiltshift', radius = function() return 13 * lean() end, at = 0.55, band = 0.34}}, rotation = function() return -10 * lean() end})
   for i = 1, 9 do letter_frame(s, i, s:beat(13.25 + (i - 1) * 0.25)) end
 end)
 
--- One line changes in the code, and the picture changes with it.
+-- One line changes in the code, and the picture changes with it. Then a chain grows by an effect a beat.
 mf.scene({name = 'change a line', bars = 2, color = WHITE, camera = false, transition = {'push', dir = 'up', duration = 0.4, sound = false}}, function(s)
-  local steps = {{0, 'columns', 3}, {1, 'columns', 6}, {2, 'columns', 9}, {3, 'columns', 1}, {4, 'texture', 'dots'}, {5, 'texture', 'lines'}, {6, 'texture', 'grain'}, {7, 'columns', 3}}
+  local CHAIN = {'lens', 'ripple', 'mirror', 'twist'}
+  local steps = {{'columns = ', '3'}, {'columns = ', '9'}, {'texture = ', "'lines'"}, {'columns = ', '1'}}
+  for i, name in ipairs(CHAIN) do steps[4 + i] = {"effects = {'" .. table.concat(CHAIN, "', '", 1, i - 1) .. (i > 1 and "', '" or ''), name, "'}"} end
   s:draw(function(g, u)
     local b = u / mf.beat(1)
-    local columns, look = 3, nil
-    for i, e in ipairs(steps) do
-      if b >= e[1] then
-        if e[2] == 'columns' then columns = lerp(columns, e[3], settle((b - e[1]) * mf.beat(1), 0.3)) else look = e[3] end
-      end
-    end
-    local w = g.w / columns
+    -- How far each beat's change has come.
+    local function k(n) return settle((b - n) * mf.beat(1), 0.35) end
+    local w = g.w / mf.tween(b, {{0, 3}, {1, 3}, {1.5, 9, 'ease-out-expo'}, {3, 9}, {3.5, 1, 'ease-out-expo'}, {4, 1}, {4.5, 5, 'ease-out-expo'}})
+    local effects = {
+      {type = 'lens', y = -130, radius = 440, zoom = 1 + 1.5 * k(4)},
+      {type = 'ripple', y = -130, amount = 46 * k(5), length = 300, phase = 1.2 * (b - 5)},
+      {type = 'mirror', y = -130, count = 6, rotation = 70 * k(6) + 8 * (b - 6), angle = 30},
+      {type = 'twist', y = -130, radius = 1150, rotation = 260 * k(7)},
+    }
+    local chain = {}
+    for i, fx in ipairs(effects) do if b >= 3 + i then chain[i] = fx end end
     -- From the kick's frame outward.
-    bold = b >= 4 and b < 7
-    mesh(g, 1.5, 1.5 + 130 / (w * 9 / 16), w, w * 9 / 16, bold and look or nil, 0, true)
+    bold = b >= 2 and b < 4
+    g:effects(chain, function() mesh(g, 1.5, 1.5 + 130 / (w * 9 / 16), w, w * 9 / 16, bold and 'lines' or nil, 0, true) end)
     bold = false
     g:rect(0, 820, g.w, 260, WHITE)
+    -- The line of code, with what is new in orange.
+    local line = steps[min(8, floor(b) + 1)]
+    local size, x = b >= 4 and 60 or 84, 96
+    local cell = measure('xx', {size = size, font = CODE}).width - measure('x', {size = size, font = CODE}).width
+    for i, part in ipairs(line) do
+      g:text(part, x, g.cy + 412, size, i == 2 and ORANGE or INK, {font = CODE, anchor = 'cap'})
+      x = x + #part * cell
+    end
   end)
-  for i, e in ipairs(steps) do
-    local at, hold = s:beat(e[1]), s:beat((steps[i + 1] or {8})[1] - e[1])
-    local head = e[2] .. ' = '
-    s:text(head, {role = 'mono', font = CODE, size = 84, align = 'left', x = LEFT, y = 412, at = at, hold = hold, enter = 'none', color = INK})
-    s:text(type(e[3]) == 'string' and "'" .. e[3] .. "'" or tostring(e[3]), {role = 'mono', font = CODE, size = 84, align = 'left', y = 412, at = at, hold = hold, enter = 'none', color = ORANGE,
-      x = LEFT + measure(head .. 'x', {size = 84, font = CODE}).width - measure('x', {size = 84, font = CODE}).width})
-    if i > 1 then s:sfx('knock', at, {gain = -4}) end
-  end
-  say(s, 'Change one line.', {align = 'right', x = 864, y = 412})
+  for i = 1, 7 do s:sfx('knock', s:beat(i), {gain = -4}) end
+  say(s, 'Change one line.', {align = 'right', x = 864, y = 412, hold = s:beat(4)})
 end)
 
 -- `build` reports what runs off the edge, and Opus reads the report. The repaired frame then fills
 -- the screen.
-mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, transition = {'dots', duration = 0.4, size = 120, sound = false}}, function(s)
+local fix = mf.bar(15) -- where this scene starts
+mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, effects = {{type = 'knock', at = fix + mf.beat(1), x = 376, y = -135, amount = 40, length = 340, fade = 5}}, transition = {'dots', duration = 0.4, size = 120, sound = false}}, function(s)
   local fixed, full = s:beat(4), s:beat(6)
   local name = {size = 290, tracking = -12, font = mf.theme().heading}
   local width = measure('meshframe', name).width
@@ -342,8 +453,8 @@ mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, transiti
   s:text('0 errors, 0 warnings', {role = 'mono', font = CODE, size = 80, align = 'left', x = LEFT, y = 294, at = fixed + 0.15, hold = full - fixed + 0.3, enter = 'none', color = GREEN})
   s:clip{shape = 'rectangle', strokeWidth = 0, fill = INK, width = function() return lerp(1240, 1930, f()) end, height = function() return lerp(698, 1090, f()) end,
     x = function() return lerp(LEFT + 620, 0, f()) end, y = function() return lerp(-135, 0, f()) end,
-    effects = {{type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}}}
-  s:hero('meshframe', {size = name.size, tracking = name.tracking, color = function() return k() > 0.02 and WHITE or t - s.start < s:beat(1) and WHITE or ORANGE end, enter = 'none', fit = false,
+    effects = {{type = 'extrude', length = function() return 46 * (1 - f()) end, angle = 38, color = GREEN, color2 = SHADE[GREEN]}, {type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}}}
+  s:hero('meshframe', {effects = {{type = 'echoes', at = s.start + full + mf.beat(0.6), gap = 262}}, size = name.size, tracking = name.tracking, color = function() return k() > 0.02 and WHITE or t - s.start < s:beat(1) and WHITE or ORANGE end, enter = 'none', fit = false,
     -- It slides too far, and stops on the warning.
     x = function() return lerp(lerp(off - 420 * (1 - mf.ease('ease-out-cubic', (t - s.start - s:beat(0.1)) / s:beat(0.9))), LEFT + 620, k()), 0, f()) end, y = function() return lerp(-150, -20, f()) end,
     scale = function() return lerp(lerp(1, 0.8, k()), 1.2, f()) end})
@@ -356,15 +467,18 @@ end)
 local function names(s, first, second, k, at)
   local enter = at and {'mask', by = 'line', time = 0.22} or 'none'
   local function on(beat) return at and s:beat(at + beat) or 0 end
-  say(s, 'Opus 5.6', {y = -340, size = 330, tracking = -14, color = first, at = on(0), enter = enter})
-  say(s, 'meshframe', {y = -40, size = 330, tracking = -14, color = second, at = on(0), enter = enter})
+  -- They land with their plates apart, and the last chord turns them into blocks.
+  local function print(ink, a, b) return at and {{type = 'plates', at = s.start + on(0), off = 170, color = a, color2 = b}} or {{type = 'block', length = function() return 74 * settle(t - s.start, 0.6) end, angle = 38, color = ink, color2 = SHADE[ink]}} end
+  say(s, 'Opus 5.6', {y = -340, size = 330, tracking = -14, color = first, at = on(0), effects = print(ORANGE, SKY, BLUSH)})
+  say(s, 'meshframe', {y = -40, size = 330, tracking = -14, color = second, at = on(0), effects = print(ORANGE, INK, BLUSH)})
   say(s, 'Picture and music. One Lua file.', {y = 212, size = 78, tracking = -2.5, color = first, at = on(1), enter = enter})
   s:draw(function(g, u)
     local k = k(u)
     local high = 214 + 60 * mf.hit('stab', g.t, 1.2) * smoothstep(0.9, 1, k)
-    for i, c in ipairs(CELLS) do
+    -- The first hit shakes all nine.
+    g:effects(at and {{type = 'knock', at = s.start, amount = 70, length = 380, fade = 4.5}} or {}, function() for i, c in ipairs(CELLS) do
       frame(g, c, lerp(((i - 1) % 3 + 0.5) * 640, (i - 0.5) * g.w / 9, k), lerp((floor((i - 1) / 3) + 0.5) * 360, g.h - high / 2, k), lerp(640, g.w / 9, k), lerp(360, high, k))
-    end
+    end end)
   end)
 end
 mf.scene({name = 'names', bars = 2, color = WHITE, camera = false}, function(s)

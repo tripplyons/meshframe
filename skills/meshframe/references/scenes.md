@@ -12,7 +12,7 @@ Unknown names and options are errors that list the valid ones.
 ## Contents
 
 [Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
-[Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
+[Effect chains](#effect-chains) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
@@ -75,6 +75,7 @@ mf.scene({name = 'intro', bars = 2, color = 'accent', transition = 'push', camer
 | `camera` | `false` for still. By default it moves in by 4%. `{push = 0.1}`, `{from = {zoom = 1.3, x = 200}, to = {zoom = 1}}`, or keys `{{0, zoom = 1.2}, {0.5, zoom = 1, ease = 'ease-out-expo'}}`. Fields: `x`, `y`, `zoom`, `rotation`, `dolly` |
 | `focus` | `{z = 0, amount = 14}` blurs what is at other depths |
 | `textures`, `look` | Settings for this scene over the video's; see [Overrides](#overrides) |
+| `effects` | A chain over the whole scene; see [Effect chains](#effect-chains) |
 
 A transition is a name, or a table: `transition = {'push', dir = 'up', duration = 0.6, sound = false}`.
 All take `duration`, `ease`, `sound` (a name from [Sounds](#sounds), or `false`), and `gain`.
@@ -93,9 +94,28 @@ All take `duration`, `ease`, `sound` (a name from [Sounds](#sounds), or `false`)
 | `clock`, a hand that sweeps round | `angle` it starts at, `softness` |
 | `torn`, a ragged paper edge | `size`, `angle`, `softness`, `seed` |
 | `grain`, a fine soft dissolve | `size`, `angle`, `softness`, `spread`, `seed` |
+| `ripple`, waves run out from a point and carry the new scene | `x`, `y` from the middle, `amount`, `size` of a wave, `softness` |
+| `glass`, fluted glass whose ribs turn one by one | `pattern` = `ribs`, `tiles`, `drops`, `size`, `angle`, `amount`, `spread` |
+| `liquid`, a wavy poured edge | `color` for a layer of paint ahead of it, `angle`, `amount`, `size`, `seed` |
+| `twist`, both scenes turn like water going down | `x`, `y`, `amount` |
 
 Pick one that moves like what the scene is about, and cut most of the rest. Most make a sound;
 `mf.sound(false)` stops all sounds that you did not ask for.
+
+A transition is centered on the cut, so the new scene is seen half its length early. An element with `enter
+= false` comes in with its scene. With `enter = 'none'` it appears on the scene's first beat.
+
+Make your own with functions of `u`, which goes from 0 to 1. `a` is the scene that leaves and `z` the one
+that comes. Both take `x`, `y`, `scale`, `zoom`, `opacity`, and `effects`, whose settings may be such functions:
+
+```lua
+mf.transition('fold', {duration = 0.6, far = 300}, function(a, z, o)
+  a.effects = {{type = 'extrude', color = '#0b4f3c', length = function(u) return o.far * u end}}
+  a.x = function(u) return -mf.width * mf.ease('ease-in-expo', u) end
+  z.effects = {{type = 'blur', radius = function(u) return 30 * (1 - u) end}}
+end)
+mf.scene({name = 'next', bars = 2, transition = {'fold', far = 500}}, function(s) ... end)
+```
 
 In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:shake(at, amount, length)`,
 `s:flash(at, color, length)`, `s:sfx(name, at, {gain = -3})`.
@@ -107,12 +127,12 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | `x`, `y`, `scale`, `rotation`, `opacity` | Number or function. Rotation is in degrees |
 | `at` | When it appears |
 | `hold` or `out` | How long it stays, or when it goes. To the end of the scene unless given |
-| `enter`, `exit` | `'none'`, `'fade'`, `'up'`, `'down'`, `'left'`, `'right'`, `'pop'`, `'spring'`, `'grow'`, `'zoom'`, `'far'`, `'slam'`, `'drop'`, `'spin'`, `'swing'`, `'blur'`, `'draw'` (strokes). With a length: `{'grow', time = 0.3}` |
+| `enter`, `exit` | `false`, `'none'`, `'fade'`, `'up'`, `'down'`, `'left'`, `'right'`, `'pop'`, `'spring'`, `'grow'`, `'zoom'`, `'far'`, `'slam'`, `'drop'`, `'spin'`, `'swing'`, `'blur'`, `'draw'` (strokes). With a length: `{'grow', time = 0.3}` |
 | `z` | Depth, from -900 (near) up. Shifts and scales with the camera |
 | `float`, `pulse`, `sway`, `spin` | Constant motion. Use sparingly |
 | `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
-| `effects` | A list such as `{{type = 'blur', radius = 8}}`; see `meshframe-cli schema videoEffects`. `{type = 'halftone', tone = 'dark', size = 12}` prints a picture as dots; `stipple` gives fades and soft edges a fine grain |
-| `blend` | `normal`, `add`, `multiply`, `screen` |
+| `effects` | A list such as `{{type = 'blur', radius = 8}}`; see [Effect chains](#effect-chains) |
+| `blend` | `normal`, `add`, `multiply`, `screen`, `darken`, `lighten`, `difference`, `overlay` |
 | `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
 
 Later elements draw over earlier ones.
@@ -120,6 +140,65 @@ Later elements draw over earlier ones.
 ```lua
 s:group({x = 300, at = 1, enter = 'up'}, function(g) g:rect{w = 400, h = 200} g:heading('Moves as one') end)
 ```
+
+## Effect chains
+
+`effects` is a list that runs in order, each on what the last one made. Give it to an element, a group, a
+scene, or `mf.look`, or to part of a drawing with `g:effects`. Every setting can be a function of time.
+
+```lua
+s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = 'accent2'}, 'sticker'}})
+```
+
+| For | Effects |
+| --- | --- |
+| Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief`, `drop_shadow` |
+| Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope) |
+| Bending | `ripple`, `lens`, `twist`, `displace` (soft noise), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
+| Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold` |
+| Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
+| Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
+
+`meshframe-cli schema videoEffects` has every setting with its range.
+
+**Branches** make the difference between a filter and a look. The effects in a branch change a copy, which is
+then put together with the picture. `from = 'start'` copies what the chain began with, and not what it is by now:
+
+```lua
+effects = {
+  {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = 'accent'}, {type = 'transform', x = 24, y = 16}}},
+  {type = 'branch', blend = 'behind', effects = {{type = 'outline', width = 5, keep = 'outline'}, {type = 'repeat', count = 7, x = 18, y = -10}}},
+}
+```
+
+`blend` is one of the blend modes above, or `behind`, `inside` (only where the picture is), `mask` (keeps the
+picture where the branch is), `cut` (removes it there), or `replace`. `mix` is how much, 0 to 1. Branches nest. Any
+single effect takes `mix` and `blend` too: `{type = 'glass', size = 90, mix = 0.4}`.
+
+**Ready chains**, by name, each with its options: `sticker` (`width`, `color`, `lift`, `shadow`), `misprint`
+(two inks out of register: `x`, `y`, `color`, `color2`), `block` (`length`, `angle`, `color`, `color2`, `edge`), `stack`
+(outlines that step away: `count`, `x`, `y`, `width`, `color`, `fade`), `screenprint` (a photo in two inks: `dark`, `light`, `size`),
+`tiltshift` (`radius`, `at`, `band`).
+
+**Your own**, with options, so that one line changes it everywhere and each use can differ. It can read `t`:
+
+```lua
+-- Plates that land apart and slide into register.
+mf.effect('plates', {at = 0, off = 60, time = 0.45}, function(o)
+  local d = o.off * (1 - mf.ease('ease-out-expo', (t - o.at) / o.time))
+  return {{'misprint', x = d, y = d * 0.4, color = 'accent', color2 = 'accent3'}}
+end)
+s:hero('Tide', {at = 1, enter = 'none', effects = {{type = 'plates', at = s.start + 1, off = 120}}})
+-- A wave from a point, after a moment.
+mf.effect('knock', {at = 0, x = 0, y = 0, amount = 60}, function(o)
+  local ago = t - o.at
+  return {{type = 'ripple', x = o.x, y = o.y, length = 260, phase = 3 * ago, amount = ago > 0 and o.amount * exp(-3 * ago) or 0}}
+end)
+```
+
+Things to know: `t` is the project's time, so add `s.start`. On a full frame, `outline`, `extrude`, and whatever goes
+`behind` have nothing to show, since they need clear space around the shape. In a drawing, wrap the shape
+alone. Put shadows last. Edges of a full frame are repeated when it bends.
 
 ## Text
 
@@ -187,7 +266,9 @@ end, {at = 0})
 | `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
 | `g:text(str, x, y, size, color, {font, weight, align, tracking, anchor, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width. With `anchor = 'cap'`, `y` is the middle of the capitals, which centers a label in a button, also one of several lines; with `'baseline'`, the first baseline |
 | `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time})` | An imported image or video, from its top-left corner; see below |
-| `g:at(x, y, {scale, turn, from, opacity}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
+| `g:at(x, y, {scale, turn, from, opacity, effects, blend}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
+| `g:effects(chain, function() ... end)` | Runs an [effect chain](#effect-chains) over part of the drawing. `x`, `y` in it are from the middle of the frame, and inside `g:at` from its point |
+| `g:blend('multiply', function() ... end)` | Prints what the function draws over what is there, as one ink over another |
 | `g:clip(x, y, w, h)`, `g:unclip()` | Cuts everything drawn between them to a box. Text that slides in from outside the box is a masked reveal |
 
 Colors here can be theme names as well. `build` does not look for overlaps inside `s:draw`, so check
@@ -207,6 +288,20 @@ s:draw(function(g, u)
   g:at(g.cx, g.cy, {from = {lerp(0, 2400, k), 0}, scale = lerp(1, 1.6, k)}, function()
     for i = 0, 3 do g:at(i * 800, 0, {turn = i * 7 - 10}, function() note(g, 'Note ' .. i) end) end
   end)
+end)
+```
+
+A chain on part of a drawing is where most detail comes from, because a note can set it off:
+
+```lua
+s:draw(function(g, u)
+  local ago = mf.last('kick', g.t)
+  g:effects({{type = 'ripple', x = 320, amount = 50 * exp(-4 * ago), length = 210, phase = 3 * ago}}, function()
+    for i = 0, 41 do g:rect(0, i * 26, g.w, 8, 'muted') end        -- the kick shakes the lines
+  end)
+  -- Two inks. What one g:blend draws goes over the rest as one picture, so each has its own.
+  g:blend('multiply', function() g:circle(g.cx + 260, g.cy, 220, 'accent') end)
+  g:blend('multiply', function() g:circle(g.cx + 420, g.cy, 220, 'accent3') end)
 end)
 ```
 

@@ -32,7 +32,9 @@ mkdir -p bin && blood build --release -o bin/meshframe-cli && export PATH="$PWD/
    scene, and `meshframe-cli --project video.mfproj frame out.png 3.2` for one full-size frame.
 5. **Change the script and go back to 3.** Expect several rounds. In each, name the weakest scene and
    fix that one.
-6. **`meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14`** Add
+6. **Enrich it.** When every scene reads well, go through them once more and add what makes them worth
+   a second look; see [Make it impressive](#make-it-impressive). A first draft is always too plain.
+7. **`meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14`** Add
    `motionBlur=16` when shapes move fast.
 
 ```lua
@@ -73,9 +75,53 @@ Times inside a scene start from the scene, and `x`, `y` from the middle of the f
 - **Vary scale.** Follow a letter that fills the frame with a small line in a corner.
 - **Give flat shapes a print texture** with `g:shade`: grain, dots, or lines. `mf.texture` sets
   strength, size, and shadow for the whole video, and a scene or a shape can override them.
-- **One or two ways to move, used well.** Plain cuts are the default for a reason.
+- **A few ways to move, used well.** Each effect and transition needs a cause. The rest are plain cuts.
 - **Set your own colors and typeface.** `meshframe-cli fonts` lists what is installed.
 - **Use only facts the user gave you.** No made-up numbers, customers, or quotes.
+
+## Make it impressive
+
+A video of flat shapes, fades, and plain cuts works, and nobody remembers it. What people remember is
+detail that has a cause. For each scene, ask these in order and write the answers into the script:
+
+1. **What is it made of?** Give shapes a texture, a solid side, a second ink, or an echo, and not only a color.
+2. **What sets off each change?** A note, a landing, a cut, a number. Tie an effect's strength to it and let it
+   settle: `amount = 60 * exp(-4 * ago)`. An effect that just stays on is a filter.
+3. **What happens to everything else?** When a ball lands, the ground ripples. When the kick plays, the lines
+   behind it bend. A second thing that reacts is what looks intricate.
+4. **How does it leave?** With the shape, direction, or color that starts the next scene.
+
+```lua
+-- Two inks that land out of register, on a beat, over a title with a solid side.
+mf.effect('plates', {at = 0, off = 70}, function(o)
+  local d = o.off * (1 - mf.ease('ease-out-expo', (t - o.at) / 0.45))
+  return {{'misprint', x = d, y = d * 0.4, color = 'accent3', color2 = 'accent'}}
+end)
+
+mf.scene({name = 'title', bars = 2, transition = {'ripple', x = 320, duration = 0.6}}, function(s)
+  s:draw(function(g, u)                       -- lines that the kick shakes
+    local ago = mf.last('kick', g.t)
+    g:effects({{type = 'ripple', amount = 50 * exp(-4 * ago), length = 210, phase = 3 * ago}}, function()
+      for i = 0, 41 do g:rect(0, i * 26, g.w, 7, 'panel') end
+    end)
+  end)
+  s:hero('Tidepool', {enter = 'none', effects = {{type = 'plates', at = s.start}, {type = 'extrude', length = 60, angle = 40, color = 'accent2'}}})
+end)
+```
+
+What there is to combine, all in [Effect chains](references/scenes.md#effect-chains):
+
+- **Chains.** Effects run in order, so `lens`, then `ripple`, then `mirror` is a picture that none of them makes alone.
+- **Branches** work on a copy and put it behind, inside, or over the original: echoes, second inks, masks, cut-outs.
+- **Your own**: `mf.effect` names a chain with options, and `mf.transition` a transition. Make two or three for the
+  video and bring them back with other settings. That is what makes it one piece and not a sampler.
+- **Any level**: a shape in a drawing (`g:effects`, `g:blend`), an element, a group, a scene, the whole video.
+- **Transitions** beyond a cut: `ripple`, `glass`, `liquid`, `twist`, `torn`, `dots`, `blinds`, `clock`, and others.
+
+**How much.** In a video of 30 seconds, aim for one strong effect in most scenes, a different one in each, three to
+five kinds of transition with plain cuts between, and two or three moments where the whole frame changes
+at once. Put the largest on the drop. Then keep text readable: effects on type go from strong to nearly none within
+half a second, and small text gets none.
 
 ## When something is wrong
 
@@ -90,12 +136,13 @@ Times inside a scene start from the scene, and `x`, `y` from the middle of the f
 
 | For | Read |
 | --- | --- |
-| Every scene element, option, transition, sound, and drawing call | [references/scenes.md](references/scenes.md) |
+| Every scene element, option, effect chain, transition, sound, and drawing call | [references/scenes.md](references/scenes.md) |
 | Color, type, layout, and motion that do not look generic | [references/art-direction.md](references/art-direction.md) |
 | Cutting recordings, transcripts, captions, cleaning up speech | [references/footage.md](references/footage.md) |
 | Editing clip by clip, sessions, undo, all commands | [references/commands.md](references/commands.md) |
 | SVG import, stroke reveals, morphs, motion paths | [references/paths.md](references/paths.md) |
 | Expressions, signals, generators, synths, `mf.clip` | [references/lua.md](references/lua.md) |
 
-`examples/opus-intro.lua` in the repository is a complete 38-second video in one file.
+`examples/opus-intro.lua` in the repository is a complete 38-second video in one file. It makes four effects of its
+own and uses them in most scenes. Read it before a video that has to impress.
 `meshframe-cli help`, `help COMMAND`, and `schema` answer the rest without a project.

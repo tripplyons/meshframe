@@ -100,6 +100,45 @@ local function luma(c) local r, g, b = rgba_of(c); return 0.2126 * r + 0.7152 * 
 
 -- Named settings for g:shade{texture = name}.
 function mf.texture(name, o) D.texture(name, o) end
+-- A chain of effects with a name and options: mf.effect('soft', {size = 8}, function(o) return {{type =
+-- 'blur', radius = o.size}} end), then effects = {{type = 'soft', size = 12}}.
+function mf.effect(name, defaults, fn) D.effect(name, defaults, fn) end
+-- The ones there are from the start.
+local function usual_effects()
+  D.clear_effects()
+  -- A paper edge and a shadow, as if cut out and laid down.
+  D.effect('sticker', {width = 14, color = '#ffffff', shadow = 0.35, lift = 14}, function(o)
+    return {{type = 'outline', width = o.width, color = o.color}, {type = 'drop_shadow', opacity = o.shadow, x = o.lift * 0.5, y = o.lift, blur = o.lift * 2}}
+  end)
+  -- Two flat inks that missed their place, under the picture.
+  D.effect('misprint', {x = 12, y = 8, color = '#ff4b1f', color2 = '#a8d2ff'}, function(o)
+    return {
+      {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = o.color}, {type = 'transform', x = o.x, y = o.y}}},
+      {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = o.color2}, {type = 'transform', x = -o.x, y = -o.y}}},
+    }
+  end)
+  -- A solid side, with a line around all of it when edge is not 0.
+  D.effect('block', {length = 90, angle = 50, color = '#0d0d0d', color2 = false, edge = 0, edgeColor = '#0d0d0d'}, function(o)
+    return {{type = 'extrude', length = o.length, angle = o.angle, color = o.color, color2 = o.color2 or nil}, {type = 'outline', width = o.edge, color = o.edgeColor}}
+  end)
+  -- Outlines that step away behind it.
+  D.effect('stack', {count = 6, x = 14, y = 14, width = 4, color = '#0d0d0d', fade = 0}, function(o)
+    return {{type = 'branch', blend = 'behind', effects = {{type = 'outline', width = o.width, color = o.color, keep = 'outline'}, {type = 'repeat', count = o.count + 1, x = o.x, y = o.y, fade = o.fade}}}}
+  end)
+  -- A photo as two inks, the dark one in dots.
+  D.effect('screenprint', {dark = '#0d0d0d', light = '#ffffff', size = 9, angle = 45, contrast = 1.3}, function(o)
+    return {
+      {type = 'brightness_contrast', contrast = o.contrast},
+      {type = 'halftone', tone = 'dark', size = o.size, angle = o.angle, color = o.dark, softness = 0.15},
+      {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = o.light}}},
+    }
+  end)
+  -- Sharp in a band and blurred above and below it. at and band are parts of the height.
+  D.effect('tiltshift', {radius = 20, at = 0.5, band = 0.3}, function(o)
+    local function side(from, to) return {type = 'branch', from = 'here', effects = {{type = 'blur', radius = o.radius}, {type = 'fade', start = from, stop = to}}} end
+    return {side(o.at + o.band / 2, o.at + o.band / 2 + 0.3), side(o.at - o.band / 2, o.at - o.band / 2 - 0.3)}
+  end)
+end
 
 ---------------------------------------------------------------- themes
 
@@ -204,6 +243,8 @@ local scenes, current, cursor, generators, look, unit, sized
 local cues
 function D.reset_scenes()
   D.reset_textures()
+  usual_effects()
+  K.reset_cuts()
   theme, D.theme = nil, nil
   scenes, current, cursor, generators, look, cues = {}, nil, 0, 0, nil, {}
   tempo.bpm, tempo.beats, tempo.set = 120, 4, false
@@ -408,7 +449,12 @@ local function element(b, spec, o)
   end
   for k, v in pairs(o) do spec[k] = v end
   spec.x, spec.y, spec.scale, spec.rotation, spec.opacity = x:done(), y:done(), size:done(), turn:done(), seen:done()
-  if #fx > 0 then spec.effects = fx end
+  if #fx > 0 then
+    -- Read now, while the theme is this scene's.
+    local steps, why = D.flat_effects(fx, theme)
+    if why then fail(why) end
+    spec.effects = steps
+  end
   if spec.parent == nil then spec.parent = b.holder end
   spec.start, spec.stop, spec.early = start, stop, early
   return push(b, spec)
@@ -961,13 +1007,85 @@ for name, size in pairs{blinds = 160, dots = 90, tiles = 270, clock = 1, torn = 
   end
 end
 
-local SOUNDS = {blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
-local LENGTHS = {blinds = 0.6, dots = 0.7, tiles = 0.6, clock = 0.6, torn = 0.5, grain = 0.6, fade = 0.5, whip = 0.55, push = 0.7, zoom = 0.7, dissolve = 0.7, glitch = 0.4, pixel = 0.5, flash = 0.6, dip = 0.8, iris = 0.8, wipe = 0.8}
+-- Waves run out from a point, and the new scene comes up inside them.
+function CUTS.ripple(a, z, o)
+  local big = sqrt((mf.width / 2 + abs(o.x or 0)) ^ 2 + (mf.height / 2 + abs(o.y or 0)) ^ 2)
+  local function d(u) return 2.1 * big * ease(o.ease or 'ease-in-out-cubic', clamp((u - 0.12) / 0.88)) end
+  local waves = {type = 'ripple', x = o.x or 0, y = o.y or 0, length = o.size or 300 * unit, radius = 1.6 * big, phase = function(u) return 2 * u end,
+    amount = function(u) return 70 * unit * o.amount * sin(pi * clamp(u)) ^ 1.5 end}
+  a.effects = {waves}
+  z.effects = {waves, {type = 'mask', shape = 'ellipse', x = o.x or 0, y = o.y or 0, width = d, height = d, feather = max(2, (o.softness or 0.1) * 600 * unit)}}
+end
+-- Fluted glass slides over the picture, and the ribs turn to the new scene one after the other.
+function CUTS.glass(a, z, o)
+  local size, angle = o.size or mf.width / 14, o.angle or 0
+  local function pane(k) return {type = 'glass', pattern = o.pattern or 'ribs', size = size, angle = angle, amount = function(u) return size * 2.4 * o.amount * k(u) end, shine = function(u) return 0.9 * k(u) end} end
+  a.effects = {pane(function(u) return ease('ease-out-cubic', clamp(u / 0.45)) end)}
+  z.effects = {pane(function(u) return 1 - ease('ease-in-out-cubic', clamp((u - 0.5) / 0.5)) end),
+    {type = 'matte', pattern = 'blinds', size = size, angle = angle, spread = o.spread or 1.2, progress = function(u) return ease(o.ease or 'ease-in-out', clamp((u - 0.12) / 0.7)) end}}
+end
+-- Both scenes turn around the middle like water going down.
+function CUTS.twist(a, z, o)
+  local far = sqrt(mf.width ^ 2 + mf.height ^ 2) * 0.62
+  local turn = 200 * o.amount
+  a.effects = {{type = 'twist', x = o.x or 0, y = o.y or 0, radius = far, rotation = function(u) return turn * ease('ease-in-cubic', clamp(u / 0.6)) end}}
+  z.effects = {{type = 'twist', x = o.x or 0, y = o.y or 0, radius = far, rotation = function(u) return -turn * (1 - ease('ease-out-cubic', clamp((u - 0.4) / 0.6))) end}}
+  z.opacity = function(u) return smoothstep(0.4, 0.6, u) end
+end
+-- A wavy edge, as of poured paint. With color, a layer of that runs ahead of the new scene.
+function CUTS.liquid(a, z, o)
+  local angle = o.angle or 0
+  local c, s = abs(cos(angle * pi / 180)), abs(sin(angle * pi / 180))
+  local long = mf.width * c + mf.height * s
+  local reach = 190 * unit * o.amount
+  local function edge(late)
+    local function p(u) return lerp(-reach / long, 1 + reach / long, ease(o.ease or 'ease-in-out-cubic', clamp((u - late) / 0.78))) end
+    return {type = 'branch', blend = 'mask', effects = {
+      {type = 'fade', angle = angle, start = function(u) return p(u) + 1.5 / long end, stop = function(u) return p(u) - 1.5 / long end},
+      {type = 'displace', amount = reach, size = o.size or 420 * unit, detail = 0.18, seed = o.seed or 1, phase = function(u) return 0.9 * u end},
+    }}
+  end
+  z.effects = {edge(o.color and 0.22 or 0.11)}
+  if o.color then
+    z.effects[2] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = paint(o.color)}, edge(0)}}
+  end
+end
+
+local SOUNDS = {ripple = 'whoosh', glass = 'swish', twist = 'whoosh', liquid = 'whoosh', blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
+local LENGTHS = {ripple = 0.9, glass = 0.8, twist = 0.7, liquid = 0.8, blinds = 0.6, dots = 0.7, tiles = 0.6, clock = 0.6, torn = 0.5, grain = 0.6, fade = 0.5, whip = 0.55, push = 0.7, zoom = 0.7, dissolve = 0.7, glitch = 0.4, pixel = 0.5, flash = 0.6, dip = 0.8, iris = 0.8, wipe = 0.8}
 
 -- What each takes besides duration, ease, sound, and gain.
-local TAKES = {fade = '', whip = 'dir blur amount', push = 'dir', zoom = 'amount', dissolve = 'amount', glitch = 'amount size', pixel = 'amount size', flash = 'color amount', dip = 'color',
+local TAKES = {ripple = 'x y amount size softness', glass = 'pattern size angle amount spread', twist = 'x y amount', liquid = 'color angle amount size seed',
+  fade = '', whip = 'dir blur amount', push = 'dir', zoom = 'amount', dissolve = 'amount', glitch = 'amount size', pixel = 'amount size', flash = 'color amount', dip = 'color',
   iris = 'x y softness ring amount', wipe = 'dir bands', clock = 'angle softness', blinds = 'size angle softness spread', dots = 'size angle softness spread', torn = 'size angle softness seed',
   tiles = 'size softness spread seed', grain = 'size angle softness spread seed'}
+-- A transition of the script's own. fn(a, z, o) says how the scene that leaves and the one that comes
+-- move: a and z take x, y, scale, zoom and opacity as functions of u, which goes from 0 to 1, and a
+-- list of effects whose settings may be such functions too.
+local own = {}
+function mf.transition(name, defaults, fn)
+  if type(defaults) == 'function' then defaults, fn = {}, defaults end
+  if type(name) ~= 'string' or type(defaults) ~= 'table' or type(fn) ~= 'function' then fail("write mf.transition('name', {duration = 0.6}, function(a, z, o) z.opacity = function(u) return u end end)") end
+  if CUTS[name] and not own[name] then fail("transition '" .. name .. "' is built in; choose another name") end
+  own[name] = defaults
+  local takes = {}
+  for k in pairs(defaults) do if k ~= 'duration' and k ~= 'sound' and k ~= 'gain' and k ~= 'ease' then takes[#takes + 1] = k end end
+  sort(takes)
+  TAKES[name], LENGTHS[name], SOUNDS[name] = table.concat(takes, ' '), defaults.duration, defaults.sound or nil
+  CUTS[name] = function(a, z, o)
+    fn(a, z, o)
+    for side, part in pairs{a = a, z = z} do
+      for k, v in pairs(part) do
+        if k ~= 'x' and k ~= 'y' and k ~= 'scale' and k ~= 'zoom' and k ~= 'opacity' and k ~= 'effects' then fail("transition '" .. name .. "': " .. side .. " has no '" .. tostring(k) .. "'; use x, y, scale, zoom, opacity, effects") end
+        if k ~= 'effects' and type(v) ~= 'function' then fail("transition '" .. name .. "': " .. side .. '.' .. k .. ' must be a function of u') end
+      end
+    end
+  end
+end
+function K.reset_cuts()
+  for name in pairs(own) do CUTS[name], TAKES[name], LENGTHS[name], SOUNDS[name] = nil, nil, nil, nil end
+  own = {}
+end
 local function read_cut(v)
   if v == nil or v == 'cut' or v == false then return nil end
   local o = {}
@@ -983,6 +1101,7 @@ local function read_cut(v)
   end
   if o.ease ~= nil and type(o.ease) == 'string' then curve(o.ease, 0.5) end
   o.duration = o.duration or o.time or LENGTHS[v] or 0.6
+  if own[v] then o = copy(own[v], o) end
   o.amount = o.amount or 1
   o.a, o.z = {}, {}
   CUTS[v](o.a, o.z, o)
@@ -1057,20 +1176,26 @@ local function camera_of(s, c)
 end
 
 local flush, read_look
-local SCENE = {duration = 1, beats = 1, bars = 1, name = 1, color = 1, background = 1, transition = 1, camera = 1, focus = 1, look = 1, textures = 1}
+local SCENE = {duration = 1, beats = 1, bars = 1, name = 1, color = 1, background = 1, transition = 1, camera = 1, focus = 1, look = 1, textures = 1, effects = 1}
 -- mf.scene({duration = 4, transition = 'zoom', background = 'aurora', camera = {...}}, function(s) ... end)
 -- Scenes play back to back. duration is in seconds; beats or bars count in the music's tempo.
 function mf.scene(o, fn)
   if type(o) == 'function' then o, fn = fn or {}, o end
   if type(o) ~= 'table' or type(fn) ~= 'function' then fail('mf.scene takes a table and a function: mf.scene({duration = 4}, function(s) ... end)') end
   setup()
-  for k in pairs(o) do if not SCENE[k] then fail("a scene has no option '" .. tostring(k) .. "'; use duration, beats, bars, name, color, background, transition, camera, focus, look, textures") end end
+  for k in pairs(o) do if not SCENE[k] then fail("a scene has no option '" .. tostring(k) .. "'; use duration, beats, bars, name, color, background, transition, camera, focus, look, textures, effects") end end
   local length = o.duration or o.bars and mf.bar(o.bars) or o.beats and mf.beat(o.beats)
   if not length then fail('a scene needs duration = seconds, beats = n, or bars = n') end
   if length <= 0 then fail('a scene needs a duration above 0') end
   local s = {line = 0, start = cursor, duration = length, finish = cursor + length, items = {}, shakes = {}, name = o.name or 'scene ' .. #scenes + 1, focus = o.focus}
   if s.focus == true then s.focus = {} end
   if o.look ~= nil then s.look = read_look(o.look, 'a scene\'s look') end
+  if o.effects ~= nil then
+    if type(o.effects) ~= 'table' then fail("effects is a list: effects = {{type = 'glass'}}") end
+    local steps, why = D.flat_effects(o.effects, theme)
+    if why then fail(why) end
+    s.effects = #steps > 0 and steps or nil
+  end
   if o.textures ~= nil and type(o.textures) ~= 'table' then fail("textures is a table: textures = {grain = {strength = 0.6}}") end
   local file, line = D.call_site(2)
   s.site = {file, line, file, line}
@@ -1176,6 +1301,7 @@ flush = function(s)
   if s.leave then parts[#parts + 1] = {side(s.leave, s.leave.a, s.finish)} end
   local mods = {x = modifier(0), y = modifier(0), scale = modifier(1), opacity = modifier(1)}
   local fx = {}
+  if s.effects then fx[1] = s.effects end
   for _, p in ipairs(parts) do
     local part, u = p[1], p[2]
     if part.x then mods.x:add(function() return part.x(u()) end) end
@@ -1187,6 +1313,17 @@ flush = function(s)
       local e = {type = f[1], [f[2]] = function() return f[3](u()) end}
       for k, v in pairs(f[4] or {}) do if type(v) == 'function' then e[k] = function() return v(u()) end else e[k] = v end end
       fx[#fx + 1] = e
+    end
+    if part.effects then
+      -- The same list with its functions of u as functions of the time.
+      local function timed(v)
+        if type(v) == 'function' then return function() return v(u()) end end
+        if type(v) ~= 'table' then return v end
+        local out = {}
+        for k, x in pairs(v) do out[k] = timed(x) end
+        return out
+      end
+      fx[#fx + 1] = timed(part.effects)
     end
   end
   for k, m in pairs(mods) do stage[k] = m:done() end

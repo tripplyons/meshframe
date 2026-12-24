@@ -94,9 +94,13 @@ priv const BLOOM_LIGHT: u64 = 16
 priv const BLOOM_ADD: u64 = 17
 priv const WARP: u64 = 18
 priv const FIGURE: u64 = 19
-priv const KERNELS: [str; 20] = [
+priv const MERGE: u64 = 20
+priv const COPY: u64 = 21
+priv const GROUP: u64 = 22
+priv const KERNELS: [str; 23] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figure",
+    "merge_image", "copy_image", "draw_group",
 ]
 
 // Metal itself.
@@ -311,12 +315,7 @@ priv fn Gpu.place(mut g: Gpu, dst: Surface, src: Surface, textured: bool, w: i64
     let ox = at.cx - hw
     let oy = at.cy - hh
     let aligned = is_aligned(at, ox, oy)
-    let mode: f64 = match blend {
-        .Normal => 0.0
-        .Add => 1.0
-        .Multiply => 2.0
-        .Screen => 3.0
-    }
+    let mode = blend_word(blend).to_f64()
     let u = if aligned { 0.0 - ox } else { hw - 0.5 - (at.cx * cs + at.cy * sn) / at.sx }
     let v = if aligned { 0.0 - oy } else { hh - 0.5 - (at.cy * cs - at.cx * sn) / at.sy }
     let p: Vec<u32> = [
@@ -380,9 +379,26 @@ pub fn Gpu.supports(mut g: Gpu, step: EffectStep) -> bool needs { mf.native.Meta
     r <= MAX_PLAIN_BOX || g.row_blur(r).is_some()
 }
 
+/// A copy that later steps cannot change.
+priv fn Gpu.duplicate(mut g: Gpu, s: Surface) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch(s.w, s.h) else { return s }
+    g.run(COPY, [s, out], [[word(s.w), word(s.h), 0, 0]], (s.w, s.h), .None)
+    out
+}
+
+/// Joins a branch with the surface it left, in place of that.
+priv fn Gpu.merge(mut g: Gpu, under: Surface, over: Surface, m: Merge) -> Surface needs { mf.native.Metal } {
+    if m.mix > 0.0 { g.run(MERGE, [under, over], [[word(under.w), word(under.h), m.mode, bits(m.mix)]], (under.w, under.h), .None) }
+    g.retire(over)
+    under
+}
+
 /// Runs effects on a surface and returns the result, which may be another surface.
 pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surface needs { mf.native.Metal } {
     let at = s
+    let first: Option<Surface> = .None
+    for step in steps { if step is .Branch { start: true } { if first.is_none() { first = .Some(g.duplicate(s)) } } }
+    let left: Vec<Surface> = []
     // Color effects next to each other share one pass over the pixels.
     let batch: Vec<u32> = []
     let count: u32 = 0
@@ -405,10 +421,17 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surf
             .Shadow(d) => { at = g.shadow(at, d) }
             .Bloom(b) => { at = g.bloom(at, b) }
             .Warp(w) => { at = g.warp(at, w) }
+            .Branch { start } => {
+                left.push(at)
+                at = g.duplicate(if start { first ?? at } else { at })
+            }
+            .Merge(m) => if (try left.pop()).ok() is .Some(under) { at = g.merge(under, at, m) }
             _ => {}
         }
     }
     g.flush(at, mut batch, mut count)
+    while (try left.pop()).ok() is .Some(under) { at = g.merge(under, at, Merge {}) }
+    if first is .Some(f) { g.retire(f) }
     at
 }
 
@@ -428,6 +451,12 @@ priv fn tone_words(t: Tone) -> Vec<u32> {
         .Vignette { cx, cy, max, inner, amount } => [5, bits(amount), bits(inner), bits(max), 0, bits(cx), bits(cy), 0, 0, 0, 0, 0, 0]
         .Threshold(level) => [6, bits(level), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         .Grain { amount, seed, size, color } => [9, bits(amount), seed, bits(size), bits(color), 0, 0, 0, 0, 0, 0, 0, 0]
+        .Fill { r, g, b, amount } => [10, bits(amount), 0, 0, 0, 0, 0, 0, 0, bits(r), bits(g), bits(b), 0]
+        .Posterize(steps) => [11, bits(steps), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        .Map { dark, mid, light, at, amount } => [
+            12, bits(dark.r), bits(dark.g), bits(dark.b), bits(amount), bits(mid.r), bits(mid.g), bits(mid.b), bits(if mid.a > 0.0 { at } else { 0.0 })
+            bits(light.r), bits(light.g), bits(light.b), 0,
+        ]
     }
 }
 
@@ -438,6 +467,7 @@ priv fn cover_words(c: Cover) -> Vec<u32> {
             8, real(cx), real(cy), real(hw), real(hh), real(feather), real(if ellipse { 1.0 } else { 0.0 }), real(if outside { 1.0 } else { 0.0 }), real(radius)
             0, 0, 0, 0,
         ]
+        .Fade { ux, uy, at, radial, start, inv } => [13, bits(ux), bits(uy), bits(at), bits(start), bits(radial), bits(inv), 0, 0, 0, 0, 0, 0]
     }
 }
 
@@ -512,6 +542,17 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.M
         .Matte => 7
         .Halftone => 8
         .Stipple => 9
+        .Move => 10
+        .Echo => 11
+        .Extrude => 12
+        .Outline => 13
+        .Relief => 14
+        .Displace => 15
+        .Glass => 16
+        .Lens => 17
+        .Ripple => 18
+        .Twist => 19
+        .Mirror => 20
     }
     let p: Vec<u32> = [word(s.w), word(s.h), kind, 0]
     for i in 0..12u64 { p.push(bits(w.p[i])) }
@@ -542,6 +583,20 @@ pub enum GpuShape {
     Shade { at: Bounds, paint: Paint }
     Glow { at: Bounds, x: f32, y: f32, r: f32, color: mf.core.Color }
     Figure { at: Bounds, figure: Figure }
+    /// Shapes on a surface of their own, with effects, whose corner goes at (x, y).
+    Group { shapes: Vec<GpuShape>, steps: Vec<EffectStep>, x: i64, y: i64, w: i64, h: i64, clip: Box4, opacity: f32, blend: Blend }
+    /// What the CPU has drawn, whose corner goes at (x, y).
+    Drawn { image: Image, x: i64, y: i64 }
+}
+
+/// Whether the GPU runs every effect of these shapes.
+pub fn Gpu.takes(mut g: Gpu, shapes: Vec<GpuShape>) -> bool needs { mf.native.Metal } {
+    for shape in shapes {
+        let .Group { shapes: inner, steps, .. } = shape else { continue }
+        for step in steps { if !g.supports(step) { return false } }
+        if !g.takes(inner) { return false }
+    }
+    true
 }
 
 /// Whether a polygon turns one way only, once around.
@@ -567,12 +622,64 @@ priv fn is_convex(pts: Vec<Vec2>) -> bool {
     turned.abs() < 6.5
 }
 
-/// A generator's commands for the GPU. None when one needs the CPU, or when there are so many small
-/// shapes that the CPU is quicker.
-pub fn gpu_shapes(cmds: Vec<DrawCmd>, s: f32, w: i64, h: i64) -> Option<Vec<GpuShape>> {
-    let out: Vec<GpuShape> = []
-    let pixels: i64 = 0
+/// Whether some of it is drawn through effects.
+priv fn has_effects(cmds: Vec<DrawCmd>) -> bool {
     for cmd in cmds {
+        if cmd is .Treated(_) { return true }
+        if cmd is .Group { cmds: inner, .. } { if has_effects(inner) { return true } }
+    }
+    false
+}
+
+/// Whether only the CPU can draw it.
+priv fn needs_cpu(cmd: DrawCmd, s: f32) -> bool {
+    if cmd is .Poly { points, .. } {
+        let corners: Vec<Vec2> = []
+        for i in 0..points.len() / 2 { corners.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
+        return !is_convex(corners)
+    }
+    cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_)
+}
+
+/// A generator's commands for the GPU. None when one needs the CPU, or when there are so many small
+/// shapes that the CPU is quicker. Effects are much quicker on the GPU, so with any of those the CPU
+/// draws only the commands that need it, each run of them on a layer.
+pub fn gpu_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f32, w: i64, h: i64) -> Option<Vec<GpuShape>> needs { std.tasks.Tasks, mf.native.Ft } {
+    let pixels: i64 = 0
+    let count: i64 = 0
+    let split = has_effects(cmds)
+    let out = collect_shapes(mut fonts, cmds, pictures, split, s, w, h, mut pixels, mut count)?
+    if split { return .Some(out) }
+    // A command costs the GPU path about as much time as 1536 pixels cost the CPU, which must also
+    // copy the finished layer over.
+    if count * 1536 > pixels + w * h / 4 { return .None }
+    .Some(out)
+}
+
+/// Draws commands on a layer as large as they are, and empties the list.
+priv fn draw_run(mut fonts: Fonts, mut run: Vec<DrawCmd>, pictures: Pictures, s: f32, w: i64, h: i64, mut out: Vec<GpuShape>) needs { std.tasks.Tasks, mf.native.Ft } {
+    if run.is_empty() { return }
+    let cmds = std.mem.replace(mut run, [])
+    let .Some(b) = reach_of(mut fonts, cmds, w, h, s).pixels(w, h) else { return }
+    let image = Image.new(b.x1 - b.x0, b.y1 - b.y0)
+    draw_list(mut image, mut fonts, shifted(cmds, 0.0 - b.x0.to_f32() / s, 0.0 - b.y0.to_f32() / s), pictures, s)
+    out.push(.Drawn { image, x: b.x0, y: b.y0 })
+}
+
+priv fn collect_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64) -> Option<Vec<GpuShape>> needs { std.tasks.Tasks, mf.native.Ft } {
+    // The rest may hold something that only the CPU draws.
+    if !split { for cmd in cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_) { return .None } } }
+    let out: Vec<GpuShape> = []
+    let run: Vec<DrawCmd> = []
+    count += cmds.len().to_i64()
+    for cmd in cmds {
+        if split {
+            if needs_cpu(cmd, s) {
+                run.push(cmd.clone())
+                continue
+            }
+            draw_run(mut fonts, mut run, pictures, s, w, h, mut out)
+        }
         let points: Vec<Vec2> = []
         let tint = mf.core.Color {}
         match cmd {
@@ -630,7 +737,16 @@ pub fn gpu_shapes(cmds: Vec<DrawCmd>, s: f32, w: i64, h: i64) -> Option<Vec<GpuS
                 }
                 continue
             }
-            .Text(_) | .Stroke { .. } | .Textured { .. } | .Picture(_) | .Group { .. } => return .None
+            .Group { cmds: inner, opacity, clip } => {
+                let t = Treatment { cmds: inner.clone(), opacity, clip }
+                if !collect_group(mut fonts, t, pictures, split, s, w, h, mut pixels, mut count, mut out) { return .None }
+                continue
+            }
+            .Treated(t) => {
+                if !collect_group(mut fonts, t, pictures, split, s, w, h, mut pixels, mut count, mut out) { return .None }
+                continue
+            }
+            .Text(_) | .Stroke { .. } | .Textured { .. } | .Picture(_) => return .None
         }
         if !(tint.a > 0.0) || points.len() < 3 { continue }
         let lo = points[0]
@@ -647,14 +763,26 @@ pub fn gpu_shapes(cmds: Vec<DrawCmd>, s: f32, w: i64, h: i64) -> Option<Vec<GpuS
             out.push(.Convex { at, points, color: tint })
         }
     }
-    // A command costs the GPU path about as much time as 1536 pixels cost the CPU, which must also
-    // copy the finished layer over.
-    if cmds.len().to_i64() * 1536 > pixels + w * h / 4 { return .None }
+    draw_run(mut fonts, mut run, pictures, s, w, h, mut out)
     .Some(out)
 }
 
+/// Adds a group. Returns false when it needs the CPU.
+priv fn collect_group(mut fonts: Fonts, t: Treatment, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64, mut out: Vec<GpuShape>) -> bool needs { std.tasks.Tasks, mf.native.Ft } {
+    if !(t.opacity > 0.0) { return true }
+    // Text has no place here, so nothing is measured in vain.
+    if !split { for cmd in t.cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_) { return false } } }
+    let .Some(r) = t.stage(mut fonts, w, h, s) else { return true }
+    let .Some(shapes) = collect_shapes(mut fonts, r.cmds, pictures, split, s, r.w, r.h, mut pixels, mut count) else { return false }
+    pixels += r.w * r.h * (2 + 6 * r.steps.len().to_i64())
+    let all = Box4 { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
+    let clip = if t.clip is .Some(c) { c.scaled(s) } else { all }
+    out.push(.Group { shapes, steps: r.steps, x: r.x, y: r.y, w: r.w, h: r.h, clip, opacity: t.opacity, blend: t.blend })
+    true
+}
+
 /// Draws a generator's shapes on a clear surface.
-pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
+pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
     let dst = g.scratch(w, h)?
     // The last clear hides everything before it.
     let first: u64 = 0
@@ -694,6 +822,28 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
                 let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0)]
                 for v in figure.p { words.push(bits(v)) }
                 g.run(FIGURE, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
+                let .Some(drawn) = g.rasterize(inner, gw, gh) else { continue }
+                let made = g.apply_effects(drawn, steps)
+                let box = Reach { x0: x.to_f32(), y0: y.to_f32(), x1: (x + gw).to_f32(), y1: (y + gh).to_f32() }.within(.Some(clip), 1.0)
+                if touched(box.x0, box.y0, box.x1, box.y1, w, h) is .Some(at) {
+                    let words: Vec<u32> = [
+                        word(w), word(h), word(gw), blend_word(blend), word(at.x0), word(at.y0), word(x), word(y)
+                        bits(clip.x0), bits(clip.y0), bits(clip.x1), bits(clip.y1), bits(opacity), 0, 0, 0,
+                    ]
+                    g.run(GROUP, [made, dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+                }
+                g.retire(made)
+            }
+            .Drawn { image, x, y } => {
+                let .Some(made) = g.upload(image) else { continue }
+                let words: Vec<u32> = [
+                    word(w), word(h), word(image.w), blend_word(.Normal), word(x), word(y), word(x), word(y)
+                    bits(x.to_f32()), bits(y.to_f32()), bits((x + image.w).to_f32()), bits((y + image.h).to_f32()), bits(1.0), 0, 0, 0,
+                ]
+                g.run(GROUP, [made, dst], [words], (image.w, image.h), .None)
+                g.retire(made)
             }
         }
     }

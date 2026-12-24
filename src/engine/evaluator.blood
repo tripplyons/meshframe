@@ -892,7 +892,7 @@ pub fn Evaluator.draw_generator(mut e: Evaluator, clip: u64) -> Vec<mf.render.Dr
     if failure.is_none() {
         let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 2).to_u64(), 0.0)
         mf.native.Lua.numbers(co, 1, mut ops)
-        match (try read_draw_list(mut e.fonts, e.project.media, co, ops)) {
+        match (try read_draw_list(mut e.fonts, e.project.media, co, ops, e.time, e.project.settings.fps)) {
             .Ok(list) => {
                 out = list
                 note_pictures(e.project.media, out, mut e.drawn)
@@ -916,6 +916,7 @@ priv fn op_color(ops: Vec<f64>, i: u64) -> mf.core.Color {
 priv fn note_pictures(media: Vec<mf.model.MediaSource>, cmds: Vec<mf.render.DrawCmd>, mut drawn: Vec<u64>) {
     for cmd in cmds {
         if cmd is .Group { cmds: inner, .. } { note_pictures(media, inner, mut drawn) }
+        if cmd is .Treated(t) { note_pictures(media, t.cmds, mut drawn) }
         if cmd is .Picture(p) { if !drawn.contains(media[p.media].id) { drawn.push(media[p.media].id) } }
     }
 }
@@ -938,6 +939,52 @@ priv struct OpenGroup {
     before: Vec<mf.render.DrawCmd>
     opacity: f32
     clip: Option<mf.render.Box4>
+    /// With effects or a blend mode, which its commands go into.
+    treated: Option<mf.render.Treatment> = .None
+}
+
+/// Puts what a finished group drew back among the commands around it.
+priv fn close_group(mut out: Vec<mf.render.DrawCmd>, move g: OpenGroup) {
+    let cmds = std.mem.replace(mut out, g.before)
+    if cmds.is_empty() { return }
+    if move g.treated is .Some(t) {
+        t.cmds = cmds
+        out.push(.Treated(t))
+        return
+    }
+    if cmds.len() == 1 && g.clip.is_none() {
+        if faded(cmds[0], g.opacity) is .Some(cmd) {
+            out.push(cmd)
+            return
+        }
+    }
+    out.push(.Group { cmds, opacity: g.opacity, clip: g.clip })
+}
+
+/// The effects of a group from `i` on: how many, and for each its place in the schema, how many
+/// settings, and each of those as its place, then its value. Returns where the next command starts.
+priv fn op_effects(ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<mf.render.EffectUse>) -> u64 {
+    let i = first + 1
+    for _ in 0..ops[first].to_u64() {
+        let params = mf.core.Params.new()
+        let .Some(spec) = mf.model.video_effect_at(ops[i].to_u64()) else { return ops.len() }
+        for p in spec.props { params.set(p.name, p.def.clone()) }
+        let count = ops[i + 1].to_u64()
+        i += 2
+        for _ in 0..count {
+            let p = spec.props[ops[i].to_u64()]
+            let v: mf.core.Value = match p.kind {
+                .Number => .Number(ops[i + 1])
+                .Color => .Color(op_color(ops, i + 1))
+                .Text => .Text(p.choices[ops[i + 1].to_u64()].clone())
+            }
+            params.set(p.name, v)
+            i += if p.kind is .Color { 5 } else { 2 }
+        }
+        if moves_by_itself(spec.kind) { params.set("moment", .Number(moment_of(params, time, fps))) }
+        out.push(mf.render.EffectUse { kind: spec.kind, params })
+    }
+    i
 }
 
 /// One command with its alpha multiplied, or none for one that a layer of its own would draw
@@ -968,7 +1015,7 @@ priv fn faded(cmd: mf.render.DrawCmd, k: f32) -> Option<mf.render.DrawCmd> {
 priv fn faint(c: mf.core.Color, k: f32) -> mf.core.Color { mf.core.Color { r: c.r, g: c.g, b: c.b, a: c.a * k } }
 
 /// The draw list as the prelude's canvas wrote it.
-priv fn read_draw_list(mut fonts: mf.render.Fonts, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
+priv fn read_draw_list(mut fonts: mf.render.Fonts, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>, time: f64, fps: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
     let out: Vec<mf.render.DrawCmd> = []
     let groups: Vec<OpenGroup> = []
     let pictures: u64 = 0
@@ -1038,16 +1085,15 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, media: Vec<mf.model.MediaSour
             groups.push(OpenGroup { before: std.mem.replace(mut out, []), opacity: ops[i].to_f32(), clip: op_box(ops, i + 1) })
             i += 6
         } else if op == 14 {
-            let .Some(g) = (try groups.pop()).ok() else { continue }
-            let cmds = std.mem.replace(mut out, g.before)
-            if cmds.is_empty() { continue }
-            if cmds.len() == 1 && g.clip.is_none() {
-                if faded(cmds[0], g.opacity) is .Some(cmd) {
-                    out.push(cmd)
-                    continue
-                }
+            if (try groups.pop()).ok() is .Some(g) { close_group(mut out, g) }
+        } else if op == 16 {
+            // Opacity, the box it is cut to, the middle, the scale, the blend mode, and the effects.
+            let t = mf.render.Treatment {
+                cmds: [], opacity: ops[i].to_f32(), clip: op_box(ops, i + 1), x: ops[i + 6].to_f32(), y: ops[i + 7].to_f32(), scale: ops[i + 8].to_f32()
+                blend: mf.render.blend_at(ops[i + 9].to_u32())
             }
-            out.push(.Group { cmds, opacity: g.opacity, clip: g.clip })
+            i = op_effects(ops, i + 10, time, fps, mut t.effects)
+            groups.push(OpenGroup { before: std.mem.replace(mut out, []), opacity: t.opacity, clip: .None, treated: .Some(t) })
         } else if op == 15 {
             let name = op_text(co, ops[i].to_i32())
             for k in 0..media.len() {
@@ -1073,10 +1119,7 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, media: Vec<mf.model.MediaSour
         }
     }
     // A script that caught an error inside a group left it open.
-    while (try groups.pop()).ok() is .Some(g) {
-        let cmds = std.mem.replace(mut out, g.before)
-        out.push(.Group { cmds, opacity: g.opacity, clip: g.clip })
-    }
+    while (try groups.pop()).ok() is .Some(g) { close_group(mut out, g) }
     out
 }
 

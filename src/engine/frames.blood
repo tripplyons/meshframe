@@ -344,7 +344,7 @@ priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, 
         key.push_byte(31)
         if moves_by_itself(fx.1) {
             let p = e.effect_params(fx.0, fx.1, .Video)
-            key.push_u64_le(std.f64.to_bits(moment_of(e, p)))
+            key.push_u64_le(std.f64.to_bits(moment_of(p, e.time, e.project.settings.fps)))
         }
         e.append_props(fx.0, [], mut key)
     }
@@ -470,12 +470,12 @@ priv struct EffectPlan {
 }
 
 /// Effects that change from frame to frame with settings that do not.
-priv fn moves_by_itself(kind: str) -> bool { kind == "grain" || kind == "glitch" }
+fn moves_by_itself(kind: str) -> bool { kind == "grain" || kind == "glitch" }
 
 /// Which of its pictures such an effect is at. `speed` is how many it shows each second.
-priv fn moment_of(e: Evaluator, p: mf.core.Params) -> f64 {
-    let rate = mf.core.clamp(p.num("speed", 60.0), 0.0, e.project.settings.fps)
-    std.f64.max(0.0, (e.time * rate + 1e-6).floor()) % 1000003.0
+fn moment_of(p: mf.core.Params, time: f64, fps: f64) -> f64 {
+    let rate = mf.core.clamp(p.num("speed", 60.0), 0.0, fps)
+    std.f64.max(0.0, (time * rate + 1e-6).floor()) % 1000003.0
 }
 
 /// Reads a clip's effects, finding the room that those that draw past its edges need.
@@ -483,12 +483,19 @@ priv fn plan_effects(mut e: Evaluator, c: Subject, layer: Layer, unit: f64) -> E
     if c.effects.is_empty() { return EffectPlan { margin: 0, steps: [] } }
     let scale = unit * layer.w.to_f64() / layer.display_w
     let is_path = c.kind is .Path
-    let margin: i64 = 0
+    let holds: mf.render.LayerKind = match c.kind {
+        .Text | .Path => .Loose
+        .Media => .Picture
+        _ => .Frame
+    }
+    let kinds: Vec<str> = []
+    let margins: Vec<i64> = []
+    let from_start: Vec<bool> = []
     let params: Vec<mf.core.Params> = []
     for fx in c.effects {
         let p = e.effect_params(fx.0, fx.1, .Video)
-        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(e, p))) }
-        margin += mf.render.effect_margin(fx.1, p, scale, layer.w.to_f64(), layer.h.to_f64())
+        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(p, e.time, e.project.settings.fps))) }
+        let margin = mf.render.effect_margin(fx.1, p, scale, layer.w.to_f64(), layer.h.to_f64(), holds)
         if is_path && fx.1 == "blur" {
             let radius = p.num("radius", 4.0)
             let extent = std.f64.max(0.0, radius) * scale * 2.0
@@ -500,12 +507,16 @@ priv fn plan_effects(mut e: Evaluator, c: Subject, layer: Layer, unit: f64) -> E
             p.set("x", .Number(p.num("x", 0.0) - layer.offset_x / unit))
             p.set("y", .Number(p.num("y", 0.0) - layer.offset_y / unit))
         }
+        kinds.push(fx.1.clone())
+        margins.push(margin)
+        from_start.push(p.text("from") == "start")
         params.push(p)
     }
+    let margin = mf.render.chain_margin(kinds, margins, from_start)
     let pw = (layer.w + 2 * margin).to_f64()
     let ph = (layer.h + 2 * margin).to_f64()
     if is_path && (pw > MAX_SIDE || ph > MAX_SIDE || pw * ph > MAX_PIXELS) { fail mf.render.PathError { message: "path effects exceed raster limits" } }
-    let box = mf.render.PixelBox { x: margin, y: margin, w: layer.w, h: layer.h }
+    let box = mf.render.PixelBox { x: margin.to_f64(), y: margin.to_f64(), w: layer.w.to_f64(), h: layer.h.to_f64() }
     let steps: Vec<mf.render.EffectStep> = []
     for i in 0..params.len() { steps.push(mf.render.effect_step(c.effects[i].1, params[i], scale, box)) }
     EffectPlan { margin, steps }
@@ -524,6 +535,7 @@ priv fn pad_image(move img: mf.render.Image, margin: i64) -> mf.render.Image {
 priv fn find_pictures(p: mf.model.Project, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
     for cmd in cmds {
         if cmd is .Group { cmds: inner, .. } { find_pictures(p, mut cache, inner, mut out, mut known, zoom) }
+        if cmd is .Treated(t) { find_pictures(p, mut cache, t.cmds, mut out, mut known, zoom) }
         let .Picture(pic) = cmd else { continue }
         // In the order of the draw list, so each finds its image by its place.
         while out.of.len() <= pic.order { out.of.push(.None) }
@@ -572,14 +584,15 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
         }
         .Commands(cmds) => {
             let zoom = (unit * layer.w.to_f64() / layer.display_w).to_f32()
-            let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(cmds, zoom, layer.w, layer.h) } else { .None }
+            let pictures = mf.render.Pictures.new()
+            let known: Vec<(u64, i64, i64, f64)> = []
+            find_pictures(e.project, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
+            let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(mut e.fonts, cmds, pictures, zoom, layer.w, layer.h) } else { .None }
+            if shapes is .Some(list) { if !r.gpu.takes(list) { shapes = .None } }
             if shapes is .Some(list) {
                 made = r.gpu.rasterize(list, layer.w, layer.h)
             } else {
                 layer.image = mf.render.Image.new(layer.w, layer.h)
-                let pictures = mf.render.Pictures.new()
-                let known: Vec<(u64, i64, i64, f64)> = []
-                find_pictures(e.project, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
                 mf.render.draw_list(mut layer.image, mut e.fonts, cmds, pictures, zoom)
             }
         }
@@ -590,7 +603,7 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
         if made is .Some(s) { made = .Some(r.gpu.apply_effects(s, plan.steps)) }
     } else {
         layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
-        for step in plan.steps { mf.render.apply_effect(mut layer.image, step) }
+        mf.render.apply_chain(mut layer.image, plan.steps)
         if on_gpu { made = r.gpu.upload(layer.image) }
     }
     let w = layer.w + 2 * plan.margin
@@ -770,7 +783,7 @@ priv fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: Ef
         layer.surface = made
     } else {
         layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
-        for step in plan.steps { mf.render.apply_effect(mut layer.image, step) }
+        mf.render.apply_chain(mut layer.image, plan.steps)
     }
     layer.w += 2 * plan.margin
     layer.h += 2 * plan.margin
@@ -793,10 +806,10 @@ priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut dst: Ca
     let place = mf.render.Placement { cx: dst.w.to_f64() / 2.0, cy: dst.h.to_f64() / 2.0 }
     // Pixels past the frame's edges are not known, so the layer gets no margin.
     let steps: Vec<mf.render.EffectStep> = []
-    let box = mf.render.PixelBox { w: dst.w, h: dst.h }
+    let box = mf.render.PixelBox { w: dst.w.to_f64(), h: dst.h.to_f64() }
     for fx in c.effects {
         let p = e.effect_params(fx.0, fx.1, .Video)
-        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(e, p))) }
+        if moves_by_itself(fx.1) { p.set("moment", .Number(moment_of(p, e.time, e.project.settings.fps))) }
         steps.push(mf.render.effect_step(fx.1, p, unit, box))
     }
     let blend = mf.render.parse_blend(e.text(c.id, "blend"))
@@ -809,7 +822,7 @@ priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut dst: Ca
         return
     }
     let copy = dst.image.clone()
-    for step in steps { mf.render.apply_effect(mut copy, step) }
+    mf.render.apply_chain(mut copy, steps)
     mf.render.draw_layer(mut dst.image, copy, place, opacity.to_f32(), blend)
 }
 

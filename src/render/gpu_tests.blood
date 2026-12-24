@@ -42,7 +42,7 @@ test "layers land the same on the GPU and the CPU" {
             Placement { cx: 60.0, cy: 60.0, sx: -1.0, sy: 1.0 },
         ]
         for at in places {
-            for blend in [Blend.Normal, Blend.Add, Blend.Multiply, Blend.Screen] {
+            for blend in [Blend.Normal, Blend.Add, Blend.Multiply, Blend.Screen, Blend.Darken, Blend.Lighten, Blend.Difference, Blend.Overlay] {
                 if !g.begin() { return }
                 let cpu = stripes(160, 120)
                 let canvas = g.upload(cpu)
@@ -80,7 +80,7 @@ test "effects match between the GPU and the CPU" {
                 let cpu = stripes(size.0, size.1)
                 if !g.begin() { return }
                 for kind in kinds {
-                    let step = effect_step(kind, p, 1.0, PixelBox { w: size.0, h: size.1 })
+                    let step = effect_step(kind, p, 1.0, PixelBox { w: size.0.to_f64(), h: size.1.to_f64() })
                     assert g.supports(step)
                     steps.push(step)
                 }
@@ -90,7 +90,7 @@ test "effects match between the GPU and the CPU" {
                 assert furthest(read(mut g, on), cpu) <= 3
             }
         }
-        assert !g.supports(effect_step("threshold", p, 1.0, PixelBox { w: 9, h: 9 }))
+        assert !g.supports(effect_step("threshold", p, 1.0, PixelBox { w: 9.0, h: 9.0 }))
     }
 }
 
@@ -100,16 +100,18 @@ test "every video effect matches between the GPU and the CPU" {
         let g = Gpu.new()
         let src = stripes(200, 140)
         for spec in mf.model.effect_specs(.Video) {
+            // These only mean something together; the next test has them.
+            if spec.kind == "branch" || spec.kind == "merge" { continue }
             let choices: Vec<str> = [""]
-            for v in spec.props { if v.name == "pattern" { choices = [c.clone() for c in v.choices] } }
+            for v in spec.props { if v.name == "pattern" || v.name == "keep" || v.name == "from" || v.name == "shape" { choices = [c.clone() for c in v.choices] } }
             for choice in choices {
                 let p = mf.core.Params.new()
                 for v in spec.props { p.set(v.name, v.def.clone()) }
                 let settings: Vec<(str, f64)> = [("amount", 0.4), ("size", 9.0), ("angle", 25.0), ("progress", 0.45), ("moment", 3.0), ("x", 12.0), ("y", 20.0), ("length", 30.0), ("softness", 0.3), ("seed", 3.0), ("color", 0.5), ("strength", 0.7)]
                 for v in settings { if p.get(v.0) is .Number(_) { p.set(v.0, .Number(v.1)) } }
-                if spec.kind == "chromatic" || spec.kind == "glitch" || spec.kind == "wave" { p.set("amount", .Number(14.0)) }
-                if choice != "" { p.set("pattern", .Text(choice.clone())) }
-                let step = effect_step(spec.kind, p, 1.0, PixelBox { w: 200, h: 140 })
+                for v in spec.props { if v.name == "amount" && v.unit == "px" { p.set("amount", .Number(14.0)) } }
+                if choice != "" { for name in ["pattern", "keep", "from", "shape"] { if p.get(name) is .Text(_) { p.set(name, .Text(choice.clone())) } } }
+                let step = effect_step(spec.kind, p, 1.0, PixelBox { w: 200.0, h: 140.0 })
                 if !g.begin() { return }
                 if !g.supports(step) { assert spec.kind == "threshold"; continue }
                 let on = g.upload(src)
@@ -123,6 +125,84 @@ test "every video effect matches between the GPU and the CPU" {
                 assert "${spec.kind} $choice ${far * 200 <= cpu.px.len().to_i64()} $far" == "${spec.kind} $choice true $far"
             }
         }
+    }
+}
+
+priv fn settings_of(kind: str, numbers: Vec<(str, f64)>, texts: Vec<(str, str)>) -> mf.core.Params {
+    let p = mf.core.Params.new()
+    if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
+    for v in numbers { p.set(v.0, .Number(v.1)) }
+    for v in texts { p.set(v.0, .Text(v.1.clone())) }
+    p
+}
+
+test "branches merge the same on the GPU and the CPU, in every mode" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let src = stripes(200, 140)
+        let box = PixelBox { w: 200.0, h: 140.0 }
+        let .Some(blend) = mf.model.find_effect_prop(.Video, "merge", "blend") else { assert false }
+        let modes = blend.choices
+        for mode in modes {
+            // One branch inside another, and one from the start that nothing merges.
+            let steps: Vec<EffectStep> = [
+                effect_step("invert", settings_of("invert", [], []), 1.0, box)
+                effect_step("branch", settings_of("branch", [], []), 1.0, box)
+                effect_step("transform", settings_of("transform", [("x", 20.0), ("rotation", 10.0)], []), 1.0, box)
+                effect_step("branch", settings_of("branch", [], [("from", "start")]), 1.0, box)
+                effect_step("blur", settings_of("blur", [("radius", 9.0)], []), 1.0, box)
+                effect_step("merge", settings_of("merge", [("mix", 0.6)], [("blend", mode.clone())]), 1.0, box)
+                effect_step("merge", settings_of("merge", [("mix", 0.8)], [("blend", mode.clone())]), 1.0, box)
+                effect_step("branch", settings_of("branch", [], [("from", "start")]), 1.0, box)
+                effect_step("fade", settings_of("fade", [("angle", 30.0)], []), 1.0, box)
+            ]
+            if !g.begin() { return }
+            let on = g.upload(src)
+            if on is .Some(s) { on = .Some(g.apply_effects(s, steps)) }
+            let gpu = read(mut g, on)
+            let cpu = src.clone()
+            apply_chain(mut cpu, steps)
+            assert "$mode ${furthest(gpu, cpu) <= 4}" == "$mode true"
+        }
+    }
+}
+
+test "a group with effects draws the same on the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let red = mf.core.Color { r: 1.0, g: 0.2, b: 0.1 }
+        let shapes: Vec<DrawCmd> = [.Circle { x: 300.0, y: 150.0, r: 90.0, color: red }, .Rect { x: 320.0, y: 100.0, w: 300.0, h: 40.0, color: mf.core.Color { r: 0.1, g: 0.3, b: 0.9 } }]
+        let effects: Vec<EffectUse> = [
+            EffectUse { kind: "extrude", params: settings_of("extrude", [("length", 30.0)], []) }
+            EffectUse { kind: "branch", params: settings_of("branch", [], []) }
+            EffectUse { kind: "blur", params: settings_of("blur", [("radius", 12.0)], []) }
+            EffectUse { kind: "merge", params: settings_of("merge", [], [("blend", "behind")]) }
+            EffectUse { kind: "transform", params: settings_of("transform", [("rotation", 20.0), ("scale", 1.2)], []) }
+        ]
+        let inner = Treatment { cmds: shapes.clone(), blend: .Multiply, x: 300.0, y: 150.0 }
+        let cmds: Vec<DrawCmd> = [
+            .Clear(mf.core.Color { r: 0.9, g: 0.9, b: 0.8 })
+            .Treated(Treatment { cmds: [.Treated(inner)], effects: effects.clone(), opacity: 0.8, x: 300.0, y: 150.0, clip: .Some(Box4 { x0: 100.0, y0: 20.0, x1: 580.5, y1: 280.0 }) })
+            .Group { cmds: shapes.clone(), opacity: 0.4, clip: .None }
+            // Only the CPU draws these, in the middle of the rest.
+            .Text(TextRun { text: "Over", x: 700.0, y: 60.0, size: 120.0, color: red, turn: .None })
+            .Stroke { points: [700.0, 220.0, 900.0, 250.0, 1000.0, 200.0], width: 9.0, closed: false, color: red }
+            .Treated(Treatment { cmds: [.Text(TextRun { text: "In", x: 1000.0, y: 60.0, size: 120.0, color: red, turn: .Some(0.3) })], effects: effects.clone(), opacity: 0.7, x: 1050.0, y: 120.0 })
+            .Poly { points: [820.0, 40.0, 860.0, 200.0, 900.0, 40.0, 860.0, 90.0], color: mf.core.Color { r: 0.0, g: 0.4, b: 0.3, a: 0.7 } }
+        ]
+        let fonts = Fonts.new()
+        let cpu = Image.new(1280, 300)
+        draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
+        if !g.begin() { return }
+        let .Some(list) = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300) else { assert false }
+        assert g.takes(list)
+        let drawn = g.rasterize(list, 1280, 300)
+        let gpu = read(mut g, drawn)
+        let far: i64 = 0
+        for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 4 { far += 1 } }
+        assert far * 1000 <= cpu.px.len().to_i64()
+        // Outside its box there is only the group without effects.
+        assert cpu.px[cpu.at(620, 60)] == cpu.px[cpu.at(650, 10)]
     }
 }
 
@@ -147,7 +227,7 @@ test "textured figures and gradients match between the GPU and the CPU" {
         let cpu = Image.new(1280, 300)
         draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
         if !g.begin() { return }
-        let .Some(list) = gpu_shapes(cmds, 1.0, 1280, 300) else { assert false }
+        let .Some(list) = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300) else { assert false }
         let drawn = g.rasterize(list, 1280, 300)
         let gpu = read(mut g, drawn)
         let far: i64 = 0
@@ -232,12 +312,12 @@ test "transitions and shapes match between the GPU and the CPU" {
         let fonts = Fonts.new()
         let cpu = Image.new(1280, 300)
         draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
-        let shapes = gpu_shapes(cmds, 1.0, 1280, 300)
+        let shapes = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300)
         assert g.begin()
         let .Some(list) = shapes else { assert false }
         let drawn = g.rasterize(list, 1280, 300)
         assert furthest(read(mut g, drawn), cpu) <= 1
-        assert gpu_shapes([.Text(TextRun { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red, turn: .None })], 1.0, 1280, 300) is .None
+        assert gpu_shapes(mut fonts, [.Text(TextRun { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red, turn: .None })], Pictures.new(), 1.0, 1280, 300) is .None
     }
 }
 

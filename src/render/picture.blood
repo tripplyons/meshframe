@@ -161,9 +161,186 @@ priv fn layer_rows(mut rows: [u8], first: i64, w: i64, layer: Image, b: Bounds, 
     }
 }
 
+/// An effect with all its settings, as a script gave them.
+pub struct EffectUse {
+    pub kind: str
+    pub params: mf.core.Params
+}
+
+/// Commands drawn as one layer, which effects change before it goes over the rest.
+pub struct Treatment {
+    pub cmds: Vec<DrawCmd>
+    pub opacity: f32 = 1.0
+    pub clip: Option<Box4> = .None
+    pub blend: Blend = .Normal
+    pub effects: Vec<EffectUse> = []
+    /// What the effects take as the middle of a frame, in project pixels, and what they multiply
+    /// their lengths by.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub scale: f32 = 1.0
+}
+
+/// The part of a frame a treatment is drawn on, with its commands moved there and its effects read.
+struct TreatedStage {
+    x: i64
+    y: i64
+    w: i64
+    h: i64
+    cmds: Vec<DrawCmd>
+    steps: Vec<EffectStep>
+}
+
+/// One side of a stage: `room` past the content. Content that ends at the edge of the frame gets no
+/// room there, so that an effect finds its edge and not a gap.
+priv fn stage_side(end: f32, room: i64) -> i64 {
+    if end <= 2.0 && end > 0.0 - room.to_f32() { return std.num.min(0, end.ceil().to_i64() + 2) }
+    std.num.max(0 - room, end.floor().to_i64() - 1 - room)
+}
+
+/// None when nothing of it shows.
+fn Treatment.stage(t: Treatment, mut fonts: Fonts, w: i64, h: i64, s: f32) -> Option<TreatedStage> needs { mf.native.Ft } {
+    let unit = (s * t.scale).to_f64()
+    let kinds: Vec<str> = []
+    let margins: Vec<i64> = []
+    let from_start: Vec<bool> = []
+    for fx in t.effects {
+        kinds.push(fx.kind.clone())
+        margins.push(effect_margin(fx.kind, fx.params, unit, w.to_f64(), h.to_f64(), .Loose))
+        from_start.push(fx.params.text("from") == "start")
+    }
+    let room = std.num.min(chain_margin(kinds, margins, from_start), std.num.max(w, h))
+    // Blurs and shadows read this far without drawing past it.
+    let more = room.to_f32()
+    let wide = shifted(t.cmds, more / s, more / s)
+    let r = reach_of(mut fonts, wide, w + 2 * room, h + 2 * room, s)
+    if !(r.x0 < r.x1) || !(r.y0 < r.y1) { return .None }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let far = more * 2.0 + 4.0
+    let x0 = stage_side(clamp32(r.x0 - more, 0.0 - far, fw + far), room)
+    let y0 = stage_side(clamp32(r.y0 - more, 0.0 - far, fh + far), room)
+    let x1 = w - stage_side(clamp32(fw - r.x1 + more, 0.0 - far, fw + far), room)
+    let y1 = h - stage_side(clamp32(fh - r.y1 + more, 0.0 - far, fh + far), room)
+    if x0 >= x1 || y0 >= y1 || x0 >= w || y0 >= h || x1 <= 0 || y1 <= 0 { return .None }
+    let box = PixelBox { x: (t.x * s).to_f64() - x0.to_f64() - w.to_f64() / 2.0, y: (t.y * s).to_f64() - y0.to_f64() - h.to_f64() / 2.0, w: w.to_f64(), h: h.to_f64() }
+    let steps: Vec<EffectStep> = []
+    for fx in t.effects { steps.push(effect_step(fx.kind, fx.params, unit, box)) }
+    .Some(TreatedStage { x: x0, y: y0, w: x1 - x0, h: y1 - y0, cmds: shifted(t.cmds, 0.0 - x0.to_f32() / s, 0.0 - y0.to_f32() / s), steps })
+}
+
+priv fn draw_treated(mut dst: Image, mut fonts: Fonts, t: Treatment, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft } {
+    if dst.is_empty() || !(t.opacity > 0.0) { return }
+    let .Some(r) = t.stage(mut fonts, dst.w, dst.h, s) else { return }
+    let layer = Image.new(r.w, r.h)
+    draw_list(mut layer, mut fonts, r.cmds, pictures, s)
+    apply_chain(mut layer, r.steps)
+    let clip: Option<Box4> = if t.clip is .Some(c) { .Some(c.scaled(s)) } else { .None }
+    let box = Reach { x0: r.x.to_f32(), y0: r.y.to_f32(), x1: (r.x + r.w).to_f32(), y1: (r.y + r.h).to_f32() }.within(clip, 1.0)
+    let .Some(b) = touched(box.x0, box.y0, box.x1, box.y1, dst.w, dst.h) else { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        treated_rows(mut rows, ci.to_i64() * chunk_rows, w, layer, b, (r.x, r.y), t.opacity, t.blend, clip)
+    })
+}
+
+@overflow(wrap)
+priv fn treated_rows(mut rows: [u8], first: i64, w: i64, layer: Image, b: Bounds, at: (i64, i64), opacity: f32, blend: Blend, clip: Option<Box4>) {
+    let count = rows.len().to_i64() / (w * 4)
+    let src: [u8] = layer.px
+    for row in 0..count {
+        let y = first + row
+        if y < b.y0 || y >= b.y1 { continue }
+        let d = ((row * w + b.x0) * 4).to_u64()
+        let i = layer.at(b.x0 - at.0, y - at.1)
+        for x in b.x0..b.x1 {
+            if src[i + 3] > 0 {
+                let k = opacity / 255.0
+                if clip is .Some(c) { k *= c.cover(x, y) }
+                blend_pixel(mut rows, d, src[i].to_f32() * k, src[i + 1].to_f32() * k, src[i + 2].to_f32() * k, src[i + 3].to_f32() * k, blend)
+            }
+            d += 4
+            i += 4
+        }
+    }
+}
+
+priv fn shifted_points(points: Vec<f32>, dx: f32, dy: f32) -> Vec<f32> {
+    let out = points.clone()
+    for i in 0..out.len() { out[i] += if i % 2 == 0 { dx } else { dy } }
+    out
+}
+
+priv fn Box4.shifted(b: Box4, dx: f32, dy: f32) -> Box4 { Box4 { x0: b.x0 + dx, y0: b.y0 + dy, x1: b.x1 + dx, y1: b.y1 + dy } }
+
+priv fn Figure.shifted(f: Figure, dx: f32, dy: f32) -> Figure {
+    let p = f.p
+    p[0] += dx
+    p[1] += dy
+    p[8] += dx
+    p[9] += dy
+    p[10] += dx
+    p[11] += dy
+    Figure { p }
+}
+
+/// The commands moved by (dx, dy) project pixels.
+fn shifted(cmds: Vec<DrawCmd>, dx: f32, dy: f32) -> Vec<DrawCmd> {
+    let out: Vec<DrawCmd> = []
+    for cmd in cmds {
+        out.push(match cmd {
+            .Clear(c) => .Clear(c)
+            .Rect { x, y, w, h, color } => .Rect { x: x + dx, y: y + dy, w, h, color }
+            .Circle { x, y, r, color } => .Circle { x: x + dx, y: y + dy, r, color }
+            .Line { x1, y1, x2, y2, width, color } => .Line { x1: x1 + dx, y1: y1 + dy, x2: x2 + dx, y2: y2 + dy, width, color }
+            .Text(t) => {
+                let r = t.clone()
+                r.x += dx
+                r.y += dy
+                .Text(r)
+            }
+            .Stroke { points, width, closed, color } => .Stroke { points: shifted_points(points, dx, dy), width, closed, color }
+            .Round { x, y, w, h, r, color } => .Round { x: x + dx, y: y + dy, w, h, r, color }
+            .Shade { x, y, w, h, paint } => {
+                let p = paint
+                if p.kind is .Radial {
+                    p.ux += dx
+                    p.uy += dy
+                } else {
+                    p.at -= p.ux * dx + p.uy * dy
+                }
+                .Shade { x: x + dx, y: y + dy, w, h, paint: p }
+            }
+            .Glow { x, y, r, color } => .Glow { x: x + dx, y: y + dy, r, color }
+            .Figure(f) => .Figure(f.shifted(dx, dy))
+            .Poly { points, color } => .Poly { points: shifted_points(points, dx, dy), color }
+            .Textured { points, figure } => .Textured { points: shifted_points(points, dx, dy), figure: figure.shifted(dx, dy) }
+            .Picture(p) => {
+                let q = p
+                q.x += dx
+                q.y += dy
+                if q.clip is .Some(c) { q.clip = .Some(c.shifted(dx, dy)) }
+                .Picture(q)
+            }
+            .Group { cmds: inner, opacity, clip } => .Group { cmds: shifted(inner, dx, dy), opacity, clip: if clip is .Some(c) { .Some(c.shifted(dx, dy)) } else { .None } }
+            .Treated(t) => {
+                let r = t.clone()
+                r.cmds = shifted(t.cmds, dx, dy)
+                r.x += dx
+                r.y += dy
+                if t.clip is .Some(c) { r.clip = .Some(c.shifted(dx, dy)) }
+                .Treated(r)
+            }
+        })
+    }
+    out
+}
+
 /// A box around what commands draw. It may be larger, and never smaller.
 @derive(Copy)
-priv struct Reach { x0: f32, y0: f32, x1: f32, y1: f32 }
+struct Reach { x0: f32, y0: f32, x1: f32, y1: f32 }
 
 priv fn Reach.new() -> Reach { Reach { x0: std.f32.INFINITY, y0: std.f32.INFINITY, x1: -std.f32.INFINITY, y1: -std.f32.INFINITY } }
 
@@ -175,13 +352,13 @@ priv fn Reach.with(a: Reach, b: Reach) -> Reach {
     Reach { x0: std.f32.min(a.x0, b.x0), y0: std.f32.min(a.y0, b.y0), x1: std.f32.max(a.x1, b.x1), y1: std.f32.max(a.y1, b.y1) }
 }
 
-priv fn Reach.within(a: Reach, clip: Option<Box4>, s: f32) -> Reach {
+fn Reach.within(a: Reach, clip: Option<Box4>, s: f32) -> Reach {
     let .Some(c) = clip else { return a }
     Reach { x0: std.f32.max(a.x0, c.x0 * s), y0: std.f32.max(a.y0, c.y0 * s), x1: std.f32.min(a.x1, c.x1 * s), y1: std.f32.min(a.y1, c.y1 * s) }
 }
 
 /// The pixels of a w x h image in it, with one more on each side.
-priv fn Reach.pixels(a: Reach, w: i64, h: i64) -> Option<Bounds> {
+fn Reach.pixels(a: Reach, w: i64, h: i64) -> Option<Bounds> {
     let fw = w.to_f32()
     let fh = h.to_f32()
     let b = Bounds {
@@ -203,7 +380,7 @@ priv fn points_reach(points: Vec<f32>, more: f32, s: f32) -> Reach {
     r
 }
 
-priv fn reach_of(mut fonts: Fonts, cmds: Vec<DrawCmd>, w: i64, h: i64, s: f32) -> Reach needs { mf.native.Ft } {
+fn reach_of(mut fonts: Fonts, cmds: Vec<DrawCmd>, w: i64, h: i64, s: f32) -> Reach needs { mf.native.Ft } {
     let all = Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
     let r = Reach.new()
     for cmd in cmds {
@@ -231,6 +408,10 @@ priv fn reach_of(mut fonts: Fonts, cmds: Vec<DrawCmd>, w: i64, h: i64, s: f32) -
             .Picture(p) => r = r.with(p.reach(s).within(p.clip, s))
             .Group { cmds: inner, clip, .. } => {
                 let part = reach_of(mut fonts, inner, w, h, s).within(clip, s)
+                if part.x0 < part.x1 && part.y0 < part.y1 { r = r.with(part) }
+            }
+            .Treated(t) => if t.stage(mut fonts, w, h, s) is .Some(b) {
+                let part = Reach { x0: b.x.to_f32(), y0: b.y.to_f32(), x1: (b.x + b.w).to_f32(), y1: (b.y + b.h).to_f32() }.within(t.clip, s)
                 if part.x0 < part.x1 && part.y0 < part.y1 { r = r.with(part) }
             }
         }

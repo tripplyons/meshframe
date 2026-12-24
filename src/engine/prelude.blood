@@ -223,6 +223,168 @@ function base.ease(name, x)
   return bez(t, ay, by)
 end
 
+---------------------------------------------------------------- effect chains
+
+-- What the schema says of each video effect.
+local specs, spec_count = {}, 0
+function D.add_effect(kind, props)
+  local s = {index = spec_count, props = {}, names = {}}
+  spec_count = spec_count + 1
+  for name, k, choices in props:gmatch('([%w_]+):(%a):(%S*)') do
+    local p = {index = #s.names, kind = k}
+    if choices ~= '' then
+      p.choices, p.list = {}, choices:gsub(',', ', ')
+      local n = 0
+      for c in choices:gmatch('[^,]+') do p.choices[c] = n; n = n + 1 end
+    end
+    s.names[#s.names + 1] = name
+    s.props[name] = p
+  end
+  specs[kind] = s
+end
+-- Chains with a name, from mf.effect.
+local recipes = {}
+function D.clear_effects() recipes = {} end
+function D.effect(name, defaults, fn)
+  if type(name) ~= 'string' or name == '' then error("write mf.effect('name', {size = 8}, function(o) return {{type = 'blur', radius = o.size}} end)", 3) end
+  if specs[name] then error("effect '" .. name .. "' is built in; choose another name", 3) end
+  if type(defaults) == 'function' then defaults, fn = {}, defaults end
+  if type(defaults) ~= 'table' then error("write mf.effect('name', {size = 8}, function(o) return {{type = 'blur', radius = o.size}} end)", 3) end
+  if fn == nil then local list = defaults; defaults, fn = {}, function() return list end end
+  recipes[name] = {defaults = defaults, fn = fn}
+end
+local function names_of(t)
+  local out = {}
+  for k in pairs(t) do out[#out + 1] = tostring(k) end
+  plain_sort(out)
+  return #out > 0 and concat(out, ', ') or 'none'
+end
+-- Adds the steps of a list to `out`, each {type =, enabled =, and its settings}. Branches become the
+-- steps between a `branch` and a `merge`, and recipes the steps they return. Returns what is wrong.
+local flatten
+-- A recipe's steps. When an option is a function of time, or the recipe itself reads the time, it runs
+-- again for each number and color that comes from it, with what they are at that moment. `drawing` is
+-- on for a canvas, where every frame makes its own chain.
+local drawing = false
+local function run_recipe(name, r, fx, out, depth)
+  local given, moving = {}, false
+  for k, v in pairs(r.defaults) do given[k] = v end
+  for k, v in pairs(fx) do
+    if k ~= 'type' and k ~= 'enabled' and k ~= 1 and not ((k == 'mix' or k == 'blend') and r.defaults[k] == nil) then
+      if r.defaults[k] == nil then return "'" .. name .. "' has no option '" .. tostring(k) .. "'; it takes " .. names_of(r.defaults) end
+      given[k] = v
+    end
+  end
+  for _, v in pairs(given) do moving = moving or type(v) == 'function' end
+  local function options(now)
+    local o = {}
+    for k, v in pairs(given) do
+      if type(v) == 'function' then
+        if now then v = v() else v = r.defaults[k] end
+        if type(v) == 'function' then v = 0 end
+      end
+      o[k] = v
+    end
+    return o
+  end
+  local first, theme = {}, D.theme
+  local before = ctx[4]
+  ctx[4] = false
+  local list = r.fn(options(false))
+  moving, ctx[4] = moving or ctx[4] and not drawing, before or ctx[4]
+  if type(list) ~= 'table' then return "'" .. name .. "' must return a list of effects" end
+  local why = flatten(list, first, depth + 1)
+  if why then return "'" .. name .. "': " .. why end
+  for i = 1, #first do
+    local step = first[i]
+    if moving then
+      for k, v in pairs(step) do
+        if type(v) == 'number' or type(v) == 'table' then
+          step[k] = function()
+            local now, old = {}, D.theme
+            D.theme = theme
+            flatten(r.fn(options(true)), now, depth + 1)
+            D.theme = old
+            local w = now[i] and now[i][k]
+            if type(w) == 'function' then w = w() end
+            if w == nil then return v end
+            return w
+          end
+        end
+      end
+    end
+    out[#out + 1] = step
+  end
+end
+local function one_effect(fx, out, depth)
+  if type(fx) == 'string' or type(fx) == 'number' then fx = {type = tostring(fx)} end
+  local kind = fx.type or fx[1]
+  if type(kind) ~= 'string' and type(kind) ~= 'number' or kind == '' then return ' needs a type' end
+  kind = tostring(kind)
+  local spec, recipe = specs[kind], recipes[kind]
+  if fx.enabled == false and (recipe or kind == 'branch' and fx.effects) then return end
+  if kind == 'branch' and fx.effects ~= nil then
+    for k in pairs(fx) do
+      if k ~= 'type' and k ~= 1 and k ~= 'enabled' and k ~= 'effects' and k ~= 'from' and k ~= 'blend' and k ~= 'mix' then return ": a branch has no option '" .. tostring(k) .. "'; use effects, from, blend, mix" end
+    end
+    if type(fx.effects) ~= 'table' then return ': a branch needs effects = {...}' end
+    out[#out + 1] = {type = 'branch', from = fx.from}
+    local why = flatten(fx.effects, out, depth + 1)
+    if why then return ' (branch): ' .. why end
+    out[#out + 1] = {type = 'merge', blend = fx.blend, mix = fx.mix}
+    return
+  end
+  -- Any effect takes mix and blend, for how its result goes over what came in.
+  local own = recipe and recipe.defaults or spec and spec.props or fx
+  local wet_mix, wet_blend = fx.mix ~= nil and own.mix == nil, fx.blend ~= nil and own.blend == nil
+  local wet = wet_mix or wet_blend
+  if wet then out[#out + 1] = {type = 'branch'} end
+  if recipe then
+    local why = run_recipe(kind, recipe, fx, out, depth)
+    if why then return ': ' .. why end
+  else
+    local step = {type = kind}
+    for k, v in pairs(fx) do
+      if k ~= 1 and not (wet_mix and k == 'mix') and not (wet_blend and k == 'blend') then
+        local p = spec and spec.props[k]
+        -- Names of the theme's colors.
+        if p and p.kind == 'c' and type(v) == 'string' then
+          local r, g, b, a = rgba(v)
+          if r then v = {r, g, b, a} end
+        end
+        step[k] = v
+      end
+    end
+    step.type = kind
+    out[#out + 1] = step
+  end
+  if wet then out[#out + 1] = {type = 'merge', blend = wet_blend and fx.blend or 'replace', mix = wet_mix and fx.mix or nil} end
+end
+flatten = function(list, out, depth)
+  if depth > 12 then return 'effects are nested too deeply' end
+  for i = 1, #list do
+    local fx = list[i]
+    if type(fx) == 'table' and fx.type == nil and type(fx[1]) == 'table' then
+      -- A list among the effects, such as one that a function made.
+      local why = flatten(fx, out, depth + 1)
+      if why then return why end
+    elseif type(fx) ~= 'table' and type(fx) ~= 'string' and type(fx) ~= 'number' then return 'effects[' .. i .. '] must be a table like {type = "blur"}'
+    else
+      local why = one_effect(fx, out, depth)
+      if why then return 'effects[' .. i .. ']' .. why end
+    end
+  end
+end
+-- A chain as plain steps, or nothing and what is wrong with it. `theme` gives its colors' names.
+function D.flat_effects(list, theme)
+  local out, old = {}, D.theme
+  D.theme = theme or old
+  local why = flatten(list, out, 1)
+  D.theme = old
+  if why then return nil, why end
+  return out
+end
+
 -- Canvases: numbers go to `ops` and text to `texts`.
 local canvas = {}
 local canvas_meta = {__index = canvas}
@@ -276,21 +438,98 @@ local function layered(g, opacity, box, fn, ...)
   put(g, 14)
   list.box, list.ended = box, list.n
 end
-local AT = {scale = 1, turn = 1, from = 1, opacity = 1}
+-- Starts a group with effects, for drawing around (x, y).
+local BLENDS = {normal = 0, add = 1, multiply = 2, screen = 3, darken = 4, lighten = 5, difference = 6, overlay = 7}
+local function open_treated(g, level, what, x, y, scale, seen, blend, list)
+  local mode = BLENDS[blend or 'normal']
+  if not mode then error(what .. ": '" .. tostring(blend) .. "' is not a blend mode; use " .. names_of(BLENDS), level) end
+  local steps, why = {}, nil
+  if list ~= nil then
+    if type(list) ~= 'table' then error(what .. ' needs a list of effects', level) end
+    drawing = true
+    steps, why = D.flat_effects(list)
+    drawing = false
+    if why then error(what .. ': ' .. why, level) end
+  end
+  local box, ops = g.__clip, g.__dl
+  if not ops then error('canvas used outside its generator call', level) end
+  put(g, 16, seen, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0, x, y, scale, mode, 0)
+  local total, n = ops.n, ops.n
+  local used = 0
+  local function add(v) n = n + 1; ops[n] = v end
+  for i = 1, #steps do
+    local fx = steps[i]
+    local spec = specs[fx.type]
+    if not spec then error(what .. ": unknown effect '" .. fx.type .. "'; see meshframe-cli schema videoEffects", level) end
+    if fx.enabled ~= false then
+      used = used + 1
+      add(spec.index); add(0)
+      local at, count = n, 0
+      for k, v in pairs(fx) do
+        if k ~= 'type' and k ~= 'enabled' then
+          local p = spec.props[k]
+          if not p then error(what .. ': ' .. fx.type .. " has no setting '" .. tostring(k) .. "'; use " .. concat(spec.names, ', '), level) end
+          if type(v) == 'function' then v = v() end
+          count = count + 1
+          add(p.index)
+          if p.kind == 'n' then
+            v = v == true and 1 or v == false and 0 or tonumber(v)
+            if not v then error(what .. ': ' .. fx.type .. ' needs a number for ' .. k, level) end
+            add(v == v and v or 0)
+          elseif p.kind == 'c' then
+            local r, gr, b, a = rgba(v)
+            if not r then error(what .. ': ' .. fx.type .. ' needs a color for ' .. k, level) end
+            add(r); add(gr); add(b); add(a)
+          else
+            local c = p.choices[tostring(v)]
+            if not c then error(what .. ': ' .. fx.type .. ' ' .. k .. ' is one of ' .. p.list, level) end
+            add(c)
+          end
+        end
+      end
+      ops[at] = count
+    end
+  end
+  ops[total] = used
+  ops.n = n
+end
+-- Draws what fn draws as one picture, through a list of effects. Their middle is that of the frame
+-- or, inside g:at, its origin.
+local function treated(g, what, o, list, fn)
+  local m, mid, box, outer = g.__m, g.__mid, g.__clip, g.__outer
+  open_treated(g, 4, what, mid and mid[1] or g.w / 2, mid and mid[2] or g.h / 2, m and m[5] or 1, tonumber(o.opacity == nil and 1 or o.opacity) or 1, o.blend, list)
+  g.__clip, g.__outer = nil, nil
+  fn(g)
+  g.__m, g.__mid, g.__clip, g.__outer = m, mid, box, outer
+  put(g, 14)
+end
+function canvas.effects(g, list, o, fn)
+  if type(o) == 'function' then o, fn = {}, o end
+  if type(list) ~= 'table' or type(o) ~= 'table' or type(fn) ~= 'function' then error("write g:effects({{type = 'blur', radius = 8}}, function() ... end)", 2) end
+  for k in pairs(o) do if k ~= 'blend' and k ~= 'opacity' then error("effects has no option '" .. tostring(k) .. "'; use blend, opacity", 2) end end
+  treated(g, 'effects', o, list, fn)
+end
+-- Puts what fn draws over the rest with a blend mode, as one picture.
+function canvas.blend(g, mode, fn)
+  if type(fn) ~= 'function' then error("write g:blend('multiply', function() ... end)", 2) end
+  treated(g, 'blend', {blend = mode}, nil, fn)
+end
+local AT = {scale = 1, turn = 1, from = 1, opacity = 1, effects = 1, blend = 1}
 -- Draws what fn draws with its origin at (x, y), scaled and turned around it. from = {x, y} puts
 -- that point of the drawing at (x, y) in place of its origin, as a camera does. opacity fades it as
--- one picture.
+-- one picture, and effects and blend change that picture.
 function canvas.at(g, x, y, o, fn)
   x, y = num(x, 1, 'at'), num(y, 2, 'at')
   if fn == nil and type(o) == 'function' then o, fn = {}, o end
   if type(o) ~= 'table' or type(fn) ~= 'function' then error('write g:at(x, y, {scale = 1.5, turn = 10}, function() ... end)', 2) end
-  for k in pairs(o) do if not AT[k] then error("at has no option '" .. tostring(k) .. "'; use scale, turn, from, opacity", 2) end end
+  for k in pairs(o) do if not AT[k] then error("at has no option '" .. tostring(k) .. "'; use scale, turn, from, opacity, effects, blend", 2) end end
   local s, turn = tonumber(o.scale or 1), tonumber(o.turn or 0)
   local seen = tonumber(o.opacity == nil and 1 or o.opacity)
   if not s or not turn or not seen then error('at needs numbers for scale, turn and opacity', 2) end
   if s <= 0 or not (seen > 0) then return end
-  local old, box, outer = g.__m, g.__clip, g.__outer
+  local old, box, outer, mid = g.__m, g.__clip, g.__outer, g.__mid
   if old then x, y = map(old, x, y); s = s * old[5]; turn = turn + old[6] end
+  g.__mid = {x, y}
   local c, d = s * math.cos(turn * math.pi / 180), s * math.sin(turn * math.pi / 180)
   local from = o.from
   if from then
@@ -299,12 +538,18 @@ function canvas.at(g, x, y, o, fn)
     x, y = x - (c * fx - d * fy), y - (d * fx + c * fy)
   end
   g.__m, g.__outer = {c, d, x, y, s, turn}, box
-  if seen < 1 then
+  if o.effects ~= nil or o.blend ~= nil then
+    open_treated(g, 3, 'at', g.__mid[1], g.__mid[2], s, seen, o.blend, o.effects)
+    -- The box cuts what the effects make, not what goes into them.
+    g.__clip, g.__outer = nil, nil
+    fn(g)
+    put(g, 14)
+  elseif seen < 1 then
     put(g, 13, seen, 0, 0, 0, 0, 0)
     fn(g)
     put(g, 14)
   else fn(g) end
-  g.__m, g.__clip, g.__outer = old, box, outer
+  g.__m, g.__clip, g.__outer, g.__mid = old, box, outer, mid
 end
 -- Cuts what is drawn after it to a box, until g:unclip(). Inside g:at, a box set outside holds too.
 function canvas.clip(g, x, y, w, h)
@@ -975,8 +1220,10 @@ function mf.clip(spec)
     elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
-      for i = 1, #v do
-        local t, on, p = read_effect(rawget(v, i), i)
+      local steps, why = D.flat_effects(v)
+      if why then error(why, 2) end
+      for i = 1, #steps do
+        local t, on, p = read_effect(steps[i], i)
         effects[i] = '{"type":' .. quote(t) .. ',"enabled":' .. tostring(on) .. ',"props":' .. object(p) .. '}'
       end
     elseif k == 'props' then
@@ -1001,6 +1248,9 @@ end
 -- Adds effects to a clip that is declared already.
 function D.add_effects(handle, list)
   local clips, parts = pending_or().clips, {}
+  local steps, why = D.flat_effects(list)
+  if why then error(why, 2) end
+  list = steps
   for i = 1, #list do
     local kind, on, p = read_effect(list[i], i)
     parts[i] = '{"type":' .. quote(kind) .. ',"enabled":' .. tostring(on) .. ',"props":' .. object(p) .. '}'

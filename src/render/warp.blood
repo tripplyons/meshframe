@@ -15,7 +15,7 @@ pub enum WarpKind {
     Mosaic
     /// Rows sway by p0, over p1 pixels, at phase p2.
     Wave
-    /// p0 to p8 are the inverse of a projection around the middle.
+    /// p0 to p8 are the inverse of a projection around the middle, (p9, p10).
     Tilt
     /// Shows part of the layer. p0 is the pattern, p1 how much shows, p2 its size, p3 and p4 its
     /// direction, p5 and p6 the middle, and p7 one over the layer's length in that direction. p8 is
@@ -27,6 +27,36 @@ pub enum WarpKind {
     Halftone
     /// Grain p0 wide and p1 strong where the layer is partly clear, from seed p2.
     Stipple
+    /// Reads (x p0 + y p1 + p4, x p2 + y p3 + p5).
+    Move
+    /// p7 copies, each under the last: moved by (p2, p3), and scaled by one over p4 and turned by the
+    /// angle p5 around (p0, p1). Each keeps p6 of the opacity of the one before.
+    Echo
+    /// The layer's shape drawn out toward (p0, p1), one step long, in p2 steps. p3 to p6 are its
+    /// color, and p7 to p9 the one it ends in when p10 is set.
+    Extrude
+    /// A line p0 wide around the shape, looked for in p1 directions at p2 distances. p3 to p6 are its
+    /// color, and with p7 set only the line is kept.
+    Outline
+    /// Light along (p0, p1), p2 strong, on the slopes of the opacity or, with p3 set, of the light.
+    Relief
+    // The rest read the edge of the layer past its edge, so they leave no holes.
+    /// Noise p1 wide moves pixels up to p0. p2 is how much fine noise there is, p3 the moment, p4 the
+    /// seed, p5 and p6 the middle.
+    Displace
+    /// Pattern p0 of lenses p1 wide, along the angle with cosine p2 and sine p3, each showing up to p4
+    /// more on each side. p5 and p6 are the middle, p7 how much light they catch, p8 how many lenses
+    /// the pattern is moved by.
+    Glass
+    /// Magnifies by one over p3 around (p0, p1) out to p2. p4 is how much of the radius the edge takes.
+    Lens
+    /// Rings p3 apart around (p0, p1) that push by p2, at phase p4, and fade out at p5.
+    Ripple
+    /// Turns the middle, (p0, p1), by p3, and less toward p2 away from it.
+    Twist
+    /// Folds the layer around (p0, p1) into sectors p2 wide from the angle p3, showing the part turned
+    /// by p4.
+    Mirror
 }
 
 priv const PATTERNS: [str; 6] = ["blinds", "dots", "tiles", "clock", "torn", "grain"]
@@ -92,12 +122,44 @@ pub fn warp_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> f
     }
 }
 
+/// How far past a w x h layer's edges the kinds that move or bend it reach, and whether it is one
+/// that bends it. 0 for other kinds.
+pub fn move_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> (f64, bool) {
+    match kind {
+        "transform" | "repeat" => {
+            let once = kind == "transform"
+            let n = if once { 2.0 } else { mf.core.clamp(p.num("count", 5.0).round(), 1.0, 64.0) }
+            let turn = p.num("rotation", 0.0) * std.f64.PI / 180.0
+            let out: f64 = 0.0
+            let i: f64 = 1.0
+            let scale: f64 = 1.0
+            while i < n {
+                scale *= p.num("scale", 1.0)
+                let c = (turn * i).cos().abs() * scale
+                let s = (turn * i).sin().abs() * scale
+                out = std.f64.max(out, (p.num("x", 0.0) * unit * i).abs() + (c * w + s * h - w) / 2.0)
+                out = std.f64.max(out, (p.num("y", 0.0) * unit * i).abs() + (s * w + c * h - h) / 2.0)
+                i += 1.0
+            }
+            (out, false)
+        }
+        "extrude" => (p.num("length", 80.0) * unit, false)
+        "outline" => (p.num("width", 8.0) * unit, false)
+        "displace" => (p.num("amount", 20.0).abs() * unit, true)
+        "glass" => (p.num("amount", 40.0).abs() * unit, true)
+        "ripple" => (p.num("amount", 24.0).abs() * unit, true)
+        "lens" => (p.num("radius", 300.0) * unit * std.f64.max(0.0, 1.0 - 1.0 / std.f64.max(0.1, p.num("zoom", 1.6))), true)
+        "twist" | "mirror" => ((std.f64.hypot(w, h) - std.f64.min(w, h)) / 2.0, true)
+        _ => (0.0, false)
+    }
+}
+
 /// Reads a warp's settings. Its middle is that of `content`. None when it changes nothing.
 pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> Option<Warp> {
-    let bw = content.w.to_f64()
-    let bh = content.h.to_f64()
-    let cx = (content.x.to_f64() + bw / 2.0).to_f32()
-    let cy = (content.y.to_f64() + bh / 2.0).to_f32()
+    let bw = content.w
+    let bh = content.h
+    let cx = (content.x + bw / 2.0).to_f32()
+    let cy = (content.y + bh / 2.0).to_f32()
     if kind == "chromatic" {
         let amount = p.num("amount", 6.0) * unit
         if amount == 0.0 { return .None }
@@ -164,8 +226,82 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> 
         // Dividing by the last item keeps the numbers small enough for f32.
         let out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         for i in 0..9u64 { out[i] = (m[i] / m[8]).to_f32() }
-        return .Some(warp(.Tilt, out))
+        return .Some(warp(.Tilt, out, cx, cy))
     }
+    read_move(kind, p, unit, cx, cy)
+}
+
+/// The kinds of `move_margin`, and relief.
+priv fn read_move(kind: str, p: mf.core.Params, unit: f64, cx: f32, cy: f32) -> Option<Warp> {
+    let angle = p.num("angle", 0.0) * std.f64.PI / 180.0
+    let turn = p.num("rotation", 0.0) * std.f64.PI / 180.0
+    let x = (p.num("x", 0.0) * unit).to_f32()
+    let y = (p.num("y", 0.0) * unit).to_f32()
+    if kind == "transform" {
+        let k = 1.0 / std.f64.max(0.001, p.num("scale", 1.0))
+        if x == 0.0 && y == 0.0 && k == 1.0 && turn == 0.0 { return .None }
+        let c = (turn.cos() * k).to_f32()
+        let s = (turn.sin() * k).to_f32()
+        let mx = cx + x
+        let my = cy + y
+        return .Some(warp(.Move, [c, s, 0.0 - s, c, cx - mx * c - my * s, cy + mx * s - my * c, 0.0, 0.0, 0.0]))
+    }
+    if kind == "repeat" {
+        let n = mf.core.clamp(p.num("count", 5.0).round(), 1.0, 64.0)
+        if n < 2.0 { return .None }
+        return .Some(warp(.Echo, [cx, cy, x, y, (1.0 / std.f64.max(0.01, p.num("scale", 1.0))).to_f32(), turn.to_f32(), (1.0 - mf.core.clamp(p.num("fade", 0.0), 0.0, 1.0)).to_f32(), n.to_f32(), 0.0]))
+    }
+    if kind == "extrude" {
+        let length = p.num("length", 80.0) * unit
+        if length < 0.5 { return .None }
+        let n = mf.core.clamp(length.ceil(), 1.0, 256.0)
+        let from = p.color("color", mf.core.Color.gray(0.0))
+        let to = p.color("color2", mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+        return .Some(warp(.Extrude, [(angle.cos() * length / n).to_f32(), (angle.sin() * length / n).to_f32(), n.to_f32(), from.r, from.g, from.b, from.a, to.r, to.g], to.b, if to.a > 0.0 { 1.0 } else { 0.0 }))
+    }
+    if kind == "outline" {
+        let width = p.num("width", 8.0) * unit
+        if width < 0.25 { return .None }
+        let c = p.color("color", mf.core.Color.gray(0.0))
+        let ways = mf.core.clamp((width * 2.2).ceil(), 8.0, 36.0)
+        let rings = mf.core.clamp((width / 6.0).ceil(), 1.0, 5.0)
+        return .Some(warp(.Outline, [width.to_f32(), ways.to_f32(), rings.to_f32(), c.r, c.g, c.b, c.a, if p.text("keep") == "outline" { 1.0 } else { 0.0 }, 0.0]))
+    }
+    if kind == "relief" {
+        let strength = p.num("strength", 0.4).to_f32()
+        if strength == 0.0 { return .None }
+        let size = std.f64.max(0.5, p.num("size", 3.0) * unit)
+        return .Some(warp(.Relief, [(angle.cos() * size).to_f32(), (angle.sin() * size).to_f32(), strength, if p.text("from") == "light" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "displace" {
+        let amount = (p.num("amount", 20.0) * unit).to_f32()
+        if amount == 0.0 { return .None }
+        return .Some(warp(.Displace, [amount, std.f64.max(1.0, p.num("size", 160.0) * unit).to_f32(), p.num("detail", 0.4).to_f32(), p.num("phase", 0.0).to_f32(), p.num("seed", 0.0).to_f32(), cx, cy, 0.0, 0.0]))
+    }
+    if kind == "glass" {
+        let name = p.text("pattern")
+        let pattern: f32 = if name == "tiles" { 1.0 } else if name == "drops" { 2.0 } else { 0.0 }
+        let amount = (p.num("amount", 40.0) * unit).to_f32()
+        let shine = p.num("shine", 0.35).to_f32()
+        if amount == 0.0 && shine == 0.0 { return .None }
+        return .Some(warp(.Glass, [pattern, std.f64.max(2.0, p.num("size", 60.0) * unit).to_f32(), angle.cos().to_f32(), angle.sin().to_f32(), amount, cx, cy, shine, p.num("shift", 0.0).to_f32()]))
+    }
+    let radius = std.f64.max(1.0, p.num("radius", 300.0) * unit).to_f32()
+    if kind == "lens" {
+        let zoom = std.f64.max(0.1, p.num("zoom", 1.6))
+        if zoom == 1.0 { return .None }
+        return .Some(warp(.Lens, [cx + x, cy + y, radius, (1.0 / zoom).to_f32(), std.f32.max(1.5 / radius, p.num("softness", 1.0).to_f32()), 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "ripple" {
+        let amount = (p.num("amount", 24.0) * unit).to_f32()
+        if amount == 0.0 { return .None }
+        return .Some(warp(.Ripple, [cx + x, cy + y, amount, std.f64.max(1.0, p.num("length", 180.0) * unit).to_f32(), p.num("phase", 0.0).to_f32(), radius, 0.0, 0.0, 0.0]))
+    }
+    if kind == "twist" {
+        if turn == 0.0 { return .None }
+        return .Some(warp(.Twist, [cx + x, cy + y, radius, turn.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "mirror" { return .Some(warp(.Mirror, [cx + x, cy + y, (std.f64.PI / mf.core.clamp(p.num("count", 1.0).round(), 1.0, 64.0)).to_f32(), angle.to_f32(), turn.to_f32(), 0.0, 0.0, 0.0, 0.0])) }
     .None
 }
 
@@ -212,6 +348,47 @@ priv fn read_at(s: Image, x: f32, y: f32) -> [f32; 4] {
     }
     out
 }
+
+/// The layer at a point, or at the nearest one on its edge.
+@inline
+priv fn read_in(s: Image, x: f32, y: f32) -> [f32; 4] {
+    read_at(s, clamp32(x, 0.5, s.w.to_f32() - 0.5), clamp32(y, 0.5, s.h.to_f32() - 0.5))
+}
+
+/// How opaque the layer is at a point, in 0..1.
+@inline
+@overflow(wrap)
+priv fn alpha_at(s: Image, x: f32, y: f32) -> f32 {
+    let u = x - 0.5
+    let v = y - 0.5
+    if !(u >= 0.0 && v >= 0.0 && u < s.w.to_f32() - 1.0 && v < s.h.to_f32() - 1.0) { return read_at(s, x, y)[3] / 255.0 }
+    let ix = u.to_i64()
+    let iy = v.to_i64()
+    let a = u - ix.to_f32()
+    let b = v - iy.to_f32()
+    let i = s.at(ix, iy) + 3
+    let j = i + (s.w * 4).to_u64()
+    let upper = s.px[i].to_f32() * (1.0 - a) + s.px[i + 4].to_f32() * a
+    let lower = s.px[j].to_f32() * (1.0 - a) + s.px[j + 4].to_f32() * a
+    (upper * (1.0 - b) + lower * b) / 255.0
+}
+
+/// Smooth noise in -1..1 with some that is finer, between moments k and k + 1.
+@inline
+@overflow(wrap)
+priv fn drift(u: f32, v: f32, detail: f32, seed: u32, k: u32, part_of: f32) -> f32 {
+    let at = seed + k * 131
+    let n = soft_noise(u, v, at) + detail * soft_noise(u * 2.7, v * 2.7, at + 7)
+    if part_of > 0.0 {
+        let next = soft_noise(u, v, at + 131) + detail * soft_noise(u * 2.7, v * 2.7, at + 138)
+        n += (next - n) * part_of
+    }
+    n / (1.0 + detail) * 2.0 - 1.0
+}
+
+/// How one patterned lens bends and lights a point from -1 to 1 across it.
+@inline
+priv fn lens_light(f: f32) -> f32 { 0.0 - 0.4 * f * f * f }
 
 /// Red from one place, blue from another, green and the most opaque alpha from the middle.
 @inline
@@ -355,12 +532,163 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
             let k = grained(v[3] / 255.0, x, y, p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
             [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
+        .Move => read_at(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5])
+        .Echo => {
+            let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let c = p[5].cos() * p[4]
+            let q = p[5].sin() * p[4]
+            // The turn and scale of this copy, undone.
+            let mc: f32 = 1.0
+            let ms: f32 = 0.0
+            let k: f32 = 1.0
+            let i: f32 = 0.0
+            while i < p[7] {
+                let dx = x - p[0] - p[2] * i
+                let dy = y - p[1] - p[3] * i
+                let v = read_at(s, p[0] + dx * mc + dy * ms, p[1] + dy * mc - dx * ms)
+                let room = (1.0 - out[3] / 255.0) * k
+                for n in 0..4u64 { out[n] += v[n] * room }
+                if out[3] > 254.5 { break }
+                let next = mc * c - ms * q
+                ms = mc * q + ms * c
+                mc = next
+                k *= p[6]
+                i += 1.0
+            }
+            out
+        }
+        .Extrude => {
+            let v = texel(s, px, py)
+            if v[3] >= 255.0 { return v }
+            let cover: f32 = 0.0
+            let far: f32 = 0.0
+            let i: f32 = 1.0
+            while i <= p[2] {
+                let a = alpha_at(s, x - p[0] * i, y - p[1] * i)
+                if a > cover {
+                    if cover < 0.5 { far = i / p[2] }
+                    cover = a
+                    if cover > 0.998 { break }
+                }
+                i += 1.0
+            }
+            let k = cover * p[6] * (255.0 - v[3])
+            let t = if p[10] != 0.0 { far } else { 0.0 }
+            [v[0] + (p[3] + (p[7] - p[3]) * t) * k, v[1] + (p[4] + (p[8] - p[4]) * t) * k, v[2] + (p[5] + (p[9] - p[5]) * t) * k, v[3] + k]
+        }
+        .Outline => {
+            let v = texel(s, px, py)
+            let only = p[7] != 0.0
+            if v[3] >= 255.0 { return if only { [0.0, 0.0, 0.0, 0.0] } else { v } }
+            let cover: f32 = 0.0
+            let ring = p[2]
+            while ring >= 1.0 && cover < 0.998 {
+                let r = p[0] * ring / p[2]
+                let i: f32 = 0.0
+                while i < p[1] && cover < 0.998 {
+                    let a = i / p[1] * 6.2831855
+                    cover = std.f32.max(cover, alpha_at(s, x + a.cos() * r, y + a.sin() * r))
+                    i += 1.0
+                }
+                ring -= 1.0
+            }
+            let k = cover * p[6] * (255.0 - v[3])
+            let keep: f32 = if only { 0.0 } else { 1.0 }
+            [v[0] * keep + p[3] * k, v[1] * keep + p[4] * k, v[2] * keep + p[5] * k, v[3] * keep + k]
+        }
+        .Relief => {
+            let v = texel(s, px, py)
+            if v[3] <= 0.0 { return v }
+            let far = read_at(s, x - p[0], y - p[1])
+            let near = read_at(s, x + p[0], y + p[1])
+            let slope = if p[3] != 0.0 { luma(far[0], far[1], far[2]) - luma(near[0], near[1], near[2]) } else { far[3] - near[3] }
+            let k = slope * p[2] * v[3] / 255.0
+            [clamp32(v[0] + k, 0.0, v[3]), clamp32(v[1] + k, 0.0, v[3]), clamp32(v[2] + k, 0.0, v[3]), v[3]]
+        }
+        .Displace => {
+            let u = (x - p[5]) / p[1]
+            let v = (y - p[6]) / p[1]
+            let k = cell_word(p[3])
+            let f = part(p[3])
+            f = f * f * (3.0 - 2.0 * f)
+            let seed = 21 + p[4].to_u32() * 977
+            read_in(s, x + p[0] * drift(u, v, p[2], seed, k, f), y + p[0] * drift(u, v, p[2], seed + 53, k, f))
+        }
+        .Glass => {
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            // Three samples across, so that the seams are smooth.
+            for n in 0..3u64 {
+                let off = (n.to_f32() - 1.0) / 3.0
+                let dx = x + p[2] * off - p[5]
+                let dy = y + p[3] * off - p[6]
+                let u = dx * p[2] + dy * p[3]
+                let v = dy * p[2] - dx * p[3]
+                let fu = part(u / p[1] + p[8]) * 2.0 - 1.0
+                let light = lens_light(fu)
+                if p[0] == 0.0 {
+                    u += fu * p[4]
+                } else {
+                    let fv = part(v / p[1]) * 2.0 - 1.0
+                    if p[0] == 1.0 {
+                        u += fu * p[4]
+                        v += fv * p[4]
+                        light = 0.7 * (light + lens_light(fv))
+                    } else {
+                        let r = fu * fu + fv * fv
+                        let inside = unit32((0.92 - r.sqrt()) * p[1] / 2.0 + 0.5)
+                        u += fu * r * p[4] * inside
+                        v += fv * r * p[4] * inside
+                        light = (0.0 - 0.45) * (fu + fv) * r * inside
+                    }
+                }
+                let c = read_in(s, p[5] + u * p[2] - v * p[3], p[6] + u * p[3] + v * p[2])
+                let k = 1.0 + p[7] * light
+                for m in 0..3u64 { sum[m] += std.f32.min(c[m] * k, c[3]) }
+                sum[3] += c[3]
+            }
+            [sum[0] / 3.0, sum[1] / 3.0, sum[2] / 3.0, sum[3] / 3.0]
+        }
+        .Lens => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy) / p[2]
+            if r >= 1.0 { return texel(s, px, py) }
+            let w = unit32((1.0 - r) / p[4])
+            let k = 1.0 + (p[3] - 1.0) * w * w * (3.0 - 2.0 * w)
+            read_in(s, p[0] + dx * k, p[1] + dy * k)
+        }
+        .Ripple => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy)
+            let fall = 1.0 - r / p[5]
+            if fall <= 0.0 || r < 0.001 { return texel(s, px, py) }
+            let k = p[2] * ((r / p[3] - p[4]) * 6.2831855).sin() * fall * fall / r
+            read_in(s, x - dx * k, y - dy * k)
+        }
+        .Twist => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let fall = 1.0 - std.f32.hypot(dx, dy) / p[2]
+            if fall <= 0.0 { return texel(s, px, py) }
+            let a = p[3] * fall * fall
+            read_in(s, p[0] + dx * a.cos() + dy * a.sin(), p[1] + dy * a.cos() - dx * a.sin())
+        }
+        .Mirror => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy)
+            let a = part((std.f32.atan2(dy, dx) - p[3]) / (2.0 * p[2])) * 2.0 * p[2]
+            if a > p[2] { a = 2.0 * p[2] - a }
+            a += p[3] + p[4]
+            read_in(s, p[0] + r * a.cos(), p[1] + r * a.sin())
+        }
         .Tilt => {
-            let dx = x - s.w.to_f32() / 2.0
-            let dy = y - s.h.to_f32() / 2.0
+            let dx = x - p[9]
+            let dy = y - p[10]
             let q = p[6] * dx + p[7] * dy + p[8]
             if !(q > 0.0001) { return [0.0, 0.0, 0.0, 0.0] }
-            read_at(s, (p[0] * dx + p[1] * dy + p[2]) / q + s.w.to_f32() / 2.0, (p[3] * dx + p[4] * dy + p[5]) / q + s.h.to_f32() / 2.0)
+            read_at(s, (p[0] * dx + p[1] * dy + p[2]) / q + p[9], (p[3] * dx + p[4] * dy + p[5]) / q + p[10])
         }
     }
 }
