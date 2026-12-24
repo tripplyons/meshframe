@@ -740,19 +740,6 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
         }
         return out;
     }
-    if (kind == 12) {
-        if (here.a >= 255) return here;
-        float cover = 0, far = 0;
-        for (float i = 1; i <= p[2]; i += 1) {
-            float a = readAt(src, w.sizes, at - mid * i).a / 255.0f;
-            if (a > cover) {
-                if (cover < 0.5f) far = i / p[2];
-                cover = a;
-                if (cover > 0.998f) break;
-            }
-        }
-        return here + float4(mix(float3(p[3], p[4], p[5]), float3(p[7], p[8], p[9]), p[10] != 0 ? far : 0.0f), 1) * (cover * p[6] * (255 - here.a));
-    }
     if (kind == 13) {
         bool only = p[7] != 0;
         if (here.a >= 255) return only ? float4(0) : here;
@@ -879,6 +866,47 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
         }
     }
     dst[xy.y * w.sizes.x + xy.x] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
+}
+
+// Which cells of 8 x 8 pixels a sample from inside them can find anything in.
+kernel void find_cells(device const uchar4* src [[buffer(0)]], device uint* cells [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    int2 from = max(int2(xy) * 8 - 1, 0), to = min(int2(xy) * 8 + 9, int2(p.xy));
+    uint found = 0;
+    for (int y = from.y; y < to.y && found == 0; ++y) for (int x = from.x; x < to.x; ++x) found |= src[y * int(p.x) + x].a;
+    cells[xy.y * p.z + xy.x] = found;
+}
+// See warp.blood for what each number is. It steps over the cells that hold nothing.
+kernel void extrude_image(device const uchar4* src [[buffer(0)]], device const uint* cells [[buffer(1)]], device uchar4* dst [[buffer(2)]],
+                          constant WarpParams& w [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+    constant float* p = w.p;
+    uint2 xy = tid + corner(w.sizes.w);
+    uint index = xy.y * w.sizes.x + xy.x;
+    float4 here = float4(src[index]);
+    if (here.a < 255) {
+        float2 at = float2(xy) + 0.5f, step = float2(p[0], p[1]);
+        float cover = 0, far = 0;
+        for (float i = 1; i <= p[2]; i += 1) {
+            float2 q = at - step * i;
+            if (any(q <= -0.5f) || any(q >= float2(w.sizes.xy) + 0.5f)) break;
+            float2 cell = clamp(floor(q / 8), 0.0f, ceil(float2(w.sizes.xy) / 8) - 1);
+            if (cells[uint(cell.y) * w.sizes.z + uint(cell.x)] == 0) {
+                // The step before the one that leaves the cell.
+                float2 room = select(q - cell * 8, cell * 8 + 8 - q, step < 0);
+                float2 steps = select(room / max(abs(step), 1e-6f), 1e6f, abs(step) < 1e-6f);
+                i += max(floor(min(steps.x, steps.y) - 0.01f), 0.0f);
+                continue;
+            }
+            float a = readAt(src, w.sizes, q).a / 255.0f;
+            if (a > cover) {
+                if (cover < 0.5f) far = i / p[2];
+                cover = a;
+                if (cover > 0.998f) break;
+            }
+        }
+        here += float4(mix(float3(p[3], p[4], p[5]), float3(p[7], p[8], p[9]), p[10] != 0 ? far : 0.0f), 1) * (cover * p[6] * (255 - here.a));
+    }
+    dst[index] = uchar4(clamp(here + 0.5f, 0.0f, 255.0f));
 }
 
 struct ShadowParams {
