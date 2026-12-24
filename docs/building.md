@@ -68,9 +68,10 @@ frame the GPU could not finish. Both give the same pixels within rounding,
 usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion blur
-and their mean. `threshold` effects and generators that draw text, images,
-polygons, or faded groups still run on the CPU, which hands over the finished
-layer. An export has up to three frames under way: another thread encodes one
+and their mean. `threshold` effects still run on the CPU, and so do generators
+that draw text, strokes, or polygons that are not convex, which hands over the
+finished layer. With effects in a generator, it draws only those shapes.
+An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 
 ## Limits of scripts
