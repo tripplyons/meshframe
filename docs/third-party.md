@@ -1,5 +1,8 @@
 # Third-party material in meshframe
 
+meshframe itself is under the [MIT license](../LICENSE). This page is about the
+parts that come from others.
+
 ## Speech model for `denoise`
 
 `native/rnnoise_model.c` holds the model "somnolent-hogwash" (`sh.rnnn`,
@@ -57,8 +60,9 @@ They are under the MIT license, copyright (c) 2026 Anomaly.
 
 ## Libraries in the standalone program
 
-`scripts/build-standalone.sh` puts these into the program, unchanged. The
-ordinary build has none of them inside.
+None of these are in this repository. The ordinary build uses the ones you
+install. `scripts/build-standalone.sh` downloads them to your computer and puts
+them into the program, unchanged.
 
 | Library | Version | License | Used for |
 | --- | --- | --- | --- |
@@ -71,8 +75,8 @@ ordinary build has none of them inside.
 | [libpng](http://www.libpng.org/pub/png/libpng.html) | 1.6.59 | libpng license | Emoji fonts |
 | [Brotli](https://github.com/google/brotli) | 1.2.1 | MIT | WOFF2 fonts |
 
-The script writes `licenses.txt` beside the program: this page and the license
-of each. Whoever gets the program must get that file too.
+The script writes `licenses.txt` beside the program: meshframe's license, this
+page, and the license of each. Whoever gets the program must get that file too.
 
 ### Giving the program to others
 
@@ -80,9 +84,9 @@ With x264 (the default), the GPL applies to the whole program:
 
 - Offer the source of everything in it under the GPL: meshframe, these
   libraries, and the build script.
-- meshframe itself needs a license that allows this. It has none so far.
+- meshframe's own code stays under the MIT license, which allows this.
 
-Without x264 (`--lgpl`), meshframe may have any license, but FFmpeg's asks for
+Without x264 (`--lgpl`), the GPL does not apply, but FFmpeg's license asks for
 this, because it is linked statically:
 
 - Say that the program uses FFmpeg under the LGPL, and include that license.

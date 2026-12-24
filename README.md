@@ -52,3 +52,9 @@ ln -s "$PWD/skills/meshframe" ~/.claude/skills/meshframe
 - [Third-party material](docs/third-party.md)
 - [Agent skill](skills/meshframe/SKILL.md)
 - [Benchmark](bench/README.md)
+
+## License
+
+meshframe is under the [MIT license](LICENSE). Parts from others, and what they
+ask of you when you share a standalone build, are in
+[Third-party material](docs/third-party.md).

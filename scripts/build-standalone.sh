@@ -305,6 +305,9 @@ license() {
 }
 
 {
+  printf 'meshframe\n\n'
+  cat "$root/LICENSE"
+  printf '\n%s\n\n' "$(printf '=%.0s' {1..80})"
   cat "$root/docs/third-party.md"
   if (( gpl )); then
     license ffmpeg LICENSE.md COPYING.GPLv2

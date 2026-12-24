@@ -56,8 +56,10 @@ Exports use the Mac's H.264 encoder (VideoToolbox). x264 is there for when that
 one refuses: frames larger than 4096x2304, a Mac without the encoder, such as
 most virtual machines, or an encoder that is busy.
 
-- By default x264 is part of the program, and exports are as with the ordinary
-  one. The GPL then applies to the whole program.
+- By default the script downloads x264 and puts it into the program, and exports
+  are as with the ordinary one. x264 is not part of meshframe, whose own code is
+  under the MIT license. If you give the program to others, the GPL applies to
+  the whole of it.
 - `scripts/build-standalone.sh --lgpl` leaves x264 out and writes to
   `bin/standalone-lgpl`. When VideoToolbox refuses, the export is MPEG-4 Part 2,
   which is larger or looks worse, and which many players and browsers do not
