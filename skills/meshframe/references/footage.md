@@ -56,6 +56,9 @@ a `highpass` at about 100 before it. `mix` (0 to 1) is the amount. `model=PATH.r
 `$MESHFRAME_RNNOISE_MODEL` names another RNNoise model; when that cannot be
 read, the sound passes through and `check` says why.
 
+In a script, `duck = true` on the voice lowers the music of `mf.music` while it
+speaks (`duck = 8` by 8 dB instead of 12).
+
 Other audio cleanup uses effects too (`schema audioEffects`): `highpass`, `eq` (a
 peaking band: `freq`, `gain`, `q`), `compressor`, and `limiter` (`ceiling`,
 `release`). For the level, `track.loudness Voice -16 peak=-3`

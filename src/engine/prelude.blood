@@ -1439,6 +1439,13 @@ function D.denoise_amount(v)
   return type(v) == 'number' and v >= 0 and v <= 1 and v or nil
 end
 D.bad_denoise = 'denoise must be true or an amount from 0 to 1'
+-- How far a duck option lowers the music, in dB, or nil when it makes no sense.
+function D.duck_amount(v)
+  if v == true then return 12 end
+  v = v or 0
+  return type(v) == 'number' and v >= 0 and v <= 60 and v or nil
+end
+D.bad_duck = 'duck must be true or how many dB to lower the music by, from 0 to 60'
 
 function mf.clip(spec)
   local out = pending_or()
@@ -1447,7 +1454,7 @@ function mf.clip(spec)
   local site = spec.__site
   if site then file, line, outer_file, outer_line = site[1], site[2], site[3], site[4] end
   local track, index, kind, name, source, z = '', -1, nil, '', '', nil
-  local nums, loops, audio, denoise = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false, false, nil
+  local nums, loops, audio, denoise, duck = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false, false, nil, nil
   local props, effects = {}, {}
   for k, v in pairs(spec) do
     if type(k) ~= 'string' or k == '__site' then -- skipped
@@ -1464,6 +1471,9 @@ function mf.clip(spec)
     elseif k == 'denoise' then
       denoise = D.denoise_amount(v)
       if not denoise then error(D.bad_denoise, 2) end
+    elseif k == 'duck' then
+      duck = D.duck_amount(v)
+      if not duck then error(D.bad_duck, 2) end
     elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
@@ -1487,6 +1497,19 @@ function mf.clip(spec)
   local heard = audio or kind == 'media' and media[source] and media[source].hasAudio and not media[source].hasVideo
   if heard and track == '' and index < 0 and not z then track = 'mf audio' end
   if not z and track == '' and index < 0 and kind ~= 'synth' then z = 0 end
+  if duck and duck > 0 then
+    if kind ~= 'media' then error('duck is for recorded speech, and this clip plays no file', 2) end
+    local voice = {where = line > 0 and file .. ':' .. line .. ': ' or ''}
+    out.voices[#out.voices + 1] = voice
+    -- A file that is missing is reported as an import.
+    local m = media[source]
+    if m then
+      if not heard then error('duck is for sound, and this clip shows a picture; for the sound of a video, add audio = true', 2) end
+      if not m.hasAudio then error("'" .. source .. "' has no sound", 2) end
+      voice.name, voice.path, voice.dur, voice.db = source, m.path, m.dur, duck
+      voice.start, voice.finish, voice.from, voice.speed, voice.loop = nums.start, nums.start + nums.duration, nums['in'], nums.speed, loops
+    end
+  end
   if kind == 'adjustment' then for i = 1, #effects do if effects[i]:find('{"type":"trail"', 1, true) then error('a trail works in the effects of an element, a group or a scene', 2) end end end
   local clips = out.clips
   clips[#clips + 1] = concat{
@@ -1577,6 +1600,32 @@ function mf.data(path)
 end
 -- The tempo of a file, the time of its first bar, and how steady it is; or nil and why not.
 function D.tempo(path, bpm) return yield(6, folder ~= '' and full_path(path) or path, bpm or 0) end
+-- When the clips with duck speak, in project time: {from, to, dB} each, in order and `apart` seconds or
+-- more from each other.
+function D.talks(apart, music)
+  local list = {}
+  for _, v in ipairs(pending_or().voices) do
+    if not music then error(v.where .. 'duck lowers the music of mf.music, and there is none', 0) end
+    local found, why = {}, nil
+    if v.path then found, why = yield(7, v.path) end
+    if not found then error(v.where .. "duck: '" .. v.name .. "': " .. why, 0) end
+    local turns = v.loop and v.dur > 0 and v.speed > 0
+    for n = turns and floor(v.from / v.dur) or 0, turns and floor((v.from + (v.finish - v.start) * v.speed) / v.dur) or 0 do
+      for _, r in ipairs(found) do
+        local a, b = v.start + (r[1] + n * v.dur - v.from) / v.speed, v.start + (r[2] + n * v.dur - v.from) / v.speed
+        a, b = max(a, v.start), min(b, v.finish)
+        if b > a then list[#list + 1] = {a, b, v.db} end
+      end
+    end
+  end
+  table.sort(list, function(a, b) return a[1] < b[1] end)
+  local out = {}
+  for _, r in ipairs(list) do
+    local last = out[#out]
+    if last and r[1] - last[2] < apart then last[2], last[3] = max(last[2], r[2]), max(last[3], r[3]) else out[#out + 1] = r end
+  end
+  return out
+end
 local BANDS = {low = 1, mid = 2, high = 3}
 -- How loud a media file is at a time in it, from 0 to 1.
 function D.level(source, time, band)
@@ -1601,7 +1650,7 @@ function D.begin_script()
   fns, compiled = {}, {}
   D.fns = fns
   declared = {signals = {}, generators = {}, synths = {}}
-  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}}
+  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}, voices = {}}
   if D.reset_scenes then D.reset_scenes() end
 end
 -- The rest of mf is Lua written with the functions above, plus D for what scripts do not see.

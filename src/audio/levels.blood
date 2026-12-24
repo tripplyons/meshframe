@@ -8,6 +8,9 @@ priv const RATE: i64 = 16000
 priv const FALL: f64 = 0.12
 /// What is quieter than this is silence.
 priv const QUIET: f64 = 1e-4
+/// Levels for each second in the search for speech, and the level in dBFS below which nobody speaks.
+priv const TALK_STEPS: i64 = 50
+priv const TALK_QUIET: f64 = -55.0
 
 /// The bands, by their place in `LevelStep`: all of the sound, then below 200 Hz, up to 2 kHz, and above.
 pub const BANDS: [str; 4] = ["all", "low", "mid", "high"]
@@ -25,6 +28,13 @@ priv struct LevelTrack {
 pub struct Levels {
     priv known: Vec<LevelTrack>
     priv tempos: Vec<TempoTrack>
+    priv talks: Vec<TalkTrack>
+}
+
+priv struct TalkTrack {
+    path: str
+    stamp: Option<(i64, i64)>
+    talk: Result<Vec<TimeRange>, mf.media.MediaError>
 }
 
 /// The tempo of a file, or its beats at the tempo asked for.
@@ -45,7 +55,69 @@ pub fn Levels.tempo(mut l: Levels, path: str, bpm: f64) -> Tempo needs { std.sys
     made?
 }
 
-pub fn Levels.new() -> Levels { Levels { known: [], tempos: [] } }
+/// When someone speaks in a file, as `find_talk` finds it, kept until the file changes.
+pub fn Levels.talk(mut l: Levels, path: str) -> Vec<TimeRange> needs { std.sys.Fs, mf.native.Av } fails { mf.media.MediaError } {
+    let stamp = mf.media.file_stamp(path)
+    for t in l.talks { if t.path == path && t.stamp == stamp { return t.talk.clone()? } }
+    l.talks.retain { t => t.path != path }
+    let made = try find_talk(path)
+    l.talks.push(TalkTrack { path: path.clone(), stamp, talk: made.clone() })
+    made?
+}
+
+/// The stretches of a recording that are well above its own noise.
+priv fn find_talk(path: str) -> Vec<TimeRange> needs { mf.native.Av } fails { mf.media.MediaError } {
+    let hop = RATE / TALK_STEPS
+    let levels: Vec<f64> = []
+    let sum: f64 = 0.0
+    let count: i64 = 0
+    // Rumble and hum are not speech.
+    let low = band_filter(200.0, true)
+    let reader = mf.media.AudioReader.open(path, RATE)?
+    while reader.next() is .Some(samples) {
+        let i: u64 = 0
+        while i + 1 < samples.len() {
+            let a = samples[i].to_f64()
+            let b = samples[i + 1].to_f64()
+            i += 2
+            if !a.is_finite() || !b.is_finite() { continue }
+            let l = low.left(a)
+            let r = low.right(b)
+            sum += l * l + r * r
+            count += 1
+            if count == hop {
+                levels.push(10.0 * std.f64.max(sum / (2 * hop).to_f64(), 1e-12).log10())
+                sum = 0.0
+                count = 0
+            }
+        }
+    }
+    if levels.is_empty() { return [] }
+    let sorted = levels.clone()
+    sorted.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let loud = sorted[sorted.len() * 95 / 100]
+    let floor = sorted[sorted.len() / 10]
+    if loud < TALK_QUIET { return [] }
+    // Without pauses the lowest levels are speech too, so the line stays well below the loudest.
+    let line = std.f64.max(TALK_QUIET, std.f64.max(loud - 30.0, std.f64.min(floor + 8.0, loud - 12.0)))
+    let out: Vec<TimeRange> = []
+    let at: u64 = 0
+    while at < levels.len() {
+        let from = at
+        while at < levels.len() && levels[at] >= line { at += 1 }
+        // A click or a knock is shorter than a word.
+        if at - from >= 4 {
+            let start = from.to_f64() / TALK_STEPS.to_f64()
+            let end = at.to_f64() / TALK_STEPS.to_f64()
+            let n = out.len()
+            if n > 0 && start - out[n - 1].end < 0.3 { out[n - 1].end = end } else { out.push(TimeRange { start, end }) }
+        }
+        at += 1
+    }
+    out
+}
+
+pub fn Levels.new() -> Levels { Levels { known: [], tempos: [], talks: [] } }
 
 /// Forgets files that have changed.
 pub fn Levels.refresh(mut l: Levels) needs { std.sys.Fs } {

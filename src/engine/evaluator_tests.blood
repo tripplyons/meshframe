@@ -99,28 +99,7 @@ test "scripts read data files and follow imported sound" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
         std.test.with_temp_dir("mf_data") { raw =>
             let dir = raw.clone()
-            // Half a second of silence, then a deep tone for as long.
-            let head = std.bytes.Bytes.new()
-            head.push_str("RIFF")
-            head.push_u32_le(36 + 32000)
-            head.push_str("WAVEfmt ")
-            head.push_u32_le(16)
-            head.push_u32_le(65537)
-            head.push_u32_le(16000)
-            head.push_u32_le(32000)
-            head.push_u32_le(1048578)
-            head.push_str("data")
-            head.push_u32_le(32000)
-            let sound = std.bytes.Bytes.new()
-            for i in 0..16000u64 {
-                let v = if i < 8000 { 0.0 } else { (i.to_f64() * 2.0 * std.f64.PI * 80.0 / 16000.0).sin() * 8000.0 }
-                let n = (v + 65536.0).to_u32() & 65535
-                sound.push_byte((n & 255).to_u8())
-                sound.push_byte((n >> 8).to_u8())
-            }
-            std.sys.Fs.write("$dir/a.wav", std.bytes.of_str(""))?
-            append_file("$dir/a.wav", head)?
-            append_file("$dir/a.wav", sound)?
+            write_tone("$dir/a.wav")?
             std.sys.Fs.write("$dir/d.csv", std.bytes.of_str("name,n\na,1\nb,2\n"))?
             std.sys.Fs.write("$dir/d.json", std.bytes.of_str("{\"list\":[1,{\"x\":true}]}"))?
             let p = mf.model.Project.make_default()
@@ -142,6 +121,76 @@ test "scripts read data files and follow imported sound" {
             std.sys.Fs.write("$dir/d.csv", std.bytes.of_str("name,n\na\n"))?
             e.set_project(p)
             assert (e.script.error ?? ScriptError { message: "" }).message == "data: d.csv: line 2: 1 cells, but the first line names 2 columns"
+            e.close()
+        }?
+    }
+}
+
+/// Writes a second of sound: silence, then a deep tone from the middle on.
+priv fn write_tone(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    head.push_str("RIFF")
+    head.push_u32_le(36 + 32000)
+    head.push_str("WAVEfmt ")
+    head.push_u32_le(16)
+    head.push_u32_le(65537)
+    head.push_u32_le(16000)
+    head.push_u32_le(32000)
+    head.push_u32_le(1048578)
+    head.push_str("data")
+    head.push_u32_le(32000)
+    let sound = std.bytes.Bytes.new()
+    for i in 0..16000u64 {
+        let v = if i < 8000 { 0.0 } else { (i.to_f64() * 2.0 * std.f64.PI * 80.0 / 16000.0).sin() * 8000.0 }
+        let n = (v + 65536.0).to_u32() & 65535
+        sound.push_byte((n & 255).to_u8())
+        sound.push_byte((n >> 8).to_u8())
+    }
+    std.sys.Fs.write(path, std.bytes.of_str(""))?
+    append_file(path, head)?
+    append_file(path, sound)?
+}
+
+test "music goes down while a voice speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_duck") { dir =>
+            write_tone("$dir/a.wav")?
+            write_tone("$dir/song.wav")?
+            let p = mf.model.Project.make_default()
+            p.media.push(mf.model.MediaSource { name: "a.wav", path: "$dir/a.wav", kind: .Audio, duration: 1.0, has_audio: true })
+            p.media.push(mf.model.MediaSource { name: "song.wav", path: "$dir/song.wav", kind: .Audio, duration: 30.0, has_audio: true })
+            let e = Evaluator.new()
+            // A time, and how far the music is down.
+            let wants: Vec<(f64, f64)> = [(2.1, 0.0), (2.35, -6.0), (2.5, -12.0), (3.0, -12.0), (3.45, -6.0), (4.0, 0.0), (8.4, -6.0), (9.5, 0.0)]
+            let scene = "mf.scene({name = 'a', duration = 12}, function(s) end)"
+            for music in ["'chill'", "{file = 'song.wav', bpm = 100, offset = 0, fade = 0}"] {
+                // The tone sounds from 2.5 to 3, and at twice the speed from 8.25 to 8.5.
+                p.script = "mf.music$music\n$scene\nmf.clip{media = 'a.wav', start = 2, duration = 1, duck = true}\nmf.clip{media = 'a.wav', start = 8, duration = 0.5, speed = 2, duck = 6}"
+                e.set_project(p)
+                assert e.errors().is_empty()
+                let heard: i64 = 0
+                for c in e.project.clips {
+                    let .Some(k) = e.project.track_index(c.track) else { continue }
+                    let on = e.project.tracks[k].name
+                    if on != "mf music" && on != "mf bass" && on != "mf drums" { continue }
+                    heard += 1
+                    for want in wants {
+                        e.set_time(want.0)
+                        assert "$music ${c.name} ${want.0} ${(e.num(c.id, "gain", 0.0) - want.1).abs() < 0.8}" == "$music ${c.name} ${want.0} true"
+                    }
+                }
+                assert heard > 0
+            }
+            for bad in [
+                ("$scene mf.clip{media = 'a.wav', duration = 2, duck = true}", "duck lowers the music of mf.music, and there is none")
+                ("mf.music('chill') mf.clip{media = 'a.wav', duration = 2, duck = 61}", "duck must be true or how many dB to lower the music by, from 0 to 60")
+                ("mf.music('chill') mf.clip{text = 'a', duration = 2, duck = true}", "duck is for recorded speech, and this clip plays no file")
+            ] {
+                p.script = bad.0.clone()
+                e.set_project(p)
+                let errors = e.errors()
+                assert errors.len() == 1 && errors[0].message.contains(bad.1) && errors[0].line == 1
+            }
             e.close()
         }?
     }

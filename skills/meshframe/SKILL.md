@@ -138,6 +138,7 @@ half a second, and small text gets none.
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.
 - Noise behind recorded speech (fans, hiss, a room) goes with one word: `s:video('talk.mp4', {denoise = true})`,
   or `denoise = true` on `mf.clip`. It needs no setup.
+- Music under speech goes down by itself with `duck = true` on the voice, in the same two places.
 - Things draw in the order you add them, later ones on top, whatever their start.
 
 ## Other work
