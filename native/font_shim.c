@@ -100,3 +100,52 @@ void mf_font_bitmap(void *face, uint8_t *dst, size_t size) {
     if (size < (size_t)b->width * b->rows) return;
     for (unsigned y = 0; y < b->rows; ++y) memcpy(dst + (size_t)y * b->width, b->buffer + (ptrdiff_t)y * b->pitch, b->width);
 }
+
+// Ascender, descender and height of small letters, in parts of the font's size.
+void mf_font_extents(void *face, double *out) {
+    FT_Face f = face;
+    double em = f->units_per_EM ? f->units_per_EM : 1000;
+    const TT_OS2 *os2 = FT_Get_Sfnt_Table(f, FT_SFNT_OS2);
+    out[0] = f->ascender / em;
+    out[1] = f->descender / em;
+    out[2] = os2 && os2->version >= 2 && os2->sxHeight > 0 ? os2->sxHeight / em : 0.5;
+}
+
+typedef struct {
+    double *out, em;
+    size_t size, count;
+} OutlineOps;
+
+static void outline_num(OutlineOps *o, double v) {
+    if (o->count < o->size) o->out[o->count] = v;
+    o->count++;
+}
+
+static int outline_op(OutlineOps *o, int kind, const FT_Vector *a, const FT_Vector *b, const FT_Vector *c) {
+    const FT_Vector *points[3] = {a, b, c};
+    outline_num(o, kind);
+    for (int i = 0; i < 3; ++i)
+        if (points[i]) outline_num(o, points[i]->x / o->em), outline_num(o, points[i]->y / o->em);
+    return 0;
+}
+
+static int outline_move(const FT_Vector *a, void *o) { return outline_op(o, 0, a, NULL, NULL); }
+static int outline_line(const FT_Vector *a, void *o) { return outline_op(o, 1, a, NULL, NULL); }
+static int outline_conic(const FT_Vector *a, const FT_Vector *b, void *o) { return outline_op(o, 2, a, b, NULL); }
+static int outline_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *c, void *o) { return outline_op(o, 3, a, b, c); }
+
+// Writes a code point's advance and then its outline, in parts of the font's size: 0 to move, 1 for a
+// line, 2 and 3 for curves, each followed by its points. Returns how many numbers that takes, which
+// may be more than there is room for, or 0 when the glyph has no outline.
+int64_t mf_font_outline(void *face, uint32_t codepoint, double *out, size_t size) {
+    FT_Face f = face;
+    if (!FT_IS_SCALABLE(f) || !f->units_per_EM) return 0;
+    FT_UInt index = FT_Get_Char_Index(f, codepoint);
+    if (index == 0 && codepoint != ' ') index = FT_Get_Char_Index(f, 0xFFFD);
+    if (FT_Load_Glyph(f, index, FT_LOAD_NO_SCALE) || f->glyph->format != FT_GLYPH_FORMAT_OUTLINE) return 0;
+    OutlineOps o = {out, f->units_per_EM, size, 0};
+    outline_num(&o, f->glyph->advance.x / o.em);
+    const FT_Outline_Funcs funcs = {outline_move, outline_line, outline_conic, outline_cubic, 0, 0};
+    if (FT_Outline_Decompose(&f->glyph->outline, &funcs, &o)) return 0;
+    return (int64_t)o.count;
+}

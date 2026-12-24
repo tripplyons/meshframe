@@ -31,9 +31,9 @@ To show an SVG as one picture, with its gradients, use `mf.import` (see Pictures
 SVG import supports paths (including curves and arcs), rectangles with rounded
 corners, circles, ellipses, lines, polylines, and polygons. It preserves group
 transforms, inherited paint, `<style>` rules by tag, class, and id, `use`, fill
-rules, and standard stroke caps and joins.
+rules, and standard stroke caps and joins. `<text>` becomes paths in its font.
 
-The importer reports an error for unsupported features: text, embedded images,
+The importer reports an error for unsupported features: embedded images,
 filters, masks, and dashed strokes. As clips have plain paint,
 `path.import` also refuses gradients, clip paths, and group opacity other than 1.
 Stroked objects require transforms with uniform scale and no shear. Element

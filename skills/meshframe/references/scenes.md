@@ -512,7 +512,11 @@ s:image('metronome.svg', {w = 900, parts = inks, layers = {      -- the arm swin
 
 There, `pivot` is in the SVG's units too, and `x` and `y` are in pixels.
 
-Text in an SVG must be turned into paths first. Filters and embedded images are errors.
+Text in an SVG is drawn with the fonts of this computer, so it can stay text. A `<text>` is one shape. When a `<tspan>`
+in it looks different, the text is a group and each stretch a shape, both under their `id`. The first font of
+`font-family` that is installed is used; it can also name a font file beside the SVG (`font-family="Brand.ttf, sans-serif"`),
+which is the same everywhere. More than 100 letters make several shapes. Text on a path, underlines, filters,
+and embedded images are errors.
 
 ## Data
 

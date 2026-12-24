@@ -1,0 +1,436 @@
+/// Text in SVG pictures: its letters are placed and become outlines, so they are drawn, colored and
+/// moved like every other shape.
+namespace mf.render
+
+/// Letters of one shape. A longer run is cut, as a shape can only have so many points.
+priv const RUN_LETTERS: u64 = 100
+/// The most names of a font-family that are looked for.
+priv const MAX_FAMILIES: u64 = 12
+
+/// What sets how the letters of an element look.
+struct SvgTextRun {
+    /// The element's own attributes, and those with what it inherits.
+    own: Attrs
+    all: Attrs
+    /// Empty for the text element itself.
+    id: str
+    opacity: f64
+}
+
+@derive(Copy)
+priv struct Letter {
+    key: u64
+    size: f64
+    x: f64
+    y: f64
+    turn: f64
+    /// How much wider it is than the font has it.
+    stretch: f64
+    advance: f64
+    run: u64
+    /// White space that goes when it is the last of a line.
+    blank: bool
+}
+
+/// The numbers of an element for its letters, one after another.
+priv struct LetterPlaces {
+    x: Vec<f64>
+    y: Vec<f64>
+    dx: Vec<f64>
+    dy: Vec<f64>
+    turn: Vec<f64>
+    /// Letters so far.
+    count: u64
+}
+
+/// Letters from a place that the file gives up to the next one. An anchor moves these together.
+priv struct SvgTextLine { first: u64, anchor: str }
+
+struct TextLayoutState {
+    x: f64 = 0.0
+    y: f64 = 0.0
+    letters: Vec<Letter> = []
+    runs: Vec<SvgTextRun> = []
+    lines: Vec<SvgTextLine> = []
+    places: Vec<LetterPlaces> = []
+    /// Whether the last letter was white space, which takes in what follows of it.
+    spaced: bool = true
+}
+
+/// A letter's outline in parts of the font's size, as FreeType gives it.
+struct LetterOutline { advance: f64, ops: Vec<f64> }
+
+/// The font size among inherited attributes.
+priv fn size_among(above: Attrs) -> f64 {
+    let .Some(s) = above.get("font-size") else { return 16.0 }
+    (try std.num.parse_f64(s)).ok() ?? 16.0
+}
+
+/// A length in text: a plain number, one with a unit, a share of `whole`, or parts of the font size.
+priv fn text_length(s: str, em: f64, whole: f64) -> f64 fails { PathError } {
+    let t = s.trim().clone()
+    let names: [str; 9] = ["rem", "em", "ex", "px", "pt", "pc", "mm", "cm", "in"]
+    let sizes: [f64; 9] = [16.0, em, em / 2.0, 1.0, 96.0 / 72.0, 16.0, 96.0 / 25.4, 96.0 / 2.54, 96.0]
+    for i in 0..9u64 {
+        if t.ends_with(names[i]) {
+            let number = t[0..t.len() - names[i].len()].clone()
+            return svg_scalar(number)? * sizes[i]
+        }
+    }
+    svg_share(t, whole)?
+}
+
+priv fn text_lengths(a: Attrs, name: str, em: f64, whole: f64) -> Vec<f64> fails { PathError } {
+    let out: Vec<f64> = []
+    let .Some(s) = a.get(name) else { return out }
+    for word in split_words(s.replace(",", " ")) { out.push(text_length(word, em, whole)?) }
+    out
+}
+
+/// Splits the short form "italic bold 12px/1.2 Arial" into the attributes that it stands for.
+priv fn split_font(mut a: Attrs) fails { PathError } {
+    let .Some(s) = a.get("font") else { return }
+    let words = split_words(s)
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        i += 1
+        let c = w.byte(0)
+        if w == "italic" || w == "oblique" { a.set("font-style", w) } else if w == "bold" || w == "bolder" || w == "lighter" || (w.len() == 3 && mf.core.is_digit(c) && w.ends_with("00")) { a.set("font-weight", w) } else if mf.core.is_digit(c) || c == '.' {
+            let end = (try w.find("/")).ok() ?? w.len()
+            a.set("font-size", w[0..end].clone())
+            let family: str = ""
+            for k in i..words.len() { family.push("${words[k]} ") }
+            if !family.is_empty() { a.set("font-family", family) }
+            return
+        }
+    }
+    fail path_error("unsupported SVG font: $s")
+}
+
+/// Sizes and weights that depend on those around them, as numbers.
+fn settle_font(mut a: Attrs, above: Attrs) fails { PathError } {
+    split_font(mut a)?
+    if a.get("font-size") is .Some(s) {
+        let old = size_among(above)
+        let words: [str; 9] = ["xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "smaller", "larger"]
+        let sizes: [f64; 9] = [9.0, 10.0, 13.0, 16.0, 18.0, 24.0, 32.0, old / 1.2, old * 1.2]
+        let v: f64 = -1.0
+        for i in 0..9u64 { if s.trim() == words[i] { v = sizes[i] } }
+        if v < 0.0 { v = if s.trim() == "inherit" { old } else { text_length(s, old, old)? } }
+        if v < 0.0 || v > 1e5 { fail path_error("invalid SVG font size: $s") }
+        a.set("font-size", "$v")
+    }
+    if a.get("font-weight") is .Some(s) {
+        let old = (try std.num.parse_f64(above.get("font-weight") ?? "400")).ok() ?? 400.0
+        let v = match s.trim() {
+            "normal" => 400.0
+            "bold" => 700.0
+            "bolder" => if old < 350.0 { 400.0 } else if old < 550.0 { 700.0 } else { 900.0 }
+            "lighter" => if old < 550.0 { 100.0 } else if old < 750.0 { 400.0 } else { 700.0 }
+            "inherit" => old
+            _ => svg_scalar(s)?
+        }
+        if v < 1.0 || v > 1000.0 { fail path_error("invalid SVG font weight: $s") }
+        a.set("font-weight", "$v")
+    }
+}
+
+/// The first font of an element's families that there is.
+fn SvgReader.text_font(mut r: SvgReader, all: Attrs) -> u64 needs { FontFiles } fails { PathError } {
+    let weight = (all.num("font-weight", 0.0)?).round().to_i64()
+    let style = all.get("font-style") ?? ""
+    let italic = style.starts_with("italic") || style.starts_with("oblique")
+    let first: str = ""
+    let count: u64 = 0
+    for part in (all.get("font-family") ?? "sans").split(",") {
+        let name = part.replace("'", "").replace("\"", "").trim().clone()
+        if name.is_empty() { continue }
+        count += 1
+        if count > MAX_FAMILIES { break }
+        if first.is_empty() { first = name.clone() }
+        let found = match std.text.lower(name) {
+            "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" | "ui-sans-serif" | "cursive" | "fantasy" => try r.fonts.find("sans", weight, italic)
+            "ui-monospace" => try r.fonts.find("mono", weight, italic)
+            "ui-serif" => try r.fonts.find("serif", weight, italic)
+            "ui-rounded" => try r.fonts.find("rounded", weight, italic)
+            _ => if is_font_file(name) {
+                let path = std.path.normalize(std.path.join(r.folder, name))
+                try r.fonts.find(path, weight, italic)
+            } else if name.contains("/") {
+                continue
+            } else {
+                // "Helvetica-Bold" is how some programs write a family with its weight.
+                let spaced = name.replace("-", " ")
+                try r.fonts.find(spaced, weight, italic)
+            }
+        }
+        if found is .Ok(i) { return i }
+    }
+    if is_font_file(first) { fail path_error("SVG text needs the font file $first, which is not beside the SVG") }
+    fail path_error("SVG text needs the font '$first', which is not installed; add sans-serif to its font-family, or name another one")
+}
+
+/// Reads a letter's outline once.
+fn SvgReader.outline(mut r: SvgReader, face: u64, cp: u32) -> u64 needs { mf.native.Ft } fails { PathError } {
+    let key = (face << 32) | cp.to_u64()
+    if r.outlines.contains(key) { return key }
+    let handle = r.fonts.faces[face].handle
+    let ops: Vec<f64> = Vec.filled(1024, 0.0)
+    let n = mf.native.Ft.outline(handle, cp, mut ops)
+    if n > ops.len().to_i64() {
+        ops = Vec.filled(n.to_u64(), 0.0)
+        n = mf.native.Ft.outline(handle, cp, mut ops)
+    }
+    if n < 1 || n > ops.len().to_i64() {
+        let letter: str = ""
+        if std.text.Char.check(cp) is .Some(ch) { letter.push_char(ch) }
+        fail path_error("the font of an SVG text has no outline for '$letter'")
+    }
+    ops.truncate(n.to_u64())
+    r.outlines.insert(key, LetterOutline { advance: ops[0], ops })
+    key
+}
+
+/// How far below the point that a text is placed at its baseline lies.
+fn SvgReader.baseline(r: SvgReader, face: u64, all: Attrs, own: Attrs, size: f64) -> f64 needs { mf.native.Ft } fails { PathError } {
+    let name = own.get("alignment-baseline") ?? (all.get("dominant-baseline") ?? "auto")
+    let m: [f64; 3] = [0.0, 0.0, 0.0]
+    mf.native.Ft.extents(r.fonts.faces[face].handle, mut m)
+    size * match name.trim() {
+        "auto" | "alphabetic" | "baseline" | "inherit" | "use-script" | "no-change" | "reset-size" => 0.0
+        "middle" => m[2] / 2.0
+        "central" | "mathematical" => (m[0] + m[1]) / 2.0
+        "hanging" => m[0] * 0.8
+        "text-before-edge" | "before-edge" | "text-top" | "top" => m[0]
+        "ideographic" | "text-after-edge" | "after-edge" | "text-bottom" | "bottom" => m[1]
+        _ => fail path_error("unsupported SVG baseline: $name")
+    }
+}
+
+/// Places the letters of a text element or a tspan. They are raised by `shift`, and `outer` is the font
+/// size around the element.
+fn SvgReader.lay_text(mut r: SvgReader, node: SvgNode, a: Attrs, all: Attrs, mut s: TextLayoutState, opacity: f64, shift: f64, outer: f64, depth: u64) needs { FontFiles } fails { PathError } {
+    if depth > 64 { fail path_error("SVG nesting exceeds 64") }
+    for name in ["text-decoration", "text-decoration-line", "text-transform", "font-variant"] {
+        if a.get(name) is .Some(v) { if v.trim() != "none" && v.trim() != "normal" { fail path_error("unsupported SVG text attribute: $name") } }
+    }
+    let mode = a.get("writing-mode") ?? "lr"
+    if !mode.starts_with("lr") && !mode.starts_with("horizontal") { fail path_error("unsupported SVG text attribute: writing-mode") }
+    let em = size_among(all)
+    let face = r.text_font(all)?
+    let raise = shift
+    if a.get("baseline-shift") is .Some(v) {
+        raise += match v.trim() {
+            "baseline" => 0.0
+            "super" => outer * 0.33
+            "sub" => outer * -0.2
+            _ => text_length(v, em, outer)?
+        }
+    }
+    let down = r.baseline(face, all, a, em)? - raise
+    let spacing: [f64; 2] = [0.0, 0.0]
+    if all.get("letter-spacing") is .Some(v) { if v.trim() != "normal" { spacing[0] = text_length(v, em, em)? } }
+    if all.get("word-spacing") is .Some(v) { if v.trim() != "normal" { spacing[1] = text_length(v, em, em)? } }
+    let keep = (all.get("space") ?? "default") == "preserve" || (all.get("white-space") ?? "normal").starts_with("pre")
+    let hidden = (all.get("visibility") ?? "visible") != "visible"
+    s.places.push(LetterPlaces {
+        x: text_lengths(a, "x", em, r.view.w)?, y: text_lengths(a, "y", em, r.view.h)?
+        dx: text_lengths(a, "dx", em, r.view.w)?, dy: text_lengths(a, "dy", em, r.view.h)?, turn: text_lengths(a, "rotate", em, 1.0)?, count: 0
+    })
+    let run = s.runs.len()
+    s.runs.push(SvgTextRun { own: a.clone(), all: all.clone(), id: if run == 0 { "" } else { a.get("id") ?? "" }, opacity })
+    let first = s.letters.len()
+    let from = s.lines.len()
+    for c in node.children {
+        r.nodes += 1
+        if r.nodes > MAX_NODES { fail path_error("SVG has too many elements") }
+        if c.tag == "tspan" || c.tag == "a" {
+            let b = styled(r.rules, c)?
+            if (b.get("display") ?? "") == "none" { continue }
+            check_supported(b)?
+            let inner = inherit(all, mut b)?
+            let seen = if b.get("opacity") is .Some(v) { mf.core.clamp(svg_share(v, 1.0)?, 0.0, 1.0) } else { 1.0 }
+            r.lay_text(c, b, inner, mut s, if run == 0 { seen } else { seen * opacity }, raise, em, depth + 1)?
+            continue
+        }
+        if c.tag != "#text" {
+            if one_of(SILENT, c.tag) { continue }
+            fail path_error("unsupported SVG element in text: ${c.tag}")
+        }
+        for cp in c.text.chars() {
+            let white = cp == 32 || (cp >= 9 && cp <= 13)
+            if white && !keep && s.spaced { continue }
+            s.spaced = white
+            // Letters count as points, so that copies of a long text end somewhere.
+            r.points += 1
+            if r.points > r.limit { fail path_error("SVG has too many points") }
+            let key = r.outline(face, if white { 32 } else { cp })?
+            let turn: f64 = 0.0
+            let placed = false
+            let moved: [f64; 2] = [0.0, 0.0]
+            for i in 0..s.places.len() {
+                let p = s.places[i]
+                let k = p.count
+                if k < p.x.len() { s.x = p.x[k] }
+                if k < p.y.len() { s.y = p.y[k] }
+                placed = placed || k < p.x.len() || k < p.y.len()
+                if k < p.dx.len() { moved[0] = p.dx[k] }
+                if k < p.dy.len() { moved[1] = p.dy[k] }
+                if !p.turn.is_empty() { turn = p.turn[std.num.min(k, p.turn.len() - 1)] }
+                s.places[i].count += 1
+            }
+            s.x += moved[0]
+            s.y += moved[1]
+            if placed || s.lines.is_empty() { s.lines.push(SvgTextLine { first: s.letters.len(), anchor: all.get("text-anchor") ?? "start" }) }
+            let advance: f64 = 0.0
+            if r.outlines.get_view(key) is .Some(o) { advance = o.advance * em + spacing[0] + if white { spacing[1] } else { 0.0 } }
+            s.letters.push(Letter { key, size: if hidden { 0.0 } else { em }, x: s.x, y: s.y + down, turn, stretch: 1.0, advance, run, blank: white && !keep })
+            s.x += advance
+        }
+    }
+    let _ = try s.places.pop()
+    if a.get("textLength") is .Some(v) { fit_letters(mut s, first, from, text_length(v, em, r.view.w)?, (a.get("lengthAdjust") ?? "spacing") == "spacingAndGlyphs")? }
+}
+
+/// Makes the letters from `first` on `long` in all, when they stand in one line.
+priv fn fit_letters(mut s: TextLayoutState, first: u64, lines: u64, long: f64, squeeze: bool) fails { PathError } {
+    if long < 0.0 { fail path_error("negative SVG textLength") }
+    if s.lines.len() > lines + 1 { return }
+    let end = s.letters.len()
+    if end > first && s.letters[end - 1].blank {
+        s.x -= s.letters[end - 1].advance
+        s.letters[end - 1].advance = 0.0
+        end -= 1
+    }
+    if end <= first { return }
+    let start = s.letters[first].x
+    let now = s.letters[end - 1].x + s.letters[end - 1].advance - start
+    if now <= 0.0 { return }
+    let gap = if squeeze || end - first < 2 { 0.0 } else { (long - now) / (end - first - 1).to_f64() }
+    let k = if squeeze { long / now } else { 1.0 }
+    for i in first..s.letters.len() {
+        s.letters[i].x = start + (s.letters[i].x - start) * k + gap * (std.num.min(i, end - 1) - first).to_f64()
+        s.letters[i].advance *= k
+        s.letters[i].stretch *= k
+    }
+    s.x = start + (if squeeze || end - first > 1 { long } else { now })
+}
+
+/// Moves each line to its anchor.
+priv fn anchor_lines(mut s: TextLayoutState) fails { PathError } {
+    for i in 0..s.lines.len() {
+        let first = s.lines[i].first
+        let end = if i + 1 < s.lines.len() { s.lines[i + 1].first } else { s.letters.len() }
+        let share = match s.lines[i].anchor.trim() {
+            "start" => 0.0
+            "middle" => 0.5
+            "end" => 1.0
+            _ => fail path_error("unsupported SVG text-anchor: ${s.lines[i].anchor}")
+        }
+        let last = end
+        while last > first && s.letters[last - 1].blank { last -= 1 }
+        if last == first { continue }
+        let wide = s.letters[last - 1].x + s.letters[last - 1].advance - s.letters[first].x
+        for k in first..end { s.letters[k].x -= wide * share }
+    }
+}
+
+/// The outline of a letter where it stands, in the text's own units.
+priv fn letter_contours(o: LetterOutline, l: Letter, detail: f64, mut out: VectorPath) {
+    let a = l.turn * std.f64.PI / 180.0
+    let place = Affine { a: a.cos() * l.size * l.stretch, b: a.sin() * l.size * l.stretch, c: a.sin() * l.size, d: 0.0 - a.cos() * l.size, e: l.x, f: l.y }
+    let i: u64 = 1
+    let points: Vec<PathPoint> = []
+    while i < o.ops.len() {
+        let kind = o.ops[i].to_u64()
+        // Points in an operation: 0 moves, 1 is a line, 2 and 3 are curves.
+        let n = std.num.max(kind, 1)
+        let p: [PathPoint; 3] = [PathPoint { x: 0.0, y: 0.0 }; 3]
+        for k in 0..n { p[k] = place.map(PathPoint { x: o.ops[i + 1 + k * 2], y: o.ops[i + 2 + k * 2] }) }
+        i += 1 + n * 2
+        if kind == 0 {
+            if points.len() > 2 { out.contours.push(Contour { points, closed: true }) }
+            points = [p[0]]
+            continue
+        }
+        if kind == 1 || points.is_empty() {
+            points.push(p[0])
+            continue
+        }
+        let from = points[points.len() - 1]
+        let c2 = if kind == 3 { p[1] } else { p[0] }
+        let end = p[kind - 1]
+        let steps = mf.core.clamp((((dist(from, p[0]) + dist(p[0], c2) + dist(c2, end)) * detail).sqrt() * 1.5).ceil(), 2.0, 64.0).to_u64()
+        for j in 1..steps + 1 {
+            let t = j.to_f64() / steps.to_f64()
+            let u = 1.0 - t
+            points.push(if kind == 3 {
+                PathPoint { x: u * u * u * from.x + 3.0 * u * u * t * p[0].x + 3.0 * u * t * t * c2.x + t * t * t * end.x, y: u * u * u * from.y + 3.0 * u * u * t * p[0].y + 3.0 * u * t * t * c2.y + t * t * t * end.y }
+            } else {
+                PathPoint { x: u * u * from.x + 2.0 * u * t * p[0].x + t * t * end.x, y: u * u * from.y + 2.0 * u * t * p[0].y + t * t * end.y }
+            })
+        }
+    }
+    if points.len() > 2 { out.contours.push(Contour { points, closed: true }) }
+}
+
+/// Adds a text's shapes: one for each stretch of letters that look alike, in a group with the text's
+/// id when there are several.
+fn SvgReader.text(mut r: SvgReader, doc: SvgNode, node: SvgNode, a: Attrs, all: Attrs, m: Affine, move groups: Vec<u64>, opacity: f64, id: str, depth: u64) needs { FontFiles } fails { PathError } {
+    let s = TextLayoutState {}
+    r.lay_text(node, a, all, mut s, 1.0, 0.0, size_among(all), depth)?
+    anchor_lines(mut s)?
+    let pieces: Vec<(u64, VectorPath)> = []
+    let whole = VectorPath { contours: [] }
+    let count: u64 = 0
+    let last: u64 = 0
+    for l in s.letters {
+        if l.size <= 0.0 { continue }
+        let part = VectorPath { contours: [] }
+        if r.outlines.get_view(l.key) is .Some(o) { letter_contours(o, l, m.scale() * r.detail, mut part) }
+        if part.contours.is_empty() { continue }
+        if pieces.is_empty() || last != l.run || count == RUN_LETTERS {
+            pieces.push((l.run, VectorPath { contours: [] }))
+            count = 0
+        }
+        last = l.run
+        count += 1
+        let at = pieces.len() - 1
+        for c in part.contours {
+            r.held += c.points.len()
+            if r.held > r.limit { fail path_error("SVG has too many points") }
+            pieces[at].1.contours.push(c.clone())
+            whole.contours.push(c.clone())
+        }
+    }
+    r.held = 0
+    if pieces.is_empty() { return }
+    let single = pieces.len() == 1 && (id.is_empty() || s.runs[pieces[0].0].id.is_empty())
+    if !single && (!id.is_empty() || opacity < 1.0) {
+        groups.push(r.groups.len())
+        r.groups.push(SvgGroup { id: id.clone(), opacity, clip: .None })
+    }
+    let grouped: Option<(u64, u64)> = .None
+    for i in 0..pieces.len() {
+        let run = s.runs[pieces[i].0]
+        let .Some(made) = r.painted(doc, "text", run.own, run.all, m, pieces[i].1.clone(), whole)? else { continue }
+        let shape = made
+        // Font files count on this rule.
+        shape.fill_rule = "nonzero"
+        shape.groups = groups.clone()
+        shape.opacity = run.opacity * if single { opacity } else { 1.0 }
+        shape.id = if run.id.is_empty() && single { id.clone() } else { run.id.clone() }
+        let parts: u64 = 0
+        for p in pieces { if p.0 == pieces[i].0 { parts += 1 } }
+        if !run.id.is_empty() && parts > 1 {
+            let known: Option<u64> = if grouped is .Some(g) && g.0 == pieces[i].0 { .Some(g.1) } else { .None }
+            let at = known ?? r.groups.len()
+            if at == r.groups.len() { r.groups.push(SvgGroup { id: run.id.clone(), opacity: 1.0, clip: .None }) }
+            grouped = .Some((pieces[i].0, at))
+            shape.groups.push(at)
+            shape.id = ""
+        }
+        r.shapes.push(shape)
+    }
+}

@@ -11,6 +11,15 @@ priv struct FaceInfo {
     italic: bool
 }
 
+/// A face among the system's fonts, with the letters and digits of its family.
+struct ListedFace {
+    path: str
+    index: i64
+    family: str
+    weight: i64
+    italic: bool
+}
+
 priv fn face_info(handle: u64) -> FaceInfo needs { mf.native.Ft } {
     let out: [i64; 3] = [0, 0, 0]
     let name: Vec<u8> = Vec.zeroed_u8(256)
@@ -94,32 +103,45 @@ priv fn weight_word(s: str) -> i64 {
 priv fn Fonts.match_family(mut f: Fonts, family: str, weight: i64, italic: bool) -> Option<(str, i64)> needs { FontFiles } {
     let want = if weight > 0 { weight } else { 400 }
     let best: Option<(str, i64)> = .None
-    // Files named after the family are quick to find. Failing that, every file is opened.
-    for pass in 0..2u64 {
-        let least: i64 = 1000000
-        for path in f.files() {
-            if (pass == 0) != plain(stem_of(path)).starts_with(family) { continue }
-            let i: i64 = 0
-            let count: i64 = 1
-            while i < count {
-                let handle = mf.native.Ft.open(mf.native.c_text(path), i)
-                if handle == 0 { break }
-                let info = face_info(handle)
-                mf.native.Ft.close(handle)
-                count = info.count
-                if plain(info.family) == family {
-                    let off = (info.weight - want).abs() + (if info.italic == italic { 0 } else { 10000 })
-                    if off < least {
-                        least = off
-                        best = .Some((path.clone(), i))
-                    }
-                }
-                i += 1
-            }
-        }
-        if best.is_some() { return best }
+    let least: i64 = 1000000
+    // Files named after the family are quick to find. Failing that, every file is opened, once.
+    for path in f.files() {
+        if !plain(stem_of(path)).starts_with(family) { continue }
+        nearest(faces_of(path), family, want, italic, mut least, mut best)
     }
-    .None
+    if best.is_some() { return best }
+    if f.all.is_empty() { for path in f.files() { for x in faces_of(path) { f.all.push(x.clone()) } } }
+    nearest(f.all, family, want, italic, mut least, mut best)
+    best
+}
+
+/// The faces in a font file.
+priv fn faces_of(path: str) -> Vec<ListedFace> needs { mf.native.Ft } {
+    let out: Vec<ListedFace> = []
+    let i: i64 = 0
+    let count: i64 = 1
+    while i < count {
+        let handle = mf.native.Ft.open(mf.native.c_text(path), i)
+        if handle == 0 { break }
+        let info = face_info(handle)
+        mf.native.Ft.close(handle)
+        count = info.count
+        out.push(ListedFace { path: path.clone(), index: i, family: plain(info.family), weight: info.weight, italic: info.italic })
+        i += 1
+    }
+    out
+}
+
+/// Keeps the face of a family that comes closer than the best so far.
+priv fn nearest(faces: Vec<ListedFace>, family: str, weight: i64, italic: bool, mut least: i64, mut best: Option<(str, i64)>) {
+    for x in faces {
+        if x.family != family { continue }
+        let off = (x.weight - weight).abs() + (if x.italic == italic { 0 } else { 10000 })
+        if off < least {
+            least = off
+            best = .Some((x.path.clone(), x.index))
+        }
+    }
 }
 
 /// A font by file path, family name or generic name (sans, rounded, serif, mono). A weight of 0
