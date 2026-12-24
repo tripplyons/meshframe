@@ -40,7 +40,8 @@ pub enum WarpKind {
     /// set only the line is kept.
     Outline
     /// Light along (p0, p1), p2 strong, on the slopes of the opacity or, with p3 set, of the light. With
-    /// p3 at 2 that is the light of a map.
+    /// p3 at 2 that is the light of a map. With p6 set the light is at (p4, p5) and ends p6 away, and
+    /// slopes are taken over p8 to each side. p7 is how much slopes shine that face it.
     Relief
     // The rest read the edge of the layer past its edge, so they leave no holes.
     /// Noise p1 wide moves pixels up to p0. p2 is how much fine noise there is, p3 the moment, p4 the
@@ -346,9 +347,13 @@ priv fn read_move(kind: str, p: mf.core.Params, unit: f64, cx: f32, cy: f32) -> 
     }
     if kind == "relief" {
         let strength = p.num("strength", 0.4).to_f32()
-        if strength == 0.0 { return .None }
+        let shine = p.num("shine", 0.0).to_f32()
+        if strength == 0.0 && shine <= 0.0 { return .None }
         let size = std.f64.max(0.5, p.num("size", 3.0) * unit)
-        let lit = Warp { map: map_at(p), ..warp(.Relief, [(angle.cos() * size).to_f32(), (angle.sin() * size).to_f32(), strength, if map_at(p).is_some() { 2.0 } else if p.text("from") == "light" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+        let reach = std.f64.max(0.0, p.num("reach", 0.0) * unit)
+        // A light that is near is in another direction from each pixel.
+        let toward = if reach > 0.0 { (size, size) } else { (angle.cos() * size, angle.sin() * size) }
+        let lit = Warp { map: map_at(p), ..warp(.Relief, [toward.0.to_f32(), toward.1.to_f32(), strength, if map_at(p).is_some() { 2.0 } else if p.text("from") == "light" { 1.0 } else { 0.0 }, cx + x, cy + y, reach.to_f32(), shine, size.to_f32()]) }
         return .Some(lit)
     }
     if kind == "displace" {
@@ -692,10 +697,24 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64) -> [f32; 4] 
             let v = texel(s, px, py)
             if v[3] <= 0.0 { return v }
             let mapped = p[3] > 1.5
-            let far = if mapped { read_in(map, x - p[0], y - p[1]) } else { read_at(s, x - p[0], y - p[1]) }
-            let near = if mapped { read_in(map, x + p[0], y + p[1]) } else { read_at(s, x + p[0], y + p[1]) }
+            let mx = p[0]
+            let my = p[1]
+            let light: f32 = 1.0
+            if p[6] > 0.0 {
+                let tx = p[4] - x
+                let ty = p[5] - y
+                let away = (tx * tx + ty * ty).sqrt()
+                let left = 1.0 - away / p[6]
+                if left <= 0.0 { return v }
+                light = left * left
+                mx = tx * p[8] / (if away > 1.0 { away } else { 1.0 })
+                my = ty * p[8] / (if away > 1.0 { away } else { 1.0 })
+            }
+            let far = if mapped { read_in(map, x - mx, y - my) } else { read_at(s, x - mx, y - my) }
+            let near = if mapped { read_in(map, x + mx, y + my) } else { read_at(s, x + mx, y + my) }
             let slope = if p[3] != 0.0 { luma(far[0], far[1], far[2]) - luma(near[0], near[1], near[2]) } else { far[3] - near[3] }
-            let k = slope * p[2] * v[3] / 255.0
+            let lit = clamp32(slope * 3.0 / 255.0, 0.0, 1.0)
+            let k = (slope * p[2] / 255.0 + p[7] * lit * lit) * light * v[3]
             [clamp32(v[0] + k, 0.0, v[3]), clamp32(v[1] + k, 0.0, v[3]), clamp32(v[2] + k, 0.0, v[3]), v[3]]
         }
         .Displace => {

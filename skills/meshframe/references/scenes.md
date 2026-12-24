@@ -222,6 +222,13 @@ s:adjust({{type = 'displace', amount = 120, map = drops}, {type = 'relief', size
 s:hero('PRESS', {effects = {{type = 'relief', size = 4, strength = 0.8, map = function(m) m:draw(weave) end}}})
 ```
 
+The light of `relief` is far away at `angle`. With a `reach` it is a lamp instead, at `x`, `y` from the middle, whose
+light ends that many pixels away; `shine` adds highlights where a slope faces it. Move it with functions:
+
+```lua
+s:adjust({{type = 'relief', reach = 900, x = function() return 800 * sin(t) end, shine = 1, map = weave}})
+```
+
 `size` is how far apart it compares the map's light: small for crisp edges. Maps work in the effects of elements,
 groups, scenes, and `s:adjust`.
 
