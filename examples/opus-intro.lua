@@ -449,20 +449,21 @@ mf.scene({name = 'metronome', bars = 2, color = GREEN, camera = false, transitio
         local ink = ({body = c[2], face = c[3], weight = c[4], door = c[5], dial = c[6], foot = c[4], rod = c[5]})[p.id]
         look = ink and {fill = ink, strokeWidth = 0} or {stroke = c[5]}
       end
-      if piece.arm then look.pivot = {400, 720}; look.turn = lean() end
       return look
     end
   end
   s:draw(function(g, u) field(g, u < inked and GREEN or now()[1], g.cx, g.cy, g.w, g.h, u < inked and 'grain' or 'dots') end)
-  local place = {x = 400, y = 0, w = 920, enter = 'none', fit = false}
-  local function layer(piece, effects)
-    local o = {parts = parts(piece), effects = effects}
-    for k, v in pairs(place) do o[k] = v end
+  local function layer(piece, o)
+    o = o or {}
+    o.parts, o.x, o.y, o.w, o.enter, o.fit = parts(piece), o.x or 400, o.y or 0, 920, 'none', false
     s:image(metronome, o)
   end
   local shadow = {type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}
-  layer({back = true, body = true, face = true}, {shadow})
-  layer({arm = true, rod = true, weight = true}, {{type = 'trail', count = 7, gap = 0.035, fade = 0.3}})
+  layer({back = true, body = true, face = true}, {effects = {shadow}})
+  -- The arm turns about a point this far below the middle of the drawing.
+  local below = 310
+  layer({arm = true, rod = true, weight = true}, {effects = {{type = 'trail', count = 7, gap = 0.035, fade = 0.3}}, rotation = lean,
+    x = function() return 400 + below * sin(lean() * pi / 180) end, y = function() return below - below * cos(lean() * pi / 180) end})
   layer({door = true, dial = true, foot = true})
   say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = WHITE, at = s:beat(1), hold = inked - s:beat(1), enter = {'mask', by = 'word', time = 0.4}})
   say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = function() return now()[5] end, at = inked})
