@@ -151,6 +151,7 @@ typedef struct {
     struct SwsContext *sws;
     int stream;
     double fps;
+    int untimed;  // the file has no timestamps
     int skip;     // packets up to the next keyframe
     int64_t from; // frames before this timestamp
 } VideoDec;
@@ -201,7 +202,9 @@ VideoDec *mf_vdec_open(const char *path, double fps, double *out, char *err, siz
     double base = av_q2d(st->time_base);
     AVRational r = frame_rate(st);
     out[0] = base;
-    out[1] = st->start_time != AV_NOPTS_VALUE ? st->start_time * base : 0;
+    // FFmpeg makes some up from the order in the file, which can be a frame late.
+    d->untimed = st->start_time == AV_NOPTS_VALUE;
+    out[1] = d->untimed ? 0 : st->start_time * base;
     out[2] = r.num && r.den ? 1.0 / av_q2d(r) : 1.0 / 30;
     out[3] = d->codec->width;
     out[4] = d->codec->height;
@@ -222,7 +225,7 @@ int32_t mf_vdec_decode(VideoDec *d, double *out) {
         if (rc == 0) {
             // Those that come after the keyframe but show before it need frames that were not read.
             if (d->from != AV_NOPTS_VALUE && d->next->best_effort_timestamp < d->from) continue;
-            out[0] = d->next->best_effort_timestamp == AV_NOPTS_VALUE ? NAN : (double)d->next->best_effort_timestamp;
+            out[0] = d->untimed || d->next->best_effort_timestamp == AV_NOPTS_VALUE ? NAN : (double)d->next->best_effort_timestamp;
             out[1] = (double)d->next->duration;
             return 1;
         }
@@ -252,7 +255,7 @@ int32_t mf_vdec_seek(VideoDec *d, int64_t ts) {
     AVStream *st = d->fmt->streams[d->stream];
     // FFmpeg cannot seek in animated WebP, and finds nothing more in a JPEG or TGA it has read once, so
     // start again there. A stream without timestamps has no other place that is known.
-    int first = ts == INT64_MIN || !strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, st) || st->start_time == AV_NOPTS_VALUE ||
+    int first = ts == INT64_MIN || !strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, st) || d->untimed ||
                 av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0;
     if (first) {
         char err[64];
