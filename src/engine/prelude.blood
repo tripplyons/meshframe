@@ -111,7 +111,7 @@ local function num(v, n, fname, more)
   bad(n, fname, 'number expected, got ' .. kindof(v, more))
 end
 
-local colors = {}
+local colors = {none = {0, 0, 0, 0}}
 local function hexcolor(s)
   local h = s:match('^#?(%x+)$')
   if h and #h < 5 and #s == #h + 1 then h = h:gsub('%x', '%0%0') end
@@ -195,6 +195,23 @@ function D.add_svg_shape(name, id, around, x0, y0, x1, y1, r, g, b, a, r2, g2, b
   end
   list[#list + 1] = {id = id ~= '' and id or nil, index = #list + 1, x = (x0 + x1) / 2, y = (y0 + y1) / 2, w = x1 - x0, h = y1 - y0, groups = inside,
     fill = a > 0 and {r = r, g = g, b = b, a = a} or nil, stroke = a2 > 0 and {r = r2, g = g2, b = b2, a = a2} or nil, strokeWidth = width}
+end
+-- The shapes of an SVG in runs, for when parts of it are drawn as elements of their own: {id, from, to}
+-- each, without an id for what lies between those that `wanted` names.
+function D.svg_runs(name, wanted)
+  local shapes, groups, runs, met = media[name].parts, svg_groups[name], {}, {}
+  for i, p in ipairs(shapes) do
+    local id = wanted[p.id] and p.id or wanted[i] and i or nil
+    for k = #p.groups, 1, -1 do
+      local g = groups[p.groups[k]].id
+      if not id and wanted[g] then id = g end
+    end
+    local last = runs[#runs]
+    if last and last[1] == id then last[3] = i else runs[#runs + 1] = {id, i, i} end
+    if id then met[id] = true end
+  end
+  for id in pairs(wanted) do if #shapes > 0 and not met[id] then return nil, "'" .. name .. "' has no part '" .. tostring(id) .. "' to make a layer of" end end
+  return runs
 end
 function base.media(name)
   local m = media[str(name, 1, 'media')]
@@ -1063,7 +1080,7 @@ local function morph_target(m, to)
   error(format("image: '%s' has no part '%s' to morph into; it has %s, and shapes 1 to %d", from, tostring(id), names_of(ids), #list), 4)
 end
 -- Writes the changes to `out`, as draw_svg reads them, and returns the box around what is drawn.
-local function part_looks(m, parts, u, out)
+local function part_looks(m, parts, u, out, only)
   local shapes, groups = m.parts, svg_groups[m.name]
   -- The file cannot be read, and drawing it says why.
   if #shapes == 0 then return 0, 0, m.w, m.h end
@@ -1095,6 +1112,7 @@ local function part_looks(m, parts, u, out)
       end
     end
   else error('image needs parts = {name = {fill = "accent"}} or a function', 3) end
+  if only then for i = 1, #shapes do if i < only[2] or i > only[3] then own[i] = {opacity = 0} end end end
   local x0, y0, x1, y1 = 0, 0, m.w, m.h
   local written, plain_map = {}, {1, 0, 0, 1, 0, 0}
   local function add(...) for i = 1, select('#', ...) do out[#out + 1] = (select(i, ...)) end end
@@ -1149,7 +1167,8 @@ local function part_looks(m, parts, u, out)
   end
   return floor(x0), floor(y0), math.ceil(x1), math.ceil(y1)
 end
-local IMAGE = {loop = 1, crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1}
+-- only_ is a run of shapes: the rest is not drawn.
+local IMAGE = {loop = 1, crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1, only_ = 1}
 local FITS = {cover = 1, contain = 1, stretch = 1}
 -- An image or a video frame with its top left corner at (x, y). Without w or h it keeps its shape.
 -- crop = {x, y, w, h} shows that part, in the image's own pixels.
@@ -1199,7 +1218,7 @@ function canvas.image(g, name, x, y, w, h, o)
   if m.parts then
     look = {0, 0, 0, 0}
     if o.parts ~= nil then
-      local x0, y0, x1, y1 = part_looks(m, o.parts, g.since or g.lt, look)
+      local x0, y0, x1, y1 = part_looks(m, o.parts, g.since or g.lt, look, o.only_)
       -- Parts that leave the picture still show, as far as the frame goes.
       if cw >= m.w - 0.01 and ch >= m.h - 0.01 and n('radius', 0) <= 0 then
         local kx, ky = w / cw, h / ch

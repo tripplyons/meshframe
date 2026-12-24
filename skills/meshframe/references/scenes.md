@@ -139,14 +139,16 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | Option | Meaning |
 | --- | --- |
 | `x`, `y`, `scale`, `rotation`, `opacity` | Number or function. Rotation is in degrees |
+| `pivot` | The point that it turns and grows around, `{x, y}` from its middle: `{0, 300}` is 300 px below it |
 | `at` | When it appears |
-| `hold` or `out` | How long it stays, or when it goes. To the end of the scene unless given |
+| `hold` or `out` | How long it stays, or when it goes. To the end of the scene and through its transition unless given |
 | `enter`, `exit` | `false`, `'none'`, `'fade'`, `'up'`, `'down'`, `'left'`, `'right'`, `'pop'`, `'spring'`, `'grow'`, `'zoom'`, `'far'`, `'slam'`, `'drop'`, `'spin'`, `'swing'`, `'blur'`, `'draw'` (strokes). With a length: `{'grow', time = 0.3}` |
 | `z` | Depth, from -900 (near) up. Shifts and scales with the camera |
 | `float`, `pulse`, `sway`, `spin` | Constant motion. Use sparingly |
 | `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
 | `effects` | A list such as `{{type = 'blur', radius = 8}}`; see [Effect chains](#effect-chains) |
 | `blend` | `normal`, `add`, `multiply`, `screen`, `darken`, `lighten`, `difference`, `overlay`, `color_dodge`, `color_burn`, `soft_light`, `hard_light`, `exclusion`, `subtract` (from what is below), `color` (its hue over the light and dark below), `luminosity` (the reverse) |
+| `fill`, `stroke`, `color` | A theme color by name, `'#rgb'` to `'#rrggbbaa'`, or `'none'` |
 | `matte` | What cuts it, drawn by a function; see [Mattes](#mattes) |
 | `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
 
@@ -164,10 +166,11 @@ type, a picture seen through a moving shape, and a hole in a card are all this:
 ```lua
 s:video('sea.mp4', {matte = function(m) m:hero('TIDE', {size = 600}) end})
 s:rect{w = 1500, h = 600, fill = 'panel', matte = {function(m) m:hero('OPEN', {size = 420}) end, blend = 'cut'}}
-s:group({effects = {'sticker'}}, function(g)          -- effects of a group go around what is left
-  g:draw(waves, {matte = function(m) m:shape('star', {w = 900, h = 900, spin = 20}) end})
-end)
+s:draw(waves, {matte = {function(m) m:shape('star', {w = 900, h = 900, spin = 20}) end, effects = {'sticker'}}})
 ```
+
+An element's own `effects` change it before it is cut. The matte's `effects` come after, around what is left: a
+solid side, an outline, or a shadow for type with a picture in it.
 
 `blend` is `mask` (default), `cut` (hides what the matte covers), `mask_light`, or `cut_light` (by how light the
 matte is and not how opaque). Times in it start from the element's. The matte does not follow the element when
@@ -491,6 +494,16 @@ g:image(logo, 460, 140, 1000, nil, {parts = {ring = {morph = {'heart', mf.ease('
 
 A shape of the same file still shows itself; hide it with `opacity = 0`. To morph a group, morph each of
 its shapes.
+
+`layers` makes elements of some parts, between the rest of the drawing, with the options of every element:
+
+```lua
+s:image('metronome.svg', {w = 900, parts = inks, layers = {      -- the arm swings behind the door that is drawn after it
+  arm = {pivot = {400, 720}, rotation = function() return 27 * cos(pi * t) end, effects = {{type = 'trail'}}},
+}})
+```
+
+There, `pivot` is in the SVG's units too, and `x` and `y` are in pixels.
 
 Text in an SVG must be turned into paths first. Filters and embedded images are errors.
 

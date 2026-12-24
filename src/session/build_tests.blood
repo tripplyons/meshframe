@@ -298,6 +298,47 @@ test "mattes cut elements and groups, the same on the GPU and the CPU" {
     }
 }
 
+priv const ELEMENTS: str = r#"
+mf.project{width = 1024, height = 576, fps = 10}
+local function scene(o, fn) o.duration, o.color, o.camera = 1, '#000', false; mf.scene(o, fn) end
+-- It lasts as long as the scene, so it is still there while the next one opens.
+scene({}, function(s) s:rect{x = -300, w = 200, h = 200, fill = '#f00', hold = 1} end)
+-- A bar that turns around its foot.
+scene({transition = {'through', duration = 0.8, sound = false, matte = function(m) m:rect{x = 400, w = 100, h = 600} end}}, function(s)
+  s:rect{w = 20, h = 200, fill = '#f00', pivot = {0, 100}, rotation = 90}
+end)
+-- An effect after the matte moves what it left.
+scene({}, function(s) s:rect{w = 600, h = 200, fill = '#f00', matte = {function(m) m:rect{w = 200, h = 200} end, effects = {{type = 'transform', x = 100}}}} end)
+-- The middle one of three shapes moves, between the others.
+local bars = mf.import('bars.svg')
+scene({}, function(s) s:image(bars, {w = 300, layers = {b = {x = 60}}}) end)
+"#
+
+test "elements turn around a pivot, last through a transition and have layers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_layers") { dir =>
+            std.sys.Fs.write("$dir/bars.svg", std.bytes.of_str("<svg viewBox=\"0 0 30 10\"><rect width=\"10\" height=\"10\" fill=\"#f00\"/><g id=\"b\"><rect x=\"10\" width=\"10\" height=\"10\" fill=\"#0f0\"/></g><rect x=\"20\" width=\"10\" height=\"10\" fill=\"#f00\"/></svg>"))?
+            let s = Session.new()
+            let r = build_text(mut s, ELEMENTS.replace("bars.svg", "$dir/bars.svg"))
+            assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+            let want: Vec<(f64, i64, i64, i64)> = [(1.2, 288, 112, 311), (1.6, 387, 512, 711), (2.5, 288, 512, 711)]
+            for w in want {
+                let img = s.render_frame(w.0, 1024, 576)
+                let at = columns(img, w.1)
+                assert "${w.0} ${(at.0 - w.2).abs() <= 1} ${(at.1 - w.3).abs() <= 1} $at" == "${w.0} true true $at"
+                assert same_on_gpu(mut s, w.0, img)
+            }
+            // Red, clear where the green one was, green, and red over the rest of it.
+            let img = s.render_frame(3.5, 1024, 576)
+            let seen = ""
+            for x in [400i64, 480, 540, 580] { seen = "$seen${img.px[img.at(x, 288)]} ${img.px[img.at(x, 288) + 1]}  " }
+            assert seen == "255 0  0 0  0 255  255 0  "
+            assert s.evaluator.errors().is_empty()
+            s.close()
+        }?
+    }
+}
+
 priv const ADJUSTED: str = r#"
 mf.project{width = 1024, height = 576, fps = 10}
 local function field(s) s:rect{w = 1100, h = 600, fill = '#c00'} end
@@ -582,7 +623,7 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'sticker', wide = 3}}}) end)", "effects[1]: 'sticker' has no option 'wide'; it takes color, lift, shadow, width")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'branch', effects = {{type = 'fill'}}, into = 3}}}) end)", "a branch has no option 'into'; use effects, from, blend, mix")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = 'x'} end)", "line 2: write matte = function(m)")
-            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = {function(m) end, mode = 'cut'}} end)", "line 2: a matte has no option 'mode'; use blend")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = {function(m) end, mode = 'cut'}} end)", "line 2: a matte has no option 'mode'; use blend, effects")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = {function(m) end, blend = 'out'}} end)", "matteBlend: out; use mask, cut, mask_light, cut_light")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:adjust('blur') end)", "line 2: write s:adjust({{type = 'saturation'")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:adjust({{type = 'blur'}}, {glow = 1}) end)", "line 2: s:adjust takes its effects first, so it has no option 'glow'")

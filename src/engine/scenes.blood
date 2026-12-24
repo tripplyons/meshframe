@@ -362,9 +362,9 @@ end
 local function read_matte(matte)
   local how = {}
   if type(matte) == 'table' then how, matte = matte, matte[1] end
-  for k in pairs(how) do if k ~= 1 and k ~= 'blend' then fail("a matte has no option '" .. tostring(k) .. "'; use blend") end end
+  for k in pairs(how) do if k ~= 1 and k ~= 'blend' and k ~= 'effects' then fail("a matte has no option '" .. tostring(k) .. "'; use blend, effects") end end
   if type(matte) ~= 'function' then fail("write matte = function(m) m:hero('TIDE') end, or matte = {function(m) ... end, blend = 'cut'}") end
-  return matte, how.blend
+  return matte, how.blend, how.effects
 end
 
 -- Elements that are not seen themselves: a matte, or the map of an effect.
@@ -395,7 +395,7 @@ local function link_maps(list)
 end
 
 -- Places a clip. `spec` holds its own properties, and `o` the options of every element:
--- x y z scale rotation opacity, at out, enter exit, float pulse sway, glow shadow tilt, effects, matte.
+-- x y z scale rotation pivot opacity, at out, enter exit, float pulse sway, glow shadow tilt, effects, matte.
 local function element(b, spec, o)
   if type(o) ~= 'table' then fail('options must be a table like {x = 0, at = 1}') end
   o = copy(o)
@@ -412,6 +412,8 @@ local function element(b, spec, o)
   end
   local start = b.start + at
   local stop = out and b.start + out or b.stop
+  -- What lasts until the scene ends stays while the next one comes in, as it does without an end.
+  if stop and not exit and abs(stop - b.scene.finish) <= 1 / mf.fps then stop = b.stop end
   if exit and not stop then stop = b.scene.finish end
   if stop and stop <= start then
     fail(format('this element is gone before it appears: at = %g, but it ends %g s after its scene or group starts', at, stop - b.start))
@@ -488,6 +490,11 @@ local function element(b, spec, o)
       end}
     end
   end
+  local pivot = take(o, 'pivot')
+  if pivot ~= nil then
+    if type(pivot) ~= 'table' or pivot[1] == nil or pivot[2] == nil then fail('pivot is a place from the middle of the element: pivot = {0, 300}') end
+    spec.anchorX, spec.anchorY = pivot[1], pivot[2]
+  end
   for k, v in pairs(o) do spec[k] = v end
   spec.x, spec.y, spec.scale, spec.rotation, spec.opacity = x:done(), y:done(), size:done(), turn:done(), seen:done()
   if #fx > 0 then
@@ -498,9 +505,14 @@ local function element(b, spec, o)
   end
   if spec.parent == nil then spec.parent = b.holder end
   if matte then
-    local draw, blend = read_matte(matte)
-    -- A group beside the element, so what moves one leaves the other where it is.
-    spec.matte, spec.matteBlend = aside(b, b.holder, start, stop, early, draw), blend
+    local draw, blend, after = read_matte(matte)
+    if after then
+      -- Effects on what is left are those of a group around it, which then fades and blends as one.
+      if spec.kind == 'adjustment' then fail('the matte of s:adjust takes no effects; give s:adjust a longer list') end
+      local g = element(b, {kind = 'group', parent = spec.parent}, {at = at, out = stop and stop - b.start, effects = after, blend = take(spec, 'blend')})
+      g.opacity, spec.opacity, spec.parent = spec.opacity, 1, g
+    end
+    spec.matte, spec.matteBlend = aside(b, spec.parent, start, stop, early, draw), blend
   end
   if spec.effects then draw_maps(b, spec.effects, b.holder, start, stop, early) end
   spec.start, spec.stop, spec.early = start, stop, early
@@ -617,7 +629,7 @@ function B.image(b, m, o)
   local w, h = take(o, 'w'), take(o, 'h')
   local radius = take(o, 'radius')
   local fit = o.fit or 'cover'
-  local parts = take(o, 'parts')
+  local parts, layers, only = take(o, 'parts'), take(o, 'layers'), take(o, 'only_')
   local denoise = take(o, 'denoise')
   local audio, gain = take(o, 'audio', denoise and true), take(o, 'gain')
   if not D.denoise_amount(denoise) then fail(D.bad_denoise) end
@@ -633,12 +645,31 @@ function B.image(b, m, o)
     if ratio > fw / fh then shown_w = fw; shown_h = fw / ratio else shown_h = fh; shown_w = fh * ratio end
   end
   if not w and not h then w = fw; h = fh elseif not h then h = w / ratio elseif not w then w = h * ratio end
+  if layers ~= nil then
+    -- Parts that are elements of their own, among the rest of the drawing: {arm = {rotation = lean, pivot = {400, 720}}}.
+    if m.path:lower():sub(-4) ~= '.svg' or type(layers) ~= 'table' then fail("layers is a table with options for parts of an SVG: layers = {arm = {rotation = 20}}") end
+    local runs, why = D.svg_runs(m.name, layers)
+    if not runs then fail(why) end
+    return B.group(b, o, function(g)
+      for _, run in ipairs(runs) do
+        local own = copy(layers[run[1]] or {})
+        own.enter = own.enter or 'none'
+        own.w, own.h, own.fit, own.radius, own.parts, own.only_ = w, h, fit, radius, own.parts or parts or {}, run
+        if own.pivot then
+          -- In the file's own units, as those of parts are.
+          local k = fit == 'cover' and max(w / m.width, h / m.height) or min(w / m.width, h / m.height)
+          own.pivot = {(own.pivot[1] - m.width / 2) * k, (own.pivot[2] - m.height / 2) * k}
+        end
+        B.image(g, m, own)
+      end
+    end)
+  end
   if parts ~= nil then
     if audio then fail('a picture with parts has no sound') end
     -- Changing parts of an SVG is drawing.
     if m.path:lower():sub(-4) ~= '.svg' then fail("'" .. m.name .. "' is not an SVG, so it has no parts") end
     o.fit = nil
-    local e = B.draw(b, function(g) g:image(m.name, g.cx - w / 2, g.cy - h / 2, w, h, {fit = fit, radius = radius, parts = parts}) end, o)
+    local e = B.draw(b, function(g) g:image(m.name, g.cx - w / 2, g.cy - h / 2, w, h, {fit = fit, radius = radius, parts = parts, only_ = only}) end, o)
     e.width_, e.height_ = w, h
     return e
   end
@@ -1329,7 +1360,8 @@ function mf.scene(o, fn)
   }
   if s.enter and s.enter.z.matte then
     -- In the frame's space, and there only during the transition: at other times nothing cuts the scene.
-    local draw, blend = read_matte(s.enter.z.matte)
+    local draw, blend, after = read_matte(s.enter.z.matte)
+    if after then fail("a transition's matte takes no effects; give them to z.effects") end
     local T = s.enter.duration
     local at, stop = max(0, s.start - T / 2), s.start + T / 2
     s.stage.matte, s.stage.matteBlend = aside(b, nil, at, stop, false, draw, function() return clamp((t - s.start) / T + 0.5) end), blend

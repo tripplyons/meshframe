@@ -9,7 +9,7 @@ are relative to the object's origin; positive y points down. The clip origin
 starts at the frame center. `fill`, `stroke`, `strokeWidth`, and `fillRule`
 control paint. The default stroke is 2 pixels. `strokeLinecap` chooses
 `butt`, `round`, or `square`; `strokeLinejoin` chooses `miter`, `round`, or
-`bevel`. `strokeMiterLimit` limits sharp corners. Use `#00000000` for
+`bevel`. `strokeMiterLimit` limits sharp corners. Use `none` for
 transparent paint. A nonempty `path` overrides the procedural `shape`.
 
 `path.import drawing.svg V2 0 4` creates one editable clip per SVG element,
@@ -47,7 +47,7 @@ also limits raster dimensions and work, and reports excessive geometry in
 Animate numeric properties with the usual keyframes, expressions, or signals:
 
 ```sh
-meshframe-cli clip.add path V2 0 4 drawing 'props={"shape":"path","path":"M -120 0 Q 0 -120 120 0","fill":"#00000000","stroke":"#65d5d0","strokeWidth":4}'
+meshframe-cli clip.add path V2 0 4 drawing 'props={"shape":"path","path":"M -120 0 Q 0 -120 120 0","fill":"none","stroke":"#65d5d0","strokeWidth":4}'
 meshframe-cli prop.key drawing trimEnd 0 0
 meshframe-cli prop.key drawing trimEnd 2 1 ease-in-out
 meshframe-cli effect.add drawing drop_shadow

@@ -424,7 +424,7 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
   local glass = {at = s:beat(8.6), hold = s:beat(3.8), enter = 'none', x = function() return lerp(-1400, 1400, roll()) end, y = function() return lerp(120, -80, roll()) end}
   local function on_glass(o) for k, v in pairs(glass) do o[k] = v end return o end
   s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 390, zoom = 1.8}}, on_glass{matte = function(m) m:circle{r = 380, fill = WHITE} end})
-  s:circle(on_glass{r = 380, fill = '#00000000', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
+  s:circle(on_glass{r = 380, fill = 'none', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
   for i = 1, 9 do letter_frame(s, i, s:beat(13.25 + (i - 1) * 0.25)) end
 end)
 
@@ -437,36 +437,18 @@ mf.scene({name = 'metronome', bars = 2, color = GREEN, camera = false, transitio
   local function now() return prints[clamp(floor((t - s.start) / mf.beat(1) + 0.001) - 3, 1, 4)] end
   -- It leans from side to side, and is as far as it goes on each beat.
   local function lean() local b = (t - s.start) / mf.beat(1); return b < 4 and 27 or 27 * cos(pi * b) end
-  -- `piece` is the group to show.
-  local function parts(piece)
-    return function(p, u)
-      local u = t - s.start
-      if not piece[p.id] and not (piece.back and p.index > 2 and p.index < 10) then return {opacity = 0} end
-      local look = {}
-      if u < inked then
-        -- Two shapes to a beat.
-        look = {to = settle(u - (p.index - 1) * mf.beat(0.25), 0.5), fillOpacity = 0, stroke = WHITE}
-      else
-        local c = now()
-        local ink = ({body = c[2], face = c[3], weight = c[4], door = c[5], dial = c[6], foot = c[4], rod = c[5]})[p.id]
-        look = ink and {fill = ink, strokeWidth = 0} or {stroke = c[5]}
-      end
-      return look
-    end
+  local function parts(p, u)
+    -- Two shapes to a beat.
+    if u < inked then return {to = settle(u - (p.index - 1) * mf.beat(0.25), 0.5), fillOpacity = 0, stroke = WHITE} end
+    local c = now()
+    local ink = ({body = c[2], face = c[3], weight = c[4], door = c[5], dial = c[6], foot = c[4], rod = c[5]})[p.id]
+    return ink and {fill = ink, strokeWidth = 0} or {stroke = c[5]}
   end
   s:draw(function(g, u) field(g, u < inked and GREEN or now()[1], g.cx, g.cy, g.w, g.h, u < inked and 'grain' or 'dots') end)
-  local function layer(piece, o)
-    o = o or {}
-    o.parts, o.x, o.y, o.w, o.enter, o.fit = parts(piece), o.x or 400, o.y or 0, 920, 'none', false
-    s:image(metronome, o)
-  end
-  local shadow = {type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}
-  layer({back = true, body = true, face = true}, {effects = {shadow}})
-  -- The arm turns about a point this far below the middle of the drawing.
-  local below = 310
-  layer({arm = true, rod = true, weight = true}, {effects = {{type = 'trail', count = 7, gap = 0.035, fade = 0.3}}, rotation = lean,
-    x = function() return 400 + below * sin(lean() * pi / 180) end, y = function() return below - below * cos(lean() * pi / 180) end})
-  layer({door = true, dial = true, foot = true})
+  s:image(metronome, {x = 400, w = 920, parts = parts, layers = {
+    back = {effects = {{type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}}},
+    arm = {rotation = lean, pivot = {400, 720}, effects = {{type = 'trail', count = 7, gap = 0.035, fade = 0.3}}},
+  }})
   say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = WHITE, at = s:beat(1), hold = inked - s:beat(1), enter = {'mask', by = 'word', time = 0.4}})
   say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = function() return now()[5] end, at = inked})
   say(s, 'keeps time.', {y = 425, size = 132, tracking = -5, color = function() return now()[5] end, at = inked})
@@ -479,8 +461,7 @@ mf.scene({name = 'words', bars = 2, color = WHITE, camera = false}, function(s)
   -- Word, field, where it begins and ends in beats, columns of the mesh, side color.
   local words = {{'Words', BLUSH, 0, 2, 5, GREEN}, {'hold', INK, 2, 4, 4, ORANGE}, {'the', SKY, 4, 5, 4, INK}, {'band.', WHITE, 5, 8, 6, ORANGE}}
   for i, w in ipairs(words) do
-    -- The last one stays while the next scene opens.
-    local at, hold = s:beat(w[3]), i < #words and s:beat(w[4] - w[3]) or nil
+    local at, hold = s:beat(w[3]), s:beat(w[4] - w[3])
     s:draw(function(g) field(g, w[2], g.cx, g.cy, g.w, g.h, i % 2 == 1 and 'dots' or 'grain') end, {at = at, hold = hold})
     local function ago() return t - s.start - at end
     local function picture(g, u)
@@ -490,9 +471,7 @@ mf.scene({name = 'words', bars = 2, color = WHITE, camera = false}, function(s)
       mesh(g, 1.5 + i + step + settle(u - step * mf.beat(1), 0.4), 1.5 + 0.12 * u, wide, wide * 9 / 16, nil, 0, true)
     end
     local function word(m) m:hero(w[1], {size = 1000, tracking = -40, y = -20, enter = 'none', fit = 0.9, scale = function() return 1 + 0.12 * (1 - settle(ago(), 0.5)) end}) end
-    s:group({at = at, hold = hold, effects = {{type = 'block', length = function() return 80 * settle(ago(), 0.5) end, angle = 38, color = w[6], color2 = SHADE[w[6]]}}}, function(g)
-      g:draw(picture, {matte = word})
-    end)
+    s:draw(picture, {at = at, hold = hold, matte = {word, effects = {{type = 'block', length = function() return 80 * settle(ago(), 0.5) end, angle = 38, color = w[6], color2 = SHADE[w[6]]}}}})
   end
 end)
 
