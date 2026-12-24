@@ -238,11 +238,14 @@ void mf_vdec_take(VideoDec *d) {
     av_frame_move_ref(d->cur, d->next);
 }
 
-void mf_vdec_seek(VideoDec *d, int64_t ts) {
+// Returns whether it went back to the first frame.
+int32_t mf_vdec_seek(VideoDec *d, int64_t ts) {
+    AVStream *st = d->fmt->streams[d->stream];
     // FFmpeg cannot seek in animated WebP, and finds nothing more in a JPEG or TGA it has read once, so
-    // start again there.
-    if (!strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, d->fmt->streams[d->stream]) ||
-        av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+    // start again there. A stream without timestamps has no other place that is known.
+    int first = !strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, st) || st->start_time == AV_NOPTS_VALUE ||
+                av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0;
+    if (first) {
         char err[64];
         AVFormatContext *again = open_input(d->fmt->url, d->fps, err, sizeof err);
         if (again) {
@@ -253,6 +256,7 @@ void mf_vdec_seek(VideoDec *d, int64_t ts) {
     avcodec_flush_buffers(d->codec);
     av_frame_unref(d->cur);
     av_frame_unref(d->next);
+    return first;
 }
 
 // Timestamp of the last known keyframe at or before ts; NaN when the index has none.
