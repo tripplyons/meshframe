@@ -87,9 +87,17 @@ fn Canvas.all(c: Canvas) -> mf.render.Bounds { mf.render.Bounds { x1: c.w, y1: c
 pub struct PendingFrame {
     image: mf.render.Image
     gpu: Option<mf.render.GpuFrame>
+    /// What the GPU leaves are planes.
+    planes: bool
     moments: Vec<f64>
     w: i64
     h: i64
+}
+
+/// A frame for a video encoder: the Y, U and V planes when the GPU made them, else RGBA.
+pub struct VideoFrame {
+    pub px: Vec<u8>
+    pub planes: bool
 }
 
 /// One moment of a clip that leaves a trail.
@@ -203,15 +211,17 @@ pub fn FrameRenderer.render(mut r: FrameRenderer, mut e: Evaluator, mut cache: m
 pub fn FrameRenderer.prepare(mut r: FrameRenderer) needs { mf.native.Machine } { r.gpu.open() }
 
 /// Starts one of a run of frames: the mean of up to 256 moments. The GPU may draw it while the
-/// caller does something else. Frames finish in the order they began.
-pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move moments: Vec<f64>, w: i64, h: i64) -> PendingFrame needs { mf.native.Machine } {
+/// caller does something else. Frames finish in the order they began. With `planes`, the GPU also turns
+/// it into the planes of a video, for `finish_video`; both sides must be even.
+pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move moments: Vec<f64>, w: i64, h: i64, planes: bool = false) -> PendingFrame needs { mf.native.Machine } {
     if !needs_cpu(e) && r.gpu.begin() {
         let drawn = r.draw_moments(mut e, mut cache, moments, w, h)
-        if r.gpu.submit(drawn) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), moments, w, h } }
+        if planes { if drawn is .Some(s) { drawn = r.gpu.planes(s) } }
+        if r.gpu.submit(drawn) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), planes, moments, w, h } }
         // Kept layers may hold pixels that were never drawn.
         r.clear()
     }
-    PendingFrame { image: r.average(mut e, mut cache, moments, w, h), gpu: .None, moments, w, h }
+    PendingFrame { image: r.average(mut e, mut cache, moments, w, h), gpu: .None, planes: false, moments, w, h }
 }
 
 /// Records every moment and their mean, all in one GPU frame, so that they share scratch memory.
@@ -239,14 +249,24 @@ priv fn FrameRenderer.average(mut r: FrameRenderer, mut e: Evaluator, mut cache:
 pub fn FrameRenderer.finish(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move p: PendingFrame) -> mf.render.Image needs { mf.native.Machine } {
     let .Some(f) = std.mem.replace(mut p.gpu, .None) else { return p.image }
     let out = mf.render.Image.new(p.w, p.h)
-    if r.gpu.finish(f, mut out) { return out }
+    if r.gpu.finish(f, mut out.px) { return out }
     r.clear()
     r.average(mut e, mut cache, p.moments, p.w, p.h)
 }
 
+/// Waits for a frame that began with `planes`. If the GPU failed, the CPU draws it again, in RGBA.
+pub fn FrameRenderer.finish_video(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move p: PendingFrame) -> VideoFrame needs { mf.native.Machine } {
+    if !p.planes { return VideoFrame { px: r.finish(mut e, mut cache, p).px, planes: false } }
+    let .Some(f) = std.mem.replace(mut p.gpu, .None) else { return VideoFrame { px: [], planes: true } }
+    let px = Vec.zeroed_u8(mf.render.plane_bytes(p.w, p.h))
+    if r.gpu.finish(f, mut px) { return VideoFrame { px, planes: true } }
+    r.clear()
+    VideoFrame { px: r.average(mut e, mut cache, p.moments, p.w, p.h).px, planes: false }
+}
+
 /// Lets go of a frame that is no longer wanted.
 pub fn FrameRenderer.discard(mut r: FrameRenderer, move p: PendingFrame) needs { mf.native.Machine } {
-    let none = mf.render.Image.new(0, 0)
+    let none: Vec<u8> = []
     if std.mem.replace(mut p.gpu, .None) is .Some(f) { let _ = r.gpu.finish(f, mut none) }
 }
 

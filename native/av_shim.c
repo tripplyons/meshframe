@@ -9,6 +9,7 @@
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -624,12 +625,23 @@ static int send_frame(Mp4 *m, AVCodecContext *enc, AVStream *st, AVFrame *frame,
     }
 }
 
-int32_t mf_mp4_video(Mp4 *m, const uint8_t *rgba, size_t size, int64_t index, char *err, size_t n) {
-    if (size < (size_t)m->rgba->width * m->rgba->height * 4) return 0;
-    av_frame_make_writable(m->vframe);
-    m->rgba->data[0] = (uint8_t *)rgba;
-    m->rgba->linesize[0] = m->rgba->width * 4;
-    int rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
+// `px` holds the Y, U and V planes one after the other when `planes` is not 0, else RGBA.
+int32_t mf_mp4_video(Mp4 *m, const uint8_t *px, size_t size, int32_t planes, int64_t index, char *err, size_t n) {
+    size_t w = (size_t)m->rgba->width, h = (size_t)m->rgba->height;
+    if (size < (planes ? w * h * 3 / 2 : w * h * 4)) {
+        set_err(err, n, "the frame is too small", "", 0);
+        return 0;
+    }
+    int rc = av_frame_make_writable(m->vframe);
+    if (rc >= 0 && planes) {
+        const uint8_t *from[4] = {px, px + w * h, px + w * h * 5 / 4};
+        const int rows[4] = {(int)w, (int)w / 2, (int)w / 2};
+        av_image_copy(m->vframe->data, m->vframe->linesize, from, rows, AV_PIX_FMT_YUV420P, (int)w, (int)h);
+    } else if (rc >= 0) {
+        m->rgba->data[0] = (uint8_t *)px;
+        m->rgba->linesize[0] = (int)w * 4;
+        rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
+    }
     if (rc < 0) {
         set_err(err, n, "cannot convert frame colors", "", rc);
         return 0;

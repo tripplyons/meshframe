@@ -29,7 +29,7 @@ priv fn furthest(a: Image, b: Image) -> i64 {
 priv fn read(mut g: Gpu, s: Option<Surface>) -> Image needs { mf.native.Metal, mf.native.Mem } {
     let .Some(f) = g.submit(s) else { return Image.new(0, 0) }
     let out = Image.new(f.canvas.w, f.canvas.h)
-    assert g.finish(f, mut out)
+    assert g.finish(f, mut out.px)
     out
 }
 
@@ -52,6 +52,35 @@ test "layers of nearly the same size share a buffer" {
         let small = g.scratch(40, 30)
         assert g.retired.len() == 1
         let _ = read(mut g, small)
+    }
+}
+
+test "the planes of a video are what swscale makes of the same pixels" {
+    provide { mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        // Y, U and V from swscale, for a color above and one below in a 32x32 picture.
+        let w: i64 = 32
+        let img = Image.new(w, w)
+        for y in 0..w {
+            for x in 0..w {
+                let i = img.at(x, y)
+                let c: [u8; 4] = if y >= 16 { [10, 200, 77, 255] } else if x >= 16 { [0, 0, 255, 255] } else { [255, 0, 0, 255] }
+                for k in 0..4u64 { img.px[i + k] = c[k] }
+            }
+        }
+        if !g.begin() { return }
+        let .Some(s) = g.upload(img) else { return }
+        let planes = g.planes(s)
+        let .Some(f) = g.submit(planes) else { return }
+        let out = Vec.zeroed_u8(plane_bytes(w, w))
+        assert g.finish(f, mut out)
+        let spots: Vec<(i64, i64, [i64; 3])> = [(2, 2, [63, 102, 240]), (28, 2, [32, 240, 118]), (2, 28, [145, 93, 50]), (31, 31, [145, 93, 50])]
+        for spot in spots {
+            let x = spot.0
+            let y = spot.1
+            let at = [y * w + x, w * w + y / 2 * (w / 2) + x / 2, w * w * 5 / 4 + y / 2 * (w / 2) + x / 2]
+            for k in 0..3u64 { assert (out[at[k].to_u64()].to_i64() - spot.2[k]).abs() <= 1 }
+        }
     }
 }
 

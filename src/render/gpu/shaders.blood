@@ -190,6 +190,27 @@ kernel void develop_image(device const ushort4* sum [[buffer(0)]], device uchar4
     uint index = xy.y * p.x + xy.x;
     out[index] = uchar4((uint4(sum[index]) + p.z / 2) / p.z);
 }
+// The Y, U and V planes of a video frame, in BT.709 with limited range. Runs once for each 2x2 pixels.
+// Color is the mean of two pixels across and a wide bicubic filter down, as swscale has it.
+kernel void planes_image(device const uchar4* src [[buffer(0)]], device uchar* out [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    const float weights[4] = {0.4359375f, 0.1203125f, -0.0421875f, -0.0140625f};
+    uint w = p.x, h = p.y, x = xy.x * 2, y = xy.y * 2;
+    for (uint i = 0; i < 4; ++i) {
+        uint index = (y + i / 2) * w + x + i % 2;
+        out[index] = uchar(16.5f + dot(float3(src[index].rgb), luma) * (219.0f / 255));
+    }
+    float3 c = 0;
+    for (int i = 0; i < 4; ++i) {
+        uint above = max(int(y) - i, 0) * w + x, below = min(y + 1 + i, h - 1) * w + x;
+        c += weights[i] * 0.5f * (float3(src[above].rgb) + float3(src[above + 1].rgb) + float3(src[below].rgb) + float3(src[below + 1].rgb));
+    }
+    float light = dot(c, luma);
+    uint at = w * h + xy.y * (w / 2) + xy.x;
+    out[at] = uchar(clamp(128.5f + (c.b - light) / 1.8556f * (224.0f / 255), 16.0f, 240.0f));
+    out[at + w * h / 4] = uchar(clamp(128.5f + (c.r - light) / 1.5748f * (224.0f / 255), 16.0f, 240.0f));
+}
 // Puts a group of drawing commands over the rest, inside a box.
 struct GroupParams {
     uint4 sizes;

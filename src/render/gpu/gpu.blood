@@ -122,10 +122,11 @@ priv const GROW: u64 = 26
 priv const CELLS: u64 = 27
 priv const EXTRUDE: u64 = 28
 priv const PICTURE: u64 = 29
-priv const KERNELS: [str; 30] = [
+priv const PLANES: u64 = 30
+priv const KERNELS: [str; 31] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
-    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image", "find_cells", "extrude_image", "draw_picture",
+    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image", "find_cells", "extrude_image", "draw_picture", "planes_image",
 ]
 
 // Metal itself.
@@ -275,14 +276,14 @@ pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs
     .Some(GpuFrame { commands: r.commands, canvas, retired: std.mem.replace(mut g.retired, []) })
 }
 
-/// Waits for a frame and frees what it used. Copies its pixels to `out` unless that is empty.
+/// Waits for a frame and frees what it used. Copies as many of its bytes to `out` as fit there.
 /// Returns false when the GPU could not finish it.
-pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: Image) -> bool needs { mf.native.Metal, mf.native.Mem } {
+pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return false }
     mf.native.Metal.wait(f.commands)
     let ok = mf.native.Metal.status(f.commands) == 4
     mf.native.Metal.release(f.commands)
-    if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out.px, mf.native.Metal.contents(f.canvas.buffer), f.canvas.bytes()) }
+    if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out, mf.native.Metal.contents(f.canvas.buffer), std.num.min(out.len(), f.canvas.bytes())) }
     for s in f.retired { g.free.push(s) }
     g.free.push(f.canvas)
     let bytes: u64 = 0
@@ -407,6 +408,17 @@ pub fn Gpu.develop(mut g: Gpu, sum: Surface, count: u64) -> Option<Surface> need
     let out = g.scratch(w, sum.h)
     if out is .Some(to) { g.run(DEVELOP, [sum, to], [[word(w), word(sum.h), count.to_u32(), 0]], (w, sum.h), .None) }
     g.retire(sum)
+    out
+}
+
+/// Bytes in the Y, U and V planes of a video frame, whose sides are even.
+pub fn plane_bytes(w: i64, h: i64) -> u64 { (w * h * 3 / 2).to_u64() }
+
+/// The planes of a video frame, one after the other, from an opaque surface, which it retires.
+pub fn Gpu.planes(mut g: Gpu, s: Surface) -> Option<Surface> needs { mf.native.Metal } {
+    let out = g.scratch(s.w, (s.h * 3 + 7) / 8)
+    if out is .Some(to) { g.run(PLANES, [s, to], [[word(s.w), word(s.h), 0, 0]], (s.w / 2, s.h / 2), .None) }
+    g.retire(s)
     out
 }
 

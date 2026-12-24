@@ -133,10 +133,11 @@ much less of the CPU. `frame` and `sheet` use the CPU, on all cores, as does any
 frame the GPU could not finish. Both give the same pixels within rounding,
 usually 1 level per channel.
 
-On the GPU, a frame is one command buffer, with every moment of its motion blur
-and their mean. `threshold` effects still run on the CPU, and so do generators
-that draw text, strokes, or polygons that are not convex, which hands over the
-finished layer. With effects in a generator, it draws only those shapes.
+On the GPU, a frame is one command buffer, with every moment of its motion
+blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`
+effects still run on the CPU, and so do generators that draw text, strokes, or
+polygons that are not convex, which hands over the finished layer. With effects
+in a generator, it draws only those shapes.
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 
