@@ -217,10 +217,11 @@ fail:
     return NULL;
 }
 
-// Decodes one frame into `next`: 1 for a frame, 0 at the end, -1 on an error. out: its timestamp
-// (NaN when it has none) and duration, in timestamp units.
+// Decodes one frame into `next`, past any that are damaged: 1 for a frame, 0 at the end. out: its
+// timestamp (NaN when it has none) and duration, in timestamp units.
 int32_t mf_vdec_decode(VideoDec *d, double *out) {
-    for (;;) {
+    // After the last packet, damaged frames can still come out, but not without end.
+    for (int late = 0; late < 1000;) {
         int rc = avcodec_receive_frame(d->codec, d->next);
         if (rc == 0) {
             // Those that come after the keyframe but show before it need frames that were not read.
@@ -230,9 +231,9 @@ int32_t mf_vdec_decode(VideoDec *d, double *out) {
             return 1;
         }
         if (rc == AVERROR_EOF) return 0;
-        if (rc != AVERROR(EAGAIN)) return -1;
         if (av_read_frame(d->fmt, d->pkt) < 0) {
             avcodec_send_packet(d->codec, NULL);
+            ++late;
             continue;
         }
         if (d->pkt->stream_index == d->stream) {
@@ -241,6 +242,7 @@ int32_t mf_vdec_decode(VideoDec *d, double *out) {
         }
         av_packet_unref(d->pkt);
     }
+    return 0;
 }
 
 // Makes the frame just decoded the current one.
