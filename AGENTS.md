@@ -31,3 +31,11 @@ scripts/test.sh                 # all, before you commit or hand over work
   of them. Use `-k`.
 - Tag a test `@tag("slow")` when it takes more than about a second of all cores. Never leave the slow ones out
   of the last run.
+
+## Merging the work of several agents
+
+- Merge all branches that are ready, then build and run all tests once. Only when that fails, go through the
+  merges to find which one broke it.
+- Do not run the tests again for a branch that fast-forwards: its agent ran them on the same files.
+- When a branch is merged and its agent is done, take its worktree away with `git worktree remove`. Each holds
+  up to 1 GB of build files.
