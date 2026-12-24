@@ -132,7 +132,7 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | `float`, `pulse`, `sway`, `spin` | Constant motion. Use sparingly |
 | `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
 | `effects` | A list such as `{{type = 'blur', radius = 8}}`; see [Effect chains](#effect-chains) |
-| `blend` | `normal`, `add`, `multiply`, `screen`, `darken`, `lighten`, `difference`, `overlay` |
+| `blend` | `normal`, `add`, `multiply`, `screen`, `darken`, `lighten`, `difference`, `overlay`, `color_dodge`, `color_burn`, `soft_light`, `hard_light`, `exclusion`, `subtract` (from what is below), `color` (its hue over the light and dark below), `luminosity` (the reverse) |
 | `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
 
 Later elements draw over earlier ones.

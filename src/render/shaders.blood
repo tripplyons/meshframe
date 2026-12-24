@@ -28,7 +28,41 @@ struct EffectParams {
 uchar4 pack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
 float4 unpack(uchar4 c) { return float4(c) / 255.0f; }
 
+float toneOf(float3 c) { return dot(c, float3(0.3f, 0.59f, 0.11f)); }
+float3 relight(float3 c, float light) {
+    c += light - toneOf(c);
+    float lo = min(c.r, min(c.g, c.b)), hi = max(c.r, max(c.g, c.b));
+    if (lo < 0) c = light + (c - light) * light / (light - lo);
+    if (hi > 1) c = light + (c - light) * (1 - light) / (hi - light);
+    return c;
+}
+// See compositor.blood.
+float compareChannel(float s, float sa, float d, float da, uint mode) {
+    switch (mode) {
+        case 8: return d <= 0 ? 0 : s >= sa ? sa * da : sa * min(da, d * sa / (sa - s));
+        case 9: return d >= da ? sa * da : s <= 0 ? 0 : sa * max(0.0f, da - (da - d) * sa / s);
+        case 10: {
+            if (da <= 0) return 0;
+            float b = d / da;
+            if (s * 2 <= sa) return (sa * b - (sa - 2 * s) * b * (1 - b)) * da;
+            float lit = b <= 0.25f ? ((16 * b - 12) * b + 4) * b : sqrt(b);
+            return (sa * b + (2 * s - sa) * (lit - b)) * da;
+        }
+        case 11: return s * 2 <= sa ? 2 * s * d : sa * da - 2 * (da - d) * (sa - s);
+        case 12: return s * da + d * sa - 2 * s * d;
+        default: return max(0.0f, d * sa - s * da);
+    }
+}
 float4 blend(float4 s, float4 d, uint mode) {
+    if (mode >= 8) {
+        float3 c = 0;
+        if (mode < 14) for (int i = 0; i < 3; ++i) c[i] = compareChannel(s[i], s.a, d[i], d.a, mode);
+        else if (s.a > 0 && d.a > 0) {
+            float3 over = s.rgb / s.a, under = d.rgb / d.a;
+            c = (mode == 14 ? relight(over, toneOf(under)) : relight(under, toneOf(over))) * s.a * d.a;
+        }
+        return float4(s.rgb * (1 - d.a) + d.rgb * (1 - s.a) + c, s.a + d.a * (1 - s.a));
+    }
     switch (mode) {
         case 1: return min(1.0f, s + d);
         case 2: return float4(s.rgb * d.rgb + s.rgb * (1.0f - d.a) + d.rgb * (1.0f - s.a),
@@ -102,11 +136,11 @@ kernel void merge_image(device uchar4* under [[buffer(0)]], device const uchar4*
     float k = as_type<float>(p.w);
     float4 s = unpack(over[index]), d = unpack(under[index]);
     float4 c;
-    if (mode < 8) c = blend(s * k, d, mode);
-    else if (mode == 8) c = d + s * (1 - d.a) * k;
-    else if (mode == 9) c = s * d.a * k + d * (1 - s.a * k);
-    else if (mode == 10) c = d * (1 - (1 - s.a) * k);
-    else if (mode == 11) c = d * (1 - s.a * k);
+    if (mode < 32) c = blend(s * k, d, mode);
+    else if (mode == 32) c = d + s * (1 - d.a) * k;
+    else if (mode == 33) c = s * d.a * k + d * (1 - s.a * k);
+    else if (mode == 34) c = d * (1 - (1 - s.a) * k);
+    else if (mode == 35) c = d * (1 - s.a * k);
     else c = mix(d, s, k);
     under[index] = pack(c);
 }

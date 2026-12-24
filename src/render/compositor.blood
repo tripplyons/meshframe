@@ -5,45 +5,30 @@
 namespace mf.render
 
 @derive(Copy, Eq, Show)
-pub enum Blend { Normal, Add, Multiply, Screen, Darken, Lighten, Difference, Overlay }
+pub enum Blend {
+    Normal, Add, Multiply, Screen, Darken, Lighten, Difference, Overlay
+    ColorDodge, ColorBurn, SoftLight, HardLight, Exclusion, Subtract, Color, Luminosity
+}
+
+/// Every mode with its name. Its place is the number that the GPU and the canvas know it by.
+priv const BLENDS: [(str, Blend); 16] = [
+    ("normal", .Normal), ("add", .Add), ("multiply", .Multiply), ("screen", .Screen), ("darken", .Darken), ("lighten", .Lighten), ("difference", .Difference), ("overlay", .Overlay)
+    ("color_dodge", .ColorDodge), ("color_burn", .ColorBurn), ("soft_light", .SoftLight), ("hard_light", .HardLight), ("exclusion", .Exclusion), ("subtract", .Subtract)
+    ("color", .Color), ("luminosity", .Luminosity)
+]
 
 pub fn parse_blend(s: str) -> Blend {
-    if s == "add" { return .Add }
-    if s == "multiply" { return .Multiply }
-    if s == "screen" { return .Screen }
-    if s == "darken" { return .Darken }
-    if s == "lighten" { return .Lighten }
-    if s == "difference" { return .Difference }
-    if s == "overlay" { return .Overlay }
+    for b in BLENDS { if b.0 == s { return b.1 } }
     .Normal
 }
 
 /// The blend mode with a number of `blend_word`.
-pub fn blend_at(i: u32) -> Blend {
-    match i {
-        1 => .Add
-        2 => .Multiply
-        3 => .Screen
-        4 => .Darken
-        5 => .Lighten
-        6 => .Difference
-        7 => .Overlay
-        _ => .Normal
-    }
-}
+pub fn blend_at(i: u32) -> Blend { if i.to_u64() < BLENDS.len() { BLENDS[i.to_u64()].1 } else { .Normal } }
 
 /// The number the GPU knows a blend mode by.
 fn blend_word(b: Blend) -> u32 {
-    match b {
-        .Normal => 0
-        .Add => 1
-        .Multiply => 2
-        .Screen => 3
-        .Darken => 4
-        .Lighten => 5
-        .Difference => 6
-        .Overlay => 7
-    }
+    for i in 0..BLENDS.len() { if BLENDS[i].1 == b { return i.to_u32() } }
+    0
 }
 
 /// One premultiplied channel over another, in the modes that compare the two colors.
@@ -54,8 +39,38 @@ priv fn compare_channel(s: f32, sa: f32, d: f32, da: f32, mode: Blend) -> f32 {
         .Darken => rest + std.f32.min(s * da, d * sa)
         .Lighten => rest + std.f32.max(s * da, d * sa)
         .Difference => s + d - 2.0 * std.f32.min(s * da, d * sa)
+        .Exclusion => s + d - 2.0 * s * d
+        .Subtract => rest + std.f32.max(0.0, d * sa - s * da)
+        .ColorDodge => rest + if d <= 0.0 { 0.0 } else if s >= sa { sa * da } else { sa * std.f32.min(da, d * sa / (sa - s)) }
+        .ColorBurn => rest + if d >= da { sa * da } else if s <= 0.0 { 0.0 } else { sa * std.f32.max(0.0, da - (da - d) * sa / s) }
+        .HardLight => rest + if s * 2.0 <= sa { 2.0 * s * d } else { sa * da - 2.0 * (da - d) * (sa - s) }
+        .SoftLight => rest + if da > 0.0 { soft_light(s, sa, d / da) * da } else { 0.0 }
         _ => rest + if d * 2.0 <= da { 2.0 * s * d } else { sa * da - 2.0 * (da - d) * (sa - s) }
     }
+}
+
+/// A premultiplied channel over a plain one that is opaque.
+@inline
+priv fn soft_light(s: f32, sa: f32, b: f32) -> f32 {
+    if s * 2.0 <= sa { return sa * b - (sa - 2.0 * s) * b * (1.0 - b) }
+    let lit = if b <= 0.25 { ((16.0 * b - 12.0) * b + 4.0) * b } else { b.sqrt() }
+    sa * b + (2.0 * s - sa) * (lit - b)
+}
+
+@inline
+priv fn tone_of(c: [f32; 3]) -> f32 { 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2] }
+
+/// The hue and saturation of one plain color with the brightness of another, as in the W3C's
+/// compositing rules.
+@inline
+priv fn relight(c: [f32; 3], light: f32) -> [f32; 3] {
+    let by = light - tone_of(c)
+    let out: [f32; 3] = [c[0] + by, c[1] + by, c[2] + by]
+    let lo = std.f32.min(out[0], std.f32.min(out[1], out[2]))
+    let hi = std.f32.max(out[0], std.f32.max(out[1], out[2]))
+    if lo < 0.0 { for i in 0..3u64 { out[i] = light + (out[i] - light) * light / (light - lo) } }
+    if hi > 1.0 { for i in 0..3u64 { out[i] = light + (out[i] - light) * (1.0 - light) / (hi - light) } }
+    out
 }
 
 /// Where a layer goes: its center at (cx, cy), scaled by sx and sy, then turned clockwise by
@@ -111,6 +126,14 @@ priv fn blend_pixel(mut d: [u8], i: u64, sr: f32, sg: f32, sb: f32, sa: f32, mod
             r = sr + dr - sr * dr
             g = sg + dg - sg * dg
             b = sb + db - sb * db
+        }
+        .Color | .Luminosity => if sa > 0.0 && da > 0.0 {
+            let over: [f32; 3] = [sr / sa, sg / sa, sb / sa]
+            let under: [f32; 3] = [dr / da, dg / da, db / da]
+            let mixed = if mode is .Color { relight(over, tone_of(under)) } else { relight(under, tone_of(over)) }
+            r = sr * (1.0 - da) + dr * k + mixed[0] * sa * da
+            g = sg * (1.0 - da) + dg * k + mixed[1] * sa * da
+            b = sb * (1.0 - da) + db * k + mixed[2] * sa * da
         }
         _ => {
             r = compare_channel(sr, sa, dr, da, mode)
@@ -653,7 +676,7 @@ pub enum EffectStep {
     Merge(Merge)
 }
 
-/// How a branch joins what it left: a blend mode, or one of the numbers here.
+/// How a branch joins what it left: a blend mode, or one of the numbers here, which start past those.
 @derive(Copy)
 pub struct Merge {
     pub mode: u32 = 0
@@ -661,15 +684,15 @@ pub struct Merge {
 }
 
 /// Under the picture.
-priv const BEHIND: u32 = 8
+priv const BEHIND: u32 = 32
 /// Only where the picture is.
-priv const INSIDE: u32 = 9
+priv const INSIDE: u32 = 33
 /// The picture, only where the branch is.
-priv const MASK: u32 = 10
+priv const MASK: u32 = 34
 /// The picture, only where the branch is not.
-priv const CUT: u32 = 11
+priv const CUT: u32 = 35
 /// The branch alone.
-priv const REPLACE: u32 = 12
+priv const REPLACE: u32 = 36
 
 priv fn merge_step(p: mf.core.Params) -> Merge {
     let name = p.text("blend")
