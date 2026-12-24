@@ -179,3 +179,45 @@ test "scripts play and denoise the sound of a video" {
         e.close()
     }
 }
+
+test "parts moves the letters and words of a text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        let e = Evaluator.new()
+        let scene = "mf.sound(false)\nmf.scene({name = 'a', duration = 2, camera = false}, function(s)"
+        p.script = "$scene s:text('Ab \u{e4}*c*', {by = 'letter', size = 100, color = '#000000', highlight = '#ff0000', parts = function(p, u) return {y = p.index + u, effects = p.index == 1 and {{type = 'blur', radius = u}} or nil} end}) end)"
+        e.set_project(p)
+        e.set_time(1.0)
+        assert e.errors().is_empty()
+        let said: str = ""
+        let last = -9999.0
+        let count: f64 = 0.0
+        for c in e.project.clips {
+            if !(c.kind is .Text) { continue }
+            said.push(e.text(c.id, "text"))
+            count += 1.0
+            // They stand in a row, each with its own numbers.
+            let x = e.num(c.id, "x", 0.0)
+            assert x > last && x.abs() < 200.0
+            last = x
+            assert (e.num(c.id, "y", 0.0) - (count + 1.0)).abs() < 1e-6
+            assert c.video_effects.len() == if said == "A" { 1 } else { 0 }
+            if said == "A" { assert e.effect_params(c.video_effects[0].id, "blur", .Video).num("radius", 0.0) == 1.0 }
+            assert (e.color(c.id, "color", mf.core.Color {}).r > 0.5) == said.ends_with("c")
+        }
+        assert said == "Ab\u{e4}c"
+        for bad in [
+            ("parts = function() return {fill = 1} end", "a part of a text has no option 'fill'"), ("parts = function() return {y = 'a'} end", "y of a part must be a number"), ("parts = 5", "parts of a text is a function")
+            ("enter = 'rise', parts = {}", "parts moves the pieces itself"), ("by = 'x', parts = {}", "by must be")
+        ] {
+            p.script = "$scene s:text('Ab', {${bad.0}}) end)"
+            e.set_project(p)
+            e.set_time(1.0)
+            e.refresh_outputs()
+            let found = false
+            for x in e.errors() { found = found || x.message.contains(bad.1) }
+            assert found
+        }
+        e.close()
+    }
+}

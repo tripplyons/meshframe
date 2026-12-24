@@ -295,6 +295,8 @@ it. `s:text(str, {role = 'title'})` is the same thing.
   false` to let them run off. `wrap = 900` breaks lines at a width.
 - `enter` also takes text reveals: `'rise'`, `'drop'`, `'mask'`, `'fade'`, `'slide'`, `'pop'`, `'flip'`,
   `'type'`, with `by = 'letter'`, `'word'`, or `'line'`.
+- `parts` moves every letter, word, or line by itself, in place of a reveal; see below. `by` chooses which. Without it,
+  `hero`, `title`, `label`, `number`, and `mono` go by letter, and the rest by word.
 - `*stars*` around words color them with `highlight` (default `accent`).
 - The text can be a function: `s:number(function() return round(100 * sig.level) end)`.
 - `s:stack({{'title', 'One'}, {'body', 'Two', gap = 40}}, {x = -860, align = 'left', gap = 26, stagger = 0.18})`
@@ -302,6 +304,23 @@ it. `s:text(str, {role = 'title'})` is the same thing.
 - `measure('words', {size = 90, font = '...', tracking = -3}).width` gives sizes before you place things.
   It also has `height`, `lines`, `lineHeight`, `capHeight` (of the capitals), `ascent` (from the top of a
   line to its baseline), and `baseline` (from the top of the block to the first baseline).
+
+`parts` works for a text as for an [SVG](#pictures). The function gets a part and the seconds since the text
+appeared, and returns what to change. A table changes single parts, by number or by what they say:
+
+```lua
+s:hero('Tidepool', {parts = function(p, u)              -- letters fall in from the middle outwards, then float
+  local k = mf.spring(clamp(u * 2 - abs(p.index - (p.count + 1) / 2) * 0.15), 0.4)
+  return {y = -300 * (1 - k) + 8 * sin(u * 3 + p.index), turn = 40 * (1 - k), opacity = clamp(k * 2),
+          effects = {{type = 'blur', radius = 20 * (1 - clamp(k))}}}
+end})
+s:title('Ships on Friday', {by = 'word', parts = {Friday = {color = 'accent', scale = 1.1}}})
+```
+
+A part has `index`, `count`, `text`, `line`, and its middle `x`, `y` and size `w`, `h`, in pixels from the middle of the
+text. It takes `x`, `y` (moves), `scale`, `turn`, `opacity`, `color`, and `effects`; which effects it has is read once,
+their numbers in every frame. `enter`, `exit`, `effects`, and the other options still apply to the whole text. Several
+elements need no `parts`: make them in a loop and use its number in `at`, `x`, or an effect.
 
 ## Shapes and drawing
 
