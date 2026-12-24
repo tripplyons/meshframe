@@ -1,7 +1,9 @@
 /// The C libraries: LuaJIT, FreeType and FFmpeg. Handles are raw addresses.
 namespace mf.native
 
-pub extern service Ft {
+/// Shareable, so sound can be mixed while frames are drawn: each evaluator has its own faces, and the
+/// shim locks what they share.
+pub shareable extern service Ft {
     fn open(@ptr path: [u8], index: i64) -> u64 = "mf_font_open"
     fn close(face: u64) = "mf_font_close"
     fn info(face: u64, @ptr mut out: [i64], mut family: [u8]) = "mf_font_info"
@@ -47,7 +49,8 @@ pub shareable extern service Av {
     fn dn_take(d: u64, mut dst: [f32]) = "mf_dn_take"
 }
 
-pub extern service Lua {
+/// Shareable, as each evaluator has its own state, which one thread at a time runs.
+pub shareable extern service Lua {
     fn newstate() -> u64 = "luaL_newstate"
     fn openlibs(l: u64) = "luaL_openlibs"
     fn close(l: u64) = "lua_close"
@@ -85,15 +88,17 @@ pub extern service Lua {
 }
 
 /// Calls to the C library.
-pub extern service Mem {
+pub shareable extern service Mem {
     fn copy_out(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
     fn copy_in(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
     fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod"
+    fn getenv(@ptr name: [u8]) -> u64 = "getenv"
+    fn length(text: u64) -> u64 = "strlen"
 }
 
 /// Everything the engine uses from the machine.
 pub bundle Machine = {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Ft, Av, Lua, Mem, Metal
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, Ft, Av, Lua, Mem, Metal
 }
 
 /// `s` with a NUL at the end, for C. Text after a NUL inside `s` is lost, as in C.
@@ -102,6 +107,18 @@ pub fn c_text(s: str) -> Vec<u8> {
     v.push_str(s)
     v.push_byte(0)
     v
+}
+
+/// An environment variable that is not empty. Nothing here changes them, so any thread may ask, which
+/// `mf.native.Mem` does not allow.
+pub fn env(name: str) -> Option<str> needs { Mem } {
+    let at = Mem.getenv(c_text(name))
+    if at == 0 { return .None }
+    let n = Mem.length(at)
+    if n == 0 { return .None }
+    let v = Vec.filled<u8>(n, 0)
+    Mem.copy_out(mut v, at, n)
+    .Some(std.text.from_utf8_lossy(v))
 }
 
 /// The text before the first NUL.

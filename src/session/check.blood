@@ -113,9 +113,52 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
     s.check_project(o)
 }
 
+/// What the sound of a project measures, and the errors on the way.
+struct Heard {
+    analysis: mf.audio.Analysis
+    errors: Vec<str>
+}
+
+/// Mixes the whole project with an evaluator of its own, so that frames can be drawn at the same
+/// time. None when it has no sound.
+fn hear(p: mf.model.Project) -> Option<Heard> needs { mf.native.Machine } {
+    let e = mf.engine.Evaluator.new()
+    e.set_project(p)
+    let end = e.project.duration()
+    let audible = false
+    for c in e.project.clips {
+        if e.project.track_index(c.track) is .Some(i) && e.project.tracks[i].kind == .Audio && !e.project.tracks[i].muted { audible = true }
+    }
+    let heard: Option<Heard> = .None
+    if audible && end > 0.0 {
+        let cache = mf.media.MediaCache.new(FRAME_BUDGET)
+        let analysis = measure_mix(mut e, mut cache, 0.0, end, mf.audio.AnalysisOptions { step: std.f64.max(end, 1.0) })
+        heard = .Some(Heard { analysis, errors: [x.message.clone() for x in e.errors()] })
+        cache.clear()
+    }
+    e.close()
+    heard
+}
+
 /// Returns `{"issues", "samples", "errors", "warnings", "ignored"}`. Each issue has severity, kind,
 /// start, end, a message, and the clip or media it concerns when there is one.
 fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs { mf.native.Machine } {
+    s.sync()
+    let p = s.project.clone()
+    scope {
+        let sound = fork { hear(p) }
+        let seen = s.look(o)
+        s.report_issues(o, seen, sound.join_ok())
+    }
+}
+
+/// What a check finds in the frames, and how many it drew.
+struct Seen {
+    issues: Vec<Issue>
+    samples: u64
+}
+
+fn Session.look(mut s: Session, o: CheckOptions) -> Seen needs { mf.native.Machine } {
     s.sync()
     let p = s.evaluator.project.clone()
     let issues: Vec<Issue> = []
@@ -129,7 +172,13 @@ fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs 
     s.check_frames(p, times, mut issues)
     // After the frames, which show what generators draw and what cannot be read.
     s.check_media(p, mut issues)
-    s.check_sound(p, o, mut issues)
+    Seen { issues, samples: times.len() }
+}
+
+fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Option<Heard>) -> mf.core.Json {
+    let p = s.evaluator.project
+    let issues = seen.issues
+    s.check_sound(heard, o, mut issues)
     issues.sort_by { x, y =>
         let by_time = order(x.start, y.start)
         if by_time is .Equal { order(error_last(x), error_last(y)) } else { by_time }
@@ -172,7 +221,7 @@ fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs 
     }
     obj([
         ("issues", out),
-        ("samples", mf.core.Json.count(times.len())),
+        ("samples", mf.core.Json.count(seen.samples)),
         ("errors", .Int(errors)),
         ("warnings", .Int(warnings)),
         ("ignored", .Int(skipped)),
@@ -495,25 +544,21 @@ fn overlap(a: ClipBounds, b: ClipBounds) -> f64 {
 }
 
 /// Clipping, loudness and peaks of the mix.
-priv fn Session.check_sound(mut s: Session, p: mf.model.Project, o: CheckOptions, mut issues: Vec<Issue>) needs { mf.native.Machine } {
-    let end = p.duration()
-    let audible = false
-    for c in p.clips {
-        if p.track_index(c.track) is .Some(i) && p.tracks[i].kind == .Audio && !p.tracks[i].muted { audible = true }
-    }
+priv fn Session.check_sound(s: Session, heard: Option<Heard>, o: CheckOptions, mut issues: Vec<Issue>) {
+    let end = s.evaluator.project.duration()
     if end <= 0.0 { return }
-    if !audible {
+    let .Some(found) = heard else {
         let silent = warning("silent", 0, "the video has no sound; mf.music and mf.sfx make some, or add an audio file")
         silent.end = end
         issues.push(silent)
         return
     }
+    let a = found.analysis
     // Problems that only show when the sound is mixed, such as a denoise model that is missing.
     let known = [e.message.clone() for e in s.evaluator.errors()]
-    let a = s.analyze_mix(0.0, end, mf.audio.AnalysisOptions { step: std.f64.max(end, 1.0) })
-    for e in s.evaluator.errors() {
-        if known.contains(e.message) { continue }
-        issues.push(Issue { severity: "error", kind: "sound", start: 0.0, end, message: e.message.clone() })
+    for message in found.errors {
+        if known.contains(message) { continue }
+        issues.push(Issue { severity: "error", kind: "sound", start: 0.0, end, message: message.clone() })
     }
     if !a.clipping.is_empty() {
         let total: i64 = 0

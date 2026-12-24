@@ -4,8 +4,12 @@
 #include FT_MULTIPLE_MASTERS_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_OUTLINE_H
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+
+// Threads share the library, which allows that when only one at a time opens or closes a face.
+static pthread_mutex_t opening = PTHREAD_MUTEX_INITIALIZER;
 
 static FT_Library library(void) {
     static FT_Library lib;
@@ -16,10 +20,17 @@ static FT_Library library(void) {
 // Opens one face of a file; collections hold several.
 void *mf_font_open(const char *path, int64_t index) {
     FT_Face face = NULL;
-    return FT_New_Face(library(), path, (FT_Long)index, &face) == 0 ? face : NULL;
+    pthread_mutex_lock(&opening);
+    int failed = FT_New_Face(library(), path, (FT_Long)index, &face);
+    pthread_mutex_unlock(&opening);
+    return failed ? NULL : face;
 }
 
-void mf_font_close(void *face) { FT_Done_Face(face); }
+void mf_font_close(void *face) {
+    pthread_mutex_lock(&opening);
+    FT_Done_Face(face);
+    pthread_mutex_unlock(&opening);
+}
 
 // Returns how many faces the file has, the face's weight (100 to 900), and whether it is italic.
 // Copies its family name, NUL-terminated.

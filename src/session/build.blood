@@ -73,13 +73,25 @@ fn Session.build(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json need
         report.push_str("  ${pad_left("${i + 1}", 2)}  ${pad_left(mf.core.fixed(r.start, 2), 6)} s  ${pad_left(mf.core.fixed(r.duration, 2), 5)} s long  ${r.name} (line ${r.line})\n")
     }
     let j = obj([("project", text(s.path)), ("duration", micros(duration)), ("scenes", scenes)])
+    let checks = !script_failed && duration > 0.0 && a.bool_or("check", true)
+    let o = CheckOptions { step: std.f64.max(0.5, duration / 120.0), lufs: -14.0, true_peak: -1.0, ignore: [], most: 5 }
+    let p = s.project.clone()
+    let found = mf.core.Json.Null
     if duration > 0.0 {
-        let sheet = s.draw_rows(a, path, rows, mut errors)?
+        let drawn = scope {
+            // The sound takes about as long as all the frames.
+            let sound = fork { if checks { hear(p) } else { Option<Heard>.None } }
+            let sheet = try s.draw_rows(a, path, rows, mut errors)
+            let seen = if checks && sheet is .Ok(_) { s.look(o) } else { Seen { issues: [], samples: 0 } }
+            let heard = sound.join_ok()
+            if checks { found = s.report_issues(o, seen, heard) }
+            sheet
+        }
+        let sheet = drawn?
         report.push_str("sheet: $sheet\n")
         j.put_text("sheet", sheet)
     }
-    if !script_failed && duration > 0.0 && a.bool_or("check", true) {
-        let found = s.check_project(CheckOptions { step: std.f64.max(0.5, duration / 120.0), lufs: -14.0, true_peak: -1.0, ignore: [], most: 5 })
+    if checks {
         if found.get("issues") is .Some(list) {
             if list.len() > 0 { report.push_str("to look at:\n") }
             for k in 0..list.len() {

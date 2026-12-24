@@ -6,7 +6,8 @@
 #include <stdint.h>
 #include <time.h>
 
-static double deadline;
+// Each thread runs its own Lua state.
+static _Thread_local double deadline;
 
 static double now(void) {
     struct timespec ts;
