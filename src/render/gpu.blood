@@ -116,10 +116,11 @@ priv const SHRINK: u64 = 25
 priv const GROW: u64 = 26
 priv const CELLS: u64 = 27
 priv const EXTRUDE: u64 = 28
-priv const KERNELS: [str; 29] = [
+priv const PICTURE: u64 = 29
+priv const KERNELS: [str; 30] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
-    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image", "find_cells", "extrude_image",
+    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image", "find_cells", "extrude_image", "draw_picture",
 ]
 
 // Metal itself.
@@ -696,6 +697,8 @@ pub enum GpuShape {
     Figure { at: Bounds, figure: Figure }
     /// Shapes on a surface of their own, with effects, whose corner goes at (x, y).
     Group { shapes: Vec<GpuShape>, steps: Vec<EffectStep>, x: i64, y: i64, w: i64, h: i64, clip: Box4, opacity: f32, blend: Blend }
+    /// An image as the picture shows it, by its place among the images, with the picture's scale.
+    Picture { at: Bounds, image: u64, picture: Picture, s: f32 }
     /// What the CPU has drawn, whose corner goes at (x, y).
     Drawn { image: Image, x: i64, y: i64 }
 }
@@ -753,7 +756,7 @@ priv fn needs_cpu(cmd: DrawCmd, s: f32) -> bool {
         for i in 0..points.len() / 2 { corners.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
         return !is_convex(corners)
     }
-    cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_)
+    cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. }
 }
 
 /// A generator's commands for the GPU. None when one needs the CPU, or when there are so many small
@@ -783,7 +786,7 @@ priv fn draw_run(mut fonts: Fonts, mut run: Vec<DrawCmd>, pictures: Pictures, s:
 
 priv fn collect_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64) -> Option<Vec<GpuShape>> needs { std.tasks.Tasks, mf.native.Ft } {
     // The rest may hold something that only the CPU draws.
-    if !split { for cmd in cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_) { return .None } } }
+    if !split { for cmd in cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } { return .None } } }
     let out: Vec<GpuShape> = []
     let run: Vec<DrawCmd> = []
     count += cmds.len().to_i64()
@@ -861,7 +864,17 @@ priv fn collect_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures,
                 if !collect_group(mut fonts, t, pictures, split, s, w, h, mut pixels, mut count, mut out) { return .None }
                 continue
             }
-            .Text(_) | .Stroke { .. } | .Textured { .. } | .Picture(_) => return .None
+            .Picture(p) => {
+                if p.order >= pictures.of.len() || !(p.opacity > 0.0) || !(p.w > 0.0) || !(p.h > 0.0) { continue }
+                let .Some(image) = pictures.of[p.order] else { continue }
+                if pictures.images[image].is_empty() { continue }
+                if Reach.new().with(p.reach(s)).within(p.clip, s).pixels(w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 6
+                    out.push(.Picture { at, image, picture: p, s })
+                }
+                continue
+            }
+            .Text(_) | .Stroke { .. } | .Textured { .. } => return .None
         }
         if !(tint.a > 0.0) || points.len() < 3 { continue }
         let lo = points[0]
@@ -886,7 +899,7 @@ priv fn collect_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures,
 priv fn collect_group(mut fonts: Fonts, t: Treatment, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64, mut out: Vec<GpuShape>) -> bool needs { std.tasks.Tasks, mf.native.Ft } {
     if !(t.opacity > 0.0) { return true }
     // Text has no place here, so nothing is measured in vain.
-    if !split { for cmd in t.cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } || cmd is .Picture(_) { return false } } }
+    if !split { for cmd in t.cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } { return false } } }
     let .Some(r) = t.stage(mut fonts, w, h, s) else { return true }
     let .Some(shapes) = collect_shapes(mut fonts, r.cmds, pictures, split, s, r.w, r.h, mut pixels, mut count) else { return false }
     pixels += r.w * r.h * (2 + 6 * r.steps.len().to_i64())
@@ -900,7 +913,7 @@ priv fn collect_group(mut fonts: Fonts, t: Treatment, pictures: Pictures, split:
 priv fn GpuShape.reach(shape: GpuShape, w: i64, h: i64) -> Reach {
     match shape {
         .Clear(_) => Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
-        .Box { at, .. } | .Convex { at, .. } | .Shade { at, .. } | .Glow { at, .. } | .Figure { at, .. } => at.reach()
+        .Box { at, .. } | .Convex { at, .. } | .Shade { at, .. } | .Glow { at, .. } | .Figure { at, .. } | .Picture { at, .. } => at.reach()
         .Group { x, y, w: gw, h: gh, clip, .. } => Bounds { x0: x, y0: y, x1: x + gw, y1: y + gh }.reach().within(.Some(clip), 1.0)
         .Drawn { image, x, y } => Bounds { x0: x, y0: y, x1: x + image.w, y1: y + image.h }.reach()
     }
@@ -908,8 +921,32 @@ priv fn GpuShape.reach(shape: GpuShape, w: i64, h: i64) -> Reach {
 
 priv fn Bounds.reach(b: Bounds) -> Reach { Reach { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32() } }
 
+/// The numbers for `draw_picture`, as `picture_rows` has them.
+priv fn picture_words(p: Picture, img: Surface, at: Bounds, w: i64, h: i64, s: f32) -> Vec<u32> {
+    let hw = p.w * s / 2.0
+    let hh = p.h * s / 2.0
+    let c = p.clip ?? Box4 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let x0 = p.crop.x0 * img.w.to_f32()
+    let y0 = p.crop.y0 * img.h.to_f32()
+    [
+        word(w), word(h), word(at.x0), word(at.y0), word(img.w), word(img.h), if p.clip.is_some() { 1 } else { 0 }, 0
+        bits(p.turn.cos()), bits(p.turn.sin()), bits(hw), bits(hh)
+        bits(x0), bits(y0), bits(p.crop.x1 * img.w.to_f32() - x0), bits(p.crop.y1 * img.h.to_f32() - y0)
+        bits(p.x * s), bits(p.y * s), bits(std.f32.min(std.f32.max(0.0, p.radius * s), std.f32.min(hw, hh))), bits(p.opacity)
+        bits(c.x0 * s), bits(c.y0 * s), bits(c.x1 * s), bits(c.y1 * s)
+    ]
+}
+
 /// Draws a generator's shapes on a clear surface.
-pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+    let known: Vec<Option<Surface>> = Vec.filled(images.len(), .None)
+    let out = g.draw_shapes(shapes, images, mut known, w, h)
+    for k in known { if k is .Some(s) { g.retire(s) } }
+    out
+}
+
+/// `known` holds the images that are on the GPU.
+priv fn Gpu.draw_shapes(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, mut known: Vec<Option<Surface>>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
     let dst = g.scratch(w, h)?
     // The last clear hides everything before it.
     let first: u64 = 0
@@ -959,8 +996,13 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
                 g.run(GLOW, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
             }
             .Figure { .. } => ()
+            .Picture { at, image, picture, s } => {
+                if known[image].is_none() { known[image] = g.upload(images[image]) }
+                let .Some(src) = known[image] else { continue }
+                g.run(PICTURE, [src, dst], [picture_words(picture, src, at, w, h, s)], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
             .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
-                let .Some(drawn) = g.rasterize(inner, gw, gh) else { continue }
+                let .Some(drawn) = g.draw_shapes(inner, images, mut known, gw, gh) else { continue }
                 let made = g.apply_effects(drawn, steps)
                 let on = made.span()
                 let box = Bounds { x0: x + on.x0, y0: y + on.y0, x1: x + on.x1, y1: y + on.y1 }.reach().within(.Some(clip), 1.0)

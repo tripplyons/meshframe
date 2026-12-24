@@ -208,6 +208,39 @@ kernel void draw_group(device const uchar4* src [[buffer(0)]], device uchar4* ds
     dst[index] = pack(blend(s * (p.props.x * k.x * k.y), unpack(dst[index]), p.sizes.w));
 }
 
+// A picture of a generator: turned, cropped and with round corners, as `picture_rows` draws it.
+struct PictureParams {
+    int4 at;
+    int4 image;
+    float4 turn;
+    float4 part;
+    float4 props;
+    float4 clip;
+};
+kernel void draw_picture(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant PictureParams& p [[buffer(2)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    int2 pos = p.at.zw + int2(xy);
+    float2 d = float2(pos) + 0.5f - p.props.xy, half_size = p.turn.zw;
+    float2 l = float2(d.x * p.turn.x + d.y * p.turn.y, d.y * p.turn.x - d.x * p.turn.y);
+    float2 q = abs(l) - half_size + p.props.z;
+    float far = length(max(q, 0.0f)) + min(max(q.x, q.y), 0.0f) - p.props.z;
+    float k = clamp(0.5f - far, 0.0f, 1.0f) * p.props.w;
+    if (p.image.z) {
+        float2 in = clamp(min(float2(pos) + 1, p.clip.zw) - max(float2(pos), p.clip.xy), 0.0f, 1.0f);
+        k *= in.x * in.y;
+    }
+    if (k <= 0.002f) return;
+    float2 end = max(p.part.xy, p.part.xy + p.part.zw - 1);
+    float2 uv = clamp(p.part.xy + (l / (2 * half_size) + 0.5f) * p.part.zw - 0.5f, p.part.xy, end);
+    int2 last = p.image.xy - 1, a = min(int2(uv), last), b = min(a + 1, last);
+    float2 f = uv - float2(a);
+    float4 upper = mix(unpack(src[a.y * p.image.x + a.x]), unpack(src[a.y * p.image.x + b.x]), f.x);
+    float4 lower = mix(unpack(src[b.y * p.image.x + a.x]), unpack(src[b.y * p.image.x + b.x]), f.x);
+    float4 s = mix(upper, lower, f.y) * k;
+    int index = pos.y * p.at.x + pos.x;
+    dst[index] = pack(s + unpack(dst[index]) * (1 - s.a));
+}
+
 kernel void transition_image(device const uchar4* a [[buffer(0)]], device const uchar4* b [[buffer(1)]],
                              device uchar4* out [[buffer(2)]], constant TransitionParams& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
     uint index = xy.y * p.sizes.x + xy.x;
