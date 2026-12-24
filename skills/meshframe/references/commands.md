@@ -267,7 +267,8 @@ Notes:
   in the exported range become MP4 chapters. `width=1280` alone keeps
   the video's shape and makes a quick preview. `motionBlur=16` averages 16
   moments within half of each frame, as a camera would, and takes a few times
-  as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes.
+  as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes,
+  but 8 is enough for a draft and takes about 40% less time.
 - `chapters [PATH]` lists the chapters as `M:SS Title` lines for a YouTube
   description, writes them to PATH when given, and reports `problems` that
   keep YouTube from showing them: the first must start at 0:00, there must

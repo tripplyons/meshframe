@@ -14,6 +14,8 @@ scripts/heavy.py --alone COMMAND        # for timings: nothing else under heavy.
 ```
 
 - `bench/run.sh` does this by itself. Builds, `frame` and `sheet` are short and need no place.
+- To look at a change, export only the seconds that show it, with `start=` and `end=`, and with `motionBlur=8`. Export
+  the whole demo only when the result will be kept.
 - Time things once, when the work is done, not after every step. Go by user + system time as well as by the
   time to wait, and take old and new in turn.
 
