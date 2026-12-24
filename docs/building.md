@@ -11,7 +11,7 @@ On macOS with Homebrew:
 brew install luajit ffmpeg freetype
 mkdir -p bin
 blood build --release -o bin/meshframe-cli
-blood test
+scripts/test.sh
 ```
 
 `package.blood` lists where the libraries' headers are, for Homebrew and for

@@ -16,3 +16,16 @@ scripts/heavy.py --alone COMMAND        # for timings: nothing else under heavy.
 - `bench/run.sh` does this by itself. Builds, `frame` and `sheet` are short and need no place.
 - Time things once, when the work is done, not after every step. Go by user + system time as well as by the
   time to wait, and take old and new in turn.
+
+## Tests
+
+```sh
+scripts/test.sh -k "a matte"    # tests with this in their name, while you work on something
+scripts/test.sh --quick         # all but the slow ones, after each change that builds
+scripts/test.sh                 # all, before you commit or hand over work
+```
+
+- `blood test mf.model` does not run just the tests in `mf.model`, but every test that reaches it, which is most
+  of them. Use `-k`.
+- Tag a test `@tag("slow")` when it takes more than about a second of all cores. Never leave the slow ones out
+  of the last run.
