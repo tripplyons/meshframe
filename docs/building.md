@@ -1,7 +1,7 @@
 # Building meshframe
 
 meshframe is written in [Blood](https://github.com/anomalyco/blood) and uses
-LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.20.
+LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.22.
 
 ## Build from source
 
