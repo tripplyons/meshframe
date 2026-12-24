@@ -202,6 +202,46 @@ test "sound with denoise stays on time, also at the end of a clip and on the mas
     }
 }
 
+test "a kept mix plays as it was mixed" {
+    provide { std.sys.Host, mf.native.Lua, mf.native.Ft, mf.native.Av, mf.native.Metal, mf.native.Mem, std.tasks.PoolTasks } {
+        let p = mf.model.Project.make_default()
+        p.settings.sample_rate = 48000
+        p.script = "mf.synth('a', function(t) return 0.9 * math.sin(t * 900) end)\nmf.clip{kind = 'synth', synth = 'a', start = 0, duration = 3, effects = {{type = 'reverb'}}, gain = function() return -6 * t end}"
+        let e = Evaluator.new()
+        e.set_project(p)
+        assert e.errors().is_empty()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        // From a time that is not on a sample, and for a number of frames that is not whole blocks.
+        let start = 0.30001
+        let pass = LoudnessPass.new(e, start, start + 1.0007, 0.0, .None)
+        pass.keep()
+        while pass.step(mut e, mut cache) {}
+        pass.go_on(mut e, mut cache, 1.0 / 30.0)
+        let from_kept = Mixer.new()
+        from_kept.play(pass.take_mix())
+        let mixed = Mixer.new()
+        from_kept.set_output(3.0, .Some(-4.0))
+        mixed.set_output(3.0, .Some(-4.0))
+        let loud = false
+        for i in 0..47i64 {
+            let a: Vec<f32> = Vec.filled(2048, 0.0)
+            let b: Vec<f32> = Vec.filled(2048, 0.0)
+            let t = start + (i * 1024).to_f64() / 48000.0
+            from_kept.render(mut e, mut cache, t, mut a)
+            mixed.render(mut e, mut cache, t, mut b)
+            for k in 0..a.len() {
+                // Past the measured range the blocks begin at other samples, so a gain that moves differs a little.
+                assert (a[k] - b[k]).abs() < (if i < 46 { 1e-6 } else { 0.01 })
+                if a[k].abs() > 0.3 { loud = true }
+            }
+        }
+        assert loud
+        let _ = pass.finish()
+        mixed.reset()
+        e.close()
+    }
+}
+
 /// The first 0.6 s of a script's sound. `master` puts a denoise that removes nothing on the mix.
 priv fn mixed(script: str, master: bool) -> Vec<f32> needs { mf.native.Machine } fails { mf.model.EditError } {
     let p = mf.model.Project.make_default()

@@ -19,6 +19,15 @@ pub struct Levels {
     pub rms: [f32; 2]
 }
 
+/// The longest mix that is kept, in seconds. It takes 23 MB a minute at 48 kHz.
+priv const LONGEST_KEPT: f64 = 600.0
+
+/// A mix from time `start` on, before the output gain and limit. Empty when none was kept.
+pub struct KeptMix {
+    start: f64
+    samples: Vec<f32>
+}
+
 priv struct EffectState {
     id: u64
     fx: mf.audio.AudioFx
@@ -32,10 +41,14 @@ pub struct Mixer {
     output_gain: f64
     output_limit: Option<f64>
     output_limiter: Option<mf.audio.Limiter>
+    /// Blocks are added to `kept` while `keeping`, and come from it while `playing`.
+    kept: KeptMix
+    keeping: bool
+    playing: bool
 }
 
 pub fn Mixer.new() -> Mixer {
-    Mixer { levels: Levels { peak: [0.0, 0.0], rms: [0.0, 0.0] }, effects: [], limiters: [], output_gain: 1.0, output_limit: .None, output_limiter: .None }
+    Mixer { levels: Levels { peak: [0.0, 0.0], rms: [0.0, 0.0] }, effects: [], limiters: [], output_gain: 1.0, output_limit: .None, output_limiter: .None, kept: KeptMix { start: 0.0, samples: [] }, keeping: false, playing: false }
 }
 
 /// Forgets the state of effects. Also call it before dropping a mixer: denoise holds an FFmpeg
@@ -52,6 +65,24 @@ pub fn Mixer.set_output(mut m: Mixer, gain_db: f64, limit_db: Option<f64>) {
     m.output_gain = mf.audio.db_to_gain(gain_db)
     m.output_limit = limit_db
     m.output_limiter = .None
+}
+
+/// Plays a kept mix instead of mixing. It mixes when the mix is empty.
+pub fn Mixer.play(mut m: Mixer, move mix: KeptMix) {
+    m.playing = !mix.samples.is_empty()
+    m.keeping = false
+    m.kept = mix
+}
+
+/// Writes a block of the mix before the output gain and limit.
+priv fn Mixer.block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+    if m.playing {
+        let from = ((t0 - m.kept.start) * e.project.settings.sample_rate.to_f64()).round().to_u64() * 2
+        for i in 0..out.len() { out[i] = if from + i < m.kept.samples.len() { m.kept.samples[from + i] } else { 0.0 } }
+        return
+    }
+    m.mix_block(mut e, mut cache, t0, mut out)
+    if m.keeping { for v in out { m.kept.samples.push(v) } }
 }
 
 priv fn enabled_effects(chain: Vec<mf.model.Effect>) -> Vec<(u64, str)> {
@@ -255,8 +286,7 @@ priv fn Mixer.mix_tracks(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.Med
     }
 }
 
-priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
-    let n = out.len()
+priv fn Mixer.mix_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
     let rate = e.project.settings.sample_rate.to_f64()
     let master = split_chain(e.project.master_audio, e.project.settings.sample_rate)
     if master.ahead == 0 {
@@ -278,6 +308,12 @@ priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.M
         m.run_chain(mut e, master.first, mut out)
     }
     m.run_chain(mut e, master.rest, mut out)
+}
+
+priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+    m.block(mut e, mut cache, t0, mut out)
+    let n = out.len()
+    let rate = e.project.settings.sample_rate.to_f64()
     if m.output_gain != 1.0 { for i in 0..n { out[i] *= m.output_gain.to_f32() } }
     let limit = m.output_limit
     if limit.is_none() { for name in e.script.synths { if name.starts_with("mf ") { limit = .Some(HEADROOM) } } }
@@ -314,6 +350,7 @@ pub fn Mixer.render(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCac
 pub struct LoudnessPass {
     mixer: Mixer
     analyzer: mf.audio.Analyzer
+    rate: f64
     start: f64
     total: i64
     done: i64
@@ -327,7 +364,22 @@ pub fn LoudnessPass.new(e: Evaluator, start: f64, end: f64, gain_db: f64, limit_
     let mixer = Mixer.new()
     mixer.set_output(gain_db, limit_db)
     let options = mf.audio.AnalysisOptions { step: std.f64.max(1.0, end - start) }
-    LoudnessPass { mixer, analyzer: mf.audio.Analyzer.new(rate, start, total, options), start, total, done: 0 }
+    LoudnessPass { mixer, analyzer: mf.audio.Analyzer.new(rate, start, total, options), rate: rate.to_f64(), start, total, done: 0 }
+}
+
+/// Keeps the mix that a new pass makes, unless it is very long.
+pub fn LoudnessPass.keep(mut p: LoudnessPass) {
+    p.mixer.kept.start = p.start
+    p.mixer.keeping = p.total.to_f64() <= LONGEST_KEPT * p.rate
+}
+
+/// The mix that the pass kept, or played.
+pub fn LoudnessPass.take_mix(mut p: LoudnessPass) -> KeptMix { std.mem.replace(mut p.mixer.kept, KeptMix { start: 0.0, samples: [] }) }
+
+/// Mixes `seconds` more without measuring them, for a video that ends a little later.
+pub fn LoudnessPass.go_on(mut p: LoudnessPass, mut e: Evaluator, mut cache: mf.media.MediaCache, seconds: f64) needs { mf.native.Machine } {
+    let buf: Vec<f32> = Vec.filled((seconds * p.rate).ceil().to_u64() * 2, 0.0)
+    p.mixer.render(mut e, mut cache, p.start + p.done.to_f64() / p.rate, mut buf)
 }
 
 /// Returns whether there is more to measure.

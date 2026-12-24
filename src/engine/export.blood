@@ -132,7 +132,9 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
         return
     }
     j.stage = if j.options.lufs.is_some() {
-        .Measure(Measuring { pass: LoudnessPass.new(e, j.start_at, j.end_at, 0.0, .None), number: 0, gain: 0.0 })
+        let pass = LoudnessPass.new(e, j.start_at, j.end_at, 0.0, .None)
+        pass.keep()
+        .Measure(Measuring { pass, number: 0, gain: 0.0 })
     } else {
         .Open
     }
@@ -218,7 +220,7 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
             if more {
                 j.stage = .Measure(m)
             } else {
-                j.stage = j.next_pass(e, m)
+                j.stage = j.next_pass(mut e, m)
             }
         }
         .Open => { j.stage = j.open(mut e)? }
@@ -248,11 +250,15 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
     false
 }
 
-priv fn ExportJob.next_pass(mut j: ExportJob, e: Evaluator, move m: Measuring) -> Stage needs { mf.native.Machine } {
+priv fn ExportJob.next_pass(mut j: ExportJob, mut e: Evaluator, move m: Measuring) -> Stage needs { mf.native.Machine } {
     let target = j.options.lufs ?? 0.0
     let number = m.number
     let gain = m.gain
-    let found = m.pass.finish()
+    let pass = m.pass
+    // A video can end up to half a frame later than the range.
+    if number == 0 { pass.go_on(mut e, mut j.cache, 1.0 / e.project.settings.fps) }
+    let mix = pass.take_mix()
+    let found = pass.finish()
     if number == 0 {
         // With a target far away, a huge gain would only raise noise.
         if found is .Some(l) {
@@ -265,9 +271,11 @@ priv fn ExportJob.next_pass(mut j: ExportJob, e: Evaluator, move m: Measuring) -
     }
     if found.is_some() && number < 2 {
         let pass = LoudnessPass.new(e, j.start_at, j.end_at, gain, .Some(j.options.peak))
+        pass.mixer.play(mix)
         return .Measure(Measuring { pass, number: number + 1, gain })
     }
     j.mixer.set_output(gain, .Some(j.options.peak))
+    j.mixer.play(mix)
     j.applied_gain = gain
     .Open
 }
