@@ -367,6 +367,33 @@ local function read_matte(matte)
   return matte, how.blend
 end
 
+-- Elements that are not seen themselves: a matte, or the map of an effect.
+local function aside(b, holder, start, stop, early, draw, ...)
+  local g = push(b, {kind = 'group', parent = holder, start = start, stop = stop, early = early})
+  draw(K.child(b, g, start, stop), ...)
+  return g
+end
+-- Draws the maps that effects take: {type = 'relief', map = function(m) ... end}.
+local function draw_maps(b, steps, holder, start, stop, early)
+  for _, fx in ipairs(steps) do
+    if fx.map ~= nil then
+      if type(fx.map) ~= 'function' then fail('write {type = ' .. "'" .. fx.type .. "', map = function(m) m:draw(function(g) ... end) end}") end
+      if fx.type ~= 'displace' and fx.type ~= 'relief' then fail(fx.type .. ' takes no map; displace and relief do') end
+      if fx.type == 'displace' then fx.size = fx.size or 10 * unit end
+      fx.map = aside(b, holder, start, stop, early, fx.map)
+    end
+  end
+end
+
+local function link_maps(list)
+  for _, fx in ipairs(list) do
+    if type(fx) == 'table' then
+      if type(fx.map) == 'table' then fx.map = fx.map.handle_ end
+      link_maps(fx)
+    end
+  end
+end
+
 -- Places a clip. `spec` holds its own properties, and `o` the options of every element:
 -- x y z scale rotation opacity, at out, enter exit, float pulse sway, glow shadow tilt, effects, matte.
 local function element(b, spec, o)
@@ -473,10 +500,9 @@ local function element(b, spec, o)
   if matte then
     local draw, blend = read_matte(matte)
     -- A group beside the element, so what moves one leaves the other where it is.
-    local g = push(b, {kind = 'group', parent = b.holder, start = start, stop = stop, early = early})
-    draw(K.child(b, g, start, stop))
-    spec.matte, spec.matteBlend = g, blend
+    spec.matte, spec.matteBlend = aside(b, b.holder, start, stop, early, draw), blend
   end
+  if spec.effects then draw_maps(b, spec.effects, b.holder, start, stop, early) end
   spec.start, spec.stop, spec.early = start, stop, early
   return push(b, spec)
 end
@@ -1299,10 +1325,9 @@ function mf.scene(o, fn)
     local draw, blend = read_matte(s.enter.z.matte)
     local T = s.enter.duration
     local at, stop = max(0, s.start - T / 2), s.start + T / 2
-    local g = push(b, {kind = 'group', start = at, stop = stop, name = s.name .. ' matte'})
-    draw(K.child(b, g, at, stop, {early = false, camera_pose = false}), function() return clamp((t - s.start) / T + 0.5) end)
-    s.stage.matte, s.stage.matteBlend = g, blend
+    s.stage.matte, s.stage.matteBlend = aside(b, nil, at, stop, false, draw, function() return clamp((t - s.start) / T + 0.5) end), blend
   end
+  if s.effects then draw_maps(b, s.effects, nil, s.start, nil, true) end
   push(b, s.stage)
   push(b, s.camera)
   s.stage.__site, s.camera.__site = s.site, s.site
@@ -1411,6 +1436,7 @@ flush = function(s)
       spec.parent = spec.parent.handle_
     end
     if type(spec.matte) == 'table' then spec.matte = spec.matte.handle_ end
+    link_maps(spec.effects or {})
     spec.start, spec.duration = start, max(1e-3, stop - start)
     -- A transition shows this scene early. With sync, what a video shows then lies before its `in`,
     -- or is its first frame.

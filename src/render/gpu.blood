@@ -467,7 +467,8 @@ pub fn Gpu.merge(mut g: Gpu, under: Surface, over: Surface, m: Merge) -> Surface
 }
 
 /// Runs effects on a surface, which they may change, and returns the result, which may be another.
-pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surface needs { mf.native.Metal, mf.native.Mem } {
+/// `maps` have the size of the surface.
+pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: Vec<Surface> = []) -> Surface needs { mf.native.Metal, mf.native.Mem } {
     let at = s
     let first: Option<Surface> = .None
     for step in steps { if step is .Branch { start: true } { if first.is_none() { first = .Some(g.duplicate(s)) } } }
@@ -494,7 +495,10 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surf
             .Lut(l) => g.lut(at, l)
             .Shadow(d) => { at = g.shadow(at, d) }
             .Bloom(b) => { at = g.bloom(at, b) }
-            .Warp(w) => { at = g.warp(at, w) }
+            .Warp(w) => { 
+                // Without its map, an effect changes nothing.
+                if w.map is .Some(k) { if k < maps.len() { at = g.warp(at, w, maps[k]) } } else { at = g.warp(at, w, at) }
+            }
             .Branch { start } => {
                 left.push(at)
                 at = g.duplicate(if start { first ?? at } else { at })
@@ -618,7 +622,7 @@ priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom) -> Surface needs { mf.native
     s.inked(blurred(s.ink, b.blur))
 }
 
-priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.Metal } {
+priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface) -> Surface needs { mf.native.Metal } {
     let .Some(out) = g.scratch(s.w, s.h) else { return s }
     let kind: u32 = match w.kind {
         .Split => 0
@@ -642,12 +646,13 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.M
         .Ripple => 18
         .Twist => 19
         .Mirror => 20
+        .Push => 21
     }
     let ink = w.reach(s.ink) ?? out.ink
     let b = g.clear_around(out, ink)
     let p: Vec<u32> = [word(s.w), word(s.h), kind, corner(b)]
     for i in 0..12u64 { p.push(bits(w.p[i])) }
-    g.run(WARP, [s, out], [p], (b.x1 - b.x0, b.y1 - b.y0), .None)
+    g.run(WARP, [s, out, map], [p], (b.x1 - b.x0, b.y1 - b.y0), .None)
     g.retire(s)
     out.inked(ink)
 }

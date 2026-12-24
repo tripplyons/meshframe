@@ -38,12 +38,15 @@ pub enum WarpKind {
     /// A line p0 wide around the shape, looked for in p1 directions at p2 distances. p3 to p6 are its
     /// color, and with p7 set only the line is kept.
     Outline
-    /// Light along (p0, p1), p2 strong, on the slopes of the opacity or, with p3 set, of the light.
+    /// Light along (p0, p1), p2 strong, on the slopes of the opacity or, with p3 set, of the light. With
+    /// p3 at 2 that is the light of a map.
     Relief
     // The rest read the edge of the layer past its edge, so they leave no holes.
     /// Noise p1 wide moves pixels up to p0. p2 is how much fine noise there is, p3 the moment, p4 the
     /// seed, p5 and p6 the middle.
     Displace
+    /// Pixels move by up to p0 along the slopes of the light of a map, taken over p1 to each side.
+    Push
     /// Pattern p0 of lenses p1 wide, along the angle with cosine p2 and sine p3, each showing up to p4
     /// more on each side. p5 and p6 are the middle, p7 how much light they catch, p8 how many lenses
     /// the pattern is moved by.
@@ -64,6 +67,8 @@ priv const PATTERNS: [str; 6] = ["blinds", "dots", "tiles", "clock", "torn", "gr
 pub struct Warp {
     pub kind: WarpKind
     pub p: [f32; 12]
+    /// Which of the chain's maps it reads.
+    pub map: Option<u64> = .None
 }
 
 priv fn warp(kind: WarpKind, first: [f32; 9], a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0) -> Warp {
@@ -205,7 +210,7 @@ fn read_distance(w: Warp) -> Option<(f64, f64)> {
         .Glitch => .Some((a * 1.2, 0.0))
         .Wave => .Some((a, 0.0))
         .Extrude => .Some((a * n, b * n))
-        .Mosaic | .Halftone | .Outline | .Displace => .Some((a, a))
+        .Mosaic | .Halftone | .Outline | .Displace | .Push => .Some((a, a))
         .Glass => .Some((w.p[4].to_f64().abs() * 1.5, w.p[4].to_f64().abs() * 1.5))
         .Lens => {
             let far = n * (w.p[3].to_f64() - 1.0).abs()
@@ -298,6 +303,9 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, ori
     read_move(kind, p, unit, cx, cy)
 }
 
+/// The place of an effect's map among those of the chain.
+priv fn map_at(p: mf.core.Params) -> Option<u64> { if p.num("mapAt", -1.0) >= 0.0 { .Some(p.num("mapAt", 0.0).to_u64()) } else { .None } }
+
 /// The kinds of `move_margin`, and relief.
 priv fn read_move(kind: str, p: mf.core.Params, unit: f64, cx: f32, cy: f32) -> Option<Warp> {
     let angle = p.num("angle", 0.0) * std.f64.PI / 180.0
@@ -338,11 +346,16 @@ priv fn read_move(kind: str, p: mf.core.Params, unit: f64, cx: f32, cy: f32) -> 
         let strength = p.num("strength", 0.4).to_f32()
         if strength == 0.0 { return .None }
         let size = std.f64.max(0.5, p.num("size", 3.0) * unit)
-        return .Some(warp(.Relief, [(angle.cos() * size).to_f32(), (angle.sin() * size).to_f32(), strength, if p.text("from") == "light" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        let lit = Warp { map: map_at(p), ..warp(.Relief, [(angle.cos() * size).to_f32(), (angle.sin() * size).to_f32(), strength, if map_at(p).is_some() { 2.0 } else if p.text("from") == "light" { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+        return .Some(lit)
     }
     if kind == "displace" {
         let amount = (p.num("amount", 20.0) * unit).to_f32()
         if amount == 0.0 { return .None }
+        if map_at(p).is_some() {
+            let pushed = Warp { map: map_at(p), ..warp(.Push, [amount, std.f64.max(0.5, p.num("size", 10.0) * unit).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+            return .Some(pushed)
+        }
         return .Some(warp(.Displace, [amount, std.f64.max(1.0, p.num("size", 160.0) * unit).to_f32(), p.num("detail", 0.4).to_f32(), p.num("phase", 0.0).to_f32(), p.num("seed", 0.0).to_f32(), cx, cy, 0.0, 0.0]))
     }
     if kind == "glass" {
@@ -420,6 +433,13 @@ priv fn read_at(s: Image, x: f32, y: f32) -> [f32; 4] {
 @inline
 priv fn read_in(s: Image, x: f32, y: f32) -> [f32; 4] {
     read_at(s, clamp32(x, 0.5, s.w.to_f32() - 0.5), clamp32(y, 0.5, s.h.to_f32() - 0.5))
+}
+
+/// How light a map is at a point, in 0..1.
+@inline
+priv fn light_at(s: Image, x: f32, y: f32) -> f32 {
+    let v = read_in(s, x, y)
+    luma(v[0], v[1], v[2]) / 255.0
 }
 
 /// How opaque the layer is at a point, in 0..1.
@@ -536,7 +556,7 @@ priv fn texel(s: Image, x: i64, y: i64) -> [f32; 4] {
 }
 
 @overflow(wrap)
-priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
+priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64) -> [f32; 4] {
     let p = w.p
     let x = px.to_f32() + 0.5
     let y = py.to_f32() + 0.5
@@ -668,8 +688,9 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
         .Relief => {
             let v = texel(s, px, py)
             if v[3] <= 0.0 { return v }
-            let far = read_at(s, x - p[0], y - p[1])
-            let near = read_at(s, x + p[0], y + p[1])
+            let mapped = p[3] > 1.5
+            let far = if mapped { read_in(map, x - p[0], y - p[1]) } else { read_at(s, x - p[0], y - p[1]) }
+            let near = if mapped { read_in(map, x + p[0], y + p[1]) } else { read_at(s, x + p[0], y + p[1]) }
             let slope = if p[3] != 0.0 { luma(far[0], far[1], far[2]) - luma(near[0], near[1], near[2]) } else { far[3] - near[3] }
             let k = slope * p[2] * v[3] / 255.0
             [clamp32(v[0] + k, 0.0, v[3]), clamp32(v[1] + k, 0.0, v[3]), clamp32(v[2] + k, 0.0, v[3]), v[3]]
@@ -682,6 +703,11 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
             f = f * f * (3.0 - 2.0 * f)
             let seed = 21 + p[4].to_u32() * 977
             read_in(s, x + p[0] * drift(u, v, p[2], seed, k, f), y + p[0] * drift(u, v, p[2], seed + 53, k, f))
+        }
+        .Push => {
+            let dx = light_at(map, x + p[1], y) - light_at(map, x - p[1], y)
+            let dy = light_at(map, x, y + p[1]) - light_at(map, x, y - p[1])
+            read_in(s, x + p[0] * dx, y + p[0] * dy)
         }
         .Glass => {
             let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
@@ -762,7 +788,7 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
     }
 }
 
-fn warp_image(mut img: Image, w: Warp) needs { std.tasks.Tasks } {
+fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
     let out = Image.new(img.w, img.h)
     let width = img.w
@@ -774,7 +800,7 @@ fn warp_image(mut img: Image, w: Warp) needs { std.tasks.Tasks } {
         let i: u64 = 0
         for r in 0..count {
             for x in 0..width {
-                let v = warp_pixel(src, w, x, ci.to_i64() * chunk_rows + r)
+                let v = warp_pixel(src, w, map, x, ci.to_i64() * chunk_rows + r)
                 for c in 0..4u64 { rows[i + c] = to_byte(v[c]) }
                 i += 4
             }

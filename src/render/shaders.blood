@@ -726,7 +726,8 @@ float drift(float2 q, float detail, uint seed, uint k, float part) {
 }
 float lensLight(float f) { return -0.4f * f * f * f; }
 // The kinds from 10 on. See warp.blood for what each number is.
-float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint2 xy) {
+float lightAt(device const uchar4* map, constant uint4& sizes, float2 at) { return dot(readIn(map, sizes, at).rgb, float3(0.2126f, 0.7152f, 0.0722f)) / 255.0f; }
+float4 movedAt(device const uchar4* src, device const uchar4* map, constant WarpParams& w, uint kind, uint2 xy) {
     constant float* p = w.p;
     float2 at = float2(xy) + 0.5f;
     float4 here = float4(src[xy.y * w.sizes.x + xy.x]);
@@ -773,7 +774,8 @@ float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint
     }
     if (kind == 14) {
         if (here.a <= 0) return here;
-        float4 far = readAt(src, w.sizes, at - mid), near = readAt(src, w.sizes, at + mid);
+        bool mapped = p[3] > 1.5f;
+        float4 far = mapped ? readIn(map, w.sizes, at - mid) : readAt(src, w.sizes, at - mid), near = mapped ? readIn(map, w.sizes, at + mid) : readAt(src, w.sizes, at + mid);
         float slope = p[3] != 0 ? dot(far.rgb - near.rgb, float3(0.2126f, 0.7152f, 0.0722f)) : far.a - near.a;
         return float4(clamp(here.rgb + slope * p[2] * here.a / 255.0f, 0.0f, here.a), here.a);
     }
@@ -805,6 +807,10 @@ float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint
         }
         return sum / 3;
     }
+    if (kind == 21) {
+        float2 e = float2(p[1], 0);
+        return readIn(src, w.sizes, at + p[0] * float2(lightAt(map, w.sizes, at + e) - lightAt(map, w.sizes, at - e), lightAt(map, w.sizes, at + e.yx) - lightAt(map, w.sizes, at - e.yx)));
+    }
     float r = length(d);
     if (kind == 17) {
         if (r >= p[2]) return here;
@@ -827,8 +833,8 @@ float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint
     a += p[3] + p[4];
     return readIn(src, w.sizes, mid + r * float2(cos(a), sin(a)));
 }
-kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                       constant WarpParams& w [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
+kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], device const uchar4* map [[buffer(2)]],
+                       constant WarpParams& w [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + corner(w.sizes.w);
     constant float* p = w.p;
     float2 at = float2(xy) + 0.5f;
@@ -870,7 +876,7 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
         float4 v = float4(src[xy.y * w.sizes.x + xy.x]);
         c = v * (grained(v.a / 255.0f, at + float2(p[3], p[4]), p[0], p[1], 7 + uint(p[2]) * 64) * 255.0f / max(v.a, 0.001f));
     } else if (kind >= 10) {
-        c = movedAt(src, w, kind, xy);
+        c = movedAt(src, map, w, kind, xy);
     } else {
         float2 half_size = float2(p[9], p[10]), d = at - half_size;
         float q = p[6] * d.x + p[7] * d.y + p[8];

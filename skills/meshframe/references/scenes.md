@@ -185,9 +185,9 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 
 | For | Effects |
 | --- | --- |
-| Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief`, `drop_shadow` |
+| Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief` (from its own shape or light, or a map), `drop_shadow` |
 | Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope) |
-| Bending | `ripple`, `lens`, `twist`, `displace` (soft noise), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
+| Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
 | Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
@@ -207,6 +207,20 @@ effects = {
 `blend` is one of the blend modes above, or `behind`, `inside` (only where the picture is), `mask` (keeps the
 picture where the branch is), `cut` (removes it there), `mask_light` and `cut_light` (the same by how light the branch is), or `replace`. `mix` is how much, 0 to 1. Branches nest. Any
 single effect takes `mix` and `blend` too: `{type = 'glass', size = 90, mix = 0.4}`.
+
+**Maps.** `displace` and `relief` can take their slopes from other elements: where those are light is high, and
+black or clear is flat. `displace` then moves the picture up the slopes, as water or thick glass does, and `relief` lights
+them. A map is drawn like a [matte](#mattes), lies in the scene, and does not move with the element. Blur it for
+round slopes:
+
+```lua
+local function drops(m) m:draw(rain, {effects = {{type = 'blur', radius = 8}}}) end        -- white dots
+s:adjust({{type = 'displace', amount = 120, map = drops}, {type = 'relief', size = 8, map = drops}})   -- a wet window
+s:hero('PRESS', {effects = {{type = 'relief', size = 4, strength = 0.8, map = function(m) m:draw(weave) end}}})
+```
+
+`size` is how far apart it compares the map's light: small for crisp edges. Maps work in the effects of elements,
+groups, scenes, and `s:adjust`.
 
 **Ready chains**, by name, each with its options: `sticker` (`width`, `color`, `lift`, `shadow`), `misprint`
 (two inks out of register: `x`, `y`, `color`, `color2`), `block` (`length`, `angle`, `color`, `color2`, `edge`), `stack`
