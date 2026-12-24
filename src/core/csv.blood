@@ -1,0 +1,118 @@
+/// Reads tables from CSV files.
+namespace mf.core
+
+/// The rows of a table, each an object with the names of the columns. An empty cell has no key.
+pub struct Table {
+    pub columns: Vec<str>
+    pub rows: Vec<Json>
+}
+
+pub struct BadCsv { pub message: str }
+
+priv const MAX_COLUMNS: u64 = 1024
+
+priv struct CsvLine {
+    cells: Vec<str>
+    /// Whether each cell was in quotes, and so is text.
+    quoted: Vec<bool>
+    line: u64
+}
+
+/// Splits text into cells. Quoted ones may hold the separator, line breaks, and "" for a quote.
+priv fn split_cells(text: str, separator: u8) -> Vec<CsvLine> fails { BadCsv } {
+    let out: Vec<CsvLine> = []
+    let line: u64 = 1
+    let i: u64 = 0
+    while i < text.len() {
+        let row = CsvLine { cells: [], quoted: [], line }
+        loop {
+            let cell: Vec<u8> = []
+            let quoted = i < text.len() && text.byte(i) == '"'
+            if quoted {
+                let from = line
+                i += 1
+                loop {
+                    if i >= text.len() { fail BadCsv { message: "line $from: this quote is never closed" } }
+                    let c = text.byte(i)
+                    i += 1
+                    if c == '"' {
+                        if i >= text.len() || text.byte(i) != '"' { break }
+                        i += 1
+                    }
+                    if c == '\n' { line += 1 }
+                    cell.push(c)
+                }
+                if i < text.len() && text.byte(i) != separator && text.byte(i) != '\n' && text.byte(i) != '\r' { fail BadCsv { message: "line $line: text after a closing quote; a quote inside quotes is written twice" } }
+            } else {
+                while i < text.len() && text.byte(i) != separator && text.byte(i) != '\n' && text.byte(i) != '\r' {
+                    cell.push(text.byte(i))
+                    i += 1
+                }
+            }
+            if row.cells.len() == MAX_COLUMNS { fail BadCsv { message: "line $line: more than $MAX_COLUMNS columns" } }
+            let whole = std.text.from_utf8_lossy(cell)
+            row.cells.push(if quoted { whole } else { whole.trim().clone() })
+            row.quoted.push(quoted)
+            if i >= text.len() || text.byte(i) != separator { break }
+            i += 1
+        }
+        if i < text.len() && text.byte(i) == '\r' { i += 1 }
+        if i < text.len() && text.byte(i) == '\n' { i += 1 }
+        line += 1
+        // Empty lines are no rows.
+        if row.cells.len() > 1 || row.quoted[0] || !row.cells[0].is_empty() { out.push(row) }
+    }
+    out
+}
+
+/// A cell's number, or its text. Numbers such as 007 are codes, so they stay text.
+priv fn cell_value(s: str) -> Json {
+    let digits: str = if s.starts_with("-") { s[1..].clone() } else { s.clone() }
+    let code = digits.len() > 1 && digits.byte(0) == '0' && is_digit(digits.byte(1))
+    if !code { if parse_number(s) is .Some(v) { if v.is_finite() { return .Num(v) } } }
+    .Text(s.clone())
+}
+
+/// Reads a table whose first line names its columns. Cells are separated by commas, or by semicolons
+/// or tabs when the first line has more of those.
+pub fn read_csv(source: str) -> Table fails { BadCsv } {
+    let text = if source.starts_with("\u{feff}") { source[3..].clone() } else { source.clone() }
+    let counts: [u64; 3] = [0, 0, 0]
+    let marks: [u8; 3] = [',', ';', '\t']
+    let i: u64 = 0
+    let inside = false
+    while i < text.len() && (inside || text.byte(i) != '\n') {
+        if text.byte(i) == '"' { inside = !inside }
+        if !inside { for k in 0..3u64 { if text.byte(i) == marks[k] { counts[k] += 1 } } }
+        i += 1
+    }
+    let best: u64 = 0
+    for k in 1..3u64 { if counts[k] > counts[best] { best = k } }
+    let lines = split_cells(text, marks[best])?
+    if lines.is_empty() { fail BadCsv { message: "line 1: the first line must name the columns" } }
+    let columns = lines[0].cells.clone()
+    for k in 0..columns.len() {
+        if columns[k].is_empty() { fail BadCsv { message: "line ${lines[0].line}: column ${k + 1} has no name" } }
+        for j in 0..k { if columns[j] == columns[k] { fail BadCsv { message: "line ${lines[0].line}: two columns are named '${columns[k]}'" } } }
+    }
+    // Objects keep their keys in order.
+    let order: Vec<u64> = []
+    for k in 0..columns.len() {
+        let at: u64 = 0
+        while at < order.len() && columns[order[at]] < columns[k] { at += 1 }
+        let _ = try order.insert(at, k)
+    }
+    let rows: Vec<Json> = []
+    for n in 1..lines.len() {
+        let row = lines[n]
+        if row.cells.len() != columns.len() { fail BadCsv { message: "line ${row.line}: ${row.cells.len()} cells, but the first line names ${columns.len()} columns" } }
+        let made = JsonObject { keys: [], values: [] }
+        for k in order {
+            if row.cells[k].is_empty() && !row.quoted[k] { continue }
+            made.keys.push(columns[k].clone())
+            made.values.push(if row.quoted[k] { .Text(row.cells[k].clone()) } else { cell_value(row.cells[k]) })
+        }
+        rows.push(.Object(made))
+    }
+    Table { columns, rows }
+}

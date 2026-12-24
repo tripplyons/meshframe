@@ -12,7 +12,7 @@ Unknown names and options are errors that list the valid ones.
 ## Contents
 
 [Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
-[Mattes](#mattes) · [Effect chains](#effect-chains) · [Adjustments](#adjustments) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
+[Mattes](#mattes) · [Effect chains](#effect-chains) · [Adjustments](#adjustments) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) · [Data](#data) ·
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
@@ -488,6 +488,18 @@ A shape of the same file still shows itself; hide it with `opacity = 0`. To morp
 its shapes.
 
 Text in an SVG must be turned into paths first. Filters and embedded images are errors.
+
+## Data
+
+`mf.data('sales.csv')` reads a table: a list of rows with the names in the first line as keys, and
+`columns` with those names. Numbers are numbers, and an empty cell is nil. A `.json` file gives what it holds.
+Call it at the top of the script, not while drawing:
+
+```lua
+local sales, values, labels = mf.data('sales.csv'), {}, {}       -- month,users
+for i, row in ipairs(sales) do values[i], labels[i] = row.users, row.month end
+s:bars(values, {labels = labels, w = 900, h = 420})
+```
 
 ## Ready-made elements
 
