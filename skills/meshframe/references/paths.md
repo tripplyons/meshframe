@@ -34,7 +34,7 @@ transforms, inherited paint, `<style>` rules by tag, class, and id, `use`, fill
 rules, and standard stroke caps and joins.
 
 The importer reports an error for unsupported features: text, embedded images,
-filters, masks, dashed strokes, and nested SVGs. As clips have plain paint,
+filters, masks, and dashed strokes. As clips have plain paint,
 `path.import` also refuses gradients, clip paths, and group opacity other than 1.
 Stroked objects require transforms with uniform scale and no shear. Element
 opacity other than 1 requires either fill or stroke; use separate paint opacity

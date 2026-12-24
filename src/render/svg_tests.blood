@@ -13,7 +13,7 @@ test "an SVG picture keeps gradients, styles, copies, clips and groups" {
         assert pixel(img, 2, 30) == [0, 128, 0, 128] && pixel(img, 8, 30) == [0, 128, 0, 128]
         assert pixel(img, 45, 20) == [0, 0, 0, 255] && pixel(img, 36, 20)[3] == 0 && pixel(img, 54, 20)[3] == 0
         // Half the picture, with the copy moved 10 to the right and red.
-        let look: Vec<f64> = [0.0, 0.0, 40.0, 20.0, 1.0, 1.0, 0.0, 0.0, 1.0, 10.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let look: Vec<f64> = [0.0, 0.0, 40.0, 20.0, 1.0, 1.0, 0.0, 0.0, 1.0, 10.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         let moved = draw_svg(p, look, 40, 20)?
         assert pixel(moved, 13, 1)[3] == 0 && pixel(moved, 23, 1) == [255, 0, 0, 255]
         // What only a picture can show is an error for editable paths.
@@ -44,4 +44,65 @@ test "bad SVG files are errors" {
     for whole in ["", "plain", "<svg><rect width=\"9\" height=\"9\"/></svg>", "<svg viewBox=\"0 0 0 0\"><rect width=\"9\" height=\"9\"/></svg>", "<!DOCTYPE svg [<!ENTITY a \"b\">]><svg viewBox=\"0 0 9 9\"><rect width=\"9\" height=\"9\"/></svg>"] {
         assert (try read_svg_picture(whole)).ok().is_none()
     }
+}
+
+test "a picture drawn pixel for pixel is the same as one that is resampled" {
+    provide { std.tasks.PoolTasks } {
+        let img = Image.new(4, 3)
+        for i in 0..12u64 { for c in 0..4u64 { img.px[i * 4 + c] = if c == 3 { if i == 5 { 0 } else { 255 } } else if i == 5 { 0 } else { (i * 20 + c).to_u8() } } }
+        // Partly outside on the left.
+        for x in [3.0f32, 0.0f32] {
+            let a = Image.new(8, 6)
+            let b = Image.new(8, 6)
+            fill(mut a, mf.core.Color.gray(1.0))
+            fill(mut b, mf.core.Color.gray(1.0))
+            let p = Picture { media: 0, x, y: 2.5, w: 4.0, h: 3.0 }
+            draw_picture(mut a, img, p, 1.0)
+            p.turn = 0.000001
+            draw_picture(mut b, img, p, 1.0)
+            for i in 0..a.px.len() { assert (a.px[i].to_i64() - b.px[i].to_i64()).abs() <= 1 }
+            assert pixel(a, 1, 1)[0] < 255
+        }
+    }
+}
+
+test "SVG masks, dashes, symbols and inner SVGs" {
+    provide { std.tasks.PoolTasks } {
+        let p = read_svg_picture("<svg viewBox=\"0 0 40 20\"><mask id=\"m\"><rect width=\"40\" height=\"20\" fill=\"white\"/><rect width=\"5\" height=\"20\" fill=\"black\"/></mask><mask id=\"a\" mask-type=\"alpha\"><rect width=\"15\" height=\"20\"/></mask><symbol id=\"s\" viewBox=\"0 0 2 2\"><rect width=\"3\" height=\"2\" fill=\"blue\"/></symbol><rect width=\"10\" height=\"5\" fill=\"red\" mask=\"url(#m)\"/><rect x=\"10\" width=\"10\" height=\"5\" fill=\"red\" mask=\"url(#a)\"/><use href=\"#s\" x=\"20\" width=\"6\" height=\"6\"/><svg x=\"30\" width=\"10\" height=\"10\" viewBox=\"0 0 1 1\"><rect width=\"1\" height=\"1\"/></svg><path d=\"M0 15H40\" stroke=\"red\" stroke-width=\"4\" stroke-dasharray=\"4 2\" stroke-dashoffset=\"-1\"/></svg>")?
+        let img = draw_svg(p, [], 40, 20)?
+        assert pixel(img, 2, 2)[3] == 0 && pixel(img, 7, 2) == [255, 0, 0, 255]
+        assert pixel(img, 12, 2) == [255, 0, 0, 255] && pixel(img, 17, 2)[3] == 0
+        // The symbol is three times its own size, and cut to its box.
+        assert pixel(img, 25, 5) == [0, 0, 255, 255] && pixel(img, 27, 2)[3] == 0 && pixel(img, 23, 7)[3] == 0
+        assert pixel(img, 39, 9) == [0, 0, 0, 255] && pixel(img, 35, 11)[3] == 0
+        for x in 0..14i64 { assert (pixel(img, x, 15)[3] > 128) == ((x + 5) % 6 < 4) }
+        for body in [
+            "<rect width=\"9\" height=\"9\" mask=\"url(#none)\"/>", "<mask id=\"m\"><rect width=\"1\" height=\"1\" mask=\"url(#m)\"/></mask><rect width=\"9\" height=\"9\" mask=\"url(#m)\"/>"
+            "<path d=\"M0 0H9\" stroke=\"red\" stroke-dasharray=\"1 -1\"/>", "<path d=\"M0 0H9\" stroke=\"red\" stroke-dasharray=\"1em\"/>"
+            "<symbol id=\"s\" viewBox=\"0 0 0 1\"><rect width=\"1\" height=\"1\"/></symbol><use href=\"#s\"/>", "<svg id=\"s\" viewBox=\"0 0 1 1\"><use href=\"#s\"/></svg>"
+        ] {
+            assert (try read_svg_picture("<svg viewBox=\"0 0 9 9\">$body</svg>")).ok().is_none()
+        }
+        // More dashes than can be drawn.
+        let fine = read_svg_picture("<svg viewBox=\"0 0 9 9\"><path d=\"M0 0H9\" stroke=\"red\" stroke-dasharray=\"0.0001\"/></svg>")?
+        assert (try draw_svg(fine, [], 9, 9)).ok().is_none()
+    }
+}
+
+test "a shape turns into one with other contours" {
+    // A ring, and a square drawn the other way around from another corner.
+    let ring = parse_path("M0 0h12v12h-12zM4 4v4h4v-4z")?
+    let square = parse_path("M20 20v-20h-20v20z")?
+    let start = path_bounds(morph_any(ring, square, 0.0)?)
+    let end = morph_any(ring, square, 1.0)?
+    assert start.0 == 0.0 && start.3 == 12.0 && path_bounds(end).2 == 20.0
+    let half = morph_any(ring, square, 0.5)?
+    let b = path_bounds(half)
+    assert half.contours.len() == 2 && (b.0 - 0.0).abs() < 1e-6 && (b.1 - 0.0).abs() < 1e-6 && (b.2 - 16.0).abs() < 1e-6 && (b.3 - 16.0).abs() < 1e-6
+    // The hole is half as large, and no corner is cut off.
+    let hole = path_bounds(VectorPath { contours: [half.contours[1].clone()] })
+    assert (hole.2 - hole.0 - 2.0).abs() < 1e-6
+    assert (path_length(VectorPath { contours: [half.contours[0].clone()] }) - 64.0).abs() < 1e-6
+    let line = morph_any(parse_path("M0 0H10")?, square, 0.5)?
+    assert line.contours.len() == 1 && !line.contours[0].closed
 }

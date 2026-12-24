@@ -470,6 +470,9 @@ pub struct SvgShape {
     linecap: str = "butt"
     linejoin: str = "miter"
     miter_limit: f64 = 4.0
+    /// Lengths of dashes and gaps in turn, an even number of them. None is a solid line.
+    dash: Vec<f64> = []
+    dash_offset: f64 = 0.0
 }
 
 /// A group that has a name, or that is seen as one picture.
@@ -478,7 +481,11 @@ pub struct SvgGroup {
     opacity: f64
     /// Shows only what lies in these shapes.
     clip: Option<Vec<SvgShape>>
+    mask: Option<SvgMask> = .None
 }
+
+/// A picture whose light parts, or opaque ones with `alpha`, are where a group shows.
+struct SvgMask { picture: SvgPicture, alpha: bool }
 
 pub struct SvgPicture {
     pub w: f64
@@ -498,9 +505,9 @@ fn path_bounds(p: VectorPath) -> (f64, f64, f64, f64) {
     b
 }
 
-priv const INHERITED: [str; 12] = ["fill", "stroke", "stroke-width", "fill-rule", "clip-rule", "fill-opacity", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "color", "visibility"]
+priv const INHERITED: [str; 14] = ["stroke-dasharray", "stroke-dashoffset", "fill", "stroke", "stroke-width", "fill-rule", "clip-rule", "fill-opacity", "stroke-opacity", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "color", "visibility"]
 /// What changes the picture in ways that are not drawn here.
-priv const UNSUPPORTED: [str; 7] = ["filter", "mask", "stroke-dasharray", "marker-start", "marker-mid", "marker-end", "mix-blend-mode"]
+priv const UNSUPPORTED: [str; 5] = ["filter", "marker-start", "marker-mid", "marker-end", "mix-blend-mode"]
 /// Elements that draw nothing where they stand.
 priv const SILENT: [str; 15] = ["", "title", "desc", "metadata", "defs", "style", "symbol", "linearGradient", "radialGradient", "clipPath", "mask", "pattern", "filter", "marker", "script"]
 
@@ -544,6 +551,8 @@ priv struct Place {
     above: Attrs
     groups: Vec<u64>
     depth: u64
+    /// The width and height that a `use` gives to what it shows.
+    size: [Option<str>; 2] = [.None, .None]
 }
 
 priv fn SvgReader.walk(mut r: SvgReader, doc: SvgNode, node: SvgNode, at: Place) fails { PathError } {
@@ -569,26 +578,29 @@ priv fn SvgReader.element(mut r: SvgReader, doc: SvgNode, node: SvgNode, tag: st
     let opacity = if a.get("opacity") is .Some(s) { mf.core.clamp(svg_share(s, 1.0)?, 0.0, 1.0) } else { 1.0 }
     let clip: Option<Vec<SvgShape>> = .None
     if a.get("clip-path") is .Some(s) { if s != "none" { clip = r.clip(doc, s, m, at.depth)? } }
+    let mask: Option<SvgMask> = .None
+    if a.get("mask") is .Some(s) { if s != "none" { mask = .Some(r.mask(doc, s, m, at.depth)?) } }
     let groups = at.groups.clone()
     let id = a.get("id") ?? ""
-    let named = group && tag != "svg" && !id.is_empty()
-    if named || clip.is_some() || (group && opacity < 1.0) {
+    let named = group && at.depth > 0 && !id.is_empty()
+    if named || clip.is_some() || mask.is_some() || (group && opacity < 1.0) {
         groups.push(r.groups.len())
-        r.groups.push(SvgGroup { id: if named { id.clone() } else { "" }, opacity: if group { opacity } else { 1.0 }, clip })
+        r.groups.push(SvgGroup { id: if named { id.clone() } else { "" }, opacity: if group { opacity } else { 1.0 }, clip, mask })
     }
     if tag == "use" {
         let link = a.get("href") ?? ""
         let .Some(shown) = doc.linked(link) else { fail path_error("SVG use refers to nothing: $link") }
-        if shown.tag == "symbol" && shown.attrs.get("viewBox").is_some() { fail path_error("SVG symbols with a viewBox are unsupported") }
         m = affine_mul(m, Affine { e: a.num("x", 0.0)?, f: a.num("y", 0.0)? })
-        let place = Place { map: m, above: inherited, groups, depth: at.depth + 1 }
+        let place = Place { map: m, above: inherited, groups, depth: at.depth + 1, size: [a.get("width"), a.get("height")] }
         if shown.tag != "symbol" { return r.walk(doc, shown, place)? }
         r.nodes += 1
         if place.depth > 64 || r.nodes > MAX_NODES { fail path_error("SVG nesting exceeds 64") }
         return r.element(doc, shown, "symbol", place)?
     }
     if group {
-        if tag == "svg" && at.depth > 0 { fail path_error("nested SVG is unsupported") }
+        let inner = tag == "svg" && at.depth > 0
+        if inner { m = affine_mul(m, Affine { e: svg_share(a.get("x") ?? "0", r.view.w)?, f: svg_share(a.get("y") ?? "0", r.view.h)? }) }
+        if (inner || tag == "symbol") && a.get("viewBox").is_some() { return r.viewport(doc, node, a, Place { map: m, above: inherited, groups, depth: at.depth + 1, size: at.size.clone() })? }
         let place = Place { map: m, above: inherited, groups, depth: at.depth + 1 }
         for c in node.children { r.walk(doc, c, place)? }
         return
@@ -601,6 +613,99 @@ priv fn SvgReader.element(mut r: SvgReader, doc: SvgNode, node: SvgNode, tag: st
         shape.id = id
         r.shapes.push(shape)
     }
+}
+
+/// Walks a symbol or an inner SVG, fitted to its width and height. What leaves these is cut off.
+priv fn SvgReader.viewport(mut r: SvgReader, doc: SvgNode, node: SvgNode, a: Attrs, move at: Place) fails { PathError } {
+    let sized = a.clone()
+    let names: [str; 2] = ["width", "height"]
+    let wholes: [f64; 2] = [r.view.w, r.view.h]
+    for i in 0..2u64 {
+        let given = (at.size[i] ?? (a.get(names[i]) ?? "100%")).trim().clone()
+        sized.set(names[i], if given == "auto" { "${wholes[i]}" } else if given.ends_with("%") { "${svg_share(given, wholes[i])?}" } else { given })
+    }
+    let v = read_viewport(sized)?
+    let w = v.cx * 2.0
+    let h = v.cy * 2.0
+    let frame = plain_shape(VectorPath { contours: [Contour { points: [PathPoint { x: 0.0, y: 0.0 }, PathPoint { x: w, y: 0.0 }, PathPoint { x: w, y: h }, PathPoint { x: 0.0, y: h }], closed: true }] })
+    let back = at.map.inverse()
+    for j in 0..4u64 { frame.path.contours[0].points[j] = at.map.map(frame.path.contours[0].points[j]) }
+    let group = r.groups.len()
+    at.groups.push(group)
+    r.groups.push(SvgGroup { id: "", opacity: 1.0, clip: .None })
+    let place = Place { map: affine_mul(at.map, v.map), above: at.above, groups: at.groups, depth: at.depth }
+    let first = r.shapes.len()
+    for c in node.children { r.walk(doc, c, place)? }
+    let .Some(home) = back else { return }
+    let slack = std.f64.max(w, h) * 1e-4
+    let leaves = false
+    for i in first..r.shapes.len() {
+        let s = r.shapes[i]
+        let reach = if s.stroke.color.a > 0.0 { s.stroke_width * home.scale() / 2.0 } else { 0.0 }
+        for c in s.path.contours {
+            for q in c.points {
+                let p = home.map(q)
+                leaves = leaves || p.x - reach < 0.0 - slack || p.y - reach < 0.0 - slack || p.x + reach > w + slack || p.y + reach > h + slack
+            }
+        }
+    }
+    if leaves && (a.get("overflow") ?? "hidden") != "visible" { r.groups[group].clip = .Some([frame]) }
+}
+
+/// A mask's picture, on the map of what it masks.
+priv fn SvgReader.mask(mut r: SvgReader, doc: SvgNode, link: str, m: Affine, depth: u64) -> SvgMask fails { PathError } {
+    let .Some(node) = doc.linked(link) else { fail path_error("SVG mask refers to nothing: $link") }
+    if node.tag != "mask" { fail path_error("SVG mask refers to a ${node.tag}") }
+    let own = styled(r.rules, node)?
+    if (own.get("maskContentUnits") ?? "userSpaceOnUse") != "userSpaceOnUse" { fail path_error("SVG masks with maskContentUnits=objectBoundingBox are unsupported") }
+    let boxed = (own.get("maskUnits") ?? "objectBoundingBox") != "userSpaceOnUse"
+    let wholes: [f64; 2] = if boxed { [1.0, 1.0] } else { [r.view.w, r.view.h] }
+    let x = svg_share(own.get("x") ?? "-10%", wholes[0])?
+    let y = svg_share(own.get("y") ?? "-10%", wholes[1])?
+    let w = svg_share(own.get("width") ?? "120%", wholes[0])?
+    let h = svg_share(own.get("height") ?? "120%", wholes[1])?
+    // Parts of the masked box: these leave all of it, or need its size.
+    if boxed && (x > 0.0 || y > 0.0 || x + w < 1.0 || y + h < 1.0) { fail path_error("SVG masks that cut their box need maskUnits=userSpaceOnUse") }
+    let area: Option<Vec<SvgShape>> = .None
+    if !boxed {
+        let frame = plain_shape(VectorPath { contours: [Contour { points: [PathPoint { x, y }, PathPoint { x: x + w, y }, PathPoint { x: x + w, y: y + h }, PathPoint { x, y: y + h }], closed: true }] })
+        for j in 0..4u64 { frame.path.contours[0].points[j] = m.map(frame.path.contours[0].points[j]) }
+        area = .Some([frame])
+    }
+    let above = Attrs.new()
+    for i in 0..own.names.len() { if one_of(INHERITED, own.names[i]) { above.set(own.names[i], own.values[i]) } }
+    let shapes = std.mem.replace(mut r.shapes, [])
+    let groups = std.mem.replace(mut r.groups, [SvgGroup { id: "", opacity: 1.0, clip: area }])
+    let place = Place { map: m, above, groups: [0], depth: depth + 1 }
+    for c in node.children { r.walk(doc, c, place)? }
+    let picture = SvgPicture { w: r.view.cx * 2.0, h: r.view.cy * 2.0, shapes: std.mem.replace(mut r.shapes, shapes), groups: std.mem.replace(mut r.groups, groups) }
+    SvgMask { picture, alpha: (own.get("mask-type") ?? "luminance") == "alpha" }
+}
+
+/// A shape for its outline alone.
+fn plain_shape(path: VectorPath) -> SvgShape {
+    SvgShape { id: "", tag: "", groups: [], path: path.clone(), fill: SvgPaint { color: mf.core.Color.gray(1.0) }, stroke: SvgPaint { color: mf.core.Color { a: 0.0 } } }
+}
+
+/// The most numbers in a list of dashes.
+priv const MAX_DASHES: u64 = 256
+
+/// The lengths of dashes and gaps, or nothing for a solid line.
+priv fn read_dashes(text: str) -> Vec<f64> fails { PathError } {
+    let out: Vec<f64> = []
+    if text.trim() == "none" { return out }
+    let sum: f64 = 0.0
+    for word in split_words(text.replace(",", " ")) {
+        let v = svg_scalar(word)?
+        if v < 0.0 { fail path_error("negative SVG dash") }
+        if out.len() == MAX_DASHES { fail path_error("SVG has too many dash lengths") }
+        sum += v
+        out.push(v)
+    }
+    if !(sum > 0.0) { return [] }
+    // An odd list goes around twice before dashes and gaps repeat.
+    if out.len() % 2 == 1 { for i in 0..out.len() { out.push(out[i]) } }
+    out
 }
 
 /// The shapes of a clip path. None when it cuts nothing off the picture, as in files from Figma.
@@ -616,7 +721,7 @@ priv fn SvgReader.clip(mut r: SvgReader, doc: SvgNode, link: str, m: Affine, dep
     let place = Place { map, above: Attrs.new(), groups: [], depth: depth + 1 }
     for c in node.children { r.walk(doc, c, place)? }
     let out = std.mem.replace(mut r.shapes, before)
-    if r.groups.len() != count { for i in count..r.groups.len() { if r.groups[i].clip.is_some() { fail path_error("unsupported SVG clipPath") } } }
+    if r.groups.len() != count { for i in count..r.groups.len() { if r.groups[i].clip.is_some() || r.groups[i].mask.is_some() { fail path_error("unsupported SVG clipPath") } } }
     for i in 0..out.len() { out[i].groups = [] }
     if out.len() == 1 && out[0].tag == "rect" && out[0].path.contours[0].points.len() == 4 {
         let b = out[0].bounds()
@@ -646,6 +751,17 @@ priv fn SvgReader.shape(mut r: SvgReader, doc: SvgNode, tag: str, a: Attrs, inh:
         fail path_error("SVG stroked transforms require uniform scale")
     }
     s.stroke_width *= m.scale()
+    if inh.get("stroke-dasharray") is .Some(v) { s.dash = read_dashes(v)? }
+    if !s.dash.is_empty() {
+        s.dash_offset = inh.num("stroke-dashoffset", 0.0)?
+        // Files may say how long their path counts as.
+        let k = m.scale()
+        let said = a.num("pathLength", 0.0)?
+        if said > 0.0 { k *= path_length(s.path) / said }
+        for i in 0..s.dash.len() { s.dash[i] *= k }
+        s.dash_offset *= k
+        if !s.dash_offset.is_finite() { fail path_error("invalid SVG dash offset") }
+    }
     s.linecap = inh.get("stroke-linecap") ?? "butt"
     s.linejoin = inh.get("stroke-linejoin") ?? "miter"
     s.miter_limit = inh.num("stroke-miterlimit", 4.0)?
@@ -850,10 +966,12 @@ pub fn read_svg(source: str) -> Vec<ImportedPath> fails { PathError } {
     for g in p.groups {
         if g.opacity < 1.0 { fail path_error("SVG group opacity is unsupported") }
         if g.clip.is_some() { fail path_error("SVG clip paths are unsupported") }
+        if g.mask.is_some() { fail path_error("SVG masks are unsupported") }
     }
     let out: Vec<ImportedPath> = []
     for s in p.shapes {
         if s.fill.gradient.is_some() || s.stroke.gradient.is_some() { fail path_error("SVG gradients are unsupported") }
+        if !s.dash.is_empty() { fail path_error("SVG dashes are unsupported") }
         if s.fill.color.a > 0.0 && s.stroke.color.a > 0.0 && s.opacity != 1.0 {
             fail path_error("SVG combined fill/stroke opacity is unsupported; use fill-opacity/stroke-opacity")
         }

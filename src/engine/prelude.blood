@@ -1009,20 +1009,23 @@ function canvas.gradient(g, from, to, angle, x, y, w, h)
   put(g, 8, tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h, angle, radial, r, gr, bl, al, r2, g2, b2, a2)
 end
 -- What a script changes in the parts of an SVG: g:image(logo, x, y, w, h, {parts = {dot = {fill = 'accent', scale = 2}}}).
-local PART = {x = 'n', y = 'n', scale = 'n', turn = 'n', pivot = 'p', opacity = 'n', fillOpacity = 'n', from = 'n', to = 'n', strokeWidth = 'n', fill = 'c', stroke = 'c'}
+local PART = {x = 'n', y = 'n', scale = 'n', turn = 'n', pivot = 'p', opacity = 'n', fillOpacity = 'n', from = 'n', to = 'n', strokeWidth = 'n', fill = 'c', stroke = 'c', morph = 'm'}
 local function part_change(o, who)
   local out = {}
-  if type(o) ~= 'table' then error('image: parts needs a table like {fill = "accent"} for ' .. who, 5) end
+  if type(o) ~= 'table' then error('image: parts needs a table like {fill = "accent"} for ' .. who, 4) end
   for k, v in pairs(o) do
     local kind = PART[k]
-    if not kind then error("image: a part has no option '" .. tostring(k) .. "'; use " .. names_of(PART), 5) end
+    if not kind then error("image: a part has no option '" .. tostring(k) .. "'; use " .. names_of(PART), 4) end
     if type(v) == 'function' then v = v() end
     if kind == 'n' then v = tonumber(v)
     elseif kind == 'c' then
       local r, g, b, a = rgba(v)
       v = r and {r, g, b, a}
+    elseif kind == 'm' then
+      local at = type(v) == 'table' and tonumber(v[2])
+      if not at or at ~= at then error('image: ' .. who .. " needs morph = {'part', amount} or {'part', amount, svg}", 4) end
     elseif type(v) ~= 'table' or not tonumber(v[1]) or not tonumber(v[2]) then v = nil end
-    if not v or v ~= v then error('image: ' .. who .. ' needs a ' .. (kind == 'n' and 'number' or kind == 'c' and 'color' or 'place {x, y}') .. ' for ' .. k, 5) end
+    if not v or v ~= v then error('image: ' .. who .. ' needs a ' .. (kind == 'n' and 'number' or kind == 'c' and 'color' or 'place {x, y}') .. ' for ' .. k, 4) end
     out[k] = v
   end
   return out
@@ -1038,6 +1041,26 @@ local function map_times(m, n)
   return {m[1] * n[1] + m[3] * n[2], m[2] * n[1] + m[4] * n[2], m[1] * n[3] + m[3] * n[4], m[2] * n[3] + m[4] * n[4],
           m[1] * n[5] + m[3] * n[6] + m[5], m[2] * n[5] + m[4] * n[6] + m[6]}
 end
+-- The one shape that a morph leads to: its SVG's name, its place from 1, and the shape.
+local function morph_target(m, to)
+  local id, from = to[1], to[3] or m.name
+  if type(from) == 'table' then from = from.name end
+  local list = media[from] and media[from].parts
+  if not list then error("image: morph needs an SVG from mf.import, not '" .. tostring(from) .. "'", 4) end
+  local found, count, ids = nil, 0, {}
+  for i, p in ipairs(list) do
+    local hit = p.id == id or i == id
+    if p.id then ids[p.id] = 1 end
+    for _, n in ipairs(p.groups) do
+      local g = svg_groups[from][n].id
+      if g ~= '' then ids[g] = 1; hit = hit or g == id end
+    end
+    if hit then found, count = i, count + 1 end
+  end
+  if count == 1 then return from, found, list[found] end
+  if count > 1 then error(format("image: morph needs one shape, and '%s' in '%s' has %d", tostring(id), from, count), 4) end
+  error(format("image: '%s' has no part '%s' to morph into; it has %s, and shapes 1 to %d", from, tostring(id), names_of(ids), #list), 4)
+end
 -- Writes the changes to `out`, as draw_svg reads them, and returns the box around what is drawn.
 local function part_looks(m, parts, u, out)
   local shapes, groups = m.parts, svg_groups[m.name]
@@ -1050,16 +1073,25 @@ local function part_looks(m, parts, u, out)
   elseif type(parts) == 'table' then
     for id, o in pairs(parts) do
       local found, change = false, part_change(o, "'" .. tostring(id) .. "'")
-      for i, g in ipairs(groups) do if g.id == id then over[i] = change; found = true end end
+      for i, g in ipairs(groups) do
+        if g.id == id then
+          over[i] = change; found = true
+          if change.morph then
+            local count = 0
+            for _, p in ipairs(shapes) do for _, n in ipairs(p.groups) do if n == i then count = count + 1 end end end
+            if count > 1 then error(format("image: morph needs one shape, and '%s' has %d; morph each by its id or number", tostring(id), count), 3) end
+          end
+        end
+      end
       for i, p in ipairs(shapes) do if p.id == id or i == id then own[i] = change; found = true end end
       if not found then
         local ids = {}
         for _, g in ipairs(groups) do if g.id ~= '' then ids[g.id] = 1 end end
         for _, p in ipairs(shapes) do if p.id then ids[p.id] = 1 end end
-        error(format("image: '%s' has no part '%s'; it has %s, and shapes 1 to %d", m.name, tostring(id), names_of(ids), #shapes), 4)
+        error(format("image: '%s' has no part '%s'; it has %s, and shapes 1 to %d", m.name, tostring(id), names_of(ids), #shapes), 3)
       end
     end
-  else error('image needs parts = {name = {fill = "accent"}} or a function', 4) end
+  else error('image needs parts = {name = {fill = "accent"}} or a function', 3) end
   local x0, y0, x1, y1 = 0, 0, m.w, m.h
   local written, plain_map = {}, {1, 0, 0, 1, 0, 0}
   local function add(...) for i = 1, select('#', ...) do out[#out + 1] = (select(i, ...)) end end
@@ -1080,7 +1112,7 @@ local function part_looks(m, parts, u, out)
       end
       if changed and not written[n] then
         written[n] = true
-        add(-n, map[1], map[2], map[3], map[4], map[5], map[6], o and o.opacity or 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        add(-n, map[1], map[2], map[3], map[4], map[5], map[6], o and o.opacity or 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
       end
     end
     all.opacity = nil
@@ -1093,8 +1125,20 @@ local function part_looks(m, parts, u, out)
       add(i - 1, map[1], map[2], map[3], map[4], map[5], map[6], all.opacity or 1, all.fillOpacity or 1, all.from or 0, all.to or 1)
       add((all.fill and 1 or 0) + (all.stroke and 2 or 0) + (all.strokeWidth and 4 or 0), f[1], f[2], f[3], f[4], s[1], s[2], s[3], s[4], all.strokeWidth or 0)
       local more = (all.stroke or p.stroke) and (all.strokeWidth or p.strokeWidth) or 0
+      local px0, py0, px1, py1 = p.x - p.w / 2, p.y - p.h / 2, p.x + p.w / 2, p.y + p.h / 2
+      if all.morph then
+        local from, k, q = morph_target(m, all.morph)
+        local texts, n = D.texts, media[from]
+        texts[#texts + 1] = from
+        add(#texts, k - 1, max(0, min(1, tonumber(all.morph[2]))))
+        -- Another file's picture is fitted to the middle of this one.
+        local s = min(m.w / n.w, m.h / n.h)
+        local qx, qy = m.w / 2 + (q.x - n.w / 2) * s, m.h / 2 + (q.y - n.h / 2) * s
+        px0, py0, px1, py1 = min(px0, qx - q.w * s / 2), min(py0, qy - q.h * s / 2), max(px1, qx + q.w * s / 2), max(py1, qy + q.h * s / 2)
+        if all.stroke or q.stroke then more = max(more, all.strokeWidth or q.strokeWidth * s) end
+      else add(0, 0, 0) end
       for corner = 0, 3 do
-        local px, py = p.x + (corner % 2 - 0.5) * (p.w + more * 1.5), p.y + (floor(corner / 2) - 0.5) * (p.h + more * 1.5)
+        local px, py = corner % 2 == 0 and px0 - more * 0.75 or px1 + more * 0.75, corner < 2 and py0 - more * 0.75 or py1 + more * 0.75
         local x, y = map[1] * px + map[3] * py + map[5], map[2] * px + map[4] * py + map[6]
         x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
       end

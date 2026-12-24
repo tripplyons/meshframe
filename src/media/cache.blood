@@ -88,22 +88,26 @@ priv fn MediaCache.keep(mut c: MediaCache, move f: CachedFrame) -> u64 {
     c.frames.len() - 1
 }
 
-/// An SVG drawn w x h pixels large; `look` is as for `mf.render.draw_svg`. The answer is for `image`,
-/// and holds until the next call.
-pub fn MediaCache.drawing(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+/// An SVG drawn w x h pixels large; `look` is as for `mf.render.draw_svg`, and `media` is the project's.
+/// The answer is for `image`, and holds until the next call.
+pub fn MediaCache.drawing(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64, media: Vec<mf.model.MediaSource> = []) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } {
     let size = (std.num.clamp(w, 1, 8192), std.num.clamp(h, 1, 8192))
+    // With the files of the shapes that its own turn into.
+    let path = m.path.clone()
+    let into = mf.render.look_targets(look)
+    for o in into { if o.0 < media.len() { path.push("\n${media[o.0].path}") } }
     c.clock += 1
     for i in 0..c.frames.len() {
         let f = c.frames[i]
-        if f.image.w == size.0 && f.image.h == size.1 && f.path == m.path && f.look == look {
+        if f.image.w == size.0 && f.image.h == size.1 && f.path == path && f.look == look {
             c.frames[i].used = c.clock
             return .Some(i)
         }
     }
     if c.errors.contains_str(m.path) { return .None }
-    let made = try c.draw(m, look, size.0, size.1)
+    let made = try c.draw(m, look, size.0, size.1, into, media)
     match move made {
-        .Ok(image) => .Some(c.keep(CachedFrame { path: m.path.clone(), index: 0, image, used: c.clock, look: look.clone() }))
+        .Ok(image) => .Some(c.keep(CachedFrame { path, index: 0, image, used: c.clock, look: look.clone() }))
         .Err(why) => {
             c.errors.insert(m.path.clone(), why.message.clone())
             .None
@@ -111,18 +115,29 @@ pub fn MediaCache.drawing(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<
     }
 }
 
-priv fn MediaCache.draw(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64) -> mf.render.Image needs { std.sys.Fs, std.tasks.Tasks } fails { mf.render.PathError } {
+priv fn MediaCache.draw(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64, into: Vec<(u64, u64)>, media: Vec<mf.model.MediaSource>) -> mf.render.Image needs { std.sys.Fs, std.tasks.Tasks } fails { mf.render.PathError } {
     let across = if look.len() >= 4 { look[2] - look[0] } else { m.width.to_f64() }
     let down = if look.len() >= 4 { look[3] - look[1] } else { m.height.to_f64() }
     let wanted = std.f64.max(w.to_f64() / across, h.to_f64() / down)
     let detail: f64 = 1.0
     while detail < wanted && detail < 4096.0 { detail *= 2.0 }
-    for d in c.drawings { if d.detail == detail && d.path == m.path { return mf.render.draw_svg(d.picture, look, w, h)? } }
-    let picture = mf.render.load_svg(m.path, detail)?
+    let targets: Vec<mf.render.SvgTarget> = []
+    for o in into {
+        if o.0 >= media.len() { continue }
+        let k = c.picture(media[o.0].path, detail)?
+        if mf.render.svg_target(c.drawings[k].picture, o.0, o.1, m.width.to_f64(), m.height.to_f64()) is .Some(t) { targets.push(t) }
+    }
+    let k = c.picture(m.path, detail)?
+    mf.render.draw_svg(c.drawings[k].picture, look, w, h, targets)?
+}
+
+/// Where an SVG that is read is kept.
+priv fn MediaCache.picture(mut c: MediaCache, path: str, detail: f64) -> u64 needs { std.sys.Fs } fails { mf.render.PathError } {
+    for i in 0..c.drawings.len() { if c.drawings[i].detail == detail && c.drawings[i].path == path { return i } }
+    let picture = mf.render.load_svg(path, detail)?
     if c.drawings.len() >= DRAWINGS { let _ = try c.drawings.remove(0) }
-    let image = mf.render.draw_svg(picture, look, w, h)?
-    c.drawings.push(Drawing { path: m.path.clone(), detail, picture })
-    image
+    c.drawings.push(Drawing { path: path.clone(), detail, picture })
+    c.drawings.len() - 1
 }
 
 /// A frame `frame` found.

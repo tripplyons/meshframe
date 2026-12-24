@@ -476,7 +476,18 @@ A part takes `x`, `y` (moves), `scale`, `turn`, `pivot = {x, y}`, `opacity`, `fi
 SVG's own units. What a group gets applies to all in it. A function gets a shape's `index`, `id`, `x`,
 `y` (its middle), `w`, `h`, `fill`, `stroke`, `strokeWidth`; `logo.parts` is the list of them.
 
-Text in an SVG must be turned into paths first. Filters, masks, dashes, and embedded images are errors.
+`morph = {'star', amount}` turns a shape into another one, as `amount` goes from 0 to 1: its outline,
+place, colors, and line. The other shape can be in a second SVG, which is fitted to the middle of this one:
+
+```lua
+local after = mf.import('after.svg')
+g:image(logo, 460, 140, 1000, nil, {parts = {ring = {morph = {'heart', mf.ease('ease-in-out-cubic', u), after}}}})
+```
+
+A shape of the same file still shows itself; hide it with `opacity = 0`. To morph a group, morph each of
+its shapes.
+
+Text in an SVG must be turned into paths first. Filters and embedded images are errors.
 
 ## Ready-made elements
 
