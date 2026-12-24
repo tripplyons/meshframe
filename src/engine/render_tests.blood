@@ -41,6 +41,47 @@ test "frames composite clips, parents, effects and transitions" {
     }
 }
 
+test "effects that move over still text draw the same as from nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 640
+        p.settings.height = 420
+        let track: u64 = 0
+        for t in p.tracks { if t.kind is .Video { track = t.id } }
+        // The first effect needs room around the text, and the second does not.
+        for kind in ["chromatic", "tint"] {
+            let id = p.add_clip(mf.model.Clip { track, kind: .Text, name: kind.clone(), start: 0.0, duration: 4.0 })?
+            p.set_prop(id, "text", .Constant(.Text("Still")))?
+            p.set_prop(id, "y", .Constant(.Number(if kind == "tint" { 100.0 } else { -100.0 })))?
+            let fx = p.add_effect(id, false, kind)?
+            p.set_prop(fx, "amount", .Expr("0.2 + 0.2 * t"))?
+        }
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        let kept = FrameRenderer.new()
+        for t in [0.0f64, 1.0, 2.0, 3.0] {
+            let fresh = FrameRenderer.new()
+            let whole = fresh.render(mut e, mut cache, t, 640, 420)
+            assert kept.render(mut e, mut cache, t, 640, 420) == whole
+        }
+        let gpu = FrameRenderer.new()
+        for t in [0.0f64, 1.0, 2.0, 3.0] {
+            let frame = gpu.begin(mut e, mut cache, [t], 640, 420)
+            let drawn = gpu.finish(mut e, mut cache, frame)
+            let whole = kept.render(mut e, mut cache, t, 640, 420)
+            let lit: i64 = 0
+            for i in 0..whole.px.len() {
+                assert (whole.px[i].to_i64() - drawn.px[i].to_i64()).abs() <= 2
+                if whole.px[i] > 100 { lit += 1 }
+            }
+            assert lit > 1000
+        }
+        cache.clear()
+        e.close()
+    }
+}
+
 test "the mixer applies gain, pan, fades and limits, and exports write files" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
         let p = mf.model.Project.make_default()

@@ -97,6 +97,46 @@ priv fn inverse3(m: [f64; 9]) -> [f64; 9] {
 
 priv fn tilt_depth(p: mf.core.Params, w: f64, h: f64) -> f64 { mf.core.clamp(p.num("depth", 1.5), 0.6, 20.0) * std.f64.max(w, h) }
 
+/// A box around a layer's corners, each turned by (mx, my) around (ox, oy), scaled down by its length
+/// and moved to (x, y). It has room for the pixels that sampling smooths over.
+priv fn turned(b: Reach, ox: f32, oy: f32, mx: f32, my: f32, x: f32, y: f32) -> Reach {
+    let size = mx * mx + my * my
+    let more = 2.0 + 2.0 / size.sqrt()
+    let r = Reach.new()
+    for cx in [b.x0 - ox, b.x1 - ox] {
+        for cy in [b.y0 - oy, b.y1 - oy] { r = r.with(around(x + (cx * mx - cy * my) / size, y + (cx * my + cy * mx) / size, more, more)) }
+    }
+    r
+}
+
+/// Where a warp may draw when its layer is clear outside `b`. None is anywhere.
+fn Warp.reach(w: Warp, b: Reach) -> Option<Reach> {
+    let p = w.p
+    match w.kind {
+        .Matte | .Stipple | .Relief => .Some(b)
+        .Split => .Some(b.grown(p[0].abs() + 1.0, p[1].abs() + 1.0))
+        .Streak => .Some(b.grown(p[0].abs() / 2.0 + 1.0, p[1].abs() / 2.0 + 1.0))
+        .Outline => .Some(b.grown(p[0] + 1.0, p[0] + 1.0))
+        .Extrude => .Some(b.with(b.moved(p[0] * p[2], p[1] * p[2])).grown(1.0, 1.0))
+        .Move => .Some(turned(b, p[4], p[5], p[0], p[1], 0.0, 0.0))
+        .Echo => {
+            let r = b
+            let mx: f32 = 1.0
+            let my: f32 = 0.0
+            let i: f32 = 0.0
+            while i < p[7] {
+                r = r.with(turned(b, p[0], p[1], mx, my, p[0] + p[2] * i, p[1] + p[3] * i))
+                let next = (mx * p[5].cos() - my * p[5].sin()) * p[4]
+                my = (mx * p[5].sin() + my * p[5].cos()) * p[4]
+                mx = next
+                i += 1.0
+            }
+            .Some(r)
+        }
+        _ => .None
+    }
+}
+
 /// Pixels a warp draws past a w x h layer's edges.
 pub fn warp_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> f64 {
     match kind {

@@ -27,6 +27,8 @@ struct EffectParams {
 
 uchar4 pack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
 float4 unpack(uchar4 c) { return float4(c) / 255.0f; }
+// Where a kernel that covers a part of an image starts, packed into one number.
+uint2 corner(uint v) { return uint2(v & 65535u, v >> 16); }
 
 float toneOf(float3 c) { return dot(c, float3(0.3f, 0.59f, 0.11f)); }
 float3 relight(float3 c, float light) {
@@ -131,7 +133,8 @@ kernel void draw_layer(device const uchar4* src [[buffer(0)]], device uchar4* ds
 
 // Puts a branch of an effect chain over what it left. See compositor.blood for the modes.
 kernel void merge_image(device uchar4* under [[buffer(0)]], device const uchar4* over [[buffer(1)]], constant uint4& p [[buffer(2)]],
-                        uint2 xy [[thread_position_in_grid]]) {
+                        constant uint& from [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(from);
     uint index = xy.y * p.x + xy.x, mode = p.z;
     float k = as_type<float>(p.w);
     float4 s = unpack(over[index]), d = unpack(under[index]);
@@ -147,7 +150,8 @@ kernel void merge_image(device uchar4* under [[buffer(0)]], device const uchar4*
     under[index] = pack(c);
 }
 kernel void copy_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant uint4& p [[buffer(2)]],
-                       uint2 xy [[thread_position_in_grid]]) {
+                       uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(p.z);
     dst[xy.y * p.x + xy.x] = src[xy.y * p.x + xy.x];
 }
 // Motion blur: adds a moment to a frame's sum, or starts the sum with it.
@@ -396,10 +400,11 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
 }
 
 kernel void effect_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                         constant EffectParams* params [[buffer(2)]], constant uint& count [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
+                         constant EffectParams* params [[buffer(2)]], constant uint2& count [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(count.y);
     uint index = xy.y * params[0].sizes.x + xy.x;
     uchar4 result = src[index];
-    for (uint i = 0; i < count; ++i) result = effectPixel(result, xy, params[i]);
+    for (uint i = 0; i < count.x; ++i) result = effectPixel(result, xy, params[i]);
     dst[index] = result;
 }
 
@@ -777,7 +782,8 @@ float4 movedAt(device const uchar4* src, constant WarpParams& w, uint kind, uint
     return readIn(src, w.sizes, mid + r * float2(cos(a), sin(a)));
 }
 kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                       constant WarpParams& w [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+                       constant WarpParams& w [[buffer(2)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(w.sizes.w);
     constant float* p = w.p;
     float2 at = float2(xy) + 0.5f;
     float4 c = 0;

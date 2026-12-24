@@ -14,7 +14,20 @@ pub struct Surface {
     pub w: i64
     pub h: i64
     buffer: mf.native.Obj
+    /// Pixels outside this are clear, so effects and drawing skip them. It is all of a surface until
+    /// `pad` or `apply_effects` know better.
+    ink: Reach
 }
+
+priv fn surface(w: i64, h: i64, buffer: mf.native.Obj) -> Surface { Surface { w, h, buffer, ink: Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() } } }
+
+/// The pixels that may not be clear. Nothing is one pixel, so that every step has work.
+priv fn Surface.span(s: Surface) -> Bounds { s.ink.pixels(s.w, s.h) ?? Bounds { x0: 0, y0: 0, x1: 1, y1: 1 } }
+
+priv fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { w: s.w, h: s.h, buffer: s.buffer, ink } }
+
+/// Where a span starts, for kernels that take it.
+priv fn corner(b: Bounds) -> u32 { word(b.x0) | word(b.y0) << 16 }
 
 pub fn Surface.bytes(s: Surface) -> u64 { (s.w * s.h * 4).to_u64() }
 
@@ -177,9 +190,9 @@ priv fn take(mut list: Vec<Surface>, bytes: u64) -> Option<Surface> {
 priv fn Gpu.allocate(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return .None }
     let bytes = (w * h * 4).to_u64()
-    if take(mut g.free, bytes) is .Some(s) { return .Some(Surface { w, h, buffer: s.buffer }) }
+    if take(mut g.free, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
     if g.device is .Some(d) {
-        if mf.native.Metal.new_buffer(d.object, bytes, 0) is .Some(buffer) { return .Some(Surface { w, h, buffer }) }
+        if mf.native.Metal.new_buffer(d.object, bytes, 0) is .Some(buffer) { return .Some(surface(w, h, buffer)) }
     }
     g.failed = true
     .None
@@ -270,7 +283,7 @@ pub fn Gpu.retire(mut g: Gpu, s: Surface) { g.retired.push(s) }
 /// A surface that only the GPU writes. It holds old pixels until then.
 pub fn Gpu.scratch(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if w <= 0 || h <= 0 { return .None }
-    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(Surface { w, h, buffer: s.buffer }) }
+    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
     g.allocate(w, h)
 }
 
@@ -305,11 +318,22 @@ pub fn Gpu.draw_solid(mut g: Gpu, dst: Surface, w: i64, h: i64, color: [u8; 4], 
     g.place(dst, dst, false, w, h, color, at, opacity, blend)
 }
 
+/// The destination pixels that a surface's ink covers.
+priv fn Surface.bounds_on(s: Surface, w: i64, h: i64, at: Placement) -> Bounds {
+    let b = s.span()
+    let x = ((b.x0 + b.x1 - s.w).to_f64() / 2.0) * at.sx
+    let y = ((b.y0 + b.y1 - s.h).to_f64() / 2.0) * at.sy
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    layer_bounds(w, h, b.x1 - b.x0, b.y1 - b.y0, Placement { cx: at.cx + x * cs - y * sn, cy: at.cy + x * sn + y * cs, sx: at.sx, sy: at.sy, rotation: at.rotation })
+}
+
 /// `src` is read only when `textured`. Otherwise the layer is all one color.
 priv fn Gpu.place(mut g: Gpu, dst: Surface, src: Surface, textured: bool, w: i64, h: i64, color: [u8; 4], at: Placement, opacity: f32, blend: Blend) needs { mf.native.Metal } {
     if w <= 0 || h <= 0 || !(opacity > 0.0) || at.sx == 0.0 || at.sy == 0.0 || (!textured && color[3] == 0) { return }
     if !at.cx.is_finite() || !at.cy.is_finite() || !at.sx.is_finite() || !at.sy.is_finite() || !at.rotation.is_finite() { return }
     let b = layer_bounds(dst.w, dst.h, w, h, at)
+    if textured { b = b.meet(src.bounds_on(dst.w, dst.h, at)) }
     if b.x0 >= b.x1 || b.y0 >= b.y1 { return }
     let hw = w.to_f64() / 2.0
     let hh = h.to_f64() / 2.0
@@ -366,13 +390,11 @@ pub fn Gpu.develop(mut g: Gpu, sum: Surface, count: u64) -> Option<Surface> need
     out
 }
 
-/// Moves a surface into a clear one with `margin` more pixels on each side.
+/// Copies a surface into a clear one with `margin` more pixels on each side.
 pub fn Gpu.pad(mut g: Gpu, s: Surface, margin: i64) -> Option<Surface> needs { mf.native.Metal } {
-    if margin <= 0 { return .Some(s) }
     let out = g.clear(s.w + 2 * margin, s.h + 2 * margin)?
     g.draw_layer(out, s, Placement { cx: out.w.to_f64() / 2.0, cy: out.h.to_f64() / 2.0 }, 1.0, .Normal)
-    g.retire(s)
-    .Some(out)
+    .Some(out.inked(s.ink.moved(margin.to_f32(), margin.to_f32())))
 }
 
 // Effects.
@@ -403,18 +425,28 @@ pub fn Gpu.supports(mut g: Gpu, step: EffectStep) -> bool needs { mf.native.Meta
 /// A copy that later steps cannot change.
 pub fn Gpu.duplicate(mut g: Gpu, s: Surface) -> Surface needs { mf.native.Metal } {
     let .Some(out) = g.scratch(s.w, s.h) else { return s }
-    g.run(COPY, [s, out], [[word(s.w), word(s.h), 0, 0]], (s.w, s.h), .None)
-    out
+    let b = g.clear_around(out, s.ink)
+    g.run(COPY, [s, out], [[word(s.w), word(s.h), corner(b), 0]], (b.x1 - b.x0, b.y1 - b.y0), .None)
+    out.inked(s.ink)
+}
+
+/// Clears a surface unless a step is about to write all of it. Returns the pixels to write.
+priv fn Gpu.clear_around(mut g: Gpu, s: Surface, ink: Reach) -> Bounds needs { mf.native.Metal } {
+    let b = s.inked(ink).span()
+    if b.x0 > 0 || b.y0 > 0 || b.x1 < s.w || b.y1 < s.h { g.fill(s, [0, 0, 0, 0]) }
+    b
 }
 
 /// Joins a branch with the surface it left, in place of that.
 pub fn Gpu.merge(mut g: Gpu, under: Surface, over: Surface, m: Merge) -> Surface needs { mf.native.Metal } {
-    if m.mix > 0.0 { g.run(MERGE, [under, over], [[word(under.w), word(under.h), m.mode, bits(m.mix)]], (under.w, under.h), .None) }
+    let both = under.inked(under.ink.with(over.ink))
+    let b = both.span()
+    if m.mix > 0.0 { g.run(MERGE, [under, over], [[word(under.w), word(under.h), m.mode, bits(m.mix)], [corner(b)]], (b.x1 - b.x0, b.y1 - b.y0), .None) }
     g.retire(over)
-    under
+    both
 }
 
-/// Runs effects on a surface and returns the result, which may be another surface.
+/// Runs effects on a surface, which they may change, and returns the result, which may be another.
 pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surface needs { mf.native.Metal, mf.native.Mem } {
     let at = s
     let first: Option<Surface> = .None
@@ -459,7 +491,8 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surf
 
 priv fn Gpu.flush(mut g: Gpu, s: Surface, mut batch: Vec<u32>, mut count: u32) needs { mf.native.Metal } {
     if count == 0 { return }
-    g.run(EFFECT, [s, s], [std.mem.replace(mut batch, []), [count]], (s.w, s.h), .None)
+    let b = s.span()
+    g.run(EFFECT, [s, s], [std.mem.replace(mut batch, []), [count, corner(b)]], (b.x1 - b.x0, b.y1 - b.y0), .None)
     count = 0
 }
 
@@ -504,6 +537,9 @@ priv fn cover_words(c: Cover) -> Vec<u32> {
     }
 }
 
+/// How far three box passes spread.
+priv fn blurred(ink: Reach, r: i64) -> Reach { ink.grown((3 * r).to_f32(), (3 * r).to_f32()) }
+
 /// Three box passes each way, like the CPU.
 priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Metal } {
     let rows = g.row_blur(r)
@@ -529,14 +565,14 @@ priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Me
     }
     if turn { g.turn(mut from, mut to) }
     g.retire(to)
-    from
+    from.inked(blurred(s.ink, r))
 }
 
 /// Swaps rows and columns, leaving the result in `from`.
 priv fn Gpu.turn(mut g: Gpu, mut from: Surface, mut to: Surface) needs { mf.native.Metal } {
     g.run(TRANSPOSE, [from, to], [[word(from.w), word(from.h)]], ((from.w + 31) / 32, (from.h + 31) / 32), .Some((32, 8)))
-    let done = Surface { w: from.h, h: from.w, buffer: to.buffer }
-    to = Surface { w: from.h, h: from.w, buffer: from.buffer }
+    let done = surface(from.h, from.w, to.buffer)
+    to = surface(from.h, from.w, from.buffer)
     from = done
 }
 
@@ -549,7 +585,7 @@ priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow) -> Surface needs { mf.nati
     if d.blur >= 1 { mask = g.blur(mask, d.blur) }
     g.run(SHADOW_COMPOSITE, [s, mask, s], [p], (s.w, s.h), .None)
     g.retire(mask)
-    s
+    s.inked(s.ink.with(blurred(s.ink, d.blur).moved(d.dx.to_f32(), d.dy.to_f32())))
 }
 
 priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom) -> Surface needs { mf.native.Metal } {
@@ -559,7 +595,7 @@ priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom) -> Surface needs { mf.native
     light = g.blur(light, b.blur)
     g.run(BLOOM_ADD, [s, light], [p], (s.w, s.h), .None)
     g.retire(light)
-    s
+    s.inked(blurred(s.ink, b.blur))
 }
 
 priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.Metal } {
@@ -587,11 +623,13 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp) -> Surface needs { mf.native.M
         .Twist => 19
         .Mirror => 20
     }
-    let p: Vec<u32> = [word(s.w), word(s.h), kind, 0]
+    let ink = w.reach(s.ink) ?? out.ink
+    let b = g.clear_around(out, ink)
+    let p: Vec<u32> = [word(s.w), word(s.h), kind, corner(b)]
     for i in 0..12u64 { p.push(bits(w.p[i])) }
-    g.run(WARP, [s, out], [p], (s.w, s.h), .None)
+    g.run(WARP, [s, out], [p], (b.x1 - b.x0, b.y1 - b.y0), .None)
     g.retire(s)
-    out
+    out.inked(ink)
 }
 
 // Generators.
@@ -814,6 +852,18 @@ priv fn collect_group(mut fonts: Fonts, t: Treatment, pictures: Pictures, split:
     true
 }
 
+/// The pixels a shape touches on a w x h surface.
+priv fn GpuShape.reach(shape: GpuShape, w: i64, h: i64) -> Reach {
+    match shape {
+        .Clear(_) => Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
+        .Box { at, .. } | .Convex { at, .. } | .Shade { at, .. } | .Glow { at, .. } | .Figure { at, .. } => at.reach()
+        .Group { x, y, w: gw, h: gh, clip, .. } => Bounds { x0: x, y0: y, x1: x + gw, y1: y + gh }.reach().within(.Some(clip), 1.0)
+        .Drawn { image, x, y } => Bounds { x0: x, y0: y, x1: x + image.w, y1: y + image.h }.reach()
+    }
+}
+
+priv fn Bounds.reach(b: Bounds) -> Reach { Reach { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32() } }
+
 /// Draws a generator's shapes on a clear surface.
 pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
     let dst = g.scratch(w, h)?
@@ -827,7 +877,9 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
         }
     }
     g.fill(dst, color)
+    let ink = if color[3] > 0 { dst.ink } else { Reach.new() }
     for shape in shapes[first..] {
+        ink = ink.with(shape.reach(w, h))
         match shape {
             .Clear(_) => ()
             .Box { at, edges: e, color: c } => {
@@ -859,7 +911,8 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
             .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
                 let .Some(drawn) = g.rasterize(inner, gw, gh) else { continue }
                 let made = g.apply_effects(drawn, steps)
-                let box = Reach { x0: x.to_f32(), y0: y.to_f32(), x1: (x + gw).to_f32(), y1: (y + gh).to_f32() }.within(.Some(clip), 1.0)
+                let on = made.span()
+                let box = Bounds { x0: x + on.x0, y0: y + on.y0, x1: x + on.x1, y1: y + on.y1 }.reach().within(.Some(clip), 1.0)
                 if touched(box.x0, box.y0, box.x1, box.y1, w, h) is .Some(at) {
                     let words: Vec<u32> = [
                         word(w), word(h), word(gw), blend_word(blend), word(at.x0), word(at.y0), word(x), word(y)
@@ -880,7 +933,7 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
             }
         }
     }
-    .Some(dst)
+    .Some(dst.inked(ink))
 }
 
 /// Fills a convex polygon. Pixels inside the largest circle around its middle are full and those
