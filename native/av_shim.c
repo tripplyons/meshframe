@@ -21,10 +21,24 @@ static void set_err(char *err, size_t n, const char *what, const char *path, int
     snprintf(err, n, "%s%s%s%s", what, path, rc < 0 ? ": " : "", detail);
 }
 
-static AVFormatContext *open_input(const char *path, char *err, size_t n) {
+// Whether a path stands for numbered images, such as frames/%04d.png.
+static int is_sequence(const char *path) { return av_filename_number_test(path) && avio_check(path, 0) < 0; }
+
+// `fps` is for numbered images, which have none of their own.
+static AVFormatContext *open_input(const char *path, double fps, char *err, size_t n) {
     AVFormatContext *f = NULL;
+    AVDictionary *options = NULL;
+    const AVInputFormat *format = NULL;
     av_log_set_level(AV_LOG_ERROR);
-    int rc = avformat_open_input(&f, path, NULL, NULL);
+    if (is_sequence(path)) {
+        char rate[32];
+        snprintf(rate, sizeof rate, "%.6f", fps > 0 ? fps : 30);
+        format = av_find_input_format("image2");
+        av_dict_set(&options, "framerate", rate, 0);
+        av_dict_set(&options, "start_number_range", "1000000", 0);
+    }
+    int rc = avformat_open_input(&f, path, format, &options);
+    av_dict_free(&options);
     if (rc < 0) {
         set_err(err, n, "cannot open ", path, rc);
         return NULL;
@@ -37,10 +51,36 @@ static AVFormatContext *open_input(const char *path, char *err, size_t n) {
     return f;
 }
 
-static AVRational frame_rate(const AVStream *st) { return st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate; }
+// Frames of an animated picture may last for any time, so it gets the rate that its shortest one needs.
+static int is_animation(const AVStream *st) {
+    enum AVCodecID id = st->codecpar->codec_id;
+    const char *name = avcodec_get_name(id);
+    return id == AV_CODEC_ID_GIF || id == AV_CODEC_ID_APNG || !strcmp(name, "webp_anim");
+}
+
+static AVRational frame_rate(const AVStream *st) {
+    if (is_animation(st) && av_cmp_q(st->r_frame_rate, st->avg_frame_rate) > 0 && av_q2d(st->r_frame_rate) <= 100) return st->r_frame_rate;
+    return st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
+}
+
+// Seconds to the end of the last frame, for files that do not say. Reads them to the end.
+static double measured_duration(AVFormatContext *f, int stream) {
+    AVPacket *pkt = av_packet_alloc();
+    AVStream *st = f->streams[stream];
+    int64_t end = 0;
+    AVRational r = frame_rate(st);
+    int64_t frame = r.num > 0 && r.den > 0 ? av_rescale_q(1, av_inv_q(r), st->time_base) : 0;
+    while (pkt && av_read_frame(f, pkt) >= 0) {
+        if (pkt->stream_index == stream && pkt->pts != AV_NOPTS_VALUE) end = FFMAX(end, pkt->pts + (pkt->duration > 0 ? pkt->duration : frame));
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    return end * av_q2d(st->time_base);
+}
 
 static int is_still(const AVFormatContext *f, const AVStream *st) {
     const char *name = f->iformat->name;
+    if (is_sequence(f->url)) return 0;
     size_t len = strlen(name);
     if (strstr(name, "image2") || (len >= 5 && !strcmp(name + len - 5, "_pipe"))) return 1;
     switch (st->codecpar->codec_id) {
@@ -49,13 +89,14 @@ static int is_still(const AVFormatContext *f, const AVStream *st) {
         case AV_CODEC_ID_BMP:
         case AV_CODEC_ID_TIFF:
         case AV_CODEC_ID_WEBP: return st->nb_frames <= 1;
+        case AV_CODEC_ID_GIF: return st->nb_frames == 1;
         default: return 0;
     }
 }
 
 // out: has video, has audio, still image, width, height, fps, sample rate, channels, duration.
-int32_t mf_av_probe(const char *path, double *out, char *err, size_t n) {
-    AVFormatContext *f = open_input(path, err, n);
+int32_t mf_av_probe(const char *path, double fps, double *out, char *err, size_t n) {
+    AVFormatContext *f = open_input(path, fps, err, n);
     if (!f) return 0;
     int v = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     int a = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
@@ -73,6 +114,7 @@ int32_t mf_av_probe(const char *path, double *out, char *err, size_t n) {
         out[5] = r.num && r.den ? av_q2d(r) : 30;
         if (is_still(f, st)) out[2] = 1, out[1] = 0, duration = 0;
         else if (duration <= 0 && st->duration > 0) duration = st->duration * av_q2d(st->time_base);
+        else if (duration <= 0 && is_animation(st)) duration = measured_duration(f, v);
     }
     if (a >= 0 && out[1]) {
         AVStream *st = f->streams[a];
@@ -94,6 +136,7 @@ typedef struct {
     AVFrame *cur, *next;
     struct SwsContext *sws;
     int stream;
+    double fps;
 } VideoDec;
 
 void mf_vdec_close(VideoDec *d) {
@@ -108,16 +151,24 @@ void mf_vdec_close(VideoDec *d) {
 }
 
 // out: seconds per timestamp unit, start time, frame duration, width, height.
-VideoDec *mf_vdec_open(const char *path, double *out, char *err, size_t n) {
+VideoDec *mf_vdec_open(const char *path, double fps, double *out, char *err, size_t n) {
     VideoDec *d = av_mallocz(sizeof *d);
-    if (!(d->fmt = open_input(path, err, n))) goto fail;
+    if (!(d->fmt = open_input(path, fps, err, n))) goto fail;
+    d->fps = fps;
     d->stream = av_find_best_stream(d->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (d->stream < 0) {
         snprintf(err, n, "%s has no video stream", path);
         goto fail;
     }
     AVStream *st = d->fmt->streams[d->stream];
-    const AVCodec *dec = avcodec_find_decoder(st->codecpar->codec_id);
+    const AVCodec *dec = NULL;
+    // Only libvpx reads the alpha of VP8 and VP9.
+    const AVDictionaryEntry *alpha = av_dict_get(st->metadata, "alpha_mode", NULL, 0);
+    if (alpha && !strcmp(alpha->value, "1")) {
+        if (st->codecpar->codec_id == AV_CODEC_ID_VP9) dec = avcodec_find_decoder_by_name("libvpx-vp9");
+        if (st->codecpar->codec_id == AV_CODEC_ID_VP8) dec = avcodec_find_decoder_by_name("libvpx");
+    }
+    if (!dec) dec = avcodec_find_decoder(st->codecpar->codec_id);
     if (!dec) {
         set_err(err, n, "no decoder for video in ", path, 0);
         goto fail;
@@ -174,7 +225,15 @@ void mf_vdec_take(VideoDec *d) {
 }
 
 void mf_vdec_seek(VideoDec *d, int64_t ts) {
-    av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD);
+    // FFmpeg cannot seek in animated WebP, so start again there.
+    if (!strcmp(d->fmt->iformat->name, "webp_anim") || av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+        char err[64];
+        AVFormatContext *again = open_input(d->fmt->url, d->fps, err, sizeof err);
+        if (again) {
+            avformat_close_input(&d->fmt);
+            d->fmt = again;
+        }
+    }
     avcodec_flush_buffers(d->codec);
     av_frame_unref(d->cur);
     av_frame_unref(d->next);
@@ -255,7 +314,7 @@ void mf_adec_close(AudioDec *d) {
 
 AudioDec *mf_adec_open(const char *path, int32_t rate, char *err, size_t n) {
     AudioDec *d = av_mallocz(sizeof *d);
-    if (!(d->fmt = open_input(path, err, n))) goto fail;
+    if (!(d->fmt = open_input(path, 0, err, n))) goto fail;
     d->stream = av_find_best_stream(d->fmt, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     if (d->stream < 0) {
         snprintf(err, n, "%s has no audio stream", path);

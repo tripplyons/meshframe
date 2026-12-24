@@ -5,8 +5,57 @@ pub struct MediaError { pub message: str }
 
 priv const ERR_LEN: u64 = 1024
 
+/// The images that a path such as frames/%04d.png stands for.
+priv struct Sequence {
+    numbers: Vec<i64>
+    bytes: i64
+    /// When the newest was written.
+    time: i64
+}
+
+/// A name like shot-%04d.png as what is before the number, its least digits, and what is after.
+priv fn numbered(path: str) -> Option<(str, u64, str)> {
+    let .Some(name) = (try std.path.file_name(path)).ok() else { return .None }
+    for i in 0..name.len() {
+        if name.byte(i) != '%' { continue }
+        let k = i + 1
+        while k < name.len() && name.byte(k) >= '0' && name.byte(k) <= '9' { k += 1 }
+        if k >= name.len() || name.byte(k) != 'd' || k - i > 4 { return .None }
+        let digits = if k == i + 1 { 1 } else { (try std.num.parse_i64(name[i + 1..k])).ok() ?? 1 }
+        let before = name[0..i].clone()
+        let after = name[k + 1..].clone()
+        return .Some((before, std.num.max(1, digits).to_u64(), after))
+    }
+    .None
+}
+
+pub fn is_sequence(path: str) -> bool { numbered(path).is_some() }
+
+priv fn sequence_of(path: str) -> Option<Sequence> needs { std.sys.Fs } {
+    let shape = numbered(path)?
+    let dir = std.path.parent(path) ?? "."
+    let s = Sequence { numbers: [], bytes: 0, time: 0 }
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if e.name.len() < shape.0.len() + shape.1 + shape.2.len() || !e.name.starts_with(shape.0) || !e.name.ends_with(shape.2) { continue }
+        let digits = e.name[shape.0.len()..e.name.len() - shape.2.len()].clone()
+        let plain = digits.len() <= 9 && (digits.len() == shape.1 || digits.byte(0) != '0')
+        for i in 0..digits.len() { plain = plain && digits.byte(i) >= '0' && digits.byte(i) <= '9' }
+        if !plain { continue }
+        s.numbers.push((try std.num.parse_i64(digits)).ok() ?? 0)
+        let real = (try std.sys.Fs.resolve(std.path.join(dir, e.name))).ok() ?? ""
+        if (try std.sys.Fs.stat(real)).ok() is .Some(f) {
+            s.bytes += f.len.to_i64()
+            s.time = std.num.max(s.time, f.modified.ns)
+        }
+    }
+    if s.numbers.is_empty() { return .None }
+    s.numbers.sort()
+    .Some(s)
+}
+
 /// A file's size in bytes and modification time in nanoseconds; none when it cannot be read.
 pub fn file_stamp(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
+    if is_sequence(path) { if sequence_of(path) is .Some(s) { return .Some((s.bytes, s.time)) } }
     let real = (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
     match (try std.sys.Fs.stat(real)).ok() {
         .Some(s) => .Some((s.len.to_i64(), s.modified.ns))
@@ -14,14 +63,22 @@ pub fn file_stamp(path: str) -> Option<(i64, i64)> needs { std.sys.Fs } {
     }
 }
 
-/// Reads stream facts.
-pub fn probe_media(path: str) -> mf.model.MediaSource needs { std.sys.Fs, mf.native.Av } fails { MediaError } {
+/// Reads stream facts. `fps` is for numbered images.
+pub fn probe_media(path: str, fps: f64 = 0.0) -> mf.model.MediaSource needs { std.sys.Fs, mf.native.Av } fails { MediaError } {
     if mf.render.is_svg(path) { return probe_svg(path)? }
+    let sequence: Option<Sequence> = if is_sequence(path) { sequence_of(path) } else { .None }
+    if sequence is .Some(s) {
+        for i in 1..s.numbers.len() {
+            if s.numbers[i] != s.numbers[i - 1] + 1 { fail MediaError { message: "$path: there is no image with number ${s.numbers[i - 1] + 1}, but one with ${s.numbers[i]}" } }
+        }
+        if s.numbers[0] > 999999 { fail MediaError { message: "$path: the first number is above 999999" } }
+    }
     let out: [f64; 9] = [0.0; 9]
     let err = Vec.zeroed_u8(ERR_LEN)
-    if mf.native.Av.probe(mf.native.c_text(path), mut out, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    if mf.native.Av.probe(mf.native.c_text(path), fps, mut out, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
     let m = mf.model.MediaSource { path: path.clone(), has_video: out[0] != 0.0, has_audio: out[1] != 0.0 }
     if !m.has_video && !m.has_audio { fail MediaError { message: "$path has no video or audio stream" } }
+    if m.has_video && !(out[3] > 0.0 && out[4] > 0.0) { fail MediaError { message: "$path has a picture that cannot be read" } }
     if file_stamp(path) is .Some(stamp) {
         m.file_size = stamp.0
         m.file_time = stamp.1
@@ -37,6 +94,8 @@ pub fn probe_media(path: str) -> mf.model.MediaSource needs { std.sys.Fs, mf.nat
         .Some(i) => path[i + 1..].clone()
         .None => path.clone()
     }
+    // Every folder of frames may have the same pattern.
+    if sequence.is_some() { if (try std.path.file_name(std.path.parent(path) ?? "")).ok() is .Some(dir) { m.name = "$dir/${m.name}" } }
     m
 }
 
@@ -103,10 +162,10 @@ pub struct VideoDecoder {
     pub h: i64
 }
 
-pub fn VideoDecoder.open(path: str, max_w: i64, max_h: i64) -> VideoDecoder needs { mf.native.Av } fails { MediaError } {
+pub fn VideoDecoder.open(path: str, max_w: i64, max_h: i64, fps: f64 = 0.0) -> VideoDecoder needs { mf.native.Av } fails { MediaError } {
     let out: [f64; 5] = [0.0; 5]
     let err = Vec.zeroed_u8(ERR_LEN)
-    let handle = mf.native.Av.vdec_open(mf.native.c_text(path), mut out, mut err)
+    let handle = mf.native.Av.vdec_open(mf.native.c_text(path), fps, mut out, mut err)
     if handle == 0 { fail MediaError { message: mf.native.from_c(err) } }
     let size = output_size(out[3].to_i64(), out[4].to_i64(), max_w, max_h)
     VideoDecoder {

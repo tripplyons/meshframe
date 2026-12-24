@@ -1102,7 +1102,7 @@ local function part_looks(m, parts, u, out)
   end
   return floor(x0), floor(y0), math.ceil(x1), math.ceil(y1)
 end
-local IMAGE = {crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1}
+local IMAGE = {loop = 1, crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1}
 local FITS = {cover = 1, contain = 1, stretch = 1}
 -- An image or a video frame with its top left corner at (x, y). Without w or h it keeps its shape.
 -- crop = {x, y, w, h} shows that part, in the image's own pixels.
@@ -1110,7 +1110,7 @@ function canvas.image(g, name, x, y, w, h, o)
   if type(w) == 'table' and h == nil then w, o = nil, w end
   if o == nil then o = {} end
   if type(o) ~= 'table' then bad(6, 'image', 'table like {radius = 20} expected, got ' .. type(o)) end
-  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time, parts", 2) end end
+  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time, loop, parts", 2) end end
   if type(name) == 'table' then name = name.name end
   name = str(name, 1, 'image', x ~= nil)
   local m = media[name]
@@ -1179,7 +1179,9 @@ function canvas.image(g, name, x, y, w, h, o)
   end
   if t then mx, my = map(t, mx, my); k = t[5] end
   local texts = D.texts
-  put(g, 15, #texts + 1, max(0, n('time', g.since or g.lt)), mx, my, w * k, h * k, t and t[6] * math.pi / 180 or 0)
+  local time = n('time', g.since or g.lt)
+  if o.loop and m.dur > 0 then time = time % m.dur end
+  put(g, 15, #texts + 1, max(0, time), mx, my, w * k, h * k, t and t[6] * math.pi / 180 or 0)
   put(g, cx / m.w, cy / m.h, (cx + cw) / m.w, (cy + ch) / m.h, n('radius', 0) * k, min(1, seen))
   put(g, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0)
   put(g, look and #look or 0)
@@ -1368,7 +1370,7 @@ function mf.clip(spec)
   local site = spec.__site
   if site then file, line, outer_file, outer_line = site[1], site[2], site[3], site[4] end
   local track, index, kind, name, source, z = '', -1, nil, '', '', nil
-  local nums = {start = 0, duration = 1, ['in'] = 0, speed = 1}
+  local nums, loops = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false
   local props, effects = {}, {}
   for k, v in pairs(spec) do
     if type(k) ~= 'string' or k == '__site' then -- skipped
@@ -1380,6 +1382,7 @@ function mf.clip(spec)
       if not kinds[kind] then error("unknown clip kind '" .. kind .. "'", 2) end
     elseif k == 'name' then name = str(v, 3, 'clip', true)
     elseif k == 'media' then source = str(type(v) == 'table' and v.name or v, 3, 'clip', true)
+    elseif k == 'loop' then loops = v and true or false
     elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
@@ -1403,7 +1406,7 @@ function mf.clip(spec)
   local clips = out.clips
   clips[#clips + 1] = concat{
     '{"track":', quote(track), z and ',"z":' .. number(z) or '', ',"index":', number(index), ',"kind":"', kind, '","name":', quote(name), ',"media":', quote(source),
-    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed),
+    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed), loops and ',"loop":true' or '',
     ',"props":', object(props), ',"effects":[', concat(effects, ','), '],"file":', quote(file), ',"line":', line,
     ',"outerFile":', quote(outer_file), ',"outerLine":', outer_line, '}'}
   return #clips
@@ -1443,16 +1446,38 @@ function mf.project(o)
     else error("project has no setting '" .. tostring(k) .. "'; use width, height, fps, background", 2) end
   end
 end
+local folder = ''
+function D.set_folder(path) folder = path end
+local function full_path(path)
+  if path:sub(1, 1) ~= '/' then path = folder .. '/' .. path end
+  local parts = {}
+  for part in path:gmatch('[^/]+') do
+    if part == '..' then parts[#parts] = nil elseif part ~= '.' then parts[#parts + 1] = part end
+  end
+  return '/' .. concat(parts, '/')
+end
 -- Adds a file to the project's media, by a path from the script's folder. Returns what media()
 -- does. The file is read after the script's first run, so that run gets a stand-in. A font or a
 -- .cube file is no media: its path is what options take.
-function mf.import(path)
+function mf.import(path, o)
   local out = pending_or()
   path = str(path, 1, 'import')
   local kind = path:lower():match('%.(%w+)$')
   if kind == 'otf' or kind == 'ttf' or kind == 'ttc' or kind == 'cube' then return path end
+  local fps = 0
+  if o ~= nil then
+    if type(o) ~= 'table' then error("write mf.import('frames/%04d.png', {fps = 24})", 2) end
+    for k in pairs(o) do if k ~= 'fps' then error("import has no option '" .. tostring(k) .. "'; use fps", 2) end end
+    fps = tonumber(o.fps) or 0
+    if not (fps > 0 and fps <= 1000) then error('import needs an fps above 0', 2) end
+  end
   out.imports[#out.imports + 1] = path
+  out.rates[#out.rates + 1] = tostring(fps)
   local name = path:match('[^/]+$') or path
+  if o and not name:find('%%%d*d') then error('fps is only for numbered images, such as frames/%04d.png', 2) end
+  -- Files in different folders may have one name.
+  local full = full_path(path)
+  for n, m in pairs(media) do if m.path == full then name = n end end
   return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, parts = {}, pending = true}
 end
 
@@ -1461,7 +1486,7 @@ function D.begin_script()
   fns, compiled = {}, {}
   D.fns = fns
   declared = {signals = {}, generators = {}, synths = {}}
-  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}}
+  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}}
   if D.reset_scenes then D.reset_scenes() end
 end
 -- The rest of mf is Lua written with the functions above, plus D for what scripts do not see.
@@ -1485,7 +1510,7 @@ function D.end_script()
     scenes[i] = '{"name":' .. quote(tostring(s.name)) .. ',"start":' .. format('%.6f', s.start) .. ',"duration":' .. format('%.6f', s.duration) .. ',"line":' .. s.line .. '}'
   end
   return '{"signals":' .. names(out.signals) .. ',"generators":' .. names(out.generators) .. ',"synths":' .. names(out.synths)
-    .. ',"imports":' .. names(out.imports) .. ',"settings":' .. settings(out.settings)
+    .. ',"imports":' .. names(out.imports) .. ',"rates":' .. names(out.rates) .. ',"settings":' .. settings(out.settings)
     .. ',"scenes":[' .. concat(scenes, ',') .. '],"clips":[' .. concat(out.clips, ',') .. ']}'
 end
 -- Each loader returns a function number, or nil and the reason.

@@ -334,7 +334,7 @@ end, {at = 0})
 | `g:shade{x, y, w, h, turn, ...}` | The same for a box, from its middle |
 | `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
 | `g:text(str, x, y, size, color, {font, weight, align, tracking, anchor, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width. With `anchor = 'cap'`, `y` is the middle of the capitals, which centers a label in a button, also one of several lines; with `'baseline'`, the first baseline |
-| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time, parts})` | An imported image, SVG, or video, from its top-left corner; see below |
+| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time, loop, parts})` | An imported image, SVG, or video, from its top-left corner; see below |
 | `g:at(x, y, {scale, turn, from, opacity, effects, blend}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
 | `g:effects(chain, function() ... end)` | Runs an [effect chain](#effect-chains) over part of the drawing. `x`, `y` in it are from the middle of the frame, and inside `g:at` from its point |
 | `g:blend('multiply', function() ... end)` | Prints what the function draws over what is there, as one ink over another |
@@ -442,6 +442,14 @@ the start plays from then on. So by the scene's first beat it is that much furth
 true`, the moment that `in` names lands on the start of the scene. Use it when a word or an action in
 the footage must land on a beat. During the transition it shows what comes before `in`, or holds the
 first frame.
+
+Animated GIF, WebP, and APNG files and numbered images are videos too. Alpha is kept, also that of ProRes
+4444 and VP9. `loop = true` starts any video again at its end, in `s:video`, `g:image`, and `mf.clip`:
+
+```lua
+local fire = mf.import('fire/%04d.png', {fps = 24})   -- fire/0001.png and on, 30 a second unless given
+s:video(fire, {w = 500, loop = true})
+```
 
 Real screenshots, photos, and recordings beat drawn imitations. Ask for them if they would help.
 
