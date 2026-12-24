@@ -54,7 +54,8 @@ It keeps the sound in sync and the voice as loud as it was. It removes anything
 that is not speech, so keep music on another track. A strong hum also needs
 a `highpass` at about 100 before it. `mix` (0 to 1) is the amount. `model=PATH.rnnn` or
 `$MESHFRAME_RNNOISE_MODEL` names another RNNoise model; when that cannot be
-read, the sound passes through and `check` says why.
+read, the sound passes through and `check` and
+`export` say why.
 
 In a script, `duck = true` on the voice lowers the music of `mf.music` while it
 speaks (`duck = 8` by 8 dB instead of 12).

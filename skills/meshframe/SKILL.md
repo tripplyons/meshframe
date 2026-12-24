@@ -35,7 +35,7 @@ mkdir -p bin && blood build --release -o bin/meshframe-cli && export PATH="$PWD/
 6. **Enrich it.** When every scene reads well, go through them once more and add what makes them worth
    a second look; see [Make it impressive](#make-it-impressive). A first draft is always too plain.
 7. **`meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14`** Add
-   `motionBlur=16` when shapes move fast.
+   `motionBlur=16` when shapes move fast. Its reply lists `problems` met while rendering; fix them and export again.
 
 ```lua
 mf.project{width = 1920, height = 1080, fps = 30}

@@ -24,6 +24,15 @@ pub struct ExportOptions {
 
 pub struct ExportError { pub message: str }
 
+/// Something that went wrong in an export that still wrote its file, at the time it was first met.
+pub struct ExportProblem {
+    pub time: f64
+    pub error: NodeError
+}
+
+/// Problems that are kept. More are only counted.
+priv const MOST_PROBLEMS: u64 = 20
+
 /// A frame on its way, with the audio that plays until it ends.
 priv struct NextFrame {
     frame: PendingFrame
@@ -74,6 +83,11 @@ pub struct ExportJob {
     /// Empty while running and on success.
     pub error: str = ""
     pub options: ExportOptions = ExportOptions { path: "" }
+    /// What went wrong while rendering, each once, in the order met, and how many more there were.
+    pub problems: Vec<ExportProblem> = []
+    pub more_problems: i64 = 0
+    /// The keys and messages of all of them.
+    met: std.Map<str, bool> = std.Map.new()
     /// How many exports have been started.
     pub started: u64 = 0
     stage: Stage = .Idle
@@ -97,6 +111,9 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.finished = false
     j.fraction = 0.0
     j.error = ""
+    j.problems = []
+    j.more_problems = 0
+    j.met = std.Map.new()
     j.started += 1
     j.measured_lufs = std.f64.NAN
     j.applied_gain = 0.0
@@ -170,13 +187,35 @@ pub fn ExportJob.step(mut j: ExportJob) -> bool needs { mf.native.Machine } {
     j.running
 }
 
+/// Keeps the errors that rendering at time t left. One that shows again later, or in many clips with the
+/// same words, counts once.
+priv fn ExportJob.note_errors(mut j: ExportJob, e: Evaluator, t: f64) {
+    for error in e.errors() {
+        // The script's errors all have the same key.
+        let known = j.met.contains_str(error.message) || error.key != "script" && error.key != "parent" && j.met.contains_str("key ${error.key}")
+        if known { continue }
+        j.met.insert(error.message.clone(), true)
+        j.met.insert("key ${error.key}", true)
+        if j.problems.len() < MOST_PROBLEMS { j.problems.push(ExportProblem { time: t, error: error.clone() }) } else { j.more_problems += 1 }
+    }
+}
+
+/// Mixes the sound from time t on.
+priv fn ExportJob.mix(mut j: ExportJob, mut e: Evaluator, t: f64, mut buf: [f32]) needs { mf.native.Machine } {
+    j.mixer.render(mut e, mut j.cache, t, mut buf)
+    j.note_errors(e, t)
+}
+
 /// Returns whether the export is complete.
 priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf.native.Machine } fails { ExportError } {
     let stage = std.mem.replace(mut j.stage, Stage.Idle)
     match move stage {
         .Idle => return true
         .Measure(m) => {
-            if m.pass.step(mut e, mut j.cache) {
+            let t = m.pass.start + m.pass.done.to_f64() / e.project.settings.sample_rate.to_f64()
+            let more = m.pass.step(mut e, mut j.cache)
+            j.note_errors(e, t)
+            if more {
                 j.stage = .Measure(m)
             } else {
                 j.stage = j.next_pass(e, m)
@@ -188,7 +227,7 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
             let rate = e.project.settings.sample_rate
             let n = std.num.min(CHUNK, total - done)
             let buf: Vec<f32> = Vec.filled((n * 2).to_u64(), 0.0)
-            j.mixer.render(mut e, mut j.cache, j.start_at + done.to_f64() / rate.to_f64(), mut buf)
+            j.mix(mut e, j.start_at + done.to_f64() / rate.to_f64(), mut buf)
             let pcm = std.bytes.Bytes.with_capacity(buf.len() * 2)
             for s in buf { pcm.push_u16_le(((mf.core.clamp(s.to_f64(), -1.0, 1.0) * 32767.0).round().to_i64() & 0xffff).to_u16()) }
             j.append(pcm)?
@@ -322,13 +361,14 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs 
     let times: Vec<f64> = []
     for i in 0..moments { times.push(from + open * i.to_f64() / moments.to_f64()) }
     let frame = j.renderer.begin(mut e, mut j.cache, times, m.w, m.h)
+    j.note_errors(e, from)
     let total = (m.frames.to_f64() / fps * rate).round().to_i64()
     let until = std.num.min(total, ((n + 1).to_f64() / fps * rate).round().to_i64())
     let audio: Vec<f32> = []
     while m.audio_done < until {
         let len = std.num.min(m.chunk, total - m.audio_done)
         let buf: Vec<f32> = Vec.filled((len * 2).to_u64(), 0.0)
-        j.mixer.render(mut e, mut j.cache, j.start_at + m.audio_done.to_f64() / rate, mut buf)
+        j.mix(mut e, j.start_at + m.audio_done.to_f64() / rate, mut buf)
         audio.append_copy(buf)
         m.audio_done += len
     }

@@ -137,8 +137,8 @@ argument with its type and description. Add `--json` for the same as JSON.
    (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
    and at clip edges. Fix errors; judge warnings against what the user asked
    for (a fade to black is intentional).
-5. Run `export out.mp4 wait=true` if the user wants a video. Changes are
-   already saved.
+5. Run `export out.mp4 wait=true` if the user wants a video, and fix the
+   `problems` it lists. Changes are already saved.
 
 ## Model
 
@@ -258,7 +258,10 @@ Notes:
   `'[{"t":0,"v":0},{"t":1,"v":1,"interp":"linear"}]'`.
 - `export` writes MP4 (H.264 and AAC) or, for a `.wav` path, audio only. It
   runs in the background. Use `wait=true` to reply when it finishes, or poll
-  `export.status`. `crf` is 0 to 51, and lower means higher quality. On macOS
+  `export.status`. `problems` in the reply lists what went wrong on the way,
+  each once with the `time` it was first met: a file that cannot be drawn or
+  played, a drawing function that failed, a denoise model that is missing.
+  The file is written all the same, without those parts. `crf` is 0 to 51, and lower means higher quality. On macOS
   it sets VideoToolbox's constant quality, so the default of 18 gives files
   about 1.5 times as large as x264 would at the same quality. Titled markers
   in the exported range become MP4 chapters. `width=1280` alone keeps

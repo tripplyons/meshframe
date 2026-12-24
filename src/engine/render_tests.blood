@@ -156,6 +156,37 @@ test "the mixer applies gain, pan, fades and limits, and exports write files" {
     }
 }
 
+test "an export keeps the problems it met, each once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_problems") { dir =>
+            let p = mf.model.Project.make_default()
+            p.settings.width = 64
+            p.settings.height = 36
+            p.settings.fps = 10.0
+            for name in ["a.png", "a.wav"] {
+                std.sys.Fs.write("$dir/$name", std.bytes.of_str("not one"))?
+                let picture = name == "a.png"
+                p.media.push(mf.model.MediaSource { id: if picture { 901 } else { 902 }, name: name.clone(), path: "$dir/$name", kind: if picture { .Image } else { .Audio }, width: 8, height: 8, duration: 9.0, has_video: picture, has_audio: !picture })
+            }
+            // The drawing goes wrong for a while in the middle, and the picture shows twice.
+            let late = "mf.generator('late', function(g) if t > 0.45 and t < 0.75 then local x = nil + t end end)\nmf.clip{generator = 'late', duration = 1}"
+            p.script = "$late\nmf.clip{media = 'a.png', start = 0.2, duration = 0.3}\nmf.clip{media = 'a.png', start = 0.6, duration = 0.4}\nmf.clip{media = 'a.wav', duration = 1}"
+            let job = ExportJob.new()
+            job.start(p, ExportOptions { path: "$dir/out.mp4" })?
+            while job.step() {}
+            assert job.error == "" && job.more_problems == 0
+            let seen = ""
+            for x in job.problems { seen = "$seen${mf.core.fixed(x.time, 1)} ${if x.error.message.contains("a.png") { "picture" } else if x.error.message.contains("a.wav") { "sound" } else { x.error.message.clone() }}\n" }
+            assert seen == "0.0 sound\n0.2 picture\n0.5 script:1: attempt to perform arithmetic on a nil value\n"
+            // The next one starts anew.
+            p.script = ""
+            job.start(p, ExportOptions { path: "$dir/out.wav", end: 0.5 })?
+            while job.step() {}
+            assert job.error == "" && job.problems.is_empty()
+        }?
+    }
+}
+
 test "sound with denoise stays on time, also at the end of a clip and on the master" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
         let script = "mf.synth('sine', function(time) return 0.5 * sin(time * 2765) end)\nmf.clip{synth = 'sine', track = 'A1', start = 0.1, duration = 0.4"
