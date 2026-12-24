@@ -687,8 +687,13 @@ priv fn fill_path(mut dst: Image, p: VectorPath, style: PathStyle) fails { PathE
     let active: Vec<FillEdge> = []
     let hits: Vec<Hit> = []
     let next: u64 = 0
+    // Most of a shape in one color is this pixel.
+    let plain = style.fill.kind is .Flat && style.fill.from.a == 1.0
+    let whole: [u8; 4] = [0, 0, 0, 0]
+    if plain { paint_pixel(mut whole, 0, style.fill.from, 1.0) }
     for y in 0..dst.h {
-        let touched = false
+        let from = coverage.len()
+        let to: u64 = 0
         for sub in 0..4i64 {
             let yy = y.to_f64() + (sub.to_f64() + 0.5) / 4.0
             active.retain { e => e.upper > yy }
@@ -712,19 +717,28 @@ priv fn fill_path(mut dst: Image, p: VectorPath, style: PathStyle) fails { PathE
                 if before && !after {
                     let l = mf.core.clamp(left, 0.0, w)
                     let r = mf.core.clamp(h.x, 0.0, w)
-                    for x in l.floor().to_u64()..r.ceil().to_u64() {
-                        let fx = x.to_f64()
-                        coverage[x] += std.f64.max(0.0, std.f64.min(r, fx + 1.0) - std.f64.max(l, fx)) / 4.0
-                        touched = true
-                    }
+                    let start = l.floor().to_u64()
+                    let end = r.ceil().to_u64()
+                    if start >= end { continue }
+                    from = std.num.min(from, start)
+                    to = std.num.max(to, end)
+                    // Only the first and the last pixel can be covered in part.
+                    coverage[start] += std.f64.max(0.0, std.f64.min(r, start.to_f64() + 1.0) - l) / 4.0
+                    if end - start == 1 { continue }
+                    for x in start + 1..end - 1 { coverage[x] += 0.25 }
+                    coverage[end - 1] += (r - (end - 1).to_f64()) / 4.0
                 }
             }
         }
-        if !touched { continue }
+        if from >= to { continue }
         let i = dst.at(0, y)
-        for x in 0..coverage.len() {
+        for x in from..to {
             if coverage[x] > 0.0 {
-                paint_pixel(mut dst.px, i + x * 4, style.fill.color(x.to_f32() + 0.5, y.to_f32() + 0.5), coverage[x])
+                if plain && coverage[x] >= 1.0 {
+                    for c in 0..4u64 { dst.px[i + x * 4 + c] = whole[c] }
+                } else {
+                    paint_pixel(mut dst.px, i + x * 4, if plain { style.fill.from } else { style.fill.color(x.to_f32() + 0.5, y.to_f32() + 0.5) }, coverage[x])
+                }
                 coverage[x] = 0.0
             }
         }
