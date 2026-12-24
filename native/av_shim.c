@@ -67,19 +67,28 @@ static AVRational frame_rate(const AVStream *st) {
     return st->avg_frame_rate.num ? st->avg_frame_rate : st->r_frame_rate;
 }
 
-// Seconds to the end of the last frame, for files that do not say. Reads them to the end.
-static double measured_duration(AVFormatContext *f, int stream) {
+// Counts the frames of a file that does not say how long it is, and finds the seconds to the end of the
+// last one. Reads it to the end. Frames without timestamps follow each other, and tell the real frame rate.
+static int measure(AVFormatContext *f, int stream, double *duration, double *fps) {
     AVPacket *pkt = av_packet_alloc();
     AVStream *st = f->streams[stream];
-    int64_t end = 0;
+    int64_t end = 0, sum = 0, start = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+    int count = 0, timed = 0;
     AVRational r = frame_rate(st);
     int64_t frame = r.num > 0 && r.den > 0 ? av_rescale_q(1, av_inv_q(r), st->time_base) : 0;
     while (pkt && av_read_frame(f, pkt) >= 0) {
-        if (pkt->stream_index == stream && pkt->pts != AV_NOPTS_VALUE) end = FFMAX(end, pkt->pts + (pkt->duration > 0 ? pkt->duration : frame));
+        if (pkt->stream_index == stream) {
+            int64_t length = pkt->duration > 0 ? pkt->duration : frame;
+            ++count;
+            sum += length;
+            if (pkt->pts != AV_NOPTS_VALUE) timed = 1, end = FFMAX(end, pkt->pts - start + length);
+        }
         av_packet_unref(pkt);
     }
     av_packet_free(&pkt);
-    return end * av_q2d(st->time_base);
+    *duration = (timed ? end : sum) * av_q2d(st->time_base);
+    if (!timed && sum > 0) *fps = count / *duration;
+    return count;
 }
 
 static int is_still(const AVFormatContext *f, const AVStream *st) {
@@ -118,7 +127,8 @@ int32_t mf_av_probe(const char *path, double fps, double *out, char *err, size_t
         out[5] = r.num && r.den ? av_q2d(r) : 30;
         if (is_still(f, st)) out[2] = 1, out[1] = 0, duration = 0;
         else if (duration <= 0 && st->duration > 0) duration = st->duration * av_q2d(st->time_base);
-        else if (duration <= 0 && is_animation(st)) duration = measured_duration(f, v);
+        // A lone frame without a length is a picture, such as an AVIF.
+        else if (duration <= 0 && measure(f, v, &duration, &out[5]) == 1 && a < 0) out[2] = 1, duration = 0;
     }
     if (a >= 0 && out[1]) {
         AVStream *st = f->streams[a];
