@@ -38,16 +38,30 @@ Look at media before you place it:
   decoded frames and audio are read again, and its transcript is dropped.
   `media.refresh` does this now; `force=true` probes every file.
 
-Audio cleanup uses effects (`schema audioEffects`): `highpass`, `eq` (a
-peaking band: `freq`, `gain`, `q`), `compressor`, `limiter` (`ceiling`,
-`release`), and `denoise`, which runs RNNoise at 48 kHz through FFmpeg's
-`arnndn`. `denoise` needs a model file: `model=PATH.rnnn`,
-`$MESHFRAME_RNNOISE_MODEL`, or the first `.rnnn` file in
-`~/.cache/meshframe/rnnoise`; without one it passes audio through and
-`errors` says why. RNNoise removes anything that is not speech, so keep
-music on another track. For the level, `track.loudness Voice -16 peak=-3`
+To remove the noise behind speech (fans, hiss, a room), use `denoise`. It needs
+no setup:
+
+```sh
+meshframe-cli effect.add 12 denoise          # clip 12, on an audio track
+```
+
+```lua
+s:video('talk.mp4', {denoise = true})        -- plays the sound of the video, cleaned
+mf.clip{media = 'voice.wav', start = 0, duration = 12, denoise = 0.8}   -- keeps a little of the room
+```
+
+It keeps the sound in sync and the voice as loud as it was. It removes anything
+that is not speech, so keep music on another track. A strong hum also needs
+a `highpass` at about 100 before it. `mix` (0 to 1) is the amount. `model=PATH.rnnn` or
+`$MESHFRAME_RNNOISE_MODEL` names another RNNoise model; when that cannot be
+read, the sound passes through and `check` says why.
+
+Other audio cleanup uses effects too (`schema audioEffects`): `highpass`, `eq` (a
+peaking band: `freq`, `gain`, `q`), `compressor`, and `limiter` (`ceiling`,
+`release`). For the level, `track.loudness Voice -16 peak=-3`
 measures that track alone and sets its static `gain` and peak `limit`
 (`track.set` changes them; `limit=off` removes the limiter).
+
 - `captions PATH [replace] [lineLength]` writes captions for the speech on
   the timeline: SRT, or WebVTT for a `.vtt` path. It uses the transcripts of
   media clips on unmuted audio tracks, at the times the clips play them, so

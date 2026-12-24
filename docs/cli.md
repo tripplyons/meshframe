@@ -60,13 +60,13 @@ project this way.
 
 ```sh
 meshframe-cli media.speech talk.mov place=0                 # jump cuts between pauses
-meshframe-cli effect.add 12 denoise                         # clip 12; needs an RNNoise model
+meshframe-cli effect.add 12 denoise                         # clip 12: remove the noise behind speech
 meshframe-cli track.loudness A1 -16 peak=-3                 # static gain and a limiter
 meshframe-cli timeline.transcribe prompt="Hi, I'm Ada."     # words for the script
 meshframe-cli export out.mp4 lufs=-14 wait=true             # loudness target
 ```
 
-Transcription and denoise need extra model files. See
+Transcription needs an extra model file. See
 [Building meshframe](building.md#optional-transcription).
 
 The project script reads the timeline words as `transcript.words`, so it can

@@ -498,6 +498,12 @@ priv fn coerce_props(props: mf.model.Props, specs: Vec<mf.model.PropSpec>, befor
     out
 }
 
+/// Whether a script clip is for the ear.
+priv fn is_sound(p: mf.model.Project, s: ScriptClip) -> bool {
+    if s.kind is .Media { if p.media_named(s.media) is .Some(m) { return s.audio || !p.media[m].has_video } }
+    s.audio || s.kind is .Synth
+}
+
 /// The track a script clip asks for.
 priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails { ClipProblem } {
     let name = if s.track.is_empty() && s.z.is_some() { layer_name(s.z ?? 0.0) } else { s.track.clone() }
@@ -507,10 +513,7 @@ priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails
             .None => fail ClipProblem { message: "no track named '$name'" }
         }
     }
-    let audio = s.kind is .Synth
-    if s.kind is .Media {
-        if p.media_named(s.media) is .Some(m) { if !p.media[m].has_video { audio = true } }
-    }
+    let audio = is_sound(p, s)
     let want = std.num.max(0, s.index)
     for t in p.tracks {
         if (t.kind is .Audio) != audio { continue }
@@ -533,6 +536,11 @@ priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) 
             .None => fail ClipProblem { message: "no media named '${s.media}'" }
         }
     }
+    if s.audio {
+        if !(track.kind is .Audio) { fail ClipProblem { message: "audio = true needs an audio track, and '${track.name}' is a video track" } }
+        if !(s.kind is .Media) { fail ClipProblem { message: "audio = true is for the sound of a media file" } }
+        if p.media_named(s.media) is .Some(m) { if !p.media[m].has_audio { fail ClipProblem { message: "'${s.media}' has no sound" } } }
+    }
     let links: Vec<GivenLink> = []
     let props = s.props.clone()
     if track.kind is .Video { for name in LINKS { take_link(mut props, name, .None, count, mut links)? } }
@@ -543,6 +551,7 @@ priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) 
         let fx = s.effects[k].clone()
         if !audio { take_link(mut fx.props, "map", .Some(k), count, mut links)? }
         let .Some(spec) = mf.model.find_effect(if audio { .Audio } else { .Video }, fx.kind) else {
+            if !audio && mf.model.find_effect(.Audio, fx.kind).is_some() { fail ClipProblem { message: "${fx.kind} is for sound, and this clip shows a picture; for the sound of a video, add audio = true" } }
             fail ClipProblem { message: "effects[${k + 1}]: unknown ${if audio { "audio" } else { "video" }} effect '${fx.kind}'" }
         }
         let out = mf.model.Effect {
@@ -581,8 +590,7 @@ priv fn Evaluator.add_script_tracks(mut e: Evaluator, first: u64) -> u64 {
     }
     for c in e.script.clips {
         if c.track.is_empty() || e.project.track_named(c.track).is_some() { continue }
-        let sound = c.kind is .Synth
-        if c.kind is .Media { if e.project.media_named(c.media) is .Some(m) { sound = !e.project.media[m].has_video } }
+        let sound = is_sound(e.project, c)
         e.project.tracks.push(mf.model.Track { id: next, name: c.track.clone(), kind: if sound { .Audio } else { .Video } })
         next += 1
     }

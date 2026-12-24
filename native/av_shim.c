@@ -1,6 +1,8 @@
 // FFmpeg calls for src/media and src/export. FFmpeg's structs change layout between versions, so
 // the code that reads their fields is compiled here against the installed headers. Blood holds
 // these objects as opaque handles and keeps the logic: seeking, caching, timing and mixing.
+#define _DEFAULT_SOURCE // mkstemp
+#include <errno.h>
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -13,7 +15,9 @@
 #include <libswscale/swscale.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static void set_err(char *err, size_t n, const char *what, const char *path, int rc) {
     char detail[AV_ERROR_MAX_STRING_SIZE] = "";
@@ -646,11 +650,33 @@ static int make_filter(Denoise *d, AVFilterContext **ctx, const char *filter, co
     return avfilter_graph_create_filter(ctx, avfilter_get_by_name(filter), name, args, NULL, d->graph) >= 0;
 }
 
-// RNNoise runs at 48 kHz, so the graph resamples to it and back.
+extern const char mf_rnnoise_model[];
+
+// arnndn reads its model from a path, so the built-in one goes through a private file that is gone
+// once the filter has read it. False when it cannot be written.
+static int write_model(char *path, size_t n) {
+    const char *dir = getenv("TMPDIR");
+    snprintf(path, n, "%s/meshframe-rnnoise-XXXXXX", dir && *dir ? dir : "/tmp");
+    int fd = mkstemp(path);
+    if (fd < 0) return 0;
+    size_t left = strlen(mf_rnnoise_model);
+    const char *at = mf_rnnoise_model;
+    while (left > 0) {
+        ssize_t wrote = write(fd, at, left);
+        if (wrote < 0 && errno == EINTR) continue;
+        if (wrote <= 0) break;
+        at += wrote, left -= (size_t)wrote;
+    }
+    if (close(fd) == 0 && left == 0) return 1;
+    unlink(path);
+    return 0;
+}
+
+// RNNoise runs at 48 kHz, so the graph resamples to it and back. An empty path is the built-in model.
 Denoise *mf_dn_open(int32_t rate, const char *model, double mix) {
     Denoise *d = av_mallocz(sizeof *d);
     AVFilterContext *up = NULL, *dn = NULL, *down = NULL, *fmt = NULL;
-    char args[128], text[16];
+    char args[128], text[16], own[1024] = "";
     av_log_set_level(AV_LOG_ERROR);
     d->graph = avfilter_graph_alloc();
     d->out = av_frame_alloc();
@@ -662,11 +688,17 @@ Denoise *mf_dn_open(int32_t rate, const char *model, double mix) {
              make_filter(d, &fmt, "aformat", "fmt", "sample_fmts=flt:channel_layouts=stereo") &&
              make_filter(d, &d->sink, "abuffersink", "out", NULL);
     // Set as an option, so the model path needs no escaping.
+    if (ok && !*model) {
+        ok = write_model(own, sizeof own);
+        if (!ok) own[0] = 0;
+        model = own;
+    }
     if (ok) {
         dn = avfilter_graph_alloc_filter(d->graph, avfilter_get_by_name("arnndn"), "dn");
         ok = dn && av_opt_set(dn, "model", model, AV_OPT_SEARCH_CHILDREN) >= 0 &&
              av_opt_set_double(dn, "mix", mix, AV_OPT_SEARCH_CHILDREN) >= 0 && avfilter_init_str(dn, NULL) >= 0;
     }
+    if (*own) unlink(own);
     ok = ok && avfilter_link(d->src, 0, up, 0) >= 0 && avfilter_link(up, 0, dn, 0) >= 0 && avfilter_link(dn, 0, down, 0) >= 0 &&
          avfilter_link(down, 0, fmt, 0) >= 0 && avfilter_link(fmt, 0, d->sink, 0) >= 0 && avfilter_graph_config(d->graph, NULL) >= 0;
     if (ok) return d;

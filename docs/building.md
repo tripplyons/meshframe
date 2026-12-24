@@ -33,13 +33,12 @@ curl -L -o ~/.cache/meshframe/whisper/ggml-large-v3-turbo-q5_0.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
-## Optional: denoise
+## Denoise
 
-The `denoise` audio effect runs RNNoise through FFmpeg's `arnndn` filter. It
-needs a model file, such as one from
-[GregorR/rnnoise-models](https://github.com/GregorR/rnnoise-models), in
-`~/.cache/meshframe/rnnoise` (any `*.rnnn` file) or at
-`$MESHFRAME_RNNOISE_MODEL`.
+The `denoise` audio effect runs RNNoise through FFmpeg's `arnndn` filter. Its
+speech model is part of the program, so there is nothing to set up; see
+[Third-party material](third-party.md). To use another `.rnnn` file, give the
+effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 
 ## Source layout
 

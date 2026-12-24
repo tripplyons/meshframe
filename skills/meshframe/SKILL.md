@@ -136,6 +136,8 @@ half a second, and small text gets none.
   stretches, silence, loudness. `meshframe-cli --project video.mfproj check` lists all of them.
   Judge each; a letter cropped on purpose is fine.
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.
+- Noise behind recorded speech (fans, hiss, a room) goes with one word: `s:video('talk.mp4', {denoise = true})`,
+  or `denoise = true` on `mf.clip`. It needs no setup.
 - Things draw in the order you add them, later ones on top, whatever their start.
 
 ## Other work

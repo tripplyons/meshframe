@@ -146,3 +146,36 @@ test "scripts read data files and follow imported sound" {
         }?
     }
 }
+
+test "scripts play and denoise the sound of a video" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.media.push(mf.model.MediaSource { name: "a.mp4", path: "/nonexistent/a.mp4", kind: .Video, width: 16, height: 9, duration: 9.0, fps: 30.0, has_video: true, has_audio: true })
+        p.media.push(mf.model.MediaSource { name: "a.wav", path: "/nonexistent/a.wav", kind: .Audio, duration: 9.0, has_audio: true })
+        let e = Evaluator.new()
+        p.script = "mf.sound(false)\nmf.scene({name = 'a', duration = 2}, function(s) s:video('a.mp4', {['in'] = 3, at = 0.5, denoise = 0.8}) end)\nmf.clip{media = 'a.wav', duration = 2, denoise = true}\nmf.clip{media = 'a.mp4', audio = true, duration = 2}"
+        e.set_project(p)
+        let heard: Vec<str> = []
+        for c in e.project.clips {
+            let .Some(k) = e.project.track_index(c.track) else { continue }
+            if !(e.project.tracks[k].kind is .Audio) { continue }
+            let mix = if c.audio_effects.is_empty() { "-" } else { "${e.effect_params(c.audio_effects[0].id, "denoise", .Audio).num("mix", -1.0)}" }
+            heard.push("${c.start} ${c.source_in} ${c.duration} $mix")
+        }
+        assert e.errors().is_empty()
+        // Scenes come after what the script places itself.
+        assert heard == ["0.0 0.0 2.0 1.0", "0.0 0.0 2.0 -", "0.5 3.0 1.5 0.8"]
+        for bad in [
+            ("mf.scene({name = 'a', duration = 2}, function(s) s:video('a.mp4', {denoise = 2}) end)", "denoise must be true or an amount from 0 to 1")
+            ("mf.clip{media = 'a.wav', duration = 2, denoise = 'yes'}", "denoise must be true or an amount from 0 to 1")
+            ("mf.scene({name = 'a', duration = 2}, function(s) s:video('a.mp4', {gain = 2}) end)", "gain is for the sound of a video; add audio = true")
+            ("mf.clip{media = 'a.mp4', duration = 2, denoise = true}", "denoise is for sound, and this clip shows a picture; for the sound of a video, add audio = true")
+        ] {
+            p.script = bad.0.clone()
+            e.set_project(p)
+            let errors = e.errors()
+            assert errors.len() == 1 && errors[0].message.contains(bad.1)
+        }
+        e.close()
+    }
+}

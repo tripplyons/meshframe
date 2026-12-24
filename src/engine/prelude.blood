@@ -1410,6 +1410,14 @@ local function call_site(level)
   return file, line, outer_file, outer_line
 end
 D.call_site = call_site
+-- How much a denoise option asks for, from 0 to 1, or nil when it makes no sense.
+function D.denoise_amount(v)
+  if v == true then return 1 end
+  v = v or 0
+  return type(v) == 'number' and v >= 0 and v <= 1 and v or nil
+end
+D.bad_denoise = 'denoise must be true or an amount from 0 to 1'
+
 function mf.clip(spec)
   local out = pending_or()
   if type(spec) ~= 'table' then bad(1, 'clip', 'table expected, got ' .. kindof(spec)) end
@@ -1417,7 +1425,7 @@ function mf.clip(spec)
   local site = spec.__site
   if site then file, line, outer_file, outer_line = site[1], site[2], site[3], site[4] end
   local track, index, kind, name, source, z = '', -1, nil, '', '', nil
-  local nums, loops = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false
+  local nums, loops, audio, denoise = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false, false, nil
   local props, effects = {}, {}
   for k, v in pairs(spec) do
     if type(k) ~= 'string' or k == '__site' then -- skipped
@@ -1430,6 +1438,10 @@ function mf.clip(spec)
     elseif k == 'name' then name = str(v, 3, 'clip', true)
     elseif k == 'media' then source = str(type(v) == 'table' and v.name or v, 3, 'clip', true)
     elseif k == 'loop' then loops = v and true or false
+    elseif k == 'audio' then audio = v and true or false
+    elseif k == 'denoise' then
+      denoise = D.denoise_amount(v)
+      if not denoise then error(D.bad_denoise, 2) end
     elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
@@ -1448,12 +1460,16 @@ function mf.clip(spec)
     kind = source ~= '' and 'media' or props.generator and 'generator' or props.synth and 'synth' or props.text and 'text'
       or (props.path or props.shape) and 'path' or 'solid'
   end
+  if denoise and denoise > 0 then table.insert(effects, 1, '{"type":"denoise","enabled":true,"props":' .. object({mix = property(denoise)}) .. '}') end
+  -- What can only be heard needs no track either.
+  local heard = audio or kind == 'media' and media[source] and media[source].hasAudio and not media[source].hasVideo
+  if heard and track == '' and index < 0 and not z then track = 'mf audio' end
   if not z and track == '' and index < 0 and kind ~= 'synth' then z = 0 end
   if kind == 'adjustment' then for i = 1, #effects do if effects[i]:find('{"type":"trail"', 1, true) then error('a trail works in the effects of an element, a group or a scene', 2) end end end
   local clips = out.clips
   clips[#clips + 1] = concat{
     '{"track":', quote(track), z and ',"z":' .. number(z) or '', ',"index":', number(index), ',"kind":"', kind, '","name":', quote(name), ',"media":', quote(source),
-    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed), loops and ',"loop":true' or '',
+    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed), loops and ',"loop":true' or '', audio and ',"audio":true' or '',
     ',"props":', object(props), ',"effects":[', concat(effects, ','), '],"file":', quote(file), ',"line":', line,
     ',"outerFile":', quote(outer_file), ',"outerLine":', outer_line, '}'}
   return #clips

@@ -30,19 +30,9 @@ pub fn Limiter.run(mut l: Limiter, mut s: [f32], ceiling_db: f64, release: f64) 
     }
 }
 
-/// The RNNoise model the denoise effect uses when it names none: $MESHFRAME_RNNOISE_MODEL, else
-/// the first .rnnn file in ~/.cache/meshframe/rnnoise, else empty.
-pub fn default_rnnoise_model() -> str needs { std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var_non_empty("MESHFRAME_RNNOISE_MODEL") is .Some(m) { return m }
-    let home = std.sys.Env.var_non_empty("HOME") ?? ""
-    let dir = "$home/.cache/meshframe/rnnoise"
-    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
-    let best: str = ""
-    for e in entries {
-        if e.name.ends_with(".rnnn") && (best.is_empty() || e.name < best) { best = e.name.clone() }
-    }
-    if best.is_empty() { "" } else { "$dir/$best" }
-}
+/// How much later than its input the denoise effect gives its output, in frames. The mixer reads
+/// that far ahead, so nobody hears it.
+pub fn denoise_delay(rate: i64) -> u64 { (rate * 3 / 100).to_u64() }
 
 priv struct FilterFx { q: Biquad, set: bool, a: f64, b: f64, c: f64 }
 priv struct DelayFx { line: Vec<f32>, pos: u64 }
@@ -50,6 +40,7 @@ priv struct DelayFx { line: Vec<f32>, pos: u64 }
 priv struct ReverbFx { combs: Vec<Comb>, allpasses: Vec<Comb>, before: Vec<f32>, pos: u64 }
 priv struct Comb { line: Vec<f32>, pos: u64, low: f32 }
 priv struct DenoiseFx {
+    open: bool
     graph: u64
     model: str
     mix: f64
@@ -88,7 +79,7 @@ priv fn fresh_state(kind: str, rate: i64) -> Option<FxState> {
     if kind == "reverb" { return .Some(.Reverb(fresh_reverb(rate))) }
     if kind == "compressor" { return .Some(.Compressor(0.0)) }
     if kind == "limiter" { return .Some(.Limiter(Limiter { rate: rate.to_f64() })) }
-    if kind == "denoise" { return .Some(.Denoise(DenoiseFx { graph: 0, model: "", mix: 1.0, ready: [], error: "" })) }
+    if kind == "denoise" { return .Some(.Denoise(DenoiseFx { open: false, graph: 0, model: "", mix: 1.0, ready: [], error: "" })) }
     .None
 }
 
@@ -311,42 +302,45 @@ priv fn run_compressor(start: f64, mut s: [f32], p: mf.core.Params, rate: f64) -
     reduction
 }
 
-/// RNNoise. Output trails input by the filter's frame, about 10 ms; the first samples are silent.
+/// RNNoise. Output is exactly denoise_delay frames late, also when there is no working model and
+/// the sound passes through.
 priv fn run_denoise(mut d: DenoiseFx, mut s: [f32], p: mf.core.Params, rate: i64) needs { std.sys.Fs, std.sys.Env, mf.native.Av } {
-    let named = match p.get("model") {
+    let model = match p.get("model") {
         .Text(t) => t.clone()
         _ => ""
     }
+    if model.is_empty() { model = std.sys.Env.var_non_empty("MESHFRAME_RNNOISE_MODEL") ?? "" }
     let mix = mf.core.clamp(p.num("mix", 1.0), 0.0, 1.0)
-    let model = if named.is_empty() { default_rnnoise_model() } else { named }
-    if d.graph == 0 || model != d.model {
+    if !d.open || model != d.model {
         if d.graph != 0 { mf.native.Av.dn_close(d.graph) }
+        d.open = true
         d.graph = 0
-        d.ready.clear()
         d.error = ""
         d.mix = mix
-        if model.is_empty() {
-            d.error = "denoise needs an RNNoise model: set model=PATH.rnnn, $$MESHFRAME_RNNOISE_MODEL, or put one in ~/.cache/meshframe/rnnoise"
-        } else if !((try std.sys.Fs.exists(model)).ok() ?? false) {
+        if !model.is_empty() && !((try std.sys.Fs.exists(model)).ok() ?? false) {
             d.error = "no RNNoise model at $model"
         } else {
             d.graph = mf.native.Av.dn_open(rate.to_i32(), mf.native.c_text(model), mix)
-            if d.graph == 0 { d.error = "cannot load the RNNoise model $model" }
+            if d.graph == 0 {
+                d.error = if model.is_empty() { "cannot start RNNoise; it needs a temporary folder it can write to and an FFmpeg with the arnndn filter" } else { "cannot load the RNNoise model $model" }
+            }
         }
         d.model = model
+        // The filter itself is one frame of 10 ms late, and gives sound in steps of that.
+        let late = denoise_delay(rate) - if d.graph != 0 { (rate / 100).to_u64() } else { 0 }
+        d.ready = Vec.filled(late * 2, 0.0)
     }
-    if d.graph == 0 { return }
-    if mix != d.mix {
+    if d.graph != 0 && mix != d.mix {
         d.mix = mix
         mf.native.Av.dn_mix(d.graph, mix)
     }
-    if mf.native.Av.dn_push(d.graph, s) == 0 {
+    if d.graph != 0 && mf.native.Av.dn_push(d.graph, s) == 0 {
         d.error = "cannot feed the denoise filter"
         mf.native.Av.dn_close(d.graph)
         d.graph = 0
-        return
     }
-    loop {
+    if d.graph == 0 { for v in s { d.ready.push(v) } }
+    while d.graph != 0 {
         let n = mf.native.Av.dn_next(d.graph)
         if n <= 0 { break }
         let part: Vec<f32> = Vec.filled(n.to_u64(), 0.0)
@@ -354,8 +348,7 @@ priv fn run_denoise(mut d: DenoiseFx, mut s: [f32], p: mf.core.Params, rate: i64
         d.ready.append_copy(part)
     }
     let have = std.num.min(s.len(), d.ready.len())
-    let silent = s.len() - have
-    for i in 0..silent { s[i] = 0.0 }
-    for i in 0..have { s[silent + i] = d.ready[i] }
+    for i in 0..have { s[i] = d.ready[i] }
+    for i in have..s.len() { s[i] = 0.0 }
     d.ready.drop_front(have)
 }

@@ -97,3 +97,62 @@ test "the tempo and the first bar of a song are found" {
         }?
     }
 }
+
+test "denoise removes noise with the model it brings and is late by what it says" {
+    provide { std.sys.Host, mf.native.Av } {
+        for rate in [44100i64, 48000i64] {
+            let late = denoise_delay(rate)
+            // Nothing removed: the same sound, later. Block lengths do not matter.
+            let dry = mf.core.Params.new()
+            dry.set("mix", .Number(0.0))
+            let .Some(same) = AudioFx.new("denoise", rate) else { return }
+            let into: Vec<f32> = []
+            let out: Vec<f32> = []
+            let sizes: [u64; 4] = [256, 100, 256, 31]
+            for k in 0..200u64 {
+                let part: Vec<f32> = []
+                for i in 0..sizes[k % 4] {
+                    let v = (((into.len() + part.len()) / 2).to_f64() * 2.0 * std.f64.PI * 440.0 / rate.to_f64()).sin().to_f32() * 0.5f32
+                    part.push(v)
+                    part.push(v)
+                }
+                into.append_copy(part)
+                assert same.run(mut part, dry) == ""
+                out.append_copy(part)
+            }
+            for i in 0..late { assert out[i * 2].abs() < 1e-3 }
+            for i in late + 200..out.len() / 2 { assert (out[i * 2] - into[(i - late) * 2]).abs() < 0.01 }
+            same.reset()
+
+            // Two seconds of hiss.
+            let .Some(fx) = AudioFx.new("denoise", rate) else { return }
+            let seed: u64 = 7
+            let before: f64 = 0.0
+            let after: f64 = 0.0
+            for k in 0..400u64 {
+                let part: Vec<f32> = []
+                for i in 0..256u64 {
+                    seed = (seed * 48271) % 2147483647
+                    let v = ((seed.to_f64() / 2147483647.0 - 0.5) * 0.1).to_f32()
+                    part.push(v)
+                    part.push(v)
+                    if k >= 200 { before += (v * v).to_f64() }
+                }
+                assert fx.run(mut part, mf.core.Params.new()) == ""
+                if k >= 200 { for i in 0..256u64 { after += (part[i * 2] * part[i * 2]).to_f64() } }
+            }
+            assert after < before * 0.05
+            fx.reset()
+        }
+
+        // A model that is not there leaves the sound as it is, and just as late.
+        let named = mf.core.Params.new()
+        named.set("model", .Text("/nonexistent/a.rnnn"))
+        let .Some(fx) = AudioFx.new("denoise", 48000) else { return }
+        let s = tone(0.1, 0.5)
+        let was = s.clone()
+        assert fx.run(mut s, named) == "no RNNoise model at /nonexistent/a.rnnn"
+        for i in 1440..4800u64 { assert s[i * 2] == was[(i - 1440) * 2] }
+        fx.reset()
+    }
+}

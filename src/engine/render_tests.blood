@@ -137,3 +137,40 @@ test "the mixer applies gain, pan, fades and limits, and exports write files" {
         for ext in ["wav", "mp4"] { let _ = try std.sys.Fs.remove("$dir.$ext") }
     }
 }
+
+test "sound with denoise stays on time, also at the end of a clip and on the master" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let script = "mf.synth('sine', function(time) return 0.5 * sin(time * 2765) end)\nmf.clip{synth = 'sine', track = 'A1', start = 0.1, duration = 0.4"
+        let plain = mixed("$script}", false)?
+        assert plain[28840].abs() > 0.001
+        // An amount of 0 removes nothing, so only the time could differ.
+        let clip = mixed("$script, effects = {{type = 'denoise', mix = 0}}}", false)?
+        let master = mixed("$script}", true)?
+        for i in 0..plain.len() / 2 {
+            assert (clip[i * 2] - plain[i * 2]).abs() < 0.001
+            assert (master[i * 2] - plain[i * 2]).abs() < 0.001
+        }
+    }
+}
+
+/// The first 0.6 s of a script's sound. `master` puts a denoise that removes nothing on the mix.
+priv fn mixed(script: str, master: bool) -> Vec<f32> needs { mf.native.Machine } fails { mf.model.EditError } {
+    let p = mf.model.Project.make_default()
+    p.settings.sample_rate = 48000
+    p.script = script.clone()
+    if master {
+        let fx = mf.model.Effect { id: 900, kind: "denoise" }
+        fx.props.set("mix", .Constant(.Number(0.0)))
+        p.master_audio.push(fx)
+    }
+    let e = Evaluator.new()
+    e.set_project(p)
+    let cache = mf.media.MediaCache.new(1 << 24)
+    let m = Mixer.new()
+    let out: Vec<f32> = Vec.filled(28800 * 2, 0.0)
+    m.render(mut e, mut cache, 0.0, mut out)
+    assert e.errors().is_empty()
+    m.reset()
+    e.close()
+    out
+}

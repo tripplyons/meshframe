@@ -443,6 +443,11 @@ true`, the moment that `in` names lands on the start of the scene. Use it when a
 the footage must land on a beat. During the transition it shows what comes before `in`, or holds the
 first frame.
 
+A video is silent unless you ask for its sound: `audio = true` plays it, with an optional `gain` in dB, and
+`denoise = true` plays it without the noise behind the speech (a number from 0 to 1 removes part of it). In
+a transition the sounds of both scenes cross. For the sound without the picture, use
+`mf.clip{media = 'talk.mp4', audio = true, start = 0, duration = 12}`, which also takes `denoise`.
+
 Animated GIF, WebP, and APNG files and numbered images are videos too. Alpha is kept, also that of ProRes
 4444 and VP9. `loop = true` starts any video again at its end, in `s:video`, `g:image`, and `mf.clip`:
 
@@ -609,7 +614,7 @@ s:draw(function(g) g:circle(g.cx, g.cy, 200 + 120 * mf.level(song, g.t, 'low'), 
 `whoosh`, `swish`, `impact`, `boom`, `braam`, `riser`, `reverse`, `pop`, `click`, `tick`, `ticks`, `key`,
 `typing`, `glitch`, `sparkle`, `chime`, `crash`, `kick`, `clap`, `knock` (soft wood). A `riser` lasts 2 seconds, so start it 2
 seconds before its hit. For recorded sound, import a file and place it with
-`mf.clip{media = 'voice.wav', track = 'A1', start = 0, duration = 12}`.
+`mf.clip{media = 'voice.wav', start = 0, duration = 12}`. `denoise = true` cleans noisy speech.
 
 ## Helpers
 

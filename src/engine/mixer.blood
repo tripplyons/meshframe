@@ -4,6 +4,8 @@ namespace mf.engine
 
 /// Parameters are evaluated once per block of this many frames.
 priv const BLOCK: u64 = 256
+/// How much sound denoise hears before the part that is wanted, to know the noise by then.
+priv const WARM_UP: f64 = 0.5
 /// Release time of track and output limiters, in seconds.
 priv const RELEASE: f64 = 0.06
 
@@ -37,6 +39,7 @@ pub fn Mixer.new() -> Mixer {
 /// filter.
 pub fn Mixer.reset(mut m: Mixer) needs { mf.native.Machine } {
     for i in 0..m.effects.len() { m.effects[i].fx.reset() }
+    m.effects.clear()
     m.limiters.clear()
     m.output_limiter = .None
 }
@@ -52,6 +55,32 @@ priv fn enabled_effects(chain: Vec<mf.model.Effect>) -> Vec<(u64, str)> {
     let out: Vec<(u64, str)> = []
     for fx in chain { if fx.enabled { out.push((fx.id, fx.kind.clone())) } }
     out
+}
+
+/// Denoise gives its sound late, so the part of a chain up to the last one gets sound from `ahead`
+/// frames later, and what comes out is on time.
+priv struct SplitChain {
+    first: Vec<(u64, str)>
+    rest: Vec<(u64, str)>
+    ahead: u64
+}
+
+priv fn split_chain(chain: Vec<mf.model.Effect>, rate: i64) -> SplitChain {
+    let all = enabled_effects(chain)
+    let cut: u64 = 0
+    let ahead: u64 = 0
+    for i in 0..all.len() {
+        if all[i].1 != "denoise" { continue }
+        cut = i + 1
+        ahead += mf.audio.denoise_delay(rate)
+    }
+    SplitChain { first: all[0..cut].to_vec(), rest: all[cut..].to_vec(), ahead }
+}
+
+/// Whether the effects of a chain have not run since the last reset.
+priv fn Mixer.is_new(m: Mixer, chain: Vec<(u64, str)>) -> bool {
+    for x in m.effects { if x.id == chain[0].0 { return false } }
+    true
 }
 
 priv fn Mixer.run_chain(mut m: Mixer, mut e: Evaluator, chain: Vec<(u64, str)>, mut buf: [f32]) needs { mf.native.Machine } {
@@ -112,6 +141,43 @@ priv fn clip_source(mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64
     true
 }
 
+/// Fills `buf` with a clip's sound through its denoise and what comes before that, as it is at t0.
+/// False when the clip has no sound. A clip sounds within start..end.
+priv fn Mixer.denoised_clip(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64, chain: SplitChain, t0: f64, start: f64, end: f64, mut buf: [f32]) -> bool needs { mf.native.Machine } {
+    let rate = e.project.settings.sample_rate.to_f64()
+    // Footage goes on before and after the part that a clip shows. A synth does not.
+    let synth = e.project.clips[index].kind is .Synth
+    let at = chain.ahead.to_i64()
+    let blocks: Vec<(i64, u64)> = []
+    if m.is_new(chain.first) {
+        let from = -(WARM_UP * rate).to_i64()
+        while from < at {
+            let n = std.num.min(BLOCK.to_i64(), at - from)
+            blocks.push((from, n.to_u64()))
+            from += n
+        }
+    }
+    blocks.push((at, buf.len() / 2))
+    let any = false
+    for b in blocks {
+        let t = t0 + b.0.to_f64() / rate
+        let part: Vec<f32> = Vec.filled(b.1 * 2, 0.0)
+        let i0: u64 = if synth { edge(start, t, rate, b.1) } else { 0 }
+        let i1 = if synth { edge(end, t, rate, b.1) } else { b.1 }
+        let found = if i0 < i1 { clip_source(mut e, mut cache, index, t, i0, i1, mut part) } else { synth }
+        if !found { return false }
+        m.run_chain(mut e, chain.first, mut part)
+        if b.0 == at { for i in 0..part.len() { buf[i] = part[i] } }
+        any = true
+    }
+    any
+}
+
+/// The first of a block's frames from t0 that is not before time t.
+priv fn edge(t: f64, t0: f64, rate: f64, frames: u64) -> u64 {
+    if t <= t0 { 0 } else { std.num.min(((t - t0) * rate - 1e-6).ceil().to_u64(), frames) }
+}
+
 priv fn Mixer.limit(mut m: Mixer, track: u64, rate: f64, mut buf: [f32], ceiling: f64) {
     let at = m.limiters.len()
     for i in 0..m.limiters.len() { if m.limiters[i].0 == track { at = i } }
@@ -119,7 +185,8 @@ priv fn Mixer.limit(mut m: Mixer, track: u64, rate: f64, mut buf: [f32], ceiling
     m.limiters[at].1.run(mut buf, ceiling, RELEASE)
 }
 
-priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+/// The sum of all tracks, before the master chain.
+priv fn Mixer.mix_tracks(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
     let n = out.len()
     for i in 0..n { out[i] = 0.0 }
     e.set_time(t0)
@@ -150,13 +217,19 @@ priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.M
                 fade *= if first { 1.0 - mix } else { mix }
             }
             if to <= t0 || from >= t1 { continue }
-            let i0 = std.num.min(((from - t0) * rate - 1e-6).ceil().to_u64(), frames)
-            let i1 = std.num.min(((to - t0) * rate - 1e-6).ceil().to_u64(), frames)
+            let i0 = edge(from, t0, rate, frames)
+            let i1 = edge(to, t0, rate, frames)
             if i0 >= i1 { continue }
             let buf: Vec<f32> = Vec.filled(n, 0.0)
-            if !clip_source(mut e, mut cache, i, t0, i0, i1, mut buf) { continue }
-            let chain = enabled_effects(e.project.clips[i].audio_effects)
-            m.run_chain(mut e, chain, mut buf)
+            let chain = split_chain(e.project.clips[i].audio_effects, e.project.settings.sample_rate)
+            if chain.ahead == 0 {
+                if !clip_source(mut e, mut cache, i, t0, i0, i1, mut buf) { continue }
+            } else {
+                if !m.denoised_clip(mut e, mut cache, i, chain, t0, from, to, mut buf) { continue }
+                for s in 0..i0 * 2 { buf[s] = 0.0 }
+                for s in i1 * 2..n { buf[s] = 0.0 }
+            }
+            m.run_chain(mut e, chain.rest, mut buf)
             let pan = mf.audio.pan_gains(mf.core.clamp(e.num(id, "pan", 0.0), -1.0, 1.0))
             let g = (mf.audio.db_to_gain(e.num(id, "gain", 0.0)) * fade).to_f32()
             for s in 0..frames {
@@ -174,8 +247,31 @@ priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.M
         if limit is .Some(ceiling) { m.limit(track, rate, mut sum, ceiling) }
         for i in 0..n { out[i] += sum[i] }
     }
-    let master = enabled_effects(e.project.master_audio)
-    m.run_chain(mut e, master, mut out)
+}
+
+priv fn Mixer.render_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
+    let n = out.len()
+    let rate = e.project.settings.sample_rate.to_f64()
+    let master = split_chain(e.project.master_audio, e.project.settings.sample_rate)
+    if master.ahead == 0 {
+        m.mix_tracks(mut e, mut cache, t0, mut out)
+    } else {
+        let at = master.ahead.to_i64()
+        if m.is_new(master.first) {
+            let from = -(std.f64.min(WARM_UP, std.f64.max(0.0, t0)) * rate).to_i64()
+            while from < at {
+                let count = std.num.min(BLOCK.to_i64(), at - from)
+                let part: Vec<f32> = Vec.filled((count * 2).to_u64(), 0.0)
+                m.mix_tracks(mut e, mut cache, t0 + from.to_f64() / rate, mut part)
+                m.run_chain(mut e, master.first, mut part)
+                from += count
+            }
+        }
+        m.mix_tracks(mut e, mut cache, t0 + at.to_f64() / rate, mut out)
+        e.set_time(t0)
+        m.run_chain(mut e, master.first, mut out)
+    }
+    m.run_chain(mut e, master.rest, mut out)
     if m.output_gain != 1.0 { for i in 0..n { out[i] *= m.output_gain.to_f32() } }
     if m.output_limit is .Some(ceiling) {
         let l = m.output_limiter ?? mf.audio.Limiter { rate }

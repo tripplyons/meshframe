@@ -46,5 +46,6 @@ ln -s "$PWD/skills/meshframe" ~/.claude/skills/meshframe
 - [Building meshframe](docs/building.md)
 - [Using the CLI](docs/cli.md)
 - [Path animation](docs/path-animation.md)
+- [Third-party material](docs/third-party.md)
 - [Agent skill](skills/meshframe/SKILL.md)
 - [Benchmark](bench/README.md)

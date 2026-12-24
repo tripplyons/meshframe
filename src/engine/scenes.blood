@@ -618,6 +618,11 @@ function B.image(b, m, o)
   local radius = take(o, 'radius')
   local fit = o.fit or 'cover'
   local parts = take(o, 'parts')
+  local denoise = take(o, 'denoise')
+  local audio, gain = take(o, 'audio', denoise and true), take(o, 'gain')
+  if not D.denoise_amount(denoise) then fail(D.bad_denoise) end
+  if gain ~= nil and not audio then fail('gain is for the sound of a video; add audio = true') end
+  if audio and not m.pending and not m.hasAudio then fail("'" .. m.name .. "' has no sound") end
   -- A media clip fills the frame, so size comes from its scale, and a mask cuts its box.
   local ratio = m.width / m.height
   local fw, fh = mf.width, mf.height
@@ -629,6 +634,7 @@ function B.image(b, m, o)
   end
   if not w and not h then w = fw; h = fh elseif not h then h = w / ratio elseif not w then w = h * ratio end
   if parts ~= nil then
+    if audio then fail('a picture with parts has no sound') end
     -- Changing parts of an SVG is drawing.
     if m.path:lower():sub(-4) ~= '.svg' then fail("'" .. m.name .. "' is not an SVG, so it has no parts") end
     o.fit = nil
@@ -649,6 +655,7 @@ function B.image(b, m, o)
   if type(size) == 'function' then o.scale = function() return size() * k end else o.scale = size * k end
   local e = element(b, spec, o)
   e.width_, e.height_, e.sync_ = w, h, sync
+  e.audio_ = audio and {gain = gain or 0, denoise = denoise}
   return e
 end
 B.video = B.image
@@ -1442,6 +1449,18 @@ flush = function(s)
     -- or is its first frame.
     if item.sync_ and start < item.start then spec['in'] = (spec['in'] or 0) - (item.start - start) * (spec.speed or 1) end
     item.handle_ = mf.clip(spec)
+    if item.audio_ then
+      -- In a transition the sounds of both scenes play, so they cross as the pictures do. A cut only
+      -- gets the few milliseconds that keep it from clicking.
+      local gain, long = item.audio_.gain, spec.duration
+      local rise = max(0.005, start < s.start and s.start + head - start or 0)
+      local fall = max(0.005, stop > s.finish and stop - (s.finish - tail) or 0)
+      local function level()
+        local db = type(gain) == 'function' and gain() or gain
+        return db + 20 * log(max(1e-3, sin(clamp(min(lt / rise, (long - lt) / fall)) * pi / 2))) / log(10)
+      end
+      mf.clip{media = spec.media, audio = true, denoise = item.audio_.denoise, gain = level, start = start, duration = long, ['in'] = spec['in'], speed = spec.speed, loop = spec.loop, __site = spec.__site}
+    end
   end
   -- What a transition draws over both scenes.
   local cut = s.enter
