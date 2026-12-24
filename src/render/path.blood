@@ -126,8 +126,9 @@ priv fn read_flag(mut r: PathReader) -> bool fails { PathError } {
     r.s.byte(r.i - 1) == '1'
 }
 
-/// Reads SVG path data: every command, absolute and relative.
-pub fn parse_path(d: str) -> VectorPath fails { PathError } {
+/// Reads SVG path data: every command, absolute and relative. Curves are smooth when the path is
+/// drawn `detail` times larger.
+pub fn parse_path(d: str, detail: f64 = 1.0) -> VectorPath fails { PathError } {
     let r = PathReader.open(d)?
     let p = PathPen { path: VectorPath { contours: [] }, at: PathPoint { x: 0.0, y: 0.0 }, total: 0 }
     let start = p.at
@@ -189,7 +190,7 @@ pub fn parse_path(d: str) -> VectorPath fails { PathError } {
             let c2 = if cubic { read_point(mut r, rel, base)? } else { c1 }
             let end = read_point(mut r, rel, base)?
             let l = if cubic { dist(base, c1) + dist(c1, c2) + dist(c2, end) } else { dist(base, c1) + dist(c1, end) }
-            let n = mf.core.clamp((l.sqrt() * 3.0).ceil(), 8.0, 512.0).to_u64()
+            let n = mf.core.clamp(((l * detail).sqrt() * 3.0).ceil(), 8.0, 512.0).to_u64()
             for j in 1..n + 1 {
                 let t = j.to_f64() / n.to_f64()
                 let u = 1.0 - t
@@ -213,7 +214,7 @@ pub fn parse_path(d: str) -> VectorPath fails { PathError } {
             let large = read_flag(mut r)?
             let sweep = read_flag(mut r)?
             let end = read_point(mut r, rel, base)?
-            add_arc(mut p, base, end, rx, ry, phi, large, sweep)?
+            add_arc(mut p, base, end, rx, ry, phi, large, sweep, detail)?
         } else {
             let name = std.text.from_utf8_lossy([cmd])
             fail path_error("unsupported command $name")
@@ -224,7 +225,7 @@ pub fn parse_path(d: str) -> VectorPath fails { PathError } {
     p.path
 }
 
-priv fn add_arc(mut p: PathPen, base: PathPoint, end: PathPoint, rx0: f64, ry0: f64, phi: f64, large: bool, sweep: bool) fails { PathError } {
+priv fn add_arc(mut p: PathPen, base: PathPoint, end: PathPoint, rx0: f64, ry0: f64, phi: f64, large: bool, sweep: bool, detail: f64) fails { PathError } {
     let rx = rx0
     let ry = ry0
     if rx == 0.0 || ry == 0.0 {
@@ -262,7 +263,7 @@ priv fn add_arc(mut p: PathPen, base: PathPoint, end: PathPoint, rx0: f64, ry0: 
     let delta = b - a
     if sweep && delta < 0.0 { delta += 2.0 * std.f64.PI }
     if !sweep && delta > 0.0 { delta -= 2.0 * std.f64.PI }
-    let n = mf.core.clamp((delta.abs() * std.f64.max(rx, ry).sqrt() * 2.0).ceil(), 8.0, 1024.0).to_u64()
+    let n = mf.core.clamp((delta.abs() * (std.f64.max(rx, ry) * detail).sqrt() * 2.0).ceil(), 8.0, 1024.0).to_u64()
     for j in 1..n + 1 {
         let q = a + delta * j.to_f64() / n.to_f64()
         p.add(PathPoint {
@@ -522,6 +523,10 @@ priv fn fill_path(mut dst: Image, p: VectorPath, style: PathStyle) fails { PathE
 
 /// Insertion sort: scanlines cross few edges, and their order barely changes between rows.
 priv fn sort_hits(mut hits: Vec<Hit>) {
+    if hits.len() > 64 {
+        hits.sort_by { a, b => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+        return
+    }
     for i in 1..hits.len() {
         let j = i
         while j > 0 && hits[j].x < hits[j - 1].x {
@@ -538,8 +543,11 @@ priv struct StrokeMask {
     w: i64
     h: i64
     radius: f64
+    /// How much discs cover of each pixel.
     mask: Vec<f32>
-    samples: Vec<u8>
+    /// Which of the 4 x 4 points in each pixel polygons cover, so that the pieces of a curve join
+    /// without seams.
+    samples: Vec<u16>
     work: u64
 }
 
@@ -572,8 +580,6 @@ priv fn StrokeMask.polygon(mut m: StrokeMask, pts: Vec<PathPoint>) fails { PathE
     let hi4 = (x1 * 4).to_f64()
     let hits: Vec<Hit> = []
     for y in y0..y1 {
-        let begin = x1
-        let end = x0
         for sy in 0..4i64 {
             let yy = y.to_f64() + (sy.to_f64() + 0.5) / 4.0
             hits.clear()
@@ -592,21 +598,26 @@ priv fn StrokeMask.polygon(mut m: StrokeMask, pts: Vec<PathPoint>) fails { PathE
                 if s0 >= s1 { continue }
                 let first = s0 / 4
                 let last = (s1 + 3) / 4
-                if first < begin { begin = first }
-                if last > end { end = last }
                 for x in first..last {
                     let a = if s0 > x * 4 { s0 } else { x * 4 }
                     let b = if s1 < (x + 1) * 4 { s1 } else { (x + 1) * 4 }
-                    m.samples[x.to_u64()] += (b - a).to_u8()
+                    m.samples[(y * m.w + x).to_u64()] |= (((1u32 << (b - a).to_u32()) - 1) << (a - x * 4 + sy * 4).to_u32()).to_u16()
                 }
             }
         }
-        for x in begin..end {
-            let i = (y * m.w + x).to_u64()
-            m.mask[i] = std.f32.max(m.mask[i], m.samples[x.to_u64()].to_f32() / 16.0)
-            m.samples[x.to_u64()] = 0
-        }
     }
+}
+
+/// How much of a pixel is covered.
+priv fn StrokeMask.cover(m: StrokeMask, i: u64) -> f32 {
+    let n = m.samples[i]
+    if n == 0 { return m.mask[i] }
+    let count: u32 = 0
+    while n != 0 {
+        n &= n - 1
+        count += 1
+    }
+    std.f32.max(m.mask[i], count.to_f32() / 16.0)
 }
 
 priv fn StrokeMask.disc(mut m: StrokeMask, c: PathPoint) fails { PathError } {
@@ -638,7 +649,7 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     if !radius.is_finite() || radius > 1e7 { fail path_error("excessive stroke width") }
     let m = StrokeMask {
         w: dst.w, h: dst.h, radius
-        mask: Vec.filled((dst.w * dst.h).to_u64(), 0.0), samples: Vec.zeroed_u8(dst.w.to_u64()), work: 0
+        mask: Vec.filled((dst.w * dst.h).to_u64(), 0.0), samples: Vec.filled((dst.w * dst.h).to_u64(), 0), work: 0
     }
     let total: f64 = 0.0
     for c in p.contours { total += contour_length(c) }
@@ -660,7 +671,8 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
         m.stretch(p, style, begin, finish)?
     }
     for i in 0..m.mask.len() {
-        if m.mask[i] > 0.0 { paint_pixel(mut dst.px, i * 4, style.stroke, m.mask[i].to_f64()) }
+        let k = m.cover(i)
+        if k > 0.0 { paint_pixel(mut dst.px, i * 4, style.stroke, k.to_f64()) }
     }
 }
 

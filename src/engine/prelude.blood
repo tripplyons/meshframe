@@ -170,11 +170,27 @@ function base.measure(text, size, font)
 end
 
 local media = {}
-function D.clear_media() media = {} end
+-- The groups of each SVG, by its name.
+local svg_groups = {}
+function D.clear_media() media, svg_groups = {}, {} end
 function D.add_media(name, path, kind, w, h, dur, fps, rate, channels, video, audio)
   if media[name] then return end
   media[name] = {name = name, path = path, kind = kind, width = w, height = h, duration = dur, w = w, h = h, dur = dur,
                  fps = fps, sampleRate = rate, channels = channels, hasVideo = video, hasAudio = audio}
+  if path:lower():sub(-4) == '.svg' then media[name].parts, svg_groups[name] = {}, {} end
+end
+function D.add_svg_group(name, id) local list = svg_groups[name]; list[#list + 1] = {id = id} end
+-- A shape, with the box around it and the groups it is in, from the outermost.
+function D.add_svg_shape(name, id, around, x0, y0, x1, y1, r, g, b, a, r2, g2, b2, a2, width)
+  local list, inside = media[name].parts, {}
+  for n in around:gmatch('%d+') do
+    local group = svg_groups[name][tonumber(n)]
+    inside[#inside + 1] = tonumber(n)
+    group.x0, group.y0 = min(group.x0 or x0, x0), min(group.y0 or y0, y0)
+    group.x1, group.y1 = max(group.x1 or x1, x1), max(group.y1 or y1, y1)
+  end
+  list[#list + 1] = {id = id ~= '' and id or nil, index = #list + 1, x = (x0 + x1) / 2, y = (y0 + y1) / 2, w = x1 - x0, h = y1 - y0, groups = inside,
+    fill = a > 0 and {r = r, g = g, b = b, a = a} or nil, stroke = a2 > 0 and {r = r2, g = g2, b = b2, a = a2} or nil, strokeWidth = width}
 end
 function base.media(name)
   local m = media[str(name, 1, 'media')]
@@ -977,7 +993,101 @@ function canvas.gradient(g, from, to, angle, x, y, w, h)
   end
   put(g, 8, tonumber(x) or 0, tonumber(y) or 0, tonumber(w) or g.w, tonumber(h) or g.h, angle, radial, r, gr, bl, al, r2, g2, b2, a2)
 end
-local IMAGE = {crop = 1, fit = 1, radius = 1, opacity = 1, time = 1}
+-- What a script changes in the parts of an SVG: g:image(logo, x, y, w, h, {parts = {dot = {fill = 'accent', scale = 2}}}).
+local PART = {x = 'n', y = 'n', scale = 'n', turn = 'n', pivot = 'p', opacity = 'n', fillOpacity = 'n', from = 'n', to = 'n', strokeWidth = 'n', fill = 'c', stroke = 'c'}
+local function part_change(o, who)
+  local out = {}
+  if type(o) ~= 'table' then error('image: parts needs a table like {fill = "accent"} for ' .. who, 5) end
+  for k, v in pairs(o) do
+    local kind = PART[k]
+    if not kind then error("image: a part has no option '" .. tostring(k) .. "'; use " .. names_of(PART), 5) end
+    if type(v) == 'function' then v = v() end
+    if kind == 'n' then v = tonumber(v)
+    elseif kind == 'c' then
+      local r, g, b, a = rgba(v)
+      v = r and {r, g, b, a}
+    elseif type(v) ~= 'table' or not tonumber(v[1]) or not tonumber(v[2]) then v = nil end
+    if not v or v ~= v then error('image: ' .. who .. ' needs a ' .. (kind == 'n' and 'number' or kind == 'c' and 'color' or 'place {x, y}') .. ' for ' .. k, 5) end
+    out[k] = v
+  end
+  return out
+end
+-- Maps are {a, b, c, d, e, f}, as in SVG. This one turns and scales around a part's middle.
+local function part_map(o, x, y)
+  if o.pivot then x, y = tonumber(o.pivot[1]), tonumber(o.pivot[2]) end
+  local s, a = o.scale or 1, (o.turn or 0) * math.pi / 180
+  local c, n = s * math.cos(a), s * math.sin(a)
+  return {c, n, -n, c, x + (o.x or 0) - c * x + n * y, y + (o.y or 0) - n * x - c * y}
+end
+local function map_times(m, n)
+  return {m[1] * n[1] + m[3] * n[2], m[2] * n[1] + m[4] * n[2], m[1] * n[3] + m[3] * n[4], m[2] * n[3] + m[4] * n[4],
+          m[1] * n[5] + m[3] * n[6] + m[5], m[2] * n[5] + m[4] * n[6] + m[6]}
+end
+-- Writes the changes to `out`, as draw_svg reads them, and returns the box around what is drawn.
+local function part_looks(m, parts, u, out)
+  local shapes, groups = m.parts, svg_groups[m.name]
+  local own, over = {}, {}
+  if type(parts) == 'function' then
+    for i, p in ipairs(shapes) do
+      local o = parts(p, u)
+      if o then own[i] = part_change(o, 'part ' .. i) end
+    end
+  elseif type(parts) == 'table' then
+    for id, o in pairs(parts) do
+      local found, change = false, part_change(o, "'" .. tostring(id) .. "'")
+      for i, g in ipairs(groups) do if g.id == id then over[i] = change; found = true end end
+      for i, p in ipairs(shapes) do if p.id == id or i == id then own[i] = change; found = true end end
+      if not found then
+        local ids = {}
+        for _, g in ipairs(groups) do if g.id ~= '' then ids[g.id] = 1 end end
+        for _, p in ipairs(shapes) do if p.id then ids[p.id] = 1 end end
+        error(format("image: '%s' has no part '%s'; it has %s, and shapes 1 to %d", m.name, tostring(id), names_of(ids), #shapes), 4)
+      end
+    end
+  else error('image needs parts = {name = {fill = "accent"}} or a function', 4) end
+  local x0, y0, x1, y1 = 0, 0, m.w, m.h
+  local written, plain_map = {}, {1, 0, 0, 1, 0, 0}
+  local function add(...) for i = 1, select('#', ...) do out[#out + 1] = (select(i, ...)) end end
+  for i, p in ipairs(shapes) do
+    local map, all, changed = plain_map, {}, own[i] ~= nil
+    local function take(o, named)
+      for k, v in pairs(o) do
+        if k == 'fillOpacity' then all[k] = (all[k] or 1) * v
+        -- A group colors what has a color.
+        elseif named or (k ~= 'fill' or p.fill) and (k ~= 'stroke' and k ~= 'strokeWidth' or p.stroke) then all[k] = v end
+      end
+    end
+    for _, n in ipairs(p.groups) do
+      local g, o = groups[n], over[n]
+      if o then
+        map, changed = map_times(map, part_map(o, (g.x0 + g.x1) / 2, (g.y0 + g.y1) / 2)), true
+        take(o)
+      end
+      if changed and not written[n] then
+        written[n] = true
+        add(-n, map[1], map[2], map[3], map[4], map[5], map[6], o and o.opacity or 1, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+      end
+    end
+    all.opacity = nil
+    if own[i] then
+      map = map_times(map, part_map(own[i], p.x, p.y))
+      take(own[i], true)
+    end
+    if changed then
+      local f, s = all.fill or {0, 0, 0, 0}, all.stroke or {0, 0, 0, 0}
+      add(i - 1, map[1], map[2], map[3], map[4], map[5], map[6], all.opacity or 1, all.fillOpacity or 1, all.from or 0, all.to or 1)
+      add((all.fill and 1 or 0) + (all.stroke and 2 or 0) + (all.strokeWidth and 4 or 0), f[1], f[2], f[3], f[4], s[1], s[2], s[3], s[4], all.strokeWidth or 0)
+      local more = (all.stroke or p.stroke) and (all.strokeWidth or p.strokeWidth) or 0
+      for corner = 0, 3 do
+        local px, py = p.x + (corner % 2 - 0.5) * (p.w + more * 1.5), p.y + (floor(corner / 2) - 0.5) * (p.h + more * 1.5)
+        local x, y = map[1] * px + map[3] * py + map[5], map[2] * px + map[4] * py + map[6]
+        x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+      end
+    end
+  end
+  return floor(x0), floor(y0), math.ceil(x1), math.ceil(y1)
+end
+local IMAGE = {crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1}
 local FITS = {cover = 1, contain = 1, stretch = 1}
 -- An image or a video frame with its top left corner at (x, y). Without w or h it keeps its shape.
 -- crop = {x, y, w, h} shows that part, in the image's own pixels.
@@ -985,7 +1095,7 @@ function canvas.image(g, name, x, y, w, h, o)
   if type(w) == 'table' and h == nil then w, o = nil, w end
   if o == nil then o = {} end
   if type(o) ~= 'table' then bad(6, 'image', 'table like {radius = 20} expected, got ' .. type(o)) end
-  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time", 2) end end
+  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time, parts", 2) end end
   if type(name) == 'table' then name = name.name end
   name = str(name, 1, 'image', x ~= nil)
   local m = media[name]
@@ -1022,11 +1132,47 @@ function canvas.image(g, name, x, y, w, h, o)
     w, h = cw * k, ch * k
   end
   local t, k, box = g.__m, 1, g.__clip
+  local look
+  if o.parts ~= nil and not m.parts then error("image: '" .. name .. "' is not an SVG, so it has no parts", 2) end
+  if m.parts then
+    look = {0, 0, 0, 0}
+    if o.parts ~= nil then
+      local x0, y0, x1, y1 = part_looks(m, o.parts, g.since or g.lt, look)
+      -- Parts that leave the picture still show, as far as the frame goes.
+      if cw >= m.w - 0.01 and ch >= m.h - 0.01 and n('radius', 0) <= 0 then
+        local kx, ky = w / cw, h / ch
+        local fx0, fy0, fx1, fy1 = 1 / 0, 1 / 0, -1 / 0, -1 / 0
+        for corner = 0, 3 do
+          local px, py = corner % 2 * g.w, floor(corner / 2) * g.h
+          if t then
+            local d = t[5] * t[5]
+            px, py = (t[1] * (px - t[3]) + t[2] * (py - t[4])) / d, (t[1] * (py - t[4]) - t[2] * (px - t[3])) / d
+          end
+          px, py = (px - mx + w / 2) / kx, (py - my + h / 2) / ky
+          fx0, fy0, fx1, fy1 = min(fx0, px), min(fy0, py), max(fx1, px), max(fy1, py)
+        end
+        local far = 64 / kx
+        x0, y0, x1, y1 = min(0, max(x0, floor(fx0 - far))), min(0, max(y0, floor(fy0 - far))), max(m.w, min(x1, math.ceil(fx1 + far))), max(m.h, min(y1, math.ceil(fy1 + far)))
+        mx, my = mx + ((x0 + x1) / 2 - m.w / 2) * kx, my + ((y0 + y1) / 2 - m.h / 2) * ky
+        cx, cy, cw, ch = x0, y0, x1 - x0, y1 - y0
+        w, h = cw * kx, ch * ky
+      end
+    end
+    -- It is drawn to fit, so what is shown is all of it.
+    look[1], look[2], look[3], look[4] = cx, cy, cx + cw, cy + ch
+    cx, cy, cw, ch = 0, 0, m.w, m.h
+  end
   if t then mx, my = map(t, mx, my); k = t[5] end
   local texts = D.texts
   put(g, 15, #texts + 1, max(0, n('time', g.since or g.lt)), mx, my, w * k, h * k, t and t[6] * math.pi / 180 or 0)
   put(g, cx / m.w, cy / m.h, (cx + cw) / m.w, (cy + ch) / m.h, n('radius', 0) * k, min(1, seen))
   put(g, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0)
+  put(g, look and #look or 0)
+  if look then
+    local list = g.__dl
+    for i = 1, #look do list[list.n + i] = look[i] end
+    list.n = list.n + #look
+  end
   texts[#texts + 1] = name
 end
 function canvas.poly(g, points, c)
@@ -1287,7 +1433,7 @@ function mf.import(path)
   path = str(path, 1, 'import')
   out.imports[#out.imports + 1] = path
   local name = path:match('[^/]+$') or path
-  return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, pending = true}
+  return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, parts = {}, pending = true}
 end
 
 function D.begin_script()

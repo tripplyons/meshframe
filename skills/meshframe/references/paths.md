@@ -25,20 +25,22 @@ with `slice`. `.path` and `.txt` files contain raw SVG path data in local
 coordinates. Use these formats for geometry; use `media.import` for ordinary
 raster images and video.
 
+To show an SVG as one picture, with its gradients, use `mf.import` (see Pictures in
+[scenes.md](scenes.md)). `path.import` is for clips you want to edit one by one.
+
 SVG import supports paths (including curves and arcs), rectangles with rounded
 corners, circles, ellipses, lines, polylines, and polygons. It preserves group
-transforms, inherited paint, fill rules, and standard stroke caps and joins.
-Lengths must be numbers or pixels. Paint accepts hex colors, `none`, and the
-names black, white, red, green, and blue.
+transforms, inherited paint, `<style>` rules by tag, class, and id, `use`, fill
+rules, and standard stroke caps and joins.
 
-The importer reports an error for unsupported features: gradients, text,
-embedded images, references (`use`), CSS classes, filters, masks, clip paths,
-dashed strokes, nested SVGs, document types, and group opacity other than 1.
+The importer reports an error for unsupported features: text, embedded images,
+filters, masks, dashed strokes, and nested SVGs. As clips have plain paint,
+`path.import` also refuses gradients, clip paths, and group opacity other than 1.
 Stroked objects require transforms with uniform scale and no shear. Element
 opacity other than 1 requires either fill or stroke; use separate paint opacity
 when both are present. Convert unsupported artwork to plain paths first.
 Files and individual flattened path strings have a 1 MiB limit. SVGs have
-limits of 32,768 sampled points, 4,096 elements, and 64 nesting levels. Rendering
+limits of 32,768 sampled points, 16,384 elements, and 64 nesting levels. Rendering
 also limits raster dimensions and work, and reports excessive geometry in
 `errors` instead of rendering it.
 

@@ -1,0 +1,213 @@
+/// Draws SVG pictures, with changes that a script makes to their parts.
+namespace mf.render
+
+/// What a script changes in a shape or a group. A list of numbers holds the part of the picture to
+/// draw, as its left, top, right and bottom, then `PART` numbers for each of these: the shape's place, or
+/// -1 less a group's; the map that moves it, in the picture's pixels; its opacity; and for shapes the opacity of the
+/// fill, the shares of the stroke's length it starts and ends at, which of the rest are set (1, 2, 4), the
+/// colors of the fill and the stroke, and the stroke's width.
+priv struct PartLook {
+    map: Affine = Affine {}
+    opacity: f64 = 1.0
+    fill_opacity: f64 = 1.0
+    from: f64 = 0.0
+    to: f64 = 1.0
+    fill: Option<mf.core.Color> = .None
+    stroke: Option<mf.core.Color> = .None
+    width: Option<f64> = .None
+}
+
+priv const PART: u64 = 21
+
+priv fn look_color(v: [f64], i: u64) -> mf.core.Color { mf.core.Color { r: v[i].to_f32(), g: v[i + 1].to_f32(), b: v[i + 2].to_f32(), a: v[i + 3].to_f32() } }
+
+/// What is changed in a part, whose place is as in `PartLook`.
+priv fn look_of(look: [f64], part: i64) -> PartLook {
+    let out = PartLook {}
+    let i: u64 = 4
+    while i + PART <= look.len() {
+        if look[i].to_i64() == part {
+            let set = look[i + 11].to_u64()
+            out = PartLook {
+                map: Affine { a: look[i + 1], b: look[i + 2], c: look[i + 3], d: look[i + 4], e: look[i + 5], f: look[i + 6] }
+                opacity: look[i + 7], fill_opacity: look[i + 8], from: look[i + 9], to: look[i + 10]
+            }
+            if set & 1 != 0 { out.fill = .Some(look_color(look, i + 12)) }
+            if set & 2 != 0 { out.stroke = .Some(look_color(look, i + 16)) }
+            if set & 4 != 0 { out.width = .Some(std.f64.max(0.0, look[i + 20])) }
+        }
+        i += PART
+    }
+    out
+}
+
+/// Multiplications and pixels a picture may take in all.
+priv const PICTURE_WORK: u64 = 2000000000
+
+priv struct SvgCanvas {
+    /// From the picture's pixels to those of the image.
+    map: Affine
+    work: u64 = 0
+    /// Groups being drawn, each on a layer of its own over the one before. The first is the picture.
+    layers: Vec<Image>
+    open: Vec<u64> = []
+}
+
+priv fn SvgCanvas.spend(mut c: SvgCanvas, work: u64) fails { PathError } {
+    c.work += work
+    if c.work > PICTURE_WORK { fail path_error("SVG takes too long to draw at this size") }
+}
+
+/// Gives white pixels the colors of a gradient. `back` leads from a pixel to the picture as it was
+/// before its parts moved.
+priv fn tint(mut img: Image, g: Gradient, back: Affine, alpha: f32) needs { std.tasks.Tasks } {
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let i: u64 = 0
+        for r in 0..rows.len().to_i64() / (w * 4) {
+            let y = (ci.to_i64() * chunk_rows + r).to_f64() + 0.5
+            for x in 0..w {
+                if rows[i + 3] > 0 {
+                    let q = back.map(PathPoint { x: x.to_f64() + 0.5, y })
+                    let c = g.color(q.x, q.y)
+                    let k = rows[i + 3].to_f32() * c.a * alpha
+                    rows[i] = to_byte(c.r * k)
+                    rows[i + 1] = to_byte(c.g * k)
+                    rows[i + 2] = to_byte(c.b * k)
+                    rows[i + 3] = to_byte(k)
+                }
+                i += 4
+            }
+        }
+    })
+}
+
+/// Puts an image over another with its corner at (x, y), all of it inside.
+priv fn lay_over(mut dst: Image, src: Image, x: i64, y: i64, opacity: f32) needs { std.tasks.Tasks } {
+    let b = Bounds { x0: x, y0: y, x1: x + src.w, y1: y + src.h }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        treated_rows(mut rows, ci.to_i64() * chunk_rows, w, src, b, (x, y), opacity, .Normal, .None)
+    })
+}
+
+priv fn white() -> mf.core.Color { mf.core.Color.gray(1.0) }
+
+/// Draws one shape on the topmost layer.
+priv fn SvgCanvas.draw(mut c: SvgCanvas, s: SvgShape, look: PartLook) needs { std.tasks.Tasks } fails { PathError } {
+    let top = c.layers.len() - 1
+    let w = c.layers[top].w
+    let h = c.layers[top].h
+    let opacity = mf.core.clamp(s.opacity * look.opacity, 0.0, 1.0).to_f32()
+    let fill = look.fill ?? s.fill.color
+    let stroke = look.stroke ?? s.stroke.color
+    fill.a *= mf.core.clamp(look.fill_opacity, 0.0, 1.0).to_f32()
+    let map = affine_mul(c.map, look.map)
+    let width = (look.width ?? s.stroke_width) * map.scale()
+    let stroked = stroke.a > 0.0 && width > 0.0 && look.to > look.from
+    // During a stroke reveal, the fill waits until the whole contour is visible.
+    let filled = fill.a > 0.0 && look.from <= 0.0 && look.to >= 1.0
+    if !(opacity > 0.0) || (!stroked && !filled) { return }
+    let p = s.path.clone()
+    let count: u64 = 0
+    for i in 0..p.contours.len() {
+        for j in 0..p.contours[i].points.len() { p.contours[i].points[j] = map.map(p.contours[i].points[j]) }
+        count += p.contours[i].points.len()
+    }
+    let reach = if stroked { width / 2.0 * (if s.linejoin == "miter" { s.miter_limit } else { 1.5 }) } else { 0.0 }
+    let b = path_bounds(p)
+    let x0 = mf.core.clamp((b.0 - reach).floor() - 1.0, 0.0, w.to_f64()).to_i64()
+    let y0 = mf.core.clamp((b.1 - reach).floor() - 1.0, 0.0, h.to_f64()).to_i64()
+    let x1 = mf.core.clamp((b.2 + reach).ceil() + 1.0, 0.0, w.to_f64()).to_i64()
+    let y1 = mf.core.clamp((b.3 + reach).ceil() + 1.0, 0.0, h.to_f64()).to_i64()
+    if x0 >= x1 || y0 >= y1 { return }
+    c.spend(((x1 - x0) * (y1 - y0) * 4).to_u64() + count * (y1 - y0).to_u64())?
+    let img = Image.new(x1 - x0, y1 - y0)
+    let at = moved(p, 0.0 - x0.to_f64() - img.w.to_f64() / 2.0, 0.0 - y0.to_f64() - img.h.to_f64() / 2.0)
+    let style = PathStyle {
+        fill: flat(if filled { fill } else { mf.core.Color { a: 0.0 } }), stroke: if stroked { stroke } else { mf.core.Color { a: 0.0 } }, stroke_width: width
+        trim_start: look.from, trim_end: look.to, fill_rule: s.fill_rule.clone(), linecap: s.linecap.clone(), linejoin: s.linejoin.clone(), miter_limit: s.miter_limit
+    }
+    let back = affine_mul(look.map.inverse() ?? Affine {}, affine_mul(c.map.inverse() ?? Affine {}, Affine { e: x0.to_f64(), f: y0.to_f64() }))
+    let inks: [bool; 2] = [filled && look.fill.is_none() && s.fill.gradient.is_some(), stroked && look.stroke.is_none() && s.stroke.gradient.is_some()]
+    if !inks[0] && !inks[1] {
+        draw_path(mut img, at, 1.0, style)?
+    } else {
+        for part in 0..2u64 {
+            if !(if part == 0 { filled } else { stroked }) { continue }
+            let ink = if part == 0 { fill } else { stroke }
+            let one = PathStyle {
+                fill: flat(if part == 0 { if inks[0] { white() } else { fill } } else { mf.core.Color { a: 0.0 } })
+                stroke: if part == 1 { if inks[1] { white() } else { stroke } } else { mf.core.Color { a: 0.0 } }, stroke_width: width
+                trim_start: look.from, trim_end: look.to, fill_rule: s.fill_rule.clone(), linecap: s.linecap.clone(), linejoin: s.linejoin.clone(), miter_limit: s.miter_limit
+            }
+            let layer = Image.new(img.w, img.h)
+            draw_path(mut layer, at, 1.0, one)?
+            if inks[part] {
+                if (if part == 0 { s.fill.gradient } else { s.stroke.gradient }) is .Some(g) { tint(mut layer, g, back, ink.a) }
+            }
+            lay_over(mut img, layer, 0, 0, 1.0)
+        }
+    }
+    lay_over(mut c.layers[top], img, x0, y0, opacity)
+}
+
+/// Draws the topmost layer over the one below it, cut to its group's clip path.
+priv fn SvgCanvas.close(mut c: SvgCanvas, p: SvgPicture, look: [f64]) needs { std.tasks.Tasks } fails { PathError } {
+    let group = (try c.open.pop()).ok() ?? 0
+    let layer = (try c.layers.pop()).ok() ?? Image.new(0, 0)
+    let changed = look_of(look, -1 - group.to_i64())
+    if p.groups[group].clip is .Some(shapes) {
+        c.layers.push(Image.new(layer.w, layer.h))
+        for s in shapes {
+            let part = PartLook { map: changed.map, fill: .Some(white()), stroke: .Some(mf.core.Color { a: 0.0 }) }
+            let cut = SvgShape { id: "", tag: "", groups: [], path: s.path.clone(), fill: SvgPaint { color: white() }, stroke: SvgPaint { color: white() }, fill_rule: s.clip_rule.clone() }
+            c.draw(cut, part)?
+        }
+        let mask = (try c.layers.pop()).ok() ?? Image.new(0, 0)
+        for i in 0..layer.px.len() { layer.px[i] = ((layer.px[i].to_u32() * mask.px[i / 4 * 4 + 3].to_u32() + 127) / 255).to_u8() }
+    }
+    let top = c.layers.len() - 1
+    lay_over(mut c.layers[top], layer, 0, 0, mf.core.clamp(p.groups[group].opacity * changed.opacity, 0.0, 1.0).to_f32())
+}
+
+/// Draws a picture w x h pixels large. `look` is empty, or as `PartLook` says.
+pub fn draw_svg(p: SvgPicture, look: [f64], w: i64, h: i64) -> Image needs { std.tasks.Tasks } fails { PathError } {
+    let box: [f64; 4] = [0.0, 0.0, p.w, p.h]
+    if look.len() >= 4 { for i in 0..4u64 { box[i] = look[i] } }
+    let sx = w.to_f64() / (box[2] - box[0])
+    let sy = h.to_f64() / (box[3] - box[1])
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 { fail path_error("SVG drawn at no size") }
+    let c = SvgCanvas { map: Affine { a: sx, d: sy, e: 0.0 - box[0] * sx, f: 0.0 - box[1] * sy }, layers: [Image.new(w, h)] }
+    for i in 0..p.shapes.len() {
+        let s = p.shapes[i]
+        // Only groups that change how their shapes look together need a layer.
+        let around: Vec<u64> = []
+        for g in s.groups { if p.groups[g].clip.is_some() || p.groups[g].opacity * look_of(look, -1 - g.to_i64()).opacity < 1.0 { around.push(g) } }
+        let same: u64 = 0
+        while same < around.len() && same < c.open.len() && around[same] == c.open[same] { same += 1 }
+        while c.open.len() > same { c.close(p, look)? }
+        for k in same..around.len() {
+            c.spend((w * h * 8).to_u64())?
+            c.open.push(around[k])
+            c.layers.push(Image.new(w, h))
+        }
+        c.draw(s, look_of(look, i.to_i64()))?
+    }
+    while !c.open.is_empty() { c.close(p, look)? }
+    (try c.layers.pop()).ok() ?? Image.new(0, 0)
+}
+
+/// Whether a file is an SVG, by its name.
+pub fn is_svg(path: str) -> bool { path.len() > 4 && std.text.lower(path[path.floor_char_boundary(path.len() - 4)..]) == ".svg" }
+
+/// Reads an SVG file as a picture.
+pub fn load_svg(path: str, detail: f64 = 1.0) -> SvgPicture needs { std.sys.Fs } fails { PathError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail path_error("cannot open $path") }
+    if bytes.len() > 8 << 20 { fail path_error("file exceeds 8 MiB") }
+    read_svg_picture(std.text.from_utf8_lossy(bytes), detail)?
+}

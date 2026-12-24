@@ -299,7 +299,7 @@ end, {at = 0})
 | `g:shade{x, y, w, h, turn, ...}` | The same for a box, from its middle |
 | `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
 | `g:text(str, x, y, size, color, {font, weight, align, tracking, anchor, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width. With `anchor = 'cap'`, `y` is the middle of the capitals, which centers a label in a button, also one of several lines; with `'baseline'`, the first baseline |
-| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time})` | An imported image or video, from its top-left corner; see below |
+| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time, parts})` | An imported image, SVG, or video, from its top-left corner; see below |
 | `g:at(x, y, {scale, turn, from, opacity, effects, blend}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
 | `g:effects(chain, function() ... end)` | Runs an [effect chain](#effect-chains) over part of the drawing. `x`, `y` in it are from the middle of the frame, and inside `g:at` from its point |
 | `g:blend('multiply', function() ... end)` | Prints what the function draws over what is there, as one ink over another |
@@ -409,6 +409,31 @@ the footage must land on a beat. During the transition it shows what comes befor
 first frame.
 
 Real screenshots, photos, and recordings beat drawn imitations. Ask for them if they would help.
+
+An SVG file is a picture too, drawn sharp at any size with its own fills, strokes, and gradients.
+`parts` changes single shapes or groups of it, by their `id` or by the number of a shape in drawing
+order:
+
+```lua
+local logo = mf.import('logo.svg')
+s:draw(function(g, u)
+  g:image(logo, 460, 140, 1000, nil, {parts = {
+    ring = {to = mf.ease('ease-in-out-cubic', clamp(u / 1.2, 0, 1)), fillOpacity = 0},   -- draws its line on
+    star = {fill = 'accent', turn = 90 * u, scale = 1.2},                          -- around its middle
+    [3] = {opacity = 0.4},
+  }})
+end)
+s:image(logo, {w = 600, parts = function(p, u)          -- the same for every shape, one after another
+  return {opacity = clamp(u * 3 - p.index * 0.15, 0, 1), y = 40 * (1 - clamp(u * 3 - p.index * 0.15, 0, 1))}
+end})
+```
+
+A part takes `x`, `y` (moves), `scale`, `turn`, `pivot = {x, y}`, `opacity`, `fill`, `fillOpacity`,
+`stroke`, `strokeWidth`, and `from`, `to` (0 to 1, the piece of its line that shows). Places are in the
+SVG's own units. What a group gets applies to all in it. A function gets a shape's `index`, `id`, `x`,
+`y` (its middle), `w`, `h`, `fill`, `stroke`, `strokeWidth`; `logo.parts` is the list of them.
+
+Text in an SVG must be turned into paths first. Filters, masks, dashes, and embedded images are errors.
 
 ## Ready-made elements
 

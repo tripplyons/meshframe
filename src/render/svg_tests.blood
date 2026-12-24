@@ -1,0 +1,47 @@
+namespace mf.render
+
+test "an SVG picture keeps gradients, styles, copies, clips and groups" {
+    provide { std.tasks.PoolTasks } {
+        let p = read_svg_picture("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 40 20\"><style>.a { fill: rgb(0 0 255) } #b { fill: lime }</style><defs><linearGradient id=\"g\"><stop stop-color=\"#f00\"/><stop offset=\"100%\" stop-color=\"#00f\"/></linearGradient><rect id=\"r\" class=\"a\" width=\"4\" height=\"4\"/><clipPath id=\"c\"><rect x=\"20\" width=\"5\" height=\"20\"/></clipPath></defs><rect width=\"10\" height=\"10\" fill=\"url(#g)\"/><use href=\"#r\" x=\"12\"/><g id=\"pair\" opacity=\"0.5\"><rect id=\"b\" class=\"a\" y=\"12\" width=\"6\" height=\"6\"/><rect x=\"3\" y=\"12\" width=\"6\" height=\"6\" fill=\"lime\"/></g><g clip-path=\"url(#c)\"><rect x=\"15\" y=\"5\" width=\"20\" height=\"10\"/></g></svg>", 2.0)?
+        assert p.w == 40.0 && p.h == 20.0 && p.shapes.len() == 5
+        let img = draw_svg(p, [], 80, 40)?
+        let left = pixel(img, 1, 5)
+        let right = pixel(img, 18, 5)
+        assert left[0] > 230 && left[2] < 25 && right[2] > 230 && right[0] < 25
+        assert pixel(img, 26, 2) == [0, 0, 255, 255] && pixel(img, 22, 2)[3] == 0
+        // Shapes of a faded group do not show through each other.
+        assert pixel(img, 2, 30) == [0, 128, 0, 128] && pixel(img, 8, 30) == [0, 128, 0, 128]
+        assert pixel(img, 45, 20) == [0, 0, 0, 255] && pixel(img, 36, 20)[3] == 0 && pixel(img, 54, 20)[3] == 0
+        // Half the picture, with the copy moved 10 to the right and red.
+        let look: Vec<f64> = [0.0, 0.0, 40.0, 20.0, 1.0, 1.0, 0.0, 0.0, 1.0, 10.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let moved = draw_svg(p, look, 40, 20)?
+        assert pixel(moved, 13, 1)[3] == 0 && pixel(moved, 23, 1) == [255, 0, 0, 255]
+        // What only a picture can show is an error for editable paths.
+        assert (try read_svg("<svg width=\"9\" height=\"9\"><g opacity=\"0.5\"><path d=\"M0 0h5v5z\"/></g></svg>")).ok().is_none()
+    }
+}
+
+test "curves of a small SVG stay smooth when it is large" {
+    let small = "<svg viewBox=\"0 0 2 2\"><path d=\"M0 1A1 1 0 0 1 2 1Z\"/></svg>"
+    let a = read_svg_picture(small)?
+    let b = read_svg_picture(small, 512.0)?
+    assert a.shapes[0].path.contours[0].points.len() < 16 && b.shapes[0].path.contours[0].points.len() > 100
+}
+
+test "bad SVG files are errors" {
+    let nested = "${"<g>".repeat(80)}<path d=\"M0 0h1v1z\"/>${"</g>".repeat(80)}"
+    let doubled: str = "<rect id=\"a0\" width=\"1\" height=\"1\"/>"
+    for i in 1..30u64 { doubled.push("<g id=\"a$i\"><use href=\"#a${i - 1}\"/><use href=\"#a${i - 1}\"/></g>") }
+    for body in [
+        "", "<rect", "<path d=\"M0 0 L\"/>", "<rect width=\"9\" height=\"-9\"/>", "<rect width=\"9em\" height=\"9\"/>", "<text>a</text>", "<image href=\"a.png\"/>"
+        "<rect width=\"9\" height=\"9\" fill=\"url(#none)\"/>", "<rect width=\"9\" height=\"9\" fill=\"nocolor\"/>", "<rect width=\"9\" height=\"9\" filter=\"url(#f)\"/>"
+        "<g id=\"a\"><use href=\"#a\"/></g>", "<linearGradient id=\"a\" href=\"#b\"/><linearGradient id=\"b\" href=\"#a\"/><rect width=\"9\" height=\"9\" fill=\"url(#a)\"/>"
+        "<clipPath id=\"c\"><rect width=\"1\" height=\"1\" clip-path=\"url(#c)\"/></clipPath><rect width=\"9\" height=\"9\" clip-path=\"url(#c)\"/>"
+        "<style>a b { fill: red }</style><rect width=\"9\" height=\"9\"/>", "<style>a { fill: red</style><rect width=\"9\" height=\"9\"/>", nested, doubled
+    ] {
+        assert (try read_svg_picture("<svg viewBox=\"0 0 9 9\">$body</svg>")).ok().is_none()
+    }
+    for whole in ["", "plain", "<svg><rect width=\"9\" height=\"9\"/></svg>", "<svg viewBox=\"0 0 0 0\"><rect width=\"9\" height=\"9\"/></svg>", "<!DOCTYPE svg [<!ENTITY a \"b\">]><svg viewBox=\"0 0 9 9\"><rect width=\"9\" height=\"9\"/></svg>"] {
+        assert (try read_svg_picture(whole)).ok().is_none()
+    }
+}

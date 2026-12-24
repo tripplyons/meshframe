@@ -309,7 +309,9 @@ priv fn fit_size(fit: str, m: mf.model.MediaSource, w: i64, h: i64, unit: f64) -
 /// the clip or its parents scale them. In steps, so an animated scale redraws them only a few times.
 priv fn FrameRenderer.detail_of(r: FrameRenderer, mut e: Evaluator, c: Subject) -> f64 needs { mf.native.Machine } {
     let scripted = c.kind is .Generator
-    if !(c.kind is .Text) && !(c.kind is .Path) && !scripted { return 1.0 }
+    let drawing = false
+    if c.kind is .Media { if e.project.media_index(c.media) is .Some(i) { drawing = mf.render.is_svg(e.project.media[i].path) } }
+    if !(c.kind is .Text) && !(c.kind is .Path) && !scripted && !drawing { return 1.0 }
     let scale: f64 = 1.0
     let at: Option<u64> = .Some(c.id)
     while at is .Some(cur) {
@@ -396,7 +398,8 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
             let size = fit_size(fit, m, w, h, unit)
             layer.display_w = size.0
             layer.display_h = size.1
-            let .Some(f) = cache.frame(m, at, size.0.ceil().to_i64(), size.1.ceil().to_i64()) else { return (.Nothing, layer) }
+            let sharp = fit_detail(detail, std.f64.max(size.0, size.1))
+            let .Some(f) = cache.frame(m, at, (size.0 * sharp).ceil().to_i64(), (size.1 * sharp).ceil().to_i64()) else { return (.Nothing, layer) }
             layer.w = cache.image(f).w
             layer.h = cache.image(f).h
             (.Media(f), layer)
@@ -536,15 +539,24 @@ priv fn pad_image(move img: mf.render.Image, margin: i64) -> mf.render.Image {
 
 /// Decodes the images that a generator's commands show, once each. `known` holds the media, size and
 /// time of each.
-priv fn find_pictures(p: mf.model.Project, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
+priv fn find_pictures(e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
     for cmd in cmds {
-        if cmd is .Group { cmds: inner, .. } { find_pictures(p, mut cache, inner, mut out, mut known, zoom) }
-        if cmd is .Treated(t) { find_pictures(p, mut cache, t.cmds, mut out, mut known, zoom) }
+        if cmd is .Group { cmds: inner, .. } { find_pictures(e, mut cache, inner, mut out, mut known, zoom) }
+        if cmd is .Treated(t) { find_pictures(e, mut cache, t.cmds, mut out, mut known, zoom) }
         let .Picture(pic) = cmd else { continue }
         // In the order of the draw list, so each finds its image by its place.
         while out.of.len() <= pic.order { out.of.push(.None) }
-        let m = p.media[pic.media]
+        let m = e.project.media[pic.media]
         if !m.has_video || m.width <= 0 || m.height <= 0 { continue }
+        if pic.look is .Some(k) {
+            let size = pic.drawn_size(zoom)
+            if cache.drawing(m, e.looks[k], size.0, size.1) is .Some(f) {
+                out.images.push(cache.image(f).to_owned())
+                known.push((std.u64.MAX, 0, 0, 0.0))
+                out.of[pic.order] = .Some(known.len() - 1)
+            }
+            continue
+        }
         let size = pic.source_size(m.width, m.height, zoom)
         let last = m.duration - 1.0 / (if m.fps > 0.0 { m.fps } else { 30.0 })
         let at = if m.kind is .Image { 0.0 } else { mf.core.clamp(pic.time, 0.0, std.f64.max(0.0, last)) }
@@ -590,7 +602,7 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
             let zoom = (unit * layer.w.to_f64() / layer.display_w).to_f32()
             let pictures = mf.render.Pictures.new()
             let known: Vec<(u64, i64, i64, f64)> = []
-            find_pictures(e.project, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
+            find_pictures(e, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
             let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(mut e.fonts, cmds, pictures, zoom, layer.w, layer.h) } else { .None }
             if shapes is .Some(list) { if !r.gpu.takes(list) { shapes = .None } }
             if shapes is .Some(list) {

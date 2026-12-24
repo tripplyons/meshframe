@@ -11,7 +11,18 @@ priv struct CachedFrame {
     index: i64
     image: mf.render.Image
     used: u64
+    /// For an SVG, the part of it that is drawn and what a script changes in it.
+    look: Vec<f64> = []
 }
+
+/// An SVG that is read, with curves smooth enough to draw it `detail` times larger.
+priv struct Drawing {
+    path: str
+    detail: f64
+    picture: mf.render.SvgPicture
+}
+
+priv const DRAWINGS: u64 = 16
 
 priv struct DecoderSlot {
     path: str
@@ -31,17 +42,19 @@ pub struct MediaCache {
     frames: Vec<CachedFrame>
     decoders: Vec<DecoderSlot>
     audio: Vec<AudioEntry>
+    drawings: Vec<Drawing>
     errors: std.Map<str, str>
 }
 
 pub fn MediaCache.new(budget: u64) -> MediaCache {
-    MediaCache { budget, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], errors: std.Map.new() }
+    MediaCache { budget, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], drawings: [], errors: std.Map.new() }
 }
 
 /// Decodes the frame shown at source time t, scaled to fit max_w x max_h. The answer is for
 /// `image`, and holds until the next call. None when the file cannot be decoded or t is past the end.
-pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, max_w: i64, max_h: i64) -> Option<u64> needs { mf.native.Av } {
+pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, max_w: i64, max_h: i64) -> Option<u64> needs { mf.native.Av, std.sys.Fs, std.tasks.Tasks } {
     if !m.has_video || m.path.is_empty() { return .None }
+    if mf.render.is_svg(m.path) { return c.drawing(m, [], max_w, max_h) }
     let fps = if m.fps > 0.0 { m.fps } else { 30.0 }
     let still = m.kind is .Image
     let t = if still || time < 0.0 { 0.0 } else { time }
@@ -59,15 +72,57 @@ pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, m
     let .Some(slot) = c.decoder_for(m.path, size.0, size.1, max_w, max_h, t) else { return .None }
     c.decoders[slot].used = c.clock
     let .Some(image) = c.decoders[slot].decoder.frame_at(if still { 0.0 } else { (index.to_f64() + 0.5) / fps }) else { return .None }
-    c.bytes += image.px.len()
+    .Some(c.keep(CachedFrame { path: m.path.clone(), index, image, used: c.clock }))
+}
+
+/// Keeps a frame, in place of the oldest ones when there is no room, and returns where.
+priv fn MediaCache.keep(mut c: MediaCache, move f: CachedFrame) -> u64 {
+    c.bytes += f.image.px.len()
     while c.bytes > c.budget && !c.frames.is_empty() {
         let oldest: u64 = 0
         for i in 1..c.frames.len() { if c.frames[i].used < c.frames[oldest].used { oldest = i } }
         c.bytes -= c.frames[oldest].image.px.len()
         let _ = try c.frames.swap_remove(oldest)
     }
-    c.frames.push(CachedFrame { path: m.path.clone(), index, image, used: c.clock })
-    .Some(c.frames.len() - 1)
+    c.frames.push(f)
+    c.frames.len() - 1
+}
+
+/// An SVG drawn w x h pixels large; `look` is as for `mf.render.draw_svg`. The answer is for `image`,
+/// and holds until the next call.
+pub fn MediaCache.drawing(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let size = (std.num.clamp(w, 1, 8192), std.num.clamp(h, 1, 8192))
+    c.clock += 1
+    for i in 0..c.frames.len() {
+        let f = c.frames[i]
+        if f.image.w == size.0 && f.image.h == size.1 && f.path == m.path && f.look == look {
+            c.frames[i].used = c.clock
+            return .Some(i)
+        }
+    }
+    if c.errors.contains_str(m.path) { return .None }
+    let made = try c.draw(m, look, size.0, size.1)
+    match move made {
+        .Ok(image) => .Some(c.keep(CachedFrame { path: m.path.clone(), index: 0, image, used: c.clock, look: look.clone() }))
+        .Err(why) => {
+            c.errors.insert(m.path.clone(), why.message.clone())
+            .None
+        }
+    }
+}
+
+priv fn MediaCache.draw(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, w: i64, h: i64) -> mf.render.Image needs { std.sys.Fs, std.tasks.Tasks } fails { mf.render.PathError } {
+    let across = if look.len() >= 4 { look[2] - look[0] } else { m.width.to_f64() }
+    let down = if look.len() >= 4 { look[3] - look[1] } else { m.height.to_f64() }
+    let wanted = std.f64.max(w.to_f64() / across, h.to_f64() / down)
+    let detail: f64 = 1.0
+    while detail < wanted && detail < 4096.0 { detail *= 2.0 }
+    for d in c.drawings { if d.detail == detail && d.path == m.path { return mf.render.draw_svg(d.picture, look, w, h)? } }
+    let picture = mf.render.load_svg(m.path, detail)?
+    if c.drawings.len() >= DRAWINGS { let _ = try c.drawings.remove(0) }
+    let image = mf.render.draw_svg(picture, look, w, h)?
+    c.drawings.push(Drawing { path: m.path.clone(), detail, picture })
+    image
 }
 
 /// A frame `frame` found.
@@ -141,6 +196,7 @@ pub fn MediaCache.forget(mut c: MediaCache, path: str) needs { mf.native.Av } {
     for i in 0..c.decoders.len() { if c.decoders[i].path == path { c.decoders[i].decoder.close() } }
     c.decoders.retain { s => s.path != path }
     c.audio.retain { a => a.path != path }
+    c.drawings.retain { d => d.path != path }
     let _ = c.errors.remove(path)
 }
 
@@ -149,6 +205,7 @@ pub fn MediaCache.clear(mut c: MediaCache) needs { mf.native.Av } {
     c.decoders.clear()
     c.frames.clear()
     c.audio.clear()
+    c.drawings.clear()
     c.errors.clear()
     c.bytes = 0
 }
