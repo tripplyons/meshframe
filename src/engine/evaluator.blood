@@ -86,6 +86,7 @@ pub struct Evaluator {
     /// Every user of fonts shares these.
     pub fonts: mf.render.Fonts
     luts: mf.render.Luts
+    levels: mf.audio.Levels
     /// The data files the script has read, as they were then.
     data_files: Vec<(str, Option<(i64, i64)>)>
     /// print and mf.log lines since the caller last emptied it.
@@ -125,7 +126,7 @@ priv const SYNTH_SECONDS: f64 = 8.0
 
 pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
     Evaluator {
-        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), data_files: [], logs: [], time: 0.0, drawn: [], looks: []
+        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), levels: mf.audio.Levels.new(), data_files: [], logs: [], time: 0.0, drawn: [], looks: []
         lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
         clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), transition_nodes: std.Map.new()
         script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
@@ -143,6 +144,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     e.fonts.set_folder(p.folder)
     let _ = try e.lua.call("set_folder", [.Text(p.folder.clone())], 0)
     e.luts.clear()
+    e.levels.refresh()
     for f in e.data_files { if mf.media.file_stamp(f.0) != f.1 { rerun = true } }
     // The script numbers its effects anew.
     let i = e.runtime_keys.len()
@@ -350,6 +352,23 @@ priv fn Evaluator.answer(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Mac
                     lua_push_json(co, .List([.Text(c.clone()) for c in columns]))
                     mf.native.Lua.setfield(co, 1, mf.native.c_text("columns"))
                 }
+                return 1
+            }
+            .Err(why) => {
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    if what == 5 {
+        let time = mf.native.Lua.tonumber(co, 3)
+        let band = mf.native.Lua.tonumber(co, 4).to_u64()
+        mf.native.Lua.settop(co, 0)
+        let found = try e.levels.at(a, time, std.num.min(band, 3))
+        match move found {
+            .Ok(v) => {
+                mf.native.Lua.pushnumber(co, v)
                 return 1
             }
             .Err(why) => {

@@ -89,3 +89,55 @@ test "script errors name the file and line" {
         e.close()
     }
 }
+
+test "scripts read data files and follow imported sound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_data") { raw =>
+            let dir = raw.clone()
+            // Half a second of silence, then a deep tone for as long.
+            let head = std.bytes.Bytes.new()
+            head.push_str("RIFF")
+            head.push_u32_le(36 + 32000)
+            head.push_str("WAVEfmt ")
+            head.push_u32_le(16)
+            head.push_u32_le(65537)
+            head.push_u32_le(16000)
+            head.push_u32_le(32000)
+            head.push_u32_le(1048578)
+            head.push_str("data")
+            head.push_u32_le(32000)
+            let sound = std.bytes.Bytes.new()
+            for i in 0..16000u64 {
+                let v = if i < 8000 { 0.0 } else { (i.to_f64() * 2.0 * std.f64.PI * 80.0 / 16000.0).sin() * 8000.0 }
+                let n = (v + 65536.0).to_u32() & 65535
+                sound.push_byte((n & 255).to_u8())
+                sound.push_byte((n >> 8).to_u8())
+            }
+            std.sys.Fs.write("$dir/a.wav", std.bytes.of_str(""))?
+            append_file("$dir/a.wav", head)?
+            append_file("$dir/a.wav", sound)?
+            std.sys.Fs.write("$dir/d.csv", std.bytes.of_str("name,n\na,1\nb,2\n"))?
+            std.sys.Fs.write("$dir/d.json", std.bytes.of_str("{\"list\":[1,{\"x\":true}]}"))?
+            let p = mf.model.Project.make_default()
+            p.folder = dir.clone()
+            p.media.push(mf.model.MediaSource { name: "a.wav", path: "$dir/a.wav", kind: .Audio, duration: 1.0, has_audio: true })
+            p.script = "local d = mf.data('d.csv')\nlocal j = mf.data('d.json')\nprint(#d, d.columns[2], d[2].name, d[2].n, #j.list, j.list[2].x)\nmf.signal('all', function() return mf.level('a.wav') end)\nmf.signal('low', function() return mf.level('a.wav', t, 'low') end)\nmf.signal('high', function() return mf.level('a.wav', t, 'high') end)"
+            let e = Evaluator.new()
+            e.set_project(p)
+            assert (e.script.error ?? ScriptError { message: "" }).message == ""
+            assert e.logs == ["2\tn\tb\t2\t2\ttrue"]
+            e.set_time(0.3)
+            assert e.signal("all") == .Number(0.0)
+            e.set_time(0.8)
+            let all = if e.signal("all") is .Number(v) { v } else { -9.0 }
+            let low = if e.signal("low") is .Number(v) { v } else { -9.0 }
+            let high = if e.signal("high") is .Number(v) { v } else { -9.0 }
+            assert all > 0.9 && low > 0.9 && high >= 0.0
+            // A changed file runs the script again.
+            std.sys.Fs.write("$dir/d.csv", std.bytes.of_str("name,n\na\n"))?
+            e.set_project(p)
+            assert (e.script.error ?? ScriptError { message: "" }).message == "data: d.csv: line 2: 1 cells, but the first line names 2 columns"
+            e.close()
+        }?
+    }
+}

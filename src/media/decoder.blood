@@ -119,20 +119,35 @@ pub struct AudioBuffer {
 pub fn AudioBuffer.frames(b: AudioBuffer) -> i64 { (b.samples.len() / 2).to_i64() }
 
 pub fn decode_audio(path: str, rate: i64) -> AudioBuffer needs { mf.native.Av } fails { MediaError } {
-    let err = Vec.zeroed_u8(ERR_LEN)
-    let d = mf.native.Av.adec_open(mf.native.c_text(path), rate.to_i32(), mut err)
-    if d == 0 { fail MediaError { message: mf.native.from_c(err) } }
     let samples: Vec<f32> = []
-    loop {
-        let most = mf.native.Av.adec_next(d)
-        if most <= 0 { break }
-        let part: Vec<f32> = Vec.filled((most * 2).to_u64(), 0.0)
-        let got = mf.native.Av.adec_take(d, mut part)
-        part.truncate((got * 2).to_u64())
-        samples.append_copy(part)
-    }
-    mf.native.Av.adec_close(d)
+    let r = AudioReader.open(path, rate)?
+    while r.next() is .Some(part) { samples.append_copy(part) }
     AudioBuffer { rate, samples }
+}
+
+/// Decodes a file's sound piece by piece, as interleaved stereo.
+pub struct AudioReader { priv decoder: u64 }
+
+pub fn AudioReader.open(path: str, rate: i64) -> AudioReader needs { mf.native.Av } fails { MediaError } {
+    let err = Vec.zeroed_u8(ERR_LEN)
+    let decoder = mf.native.Av.adec_open(mf.native.c_text(path), rate.to_i32(), mut err)
+    if decoder == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    AudioReader { decoder }
+}
+
+/// The next piece. After the last one there is none, and the reader is closed.
+pub fn AudioReader.next(mut r: AudioReader) -> Option<Vec<f32>> needs { mf.native.Av } {
+    if r.decoder == 0 { return .None }
+    let most = mf.native.Av.adec_next(r.decoder)
+    if most <= 0 {
+        mf.native.Av.adec_close(r.decoder)
+        r.decoder = 0
+        return .None
+    }
+    let part: Vec<f32> = Vec.filled((most * 2).to_u64(), 0.0)
+    let got = mf.native.Av.adec_take(r.decoder, mut part)
+    part.truncate((got * 2).to_u64())
+    .Some(part)
 }
 
 /// Size of a source scaled to fit within max_w x max_h, never upscaled, with even sides.

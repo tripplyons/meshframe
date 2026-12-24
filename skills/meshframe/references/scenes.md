@@ -578,6 +578,16 @@ To follow the music:
 
 A layer that a section leaves out does not play there, so `mf.hit` stays 0.
 
+To follow a sound or a video you import, `mf.level(media, time, band)` tells how loud it is, from 0 to 1 at
+its loudest. `time` counts from the start of the file; `band` is `'low'`, `'mid'`, or `'high'`, or left out
+for all of it:
+
+```lua
+local song = mf.import('song.mp3')
+mf.clip{media = song, track = 'A1', start = 0, duration = 20}
+s:draw(function(g) g:circle(g.cx, g.cy, 200 + 120 * mf.level(song, g.t, 'low'), 'accent') end)
+```
+
 ## Sounds
 
 `mf.sfx('impact', 3.2, {gain = -3, pan = 0})` in project time, or `s:sfx('impact', at)` in the scene's:

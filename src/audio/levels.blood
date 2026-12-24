@@ -1,0 +1,118 @@
+/// How loud imported sound is over time, for scripts that move with it.
+namespace mf.audio
+
+/// Levels for each second, and the rate the sound is read at for them.
+priv const STEPS: i64 = 100
+priv const RATE: i64 = 16000
+/// Seconds after a sound until its level has fallen to about a third.
+priv const FALL: f64 = 0.12
+/// What is quieter than this is silence.
+priv const QUIET: f64 = 1e-4
+
+/// The bands, by their place in `LevelStep`: all of the sound, then below 200 Hz, up to 2 kHz, and above.
+pub const BANDS: [str; 4] = ["all", "low", "mid", "high"]
+
+@derive(Copy)
+priv struct LevelStep { of: [f32; 4] }
+
+priv struct LevelTrack {
+    path: str
+    stamp: Option<(i64, i64)>
+    steps: Result<Vec<LevelStep>, mf.media.MediaError>
+}
+
+/// The levels of the files read so far.
+pub struct Levels { priv known: Vec<LevelTrack> }
+
+pub fn Levels.new() -> Levels { Levels { known: [] } }
+
+/// Forgets files that have changed.
+pub fn Levels.refresh(mut l: Levels) needs { std.sys.Fs } {
+    let i = l.known.len()
+    while i > 0 {
+        i -= 1
+        let now = mf.media.file_stamp(l.known[i].path)
+        let same = if now is .Some(a) { if l.known[i].stamp is .Some(b) { a.0 == b.0 && a.1 == b.1 } else { false } } else { false }
+        if !same { let _ = try l.known.remove(i) }
+    }
+}
+
+/// How loud a file is `time` seconds into it, from 0 to 1 at the loudest moment that `band` has in it.
+pub fn Levels.at(mut l: Levels, path: str, time: f64, band: u64) -> f64 needs { std.sys.Fs, mf.native.Av } fails { mf.media.MediaError } {
+    let found: Option<u64> = .None
+    for i in 0..l.known.len() { if l.known[i].path == path { found = .Some(i) } }
+    if found.is_none() {
+        let stamp = mf.media.file_stamp(path)
+        l.known.push(LevelTrack { path: path.clone(), stamp, steps: try read_levels(path) })
+        found = .Some(l.known.len() - 1)
+    }
+    match l.known[found ?? 0].steps {
+        .Err(e) => fail e.clone()
+        .Ok(steps) => {
+            // A step's level is that of its middle.
+            let x = time * STEPS.to_f64() - 0.5
+            if !(x > -1.0) || x >= steps.len().to_f64() { return 0.0 }
+            let i = x.floor()
+            let a = if i < 0.0 { 0.0 } else { steps[i.to_u64()].of[band].to_f64() }
+            let next = (i + 1.0).to_u64()
+            let b = if next < steps.len() { steps[next].of[band].to_f64() } else { 0.0 }
+            a + (b - a) * (x - i)
+        }
+    }
+}
+
+/// A second-order Butterworth filter that keeps what is below `cut` hertz, or above it.
+priv fn band_filter(cut: f64, above: bool) -> Biquad {
+    let k = (std.f64.PI * cut / RATE.to_f64()).tan()
+    let q = std.f64.sqrt(0.5)
+    let a0 = 1.0 + k / q + k * k
+    let b = if above { 1.0 / a0 } else { k * k / a0 }
+    Biquad { b0: b, b1: if above { -2.0 * b } else { 2.0 * b }, b2: b, a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0 }
+}
+
+priv fn read_levels(path: str) -> Vec<LevelStep> needs { mf.native.Av } fails { mf.media.MediaError } {
+    let low = band_filter(200.0, false)
+    let mid = band_filter(200.0, true)
+    let mid2 = band_filter(2000.0, false)
+    let high = band_filter(2000.0, true)
+    let hop = RATE / STEPS
+    let power: Vec<[f64; 4]> = []
+    let sum: [f64; 4] = [0.0; 4]
+    let count: i64 = 0
+    let reader = mf.media.AudioReader.open(path, RATE)?
+    while reader.next() is .Some(samples) {
+        let i: u64 = 0
+        while i + 1 < samples.len() {
+            let l = samples[i].to_f64()
+            let r = samples[i + 1].to_f64()
+            i += 2
+            if !l.is_finite() || !r.is_finite() { continue }
+            let of: [f64; 8] = [l, r, low.left(l), low.right(r), mid2.left(mid.left(l)), mid2.right(mid.right(r)), high.left(l), high.right(r)]
+            for b in 0..4u64 { sum[b] += of[b * 2] * of[b * 2] + of[b * 2 + 1] * of[b * 2 + 1] }
+            count += 1
+            if count == hop {
+                power.push(sum)
+                sum = [0.0; 4]
+                count = 0
+            }
+        }
+    }
+    if count > 0 { power.push(sum) }
+    let out: Vec<LevelStep> = Vec.filled(power.len(), LevelStep { of: [0.0; 4] })
+    let fall = std.f64.exp(-1.0 / (FALL * STEPS.to_f64()))
+    for b in 0..4u64 {
+        let line: Vec<f64> = []
+        let top: f64 = 0.0
+        let held: f64 = 0.0
+        for i in 0..power.len() {
+            // Over 50 ms, so that deep notes do not flicker.
+            let all: f64 = 0.0
+            for k in (if i > 2 { i - 2 } else { 0 })..std.num.min(i + 3, power.len()) { all += power[k][b] }
+            held = std.f64.max((all / (10 * hop).to_f64()).sqrt(), held * fall)
+            line.push(held)
+            top = std.f64.max(top, held)
+        }
+        if top > QUIET { for i in 0..line.len() { out[i].of[b] = (line[i] / top).to_f32() } }
+    }
+    out
+}
