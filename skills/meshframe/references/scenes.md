@@ -496,6 +496,7 @@ local logo = mf.import('logo.svg')
 s:draw(function(g, u)
   g:image(logo, 460, 140, 1000, nil, {parts = {
     ring = {to = mf.ease('ease-in-out-cubic', clamp(u / 1.2, 0, 1)), fillOpacity = 0},   -- draws its line on
+    name = {to = clamp(u / 1.2, 0, 1), fillOpacity = 0, stroke = 'accent', strokeWidth = 3},   -- also a text or shape without a line
     star = {fill = 'accent', turn = 90 * u, scale = 1.2},                          -- around its middle
     [3] = {opacity = 0.4},
   }})
@@ -507,7 +508,9 @@ end})
 
 A part takes `x`, `y` (moves), `scale`, `turn`, `pivot = {x, y}`, `opacity`, `fill`, `fillOpacity`,
 `stroke`, `strokeWidth`, and `from`, `to` (0 to 1, the piece of its line that shows). Places are in the
-SVG's own units. What a group gets applies to all in it. A function gets a shape's `index`, `id`, `x`,
+SVG's own units. What a group gets applies to all in it, but its `fill` and `stroke` change only what has one; when
+nothing in it has a line, `stroke` gives one to all. A new line is 1 unit wide, which is thin in a large SVG: set
+`strokeWidth` too. A function gets a shape's `index`, `id`, `x`,
 `y` (its middle), `w`, `h`, `fill`, `stroke`, `strokeWidth`; `logo.parts` is the list of them.
 
 `morph = {'star', amount}` turns a shape into another one, as `amount` goes from 0 to 1: its outline,
