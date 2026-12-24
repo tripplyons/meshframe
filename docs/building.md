@@ -68,8 +68,9 @@ single frames take less time than starting the GPU, and any frame the GPU could
 not finish. Both give the same pixels within rounding, usually 1 level per
 channel.
 
-On the GPU, a frame is one command buffer. `threshold` effects and generators
-that draw text, images, polygons, or faded groups still run on the CPU, which hands over the finished
+On the GPU, a frame is one command buffer, with every moment of its motion blur
+and their mean. `threshold` effects and generators that draw text, images,
+polygons, or faded groups still run on the CPU, which hands over the finished
 layer. An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 

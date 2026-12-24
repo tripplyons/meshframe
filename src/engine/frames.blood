@@ -76,7 +76,7 @@ priv struct Canvas {
 pub struct PendingFrame {
     image: mf.render.Image
     gpu: Option<mf.render.GpuFrame>
-    t: f64
+    moments: Vec<f64>
     w: i64
     h: i64
 }
@@ -994,16 +994,37 @@ pub fn FrameRenderer.prepare(mut r: FrameRenderer, w: i64, h: i64) needs { mf.na
     if mf.render.gpu_worthwhile(w, h) { r.gpu.open() }
 }
 
-/// Starts one of a run of frames. The GPU may draw it while the caller does something else. Frames
-/// finish in the order they began.
-pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, t: f64, w: i64, h: i64) -> PendingFrame needs { mf.native.Machine } {
+/// Starts one of a run of frames: the mean of up to 256 moments. The GPU may draw it while the
+/// caller does something else. Frames finish in the order they began.
+pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move moments: Vec<f64>, w: i64, h: i64) -> PendingFrame needs { mf.native.Machine } {
     if mf.render.gpu_worthwhile(w, h) && !needs_cpu(e) && r.gpu.begin() {
-        let c = r.compose(mut e, mut cache, t, w, h, true)
-        if r.gpu.submit(c.surface) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), t, w, h } }
+        let drawn = r.draw_moments(mut e, mut cache, moments, w, h)
+        if r.gpu.submit(drawn) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), moments, w, h } }
         // Kept layers may hold pixels that were never drawn.
         r.clear()
     }
-    PendingFrame { image: r.render(mut e, mut cache, t, w, h), gpu: .None, t, w, h }
+    PendingFrame { image: r.average(mut e, mut cache, moments, w, h), gpu: .None, moments, w, h }
+}
+
+/// Records every moment and their mean, all in one GPU frame, so that they share scratch memory.
+priv fn FrameRenderer.draw_moments(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, moments: Vec<f64>, w: i64, h: i64) -> Option<mf.render.Surface> needs { mf.native.Machine } {
+    let sum: Option<mf.render.Surface> = .None
+    for t in moments {
+        let drawn = r.compose(mut e, mut cache, t, w, h, true).surface
+        if moments.len() == 1 { return drawn }
+        sum = r.gpu.expose(sum, drawn?)
+    }
+    r.gpu.develop(sum?, moments.len())
+}
+
+/// The mean of some moments, drawn on the CPU.
+priv fn FrameRenderer.average(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, moments: Vec<f64>, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    if moments.len() == 1 { return r.render(mut e, mut cache, moments[0], w, h) }
+    let sum: Vec<u16> = Vec.filled((w * h * 4).to_u64(), 0)
+    for t in moments { mf.render.add_exposure(mut sum, r.render(mut e, mut cache, t, w, h)) }
+    let out = mf.render.Image.new(w, h)
+    mf.render.develop(sum, moments.len(), mut out)
+    out
 }
 
 /// Waits for a frame. If the GPU failed, the CPU draws it again.
@@ -1012,7 +1033,7 @@ pub fn FrameRenderer.finish(mut r: FrameRenderer, mut e: Evaluator, mut cache: m
     let out = mf.render.Image.new(p.w, p.h)
     if r.gpu.finish(f, mut out) { return out }
     r.clear()
-    r.render(mut e, mut cache, p.t, p.w, p.h)
+    r.average(mut e, mut cache, p.moments, p.w, p.h)
 }
 
 /// Lets go of a frame that is no longer wanted.
