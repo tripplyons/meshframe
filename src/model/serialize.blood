@@ -354,6 +354,7 @@ priv fn project_record(p: Project, move media: Vec<mf.core.Json>) -> mf.core.Jso
     j.set("markers", .List(markers))
     j.set("masterAudio", effects_to_json(p.master_audio))
     j.put_text("script", p.script)
+    if !p.folder.is_empty() { j.put_text("folder", p.folder) }
     if p.timeline_transcript is .Some(t) { j.set("timelineTranscript", transcript_to_json(t)) }
     j
 }
@@ -482,6 +483,7 @@ pub fn project_from_json(j: mf.core.Json) -> Project fails { EditError } {
     sort_markers(mut p)
     for e in read_items(j, "masterAudio")? { p.master_audio.push(effect_from_json(e, true)?) }
     p.script = read_text(j, "script", "")?
+    p.folder = read_text(j, "folder", "")?
     if j.get("timelineTranscript") is .Some(t) { p.timeline_transcript = .Some(transcript_from_json(t)?) }
     p.next_id = std.num.max(p.next_id, largest_id(p) + 1)
     p
@@ -498,13 +500,17 @@ priv fn folder_of(path: str) -> str {
 /// finds them.
 priv fn stored_media(m: MediaSource, base: str) -> mf.core.Json needs { std.sys.Fs } {
     let j = media_record(m)
-    if m.path.starts_with("/") {
-        if (try std.sys.Fs.resolve(m.path)).ok() is .Some(real) {
-            j.put_text("path", std.path.relative(base, real))
-            j.put_text("absolutePath", m.path)
-        }
+    if stored_path(m.path, base) is .Some(rel) {
+        j.put_text("path", rel)
+        j.put_text("absolutePath", m.path)
     }
     j
+}
+
+priv fn stored_path(path: str, base: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") { return .None }
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(std.path.relative(base, real))
 }
 
 /// Writes a file with the usual permissions; `Fs.write` would make it private.
@@ -522,7 +528,14 @@ pub fn save_project(p: Project, path: str) needs { std.sys.Fs } fails { EditErro
     for m in p.media {
         media.push(if base is .Some(b) { stored_media(m, b) } else { media_record(m) })
     }
-    let text = project_record(p, media).pretty(2)
+    let record = project_record(p, media)
+    if base is .Some(b) {
+        if stored_path(p.folder, b) is .Some(rel) {
+            record.put_text("folder", rel)
+            record.put_text("absoluteFolder", p.folder)
+        }
+    }
+    let text = record.pretty(2)
     text.push("\n")
     let tmp = "$path.tmp"
     try {
@@ -567,6 +580,7 @@ pub fn load_project(path: str) -> Project needs { std.sys.Fs } fails { EditError
         let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => "" }
         base = std.path.join(here, base)
     }
+    p.folder = found_media(p.folder, read_text(j, "absoluteFolder", "")?, base)
     if j.get("media") is .Some(list) {
         if list.is_list() {
             for i in 0..p.media.len() {

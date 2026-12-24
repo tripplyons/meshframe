@@ -30,7 +30,8 @@ Themes: `studio` (default), `programme`, `depot`, `atlas`, `nocturne`, `orchard`
 `accent2`, `accent3`, `panel`, `heading` (typeface of headlines), `font` (other text), `mono`.
 
 A typeface is a name with an optional weight, then fallbacks: `'Helvetica Neue Bold, Arial Bold,
-sans'`. `meshframe-cli fonts` lists families and weights.
+sans'`. `meshframe-cli fonts` lists families and weights. It can also be a font file, by a path from the
+script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `font` option takes both.
 
 `mf.look` grades the whole video, all off by default: `grain`, `vignette`, `bloom`, `chromatic`,
 `contrast`, `saturation`, `letterbox`. A value is a strength, or a table of that effect's settings
