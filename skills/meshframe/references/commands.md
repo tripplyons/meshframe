@@ -281,6 +281,8 @@ Notes:
   tracks that are missing and puts them at the bottom in that order. A name
   without `:KIND` must already exist. It makes no undo step when nothing
   changes, so build scripts can call it every time.
+- `media.import` fails when no picture of a file can be decoded. When a video
+  breaks off later, `check` and an export's `problems` tell from when.
 - `check ignore=unused-media:whoosh*.wav,gap` leaves out issues by kind, or
   by kind and a glob on the clip name, media name, or media path
   (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`.

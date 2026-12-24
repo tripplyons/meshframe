@@ -98,3 +98,36 @@ test "projects save, open and export" {
         dir.close_quiet()
     }
 }
+
+/// Writes a.mp4 again without the contents of its later half, and without any.
+priv fn break_file(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$dir/a.mp4")?
+    let places: Vec<u64> = []
+    for i in 0..bytes.len() - 4 { if bytes[i..i + 4] == std.bytes.of_str("mdat") || bytes[i..i + 4] == std.bytes.of_str("moov") { places.push(i) } }
+    assert places.len() == 2
+    for i in (places[0] + places[1]) / 2..places[1] - 4 { bytes[i] = 0 }
+    std.sys.Fs.write("$dir/half.mp4", bytes)?
+    for i in places[0] + 4..places[1] - 4 { bytes[i] = 0 }
+    std.sys.Fs.write("$dir/none.mp4", bytes)?
+}
+
+test "import refuses a picture that cannot be decoded, and check lists the time a video breaks off once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_broken") { dir =>
+            let s = Session.new()
+            let _ = done(mut s, "settings width=64 height=36 fps=10")
+            let _ = done(mut s, "clip.add solid V1 0 4 bg")
+            let _ = done(mut s, "export $dir/a.mp4 wait=true")
+            try { break_file(dir)? } catch { std.sys.IoError { .. } => assert false }
+            assert error_of(mut s, "media.import $dir/none.mp4").ends_with("none.mp4 has no picture that can be decoded")
+            let _ = done(mut s, "clip.remove bg")
+            let id = done(mut s, "media.import $dir/half.mp4").int_or("id", 0)
+            let _ = done(mut s, "clip.media $id")
+            let found = done(mut s, "check").dump()
+            let words = "cannot draw half.mp4: it has no frame at"
+            let first = (try found.find(words)).ok() ?? found.len()
+            assert first < found.len() && (try found[first + words.len()..].find(words)).ok().is_none()
+            s.close()
+        }?
+    }
+}
