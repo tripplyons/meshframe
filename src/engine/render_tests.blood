@@ -242,6 +242,50 @@ test "a kept mix plays as it was mixed" {
     }
 }
 
+test "tracks of generated sound mixed at the same time sound the same" {
+    provide { std.sys.Host, mf.native.Lua, mf.native.Ft, mf.native.Av, mf.native.Metal, mf.native.Mem, std.tasks.PoolTasks } {
+        let p = mf.model.Project.make_default()
+        p.settings.sample_rate = 48000
+        p.script = "mf.music{style = 'hype'}\nmf.sfx('impact', 0.7)\nmf.scene({name = 'a', duration = 12}, function(s) end)\nmf.synth('own', function(t) return 0.1 * math.sin(t * 900) end)\nmf.clip{kind = 'synth', synth = 'own', start = 0, duration = 12}"
+        let e = Evaluator.new()
+        e.set_project(p)
+        assert e.errors().is_empty()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        let split = Mixer.new()
+        // The mix goes on past the end that it was given, and past the first window.
+        split.split(mut e, p, 0.5, 9.0)
+        assert split.helpers.len() > 1
+        let plain = Mixer.new()
+        let done: u64 = 0
+        let loud = false
+        while done < 440000 {
+            // Not whole blocks, so that a block lies across two windows.
+            let n: u64 = if done == 0 { 300 } else { 4096 }
+            let a: Vec<f32> = Vec.filled(n * 2, 0.0)
+            let b: Vec<f32> = Vec.filled(n * 2, 0.0)
+            let t = 0.5 + done.to_f64() / 48000.0
+            split.render(mut e, mut cache, t, mut a)
+            plain.render(mut e, mut cache, t, mut b)
+            for i in 0..a.len() {
+                assert (a[i] - b[i]).abs() < 0.01
+                if b[i].abs() > 0.2 { loud = true }
+            }
+            done += n
+        }
+        assert loud && e.errors().is_empty()
+        split.reset()
+        assert split.helpers.is_empty()
+        plain.reset()
+        e.close()
+
+        let job = ExportJob.new()
+        job.start(p, ExportOptions { path: "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-split.wav", end: 9.0, lufs: .Some(-16.0) })?
+        for _ in 0..3 { let _ = job.step() }
+        job.cancel()
+        assert !job.running && job.error == "export canceled"
+    }
+}
+
 /// The first 0.6 s of a script's sound. `master` puts a denoise that removes nothing on the mix.
 priv fn mixed(script: str, master: bool) -> Vec<f32> needs { mf.native.Machine } fails { mf.model.EditError } {
     let p = mf.model.Project.make_default()

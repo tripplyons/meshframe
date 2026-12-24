@@ -28,6 +28,28 @@ pub struct KeptMix {
     samples: Vec<f32>
 }
 
+/// How far helpers mix ahead, in seconds.
+priv const WINDOW: f64 = 8.0
+
+/// Mixes one track of generated music or sounds ahead, at the same time as others. Its evaluator is
+/// its own, and is made with the first sound.
+priv struct Helper {
+    track: u64
+    e: Option<Evaluator>
+    cache: mf.media.MediaCache
+    mixer: Mixer
+    /// The frame of samples[0], from the start of the mix.
+    first: u64
+    samples: Vec<f32>
+}
+
+/// What helpers mix: `project` from time `start` on, and no further ahead than frame `frames`.
+priv struct Shared {
+    project: mf.model.Project
+    start: f64
+    frames: u64
+}
+
 priv struct EffectState {
     id: u64
     fx: mf.audio.AudioFx
@@ -45,10 +67,12 @@ pub struct Mixer {
     kept: KeptMix
     keeping: bool
     playing: bool
+    helpers: Vec<Helper>
+    shared: Shared
 }
 
 pub fn Mixer.new() -> Mixer {
-    Mixer { levels: Levels { peak: [0.0, 0.0], rms: [0.0, 0.0] }, effects: [], limiters: [], output_gain: 1.0, output_limit: .None, output_limiter: .None, kept: KeptMix { start: 0.0, samples: [] }, keeping: false, playing: false }
+    Mixer { levels: Levels { peak: [0.0, 0.0], rms: [0.0, 0.0] }, effects: [], limiters: [], output_gain: 1.0, output_limit: .None, output_limiter: .None, kept: KeptMix { start: 0.0, samples: [] }, keeping: false, playing: false, helpers: [], shared: Shared { project: mf.model.Project {}, start: 0.0, frames: 0 } }
 }
 
 /// Forgets the state of effects. Also call it before dropping a mixer: denoise holds an FFmpeg
@@ -58,6 +82,80 @@ pub fn Mixer.reset(mut m: Mixer) needs { mf.native.Machine } {
     m.effects.clear()
     m.limiters.clear()
     m.output_limiter = .None
+    for i in 0..m.helpers.len() {
+        m.helpers[i].mixer.reset()
+        m.helpers[i].cache.clear()
+        if std.mem.replace(mut m.helpers[i].e, .None) is .Some(e) { e.close() }
+    }
+    m.helpers.clear()
+}
+
+/// Gives tracks of generated sound a helper each, when there are several. `p` is the project before
+/// its script ran. Render from `start` on without a gap after this.
+pub fn Mixer.split(mut m: Mixer, mut e: Evaluator, p: mf.model.Project, start: f64, end: f64) needs { mf.native.Machine } {
+    let rate = e.project.settings.sample_rate
+    // Denoise on the mix begins before the start.
+    if split_chain(e.project.master_audio, rate).ahead > 0 { return }
+    let found: Vec<u64> = []
+    for t in e.project.tracks { if t.kind is .Audio && !t.muted && generated(mut e, t.id) { found.push(t.id) } }
+    if found.len() < 2 { return }
+    m.shared = Shared { project: p.clone(), start, frames: (std.f64.max(0.0, end - start) * rate.to_f64()).ceil().to_u64() }
+    for track in found { m.helpers.push(Helper { track, e: .None, cache: mf.media.MediaCache.new(1 << 20), mixer: Mixer.new(), first: 0, samples: [] }) }
+}
+
+/// Whether all clips of a track play synths of `mf.music` and `mf.sfx`. These depend on the time alone,
+/// while a script's own synths can share what they remember.
+priv fn generated(mut e: Evaluator, track: u64) -> bool needs { mf.native.Machine } {
+    let any = false
+    for i in 0..e.project.clips.len() {
+        if e.project.clips[i].track != track { continue }
+        let id = e.project.clips[i].id
+        if !(e.project.clips[i].kind is .Synth) || !e.text(id, "synth").starts_with("mf ") || !e.windows_of(id).is_empty() { return false }
+        any = true
+    }
+    any
+}
+
+/// Forgets what came before `from`, and mixes until frame `to` and a window more.
+priv fn Helper.go_on(mut h: Helper, s: Shared, from: u64, to: u64) needs { mf.native.Machine } {
+    let e = std.mem.replace(mut h.e, .None) ?? {
+        let fresh = Evaluator.new()
+        fresh.set_project(s.project)
+        fresh
+    }
+    let old = std.num.min((from - h.first) * 2, h.samples.len())
+    h.samples = h.samples[old..].to_vec()
+    h.first += old / 2
+    let rate = e.project.settings.sample_rate.to_f64()
+    let until = std.num.max(to, std.num.min(to + (WINDOW * rate).to_u64(), s.frames))
+    while h.first + h.samples.len() / 2 < until {
+        let sum: Vec<f32> = Vec.filled(BLOCK * 2, 0.0)
+        let t0 = s.start + (h.first + h.samples.len() / 2).to_f64() / rate
+        e.set_time(t0)
+        if e.project.track_index(h.track) is .Some(k) { let _ = h.mixer.mix_track(mut e, mut h.cache, k, t0, mut sum) }
+        h.samples.append_copy(sum)
+    }
+    h.e = .Some(e)
+}
+
+/// Adds a track that a helper mixes. False when it has none.
+priv fn Mixer.add_helped(mut m: Mixer, mut e: Evaluator, track: u64, t0: f64, mut out: [f32]) -> bool needs { mf.native.Machine } {
+    let at = m.helpers.len()
+    for i in 0..m.helpers.len() { if m.helpers[i].track == track { at = i } }
+    if at == m.helpers.len() { return false }
+    let from = ((t0 - m.shared.start) * e.project.settings.sample_rate.to_f64()).round().to_u64()
+    let to = from + out.len() / 2
+    if to > m.helpers[at].first + m.helpers[at].samples.len() / 2 {
+        let shared = m.shared
+        std.tasks.par_for_chunks_mut(mut m.helpers, 1, { _, mut one => one[0].go_on(shared, from, to) })
+        for h in m.helpers {
+            let .Some(own) = h.e else { continue }
+            for x in own.errors() { if x.key != "script" && x.key != "parent" { e.report_runtime_error(x.key, x.message) } }
+        }
+    }
+    let skip = (from - m.helpers[at].first) * 2
+    for i in 0..out.len() { out[i] += m.helpers[at].samples[skip + i] }
+    true
 }
 
 /// A static gain and an optional peak limiter after the master chain.
@@ -227,63 +325,70 @@ priv fn Mixer.mix_tracks(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.Med
     let n = out.len()
     for i in 0..n { out[i] = 0.0 }
     e.set_time(t0)
+    for k in 0..e.project.tracks.len() {
+        if !(e.project.tracks[k].kind is .Audio) || e.project.tracks[k].muted { continue }
+        if !m.helpers.is_empty() && m.add_helped(mut e, e.project.tracks[k].id, t0, mut out) { continue }
+        let sum: Vec<f32> = Vec.filled(n, 0.0)
+        if m.mix_track(mut e, mut cache, k, t0, mut sum) { for i in 0..n { out[i] += sum[i] } }
+    }
+}
+
+/// Fills `sum`, which is silent, with the track at index k. False when nothing sounds.
+priv fn Mixer.mix_track(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, k: u64, t0: f64, mut sum: [f32]) -> bool needs { mf.native.Machine } {
+    let n = sum.len()
     let rate = e.project.settings.sample_rate.to_f64()
     let frames = n / 2
     let t1 = t0 + frames.to_f64() / rate
-    for k in 0..e.project.tracks.len() {
-        if !(e.project.tracks[k].kind is .Audio) || e.project.tracks[k].muted { continue }
-        let track = e.project.tracks[k].id
-        let any = false
-        let sum: Vec<f32> = Vec.filled(n, 0.0)
-        for i in 0..e.project.clips.len() {
-            if e.project.clips[i].track != track { continue }
-            let id = e.project.clips[i].id
-            // The clip sounds within its range, extended through any transition window.
-            let from = e.project.clips[i].start
-            let to = e.project.clips[i].end()
-            let fade: f64 = 1.0
-            for w in e.windows_of(id) {
-                from = std.f64.min(from, w.start)
-                to = std.f64.max(to, w.end)
-                if t0 < w.start || t0 >= w.end { continue }
-                let mix = mf.core.clamp(e.transition_mix(w.transition), 0.0, 1.0)
-                let first = match e.project.transition_index(w.transition) {
-                    .Some(x) => e.project.transitions[x].clip_a == id
-                    .None => false
-                }
-                fade *= if first { 1.0 - mix } else { mix }
+    let track = e.project.tracks[k].id
+    let any = false
+    for i in 0..e.project.clips.len() {
+        if e.project.clips[i].track != track { continue }
+        let id = e.project.clips[i].id
+        // The clip sounds within its range, extended through any transition window.
+        let from = e.project.clips[i].start
+        let to = e.project.clips[i].end()
+        let fade: f64 = 1.0
+        for w in e.windows_of(id) {
+            from = std.f64.min(from, w.start)
+            to = std.f64.max(to, w.end)
+            if t0 < w.start || t0 >= w.end { continue }
+            let mix = mf.core.clamp(e.transition_mix(w.transition), 0.0, 1.0)
+            let first = match e.project.transition_index(w.transition) {
+                .Some(x) => e.project.transitions[x].clip_a == id
+                .None => false
             }
-            if to <= t0 || from >= t1 { continue }
-            let i0 = edge(from, t0, rate, frames)
-            let i1 = edge(to, t0, rate, frames)
-            if i0 >= i1 { continue }
-            let buf: Vec<f32> = Vec.filled(n, 0.0)
-            let chain = split_chain(e.project.clips[i].audio_effects, e.project.settings.sample_rate)
-            if chain.ahead == 0 {
-                if !clip_source(mut e, mut cache, i, t0, i0, i1, mut buf) { continue }
-            } else {
-                if !m.denoised_clip(mut e, mut cache, i, chain, t0, from, to, mut buf) { continue }
-                for s in 0..i0 * 2 { buf[s] = 0.0 }
-                for s in i1 * 2..n { buf[s] = 0.0 }
-            }
-            m.run_chain(mut e, chain.rest, mut buf)
-            let pan = mf.audio.pan_gains(mf.core.clamp(e.num(id, "pan", 0.0), -1.0, 1.0))
-            let g = (mf.audio.db_to_gain(e.num(id, "gain", 0.0)) * fade).to_f32()
-            for s in 0..frames {
-                sum[s * 2] += buf[s * 2] * g * pan.0
-                sum[s * 2 + 1] += buf[s * 2 + 1] * g * pan.1
-            }
-            any = true
+            fade *= if first { 1.0 - mix } else { mix }
         }
-        let limit = e.project.tracks[k].limit
-        if !any && limit.is_none() { continue }
-        if e.project.tracks[k].gain != 0.0 {
-            let g = mf.audio.db_to_gain(e.project.tracks[k].gain).to_f32()
-            for i in 0..n { sum[i] *= g }
+        if to <= t0 || from >= t1 { continue }
+        let i0 = edge(from, t0, rate, frames)
+        let i1 = edge(to, t0, rate, frames)
+        if i0 >= i1 { continue }
+        let buf: Vec<f32> = Vec.filled(n, 0.0)
+        let chain = split_chain(e.project.clips[i].audio_effects, e.project.settings.sample_rate)
+        if chain.ahead == 0 {
+            if !clip_source(mut e, mut cache, i, t0, i0, i1, mut buf) { continue }
+        } else {
+            if !m.denoised_clip(mut e, mut cache, i, chain, t0, from, to, mut buf) { continue }
+            for s in 0..i0 * 2 { buf[s] = 0.0 }
+            for s in i1 * 2..n { buf[s] = 0.0 }
         }
-        if limit is .Some(ceiling) { m.limit(track, rate, mut sum, ceiling) }
-        for i in 0..n { out[i] += sum[i] }
+        m.run_chain(mut e, chain.rest, mut buf)
+        let pan = mf.audio.pan_gains(mf.core.clamp(e.num(id, "pan", 0.0), -1.0, 1.0))
+        let g = (mf.audio.db_to_gain(e.num(id, "gain", 0.0)) * fade).to_f32()
+        for s in 0..frames {
+            sum[s * 2] += buf[s * 2] * g * pan.0
+            sum[s * 2 + 1] += buf[s * 2 + 1] * g * pan.1
+        }
+        any = true
     }
+    let limit = e.project.tracks[k].limit
+    if !any && limit.is_none() { return false }
+    if e.project.tracks[k].gain != 0.0 {
+        let g = mf.audio.db_to_gain(e.project.tracks[k].gain).to_f32()
+        for i in 0..n { sum[i] *= g }
+    }
+    if limit is .Some(ceiling) { m.limit(track, rate, mut sum, ceiling) }
+    true
 }
 
 priv fn Mixer.mix_block(mut m: Mixer, mut e: Evaluator, mut cache: mf.media.MediaCache, t0: f64, mut out: [f32]) needs { mf.native.Machine } {
@@ -365,6 +470,11 @@ pub fn LoudnessPass.new(e: Evaluator, start: f64, end: f64, gain_db: f64, limit_
     mixer.set_output(gain_db, limit_db)
     let options = mf.audio.AnalysisOptions { step: std.f64.max(1.0, end - start) }
     LoudnessPass { mixer, analyzer: mf.audio.Analyzer.new(rate, start, total, options), rate: rate.to_f64(), start, total, done: 0 }
+}
+
+/// Mixes tracks at the same time, see `Mixer.split`.
+pub fn LoudnessPass.split(mut p: LoudnessPass, mut e: Evaluator, project: mf.model.Project) needs { mf.native.Machine } {
+    p.mixer.split(mut e, project, p.start, p.start + p.total.to_f64() / p.rate)
 }
 
 /// Keeps the mix that a new pass makes, unless it is very long.
