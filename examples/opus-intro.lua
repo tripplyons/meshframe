@@ -404,7 +404,7 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
   s:draw(function(g, u)
     local b = beat()
     local zoom = mf.tween(b, {{0, 9}, {0.9, 3.04, 'ease-in-out-expo'}, {7.45, 3}, {8.12, 1.04, 'ease-in-out-expo'}, {8.6, 1.04}, {10, 0.9, 'ease-in-out-cubic'}, {11.6, 0.9}, {13, 3, 'ease-in-out-expo'}})
-    local go = mf.tween(b, {{0, 0}, {8.6, 0}, {13, 6, 'ease-in-out-cubic'}})
+    local go = mf.tween(b, {{0, 0}, {8.6, 0}, {13, 12, 'ease-in-out-cubic'}})
     -- The rows slide by a frame on each of four beats: the same nine in another order.
     local slide = 0
     for k = 3, 6 do slide = slide + settle((b - k) * mf.beat(1), 0.4) end
@@ -417,14 +417,11 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
       chain = {{type = 'mirror', count = 6, rotation = 60 * settle((b - 6) * mf.beat(1), 0.8), angle = 30}}
     end
     g:effects(chain, function() mesh(g, 1.5 + go / 2, 1.5 - go, g.w / 9 * zoom, g.h / 9 * zoom, nil, slide, b >= 7.2) end)
-  end, {scale = function() return 1 + 1.6 * lean() end, y = function() return 40 * lean() end, effects = {
-    {type = 'tilt', x = function() return 46 * lean() end, y = 0, depth = 1.1}, {type = 'tiltshift', radius = function() return 13 * lean() end, at = 0.55, band = 0.34}}, rotation = function() return -10 * lean() end})
-  -- A glass rolls over it, under which every ink is printed in another.
-  local function roll() return smoothstep(0, 1, (beat() - 8.6) / 3.8) end
-  local glass = {at = s:beat(8.6), hold = s:beat(3.8), enter = 'none', x = function() return lerp(-1400, 1400, roll()) end, y = function() return lerp(120, -80, roll()) end}
-  local function on_glass(o) for k, v in pairs(glass) do o[k] = v end return o end
-  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 390, zoom = 1.8}}, on_glass{matte = function(m) m:circle{r = 380, fill = WHITE} end})
-  s:circle(on_glass{r = 380, fill = 'none', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
+  end, {scale = function() return 1 + 1.9 * lean() end, x = function() return 130 * lean() end, y = function() return 170 * lean() end,
+    -- The camera goes on turning around the wall while it travels.
+    rotation = function() return mf.tween(beat(), {{0, 0}, {8.6, 0}, {10, -10, 'ease-in-out-cubic'}, {11.6, -24, 'linear'}, {13, 0, 'ease-in-out-expo'}}) end,
+    effects = {{type = 'tilt', x = function() return 52 * lean() end, y = function() return mf.tween(beat(), {{0, 0}, {8.6, 0}, {10, 16, 'ease-in-out-cubic'}, {11.6, -8, 'ease-in-out-cubic'}, {13, 0, 'ease-in-out-expo'}}) end, depth = 1.1},
+      {type = 'tiltshift', radius = function() return 4 * lean() end, at = 0.55, band = 0.5}}})
   for i = 1, 9 do letter_frame(s, i, s:beat(13.25 + (i - 1) * 0.25)) end
 end)
 
@@ -537,6 +534,14 @@ mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, effects 
     -- It slides too far, and stops on the warning.
     x = function() return lerp(lerp(off - 420 * (1 - mf.ease('ease-out-cubic', (t - s.start - s:beat(0.1)) / s:beat(0.9))), LEFT + 620, k()), 0, f()) end, y = function() return lerp(-150, -20, f()) end,
     scale = function() return lerp(lerp(1, 0.8, k()), 1.2, f()) end})
+  -- A glass is held over what is cut off, and every ink under it is printed in another.
+  local function on_glass(o)
+    o.at, o.hold, o.enter, o.y = s:beat(1.5), fixed - s:beat(1.5), 'none', -135
+    o.x = function() return lerp(1400, LEFT + 1240, settle(t - s.start - s:beat(1.5), 0.6)) end
+    return o
+  end
+  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 310, zoom = 1.6}}, on_glass{matte = function(m) m:circle{r = 300, fill = WHITE} end})
+  s:circle(on_glass{r = 300, fill = 'none', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
   s:sfx('knock', s:beat(1), {gain = -4})
   s:sfx('knock', fixed, {gain = -1})
 end)
