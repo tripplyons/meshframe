@@ -148,6 +148,7 @@ half a second, and small text gets none.
 | SVG import, stroke reveals, morphs, motion paths | [references/paths.md](references/paths.md) |
 | Expressions, signals, generators, synths, `mf.clip` | [references/lua.md](references/lua.md) |
 
-`examples/opus-intro.lua` in the repository is a complete 38-second video in one file. It makes four effects of its
-own and uses them in most scenes. Read it before a video that has to impress.
+`examples/opus-intro.lua` in the repository is a complete 45-second video in one script. It makes four effects of its
+own and uses them in most scenes. It also fills words with a moving picture, presses rings into paper with a map, rolls
+a lens with a `.cube` table over a scene, animates the parts of an SVG file, and opens a scene through a full stop. Read it before a video that has to impress.
 `meshframe-cli help`, `help COMMAND`, and `schema` answer the rest without a project.

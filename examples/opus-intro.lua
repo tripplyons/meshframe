@@ -6,6 +6,8 @@
 -- a print shop's too: plates out of register, echoes, solid sides, and fluted glass laid on top. Each
 -- is set off by a note and settles before the next.
 --
+-- Beside it are a drawing, metronome.svg, and swapped-inks.cube, a color table that prints each ink in another.
+--
 -- meshframe-cli build examples/opus-intro.lua
 -- meshframe-cli --project examples/opus-intro.mfproj export opus-intro.mp4 wait=true lufs=-14 peak=-1.5 motionBlur=16 crf=24
 
@@ -35,6 +37,10 @@ mf.music{style = 'minimal', bpm = 126, key = 'D dorian', chords = 'i VII VI VII'
   {'break', 1, layers = {'marimba', 'tremolo'}, rest = 0.5},
   {'drop', 2, layers = band('stab'), rest = 0.25},
   {'drop', 2, layers = band('stab', 'tune')},
+  -- A metronome is drawn to the mallets, and then ticks on every beat.
+  {'break', 1, layers = {'marimba'}},
+  {'break', 1, layers = {'marimba', 'upright', 'shaker'}},
+  {'solo', 2, layers = {'kick', 'upright', 'clapping', 'block', 'hat', 'tremolo'}},
   {'break', 2, layers = {'marimba', 'upright', 'block', 'shaker'}},
   {'build', 2, layers = {'marimba', 'marimba_high', 'upright', 'clapping', 'shaker', 'tremolo'}, rest = 0.5},
   -- One hit, an answer from the mallets, and then everybody.
@@ -354,6 +360,23 @@ for i, v in ipairs(solos) do
         frame(g, CELLS[solos[k][1]], 160, 180 * (k - 0.5), 320, 180, nil, k == i - 1 and settle(g.t - s.start - 0.1, 0.3) or 1)
       end
     end)
+    if v[2] == 'Kick' then
+      -- And presses rings into it.
+      s:adjust({{type = 'relief', size = 7, strength = 0.4, map = function(m)
+        m:draw(function(g)
+          for _, n in ipairs(mf.notes('kick')) do
+            local ago = g.t - n.time
+            if ago >= 0 and ago < 0.8 then
+              for k = 0, 2 do
+                -- They come out from behind the disc.
+                local r = 560 + 1100 * ago - k * 110
+                g:ring(g.cx + 320, g.cy, r, 50 * (1 - ago / 0.8) * smoothstep(490, 620, r), WHITE)
+              end
+            end
+          end
+        end, {effects = {{type = 'blur', radius = 9}}})
+      end}})
+    end
     say(s, v[2], {size = 170, y = 392, color = (v[1] == 1 or v[1] == 4) and INK or c[3], tracking = -7, hold = s.duration - (i < 4 and 0.17 or 0), enter = {'mask', by = 'line', time = 0.16}})
   end)
 end
@@ -396,11 +419,85 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
     g:effects(chain, function() mesh(g, 1.5 + go / 2, 1.5 - go, g.w / 9 * zoom, g.h / 9 * zoom, nil, slide, b >= 7.2) end)
   end, {scale = function() return 1 + 1.6 * lean() end, y = function() return 40 * lean() end, effects = {
     {type = 'tilt', x = function() return 46 * lean() end, y = 0, depth = 1.1}, {type = 'tiltshift', radius = function() return 13 * lean() end, at = 0.55, band = 0.34}}, rotation = function() return -10 * lean() end})
+  -- A glass rolls over it, under which every ink is printed in another.
+  local function roll() return smoothstep(0, 1, (beat() - 8.6) / 3.8) end
+  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 390, zoom = 1.8}}, {at = s:beat(8.6), hold = s:beat(3.8), enter = 'none',
+    x = function() return lerp(-1400, 1400, roll()) end, y = function() return lerp(120, -80, roll()) end, matte = function(m) m:circle{r = 380, fill = WHITE} end})
   for i = 1, 9 do letter_frame(s, i, s:beat(13.25 + (i - 1) * 0.25)) end
 end)
 
+-- An SVG file, drawn on a line to a note. Then its inks land, it keeps time, and each beat prints it anew.
+local metronome = mf.import('metronome.svg')
+mf.scene({name = 'metronome', bars = 2, color = GREEN, camera = false, transition = {'liquid', duration = 0.5, angle = 90, color = ORANGE, sound = false}}, function(s)
+  -- The field and the inks for its body, face, weight, and front, a beat each.
+  local prints = {{BLUSH, ORANGE, WHITE, GREEN, INK, ORANGE}, {SKY, GREEN, BLUSH, ORANGE, INK, BLUSH}, {ORANGE, INK, SKY, WHITE, GREEN, SKY}, {INK, SKY, WHITE, ORANGE, BLUSH, GREEN}}
+  local inked = s:beat(4)
+  local function now() return prints[clamp(floor((t - s.start) / mf.beat(1) + 0.001) - 3, 1, 4)] end
+  -- It leans from side to side, and is as far as it goes on each beat.
+  local function lean() local b = (t - s.start) / mf.beat(1); return b < 4 and 27 or 27 * cos(pi * b) end
+  -- `piece` is the group to show.
+  local function parts(piece)
+    return function(p, u)
+      local u = t - s.start
+      if not piece[p.id] and not (piece.back and p.index > 2 and p.index < 10) then return {opacity = 0} end
+      local look = {}
+      if u < inked then
+        -- Two shapes to a beat.
+        look = {to = settle(u - (p.index - 1) * mf.beat(0.25), 0.5), fillOpacity = 0, stroke = WHITE}
+      else
+        local c = now()
+        local ink = ({body = c[2], face = c[3], weight = c[4], door = c[5], dial = c[6], foot = c[4], rod = c[5]})[p.id]
+        look = ink and {fill = ink, strokeWidth = 0} or {stroke = c[5]}
+      end
+      if piece.arm then look.pivot = {400, 720}; look.turn = lean() end
+      return look
+    end
+  end
+  s:draw(function(g, u) field(g, u < inked and GREEN or now()[1], g.cx, g.cy, g.w, g.h, u < inked and 'grain' or 'dots') end)
+  local place = {x = 400, y = 0, w = 920, enter = 'none', fit = false}
+  local function layer(piece, effects)
+    local o = {parts = parts(piece), effects = effects}
+    for k, v in pairs(place) do o[k] = v end
+    s:image(metronome, o)
+  end
+  local shadow = {type = 'drop_shadow', opacity = SHADOW, x = 14, y = 22, blur = 44}
+  layer({back = true, body = true, face = true}, {shadow})
+  layer({arm = true, rod = true, weight = true}, {{type = 'trail', count = 7, gap = 0.035, fade = 0.3}})
+  layer({door = true, dial = true, foot = true})
+  say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = WHITE, at = s:beat(1), hold = inked - s:beat(1), enter = {'mask', by = 'word', time = 0.4}})
+  say(s, 'A drawing', {y = 290, size = 132, tracking = -5, color = function() return now()[5] end, at = inked})
+  say(s, 'keeps time.', {y = 425, size = 132, tracking = -5, color = function() return now()[5] end, at = inked})
+  for i = 4, 7 do s:sfx('knock', s:beat(i), {gain = -3}) end
+end)
+
+-- Words with the whole band in them. The full stop then opens onto the next scene.
+local STOP = {x = 786, y = 186, size = 108}
+mf.scene({name = 'words', bars = 2, color = WHITE, camera = false}, function(s)
+  -- Word, field, where it begins and ends in beats, columns of the mesh, side color.
+  local words = {{'Words', BLUSH, 0, 2, 5, GREEN}, {'hold', INK, 2, 4, 4, ORANGE}, {'the', SKY, 4, 5, 4, INK}, {'band.', WHITE, 5, 8, 6, ORANGE}}
+  for i, w in ipairs(words) do
+    -- The last one stays while the next scene opens.
+    local at, hold = s:beat(w[3]), i < #words and s:beat(w[4] - w[3]) or nil
+    s:draw(function(g) field(g, w[2], g.cx, g.cy, g.w, g.h, i % 2 == 1 and 'dots' or 'grain') end, {at = at, hold = hold})
+    local function ago() return t - s.start - at end
+    local function picture(g, u)
+      local wide = g.w / w[5] * (1 + 0.5 * (1 - settle(u, 0.6)))
+      -- It never stands still, and steps on by a frame on each beat.
+      local step = floor(u / mf.beat(1) + 0.001)
+      mesh(g, 1.5 + i + step + settle(u - step * mf.beat(1), 0.4), 1.5 + 0.12 * u, wide, wide * 9 / 16, nil, 0, true)
+    end
+    local function word(m) m:hero(w[1], {size = 1000, tracking = -40, y = -20, enter = 'none', fit = 0.9, scale = function() return 1 + 0.12 * (1 - settle(ago(), 0.5)) end}) end
+    s:group({at = at, hold = hold, effects = {{type = 'block', length = function() return 80 * settle(ago(), 0.5) end, angle = 38, color = w[6], color2 = SHADE[w[6]]}}}, function(g)
+      g:draw(picture, {matte = word})
+    end)
+  end
+end)
+
 -- One line changes in the code, and the picture changes with it. Then a chain grows by an effect a beat.
-mf.scene({name = 'change a line', bars = 2, color = WHITE, camera = false, transition = {'push', dir = 'up', duration = 0.4, sound = false}}, function(s)
+mf.scene({name = 'change a line', bars = 2, color = WHITE, camera = false, transition = {'through', duration = 0.9, sound = false, matte = function(m, u)
+  local function grow(from, to) return function() return lerp(from, to, u() ^ 3) end end
+  m:rect{x = grow(STOP.x, 0), y = grow(STOP.y, 0), w = grow(STOP.size, 1940), h = grow(STOP.size, 1100), fill = WHITE}
+end}}, function(s)
   local CHAIN = {'lens', 'ripple', 'mirror', 'twist'}
   local steps = {{'columns = ', '3'}, {'columns = ', '9'}, {'texture = ', "'lines'"}, {'columns = ', '1'}}
   for i, name in ipairs(CHAIN) do steps[4 + i] = {"effects = {'" .. table.concat(CHAIN, "', '", 1, i - 1) .. (i > 1 and "', '" or ''), name, "'}"} end
@@ -423,7 +520,7 @@ mf.scene({name = 'change a line', bars = 2, color = WHITE, camera = false, trans
     bold = false
     g:rect(0, 820, g.w, 260, WHITE)
     -- The line of code, with what is new in orange.
-    local line = steps[min(8, floor(b) + 1)]
+    local line = steps[clamp(floor(b) + 1, 1, 8)]
     local size, x = b >= 4 and 60 or 84, 96
     local cell = measure('xx', {size = size, font = CODE}).width - measure('x', {size = size, font = CODE}).width
     for i, part in ipairs(line) do
@@ -437,7 +534,7 @@ end)
 
 -- `build` reports what runs off the edge, and Opus reads the report. The repaired frame then fills
 -- the screen.
-local fix = mf.bar(15) -- where this scene starts
+local fix = mf.bar(19) -- where this scene starts
 mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, effects = {{type = 'knock', at = fix + mf.beat(1), x = 376, y = -135, amount = 40, length = 340, fade = 5}}, transition = {'dots', duration = 0.4, size = 120, sound = false}}, function(s)
   local fixed, full = s:beat(4), s:beat(6)
   local name = {size = 290, tracking = -12, font = mf.theme().heading}
@@ -471,7 +568,7 @@ local function names(s, first, second, k, at)
   local function print(ink, a, b) return at and {{type = 'plates', at = s.start + on(0), off = 170, color = a, color2 = b}} or {{type = 'block', length = function() return 74 * settle(t - s.start, 0.6) end, angle = 38, color = ink, color2 = SHADE[ink]}} end
   say(s, 'Opus 5.6', {y = -340, size = 330, tracking = -14, color = first, at = on(0), effects = print(ORANGE, SKY, BLUSH)})
   say(s, 'meshframe', {y = -40, size = 330, tracking = -14, color = second, at = on(0), effects = print(ORANGE, INK, BLUSH)})
-  say(s, 'Picture and music. One Lua file.', {y = 212, size = 78, tracking = -2.5, color = first, at = on(1), enter = enter})
+  say(s, 'Picture and music. One script.', {y = 212, size = 78, tracking = -2.5, color = first, at = on(1), enter = enter})
   s:draw(function(g, u)
     local k = k(u)
     local high = 214 + 60 * mf.hit('stab', g.t, 1.2) * smoothstep(0.9, 1, k)
