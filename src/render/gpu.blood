@@ -97,10 +97,11 @@ priv const FIGURE: u64 = 19
 priv const MERGE: u64 = 20
 priv const COPY: u64 = 21
 priv const GROUP: u64 = 22
-priv const KERNELS: [str; 23] = [
+priv const LUT: u64 = 23
+priv const KERNELS: [str; 24] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figure",
-    "merge_image", "copy_image", "draw_group",
+    "merge_image", "copy_image", "draw_group", "lut_image",
 ]
 
 // Metal itself.
@@ -394,7 +395,7 @@ pub fn Gpu.merge(mut g: Gpu, under: Surface, over: Surface, m: Merge) -> Surface
 }
 
 /// Runs effects on a surface and returns the result, which may be another surface.
-pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surface needs { mf.native.Metal } {
+pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surface needs { mf.native.Metal, mf.native.Mem } {
     let at = s
     let first: Option<Surface> = .None
     for step in steps { if step is .Branch { start: true } { if first.is_none() { first = .Some(g.duplicate(s)) } } }
@@ -418,6 +419,7 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>) -> Surf
         g.flush(at, mut batch, mut count)
         match step {
             .Blur(r) => { at = g.blur(at, r) }
+            .Lut(l) => g.lut(at, l)
             .Shadow(d) => { at = g.shadow(at, d) }
             .Bloom(b) => { at = g.bloom(at, b) }
             .Warp(w) => { at = g.warp(at, w) }
@@ -439,6 +441,17 @@ priv fn Gpu.flush(mut g: Gpu, s: Surface, mut batch: Vec<u32>, mut count: u32) n
     if count == 0 { return }
     g.run(EFFECT, [s, s], [std.mem.replace(mut batch, []), [count]], (s.w, s.h), .None)
     count = 0
+}
+
+priv fn Gpu.lut(mut g: Gpu, s: Surface, l: Lookup) needs { mf.native.Metal, mf.native.Mem } {
+    let n = l.cube.size
+    let .Some(table) = g.upload(Image { w: n * n * 2, h: n, px: l.cube.points.clone() }) else { return }
+    let p: Vec<u32> = [
+        word(s.w), word(s.h), word(n), bits(l.amount), bits(l.cube.low[0]), bits(l.cube.low[1]), bits(l.cube.low[2]), 0
+        bits(l.cube.scale[0]), bits(l.cube.scale[1]), bits(l.cube.scale[2]), 0,
+    ]
+    g.run(LUT, [s, table], [p], (s.w, s.h), .None)
+    g.retire(table)
 }
 
 /// A kind, then its twelve parameters.

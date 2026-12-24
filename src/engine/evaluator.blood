@@ -76,6 +76,7 @@ pub struct Evaluator {
     pub graph: Graph
     /// Every user of fonts shares these.
     pub fonts: mf.render.Fonts
+    luts: mf.render.Luts
     /// print and mf.log lines since the caller last emptied it.
     pub logs: Vec<str>
     pub time: f64
@@ -113,7 +114,7 @@ priv const SYNTH_SECONDS: f64 = 8.0
 
 pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
     Evaluator {
-        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), logs: [], time: 0.0, drawn: [], looks: []
+        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), logs: [], time: 0.0, drawn: [], looks: []
         lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
         clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), transition_nodes: std.Map.new()
         script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
@@ -129,6 +130,13 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     // A failed script may need only a file that is there by now.
     let rerun = !e.script_ran || p.script != e.last_script || p.folder != e.project.folder || e.script.error.is_some()
     e.fonts.set_folder(p.folder)
+    e.luts.clear()
+    // The script numbers its effects anew.
+    let i = e.runtime_keys.len()
+    while i > 0 {
+        i -= 1
+        if e.runtime_keys[i].starts_with("effect:") { e.clear_runtime_error(e.runtime_keys[i].clone()) }
+    }
     // The script can read markers, media("name") and the transcript, so a change in them reruns it.
     if p.markers != e.last_markers || !e.script_ran {
         rerun = true
@@ -889,6 +897,15 @@ pub fn Evaluator.effect_params(mut e: Evaluator, effect: u64, kind: str, set: mf
     out
 }
 
+/// The settings of a video effect as `effect_step` takes them.
+fn Evaluator.video_params(mut e: Evaluator, effect: u64, kind: str) -> mf.core.Params needs { mf.native.Machine } {
+    let p = e.effect_params(effect, kind, .Video)
+    let done = try complete_effect(mut e.luts, e.project.folder, kind, mut p, e.time, e.project.settings.fps)
+    let key = "effect:$effect"
+    if done is .Err(why) { e.report_runtime_error(key, why.message) } else { e.clear_runtime_error(key) }
+    p
+}
+
 /// A transition's eased 0..1 mix at the current time.
 pub fn Evaluator.transition_mix(mut e: Evaluator, transition: u64) -> f64 needs { mf.native.Machine } {
     let .Some(n) = e.transition_nodes.lookup(transition) else { return 0.0 }
@@ -926,7 +943,7 @@ pub fn Evaluator.draw_generator(mut e: Evaluator, clip: u64) -> Vec<mf.render.Dr
     if failure.is_none() {
         let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 2).to_u64(), 0.0)
         mf.native.Lua.numbers(co, 1, mut ops)
-        match (try read_draw_list(mut e.fonts, mut e.looks, e.project.media, co, ops, e.time, e.project.settings.fps)) {
+        match (try read_draw_list(mut e.fonts, mut e.looks, mut e.luts, e.project.folder, e.project.media, co, ops, e.time, e.project.settings.fps)) {
             .Ok(list) => {
                 out = list
                 note_pictures(e.project.media, out, mut e.drawn)
@@ -995,9 +1012,16 @@ priv fn close_group(mut out: Vec<mf.render.DrawCmd>, move g: OpenGroup) {
     out.push(.Group { cmds, opacity: g.opacity, clip: g.clip })
 }
 
+/// Adds to an effect's settings what does not come from the script: the moment of one that moves by
+/// itself, and the table in a file.
+fn complete_effect(mut luts: mf.render.Luts, folder: str, kind: str, mut params: mf.core.Params, time: f64, fps: f64) needs { std.sys.Fs } fails { mf.render.FileError } {
+    if moves_by_itself(kind) { params.set("moment", .Number(moment_of(params, time, fps))) }
+    if kind == "lut" { params.cube = .Some(luts.load(params.text("file"), folder)?) }
+}
+
 /// The effects of a group from `i` on: how many, and for each its place in the schema, how many
 /// settings, and each of those as its place, then its value. Returns where the next command starts.
-priv fn op_effects(ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<mf.render.EffectUse>) -> u64 {
+priv fn op_effects(mut luts: mf.render.Luts, folder: str, co: u64, ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<mf.render.EffectUse>) -> u64 needs { mf.native.Machine } fails { mf.render.FileError } {
     let i = first + 1
     for _ in 0..ops[first].to_u64() {
         let params = mf.core.Params.new()
@@ -1010,12 +1034,12 @@ priv fn op_effects(ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<
             let v: mf.core.Value = match p.kind {
                 .Number => .Number(ops[i + 1])
                 .Color => .Color(op_color(ops, i + 1))
-                .Text => .Text(p.choices[ops[i + 1].to_u64()].clone())
+                .Text => .Text(if p.choices.is_empty() { op_text(co, ops[i + 1].to_i32()) } else { p.choices[ops[i + 1].to_u64()].clone() })
             }
             params.set(p.name, v)
             i += if p.kind is .Color { 5 } else { 2 }
         }
-        if moves_by_itself(spec.kind) { params.set("moment", .Number(moment_of(params, time, fps))) }
+        complete_effect(mut luts, folder, spec.kind, mut params, time, fps)?
         out.push(mf.render.EffectUse { kind: spec.kind, params })
     }
     i
@@ -1049,7 +1073,7 @@ priv fn faded(cmd: mf.render.DrawCmd, k: f32) -> Option<mf.render.DrawCmd> {
 priv fn faint(c: mf.core.Color, k: f32) -> mf.core.Color { mf.core.Color { r: c.r, g: c.g, b: c.b, a: c.a * k } }
 
 /// The draw list as the prelude's canvas wrote it.
-priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>, time: f64, fps: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
+priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut luts: mf.render.Luts, folder: str, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>, time: f64, fps: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
     let out: Vec<mf.render.DrawCmd> = []
     let groups: Vec<OpenGroup> = []
     let pictures: u64 = 0
@@ -1126,7 +1150,7 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, med
                 cmds: [], opacity: ops[i].to_f32(), clip: op_box(ops, i + 1), x: ops[i + 6].to_f32(), y: ops[i + 7].to_f32(), scale: ops[i + 8].to_f32()
                 blend: mf.render.blend_at(ops[i + 9].to_u32())
             }
-            i = op_effects(ops, i + 10, time, fps, mut t.effects)
+            i = op_effects(mut luts, folder, co, ops, i + 10, time, fps, mut t.effects) catch { mf.render.FileError { message } => fail ScriptFailure { message } }
             groups.push(OpenGroup { before: std.mem.replace(mut out, []), opacity: t.opacity, clip: .None, treated: .Some(t) })
         } else if op == 15 {
             let name = op_text(co, ops[i].to_i32())

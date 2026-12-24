@@ -1,0 +1,96 @@
+/// The `lut` effect: colors looked up in the table of a .cube file.
+namespace mf.render
+
+/// The tables read so far, by the path of their file. One that cannot be read is kept as its error.
+pub struct Luts {
+    priv known: Vec<(str, Result<mf.core.Cube, FileError>)>
+    /// Differs whenever the tables may.
+    pub version: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct FileError { pub message: str }
+
+pub fn Luts.new() -> Luts { Luts { known: [] } }
+
+/// Files may have changed, so each is read again when it is next used.
+pub fn Luts.clear(mut l: Luts) {
+    if l.known.is_empty() { return }
+    l.known.clear()
+    l.version += 1
+}
+
+priv const MAX_FILE: u64 = 16 << 20
+priv const KEPT: u64 = 8
+
+/// The table of a file, by a path from `folder`.
+pub fn Luts.load(mut l: Luts, file: str, folder: str) -> mf.core.Cube needs { std.sys.Fs } fails { FileError } {
+    if file.is_empty() { fail FileError { message: "lut needs file = 'name.cube'" } }
+    let path = std.path.normalize(std.path.join(folder, file))
+    for k in l.known { if k.0 == path { return k.1.clone()? } }
+    let made = try read_lut(path, file, folder)
+    if l.known.len() >= KEPT { let _ = try l.known.remove(0) }
+    l.known.push((path, made.clone()))
+    made?
+}
+
+priv fn read_lut(path: str, file: str, folder: str) -> mf.core.Cube needs { std.sys.Fs } fails { FileError } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail FileError { message: "lut: no file at $file${if file.starts_with("/") || folder.is_empty() { "" } else { " (paths start from $folder)" }}" }
+    }
+    if bytes.len() > MAX_FILE { fail FileError { message: "lut: $file: file exceeds 16 MiB" } }
+    mf.core.read_cube(std.text.from_utf8_lossy(bytes)) catch { mf.core.BadCube { message } => fail FileError { message: "lut: $file: $message" } }
+}
+
+/// A table to put colors through, `amount` of the way.
+pub struct Lookup {
+    pub cube: mf.core.Cube
+    pub amount: f32
+}
+
+fn lut_image(mut img: Image, l: Lookup) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    std.tasks.par_for_chunks_mut(mut img.px, row_chunk(img.w, img.h), { ci, mut rows => lut_rows(mut rows, l) })
+}
+
+/// The kernel `lut_image` does the same.
+@overflow(wrap)
+priv fn lut_rows(mut p: [u8], l: Lookup) {
+    let n = l.cube.size
+    let points: [u8] = l.cube.points
+    let steps: [u64; 3] = [8, (n * 8).to_u64(), (n * n * 8).to_u64()]
+    let i: u64 = 0
+    while i + 3 < p.len() {
+        let at = i
+        i += 4
+        if p[at + 3] == 0 { continue }
+        let a = p[at + 3].to_f32() / 255.0
+        let c: [f32; 3] = [0.0, 0.0, 0.0]
+        let f: [f32; 3] = [0.0, 0.0, 0.0]
+        let from: u64 = 0
+        for k in 0..3u64 {
+            c[k] = p[at + k].to_f32() / 255.0 / a
+            let x = unit32((c[k] - l.cube.low[k]) * l.cube.scale[k]) * (n - 1).to_f32()
+            let cell = std.num.min(x.to_i64(), n - 2)
+            f[k] = x - cell.to_f32()
+            from += cell.to_u64() * steps[k]
+        }
+        // The cell is cut into six pieces with four corners each. A color goes from the first corner
+        // along the axis it is furthest on, then the next, then the last.
+        let first: u64 = if f[0] >= f[1] { if f[0] >= f[2] { 0 } else { 2 } } else if f[1] >= f[2] { 1 } else { 2 }
+        let last: u64 = if f[0] < f[1] { if f[0] < f[2] { 0 } else { 2 } } else if f[1] < f[2] { 1 } else { 2 }
+        let mid = 3 - first - last
+        let one = from + steps[first]
+        let two = one + steps[mid]
+        let end = two + steps[last]
+        for k in 0..3u64 {
+            let v = channel_at(points, from + k * 2) * (1.0 - f[first]) + channel_at(points, one + k * 2) * (f[first] - f[mid])
+                + channel_at(points, two + k * 2) * (f[mid] - f[last]) + channel_at(points, end + k * 2) * f[last]
+            p[at + k] = to_byte(unit32(c[k] + (v / 65535.0 - c[k]) * l.amount) * a * 255.0)
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn channel_at(points: [u8], i: u64) -> f32 { (points[i].to_u32() + points[i + 1].to_u32() * 256).to_f32() }

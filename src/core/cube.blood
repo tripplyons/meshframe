@@ -1,0 +1,112 @@
+/// Color tables from .cube files.
+namespace mf.core
+
+/// The new color of each point of a grid over red, green and blue.
+@derive(Eq, Show)
+pub struct Cube {
+    /// Points along each side.
+    pub size: i64
+    /// The color of the first point, and one over the distance to the last, for each channel.
+    pub low: [f32; 3]
+    pub scale: [f32; 3]
+    /// For each point, red, green, blue and nothing with two bytes each, low byte first. Red runs
+    /// fastest and blue slowest.
+    pub points: Vec<u8>
+}
+
+pub struct BadCube { pub message: str }
+
+priv const MAX_CUBE: i64 = 65
+priv const MAX_CURVE: i64 = 65536
+
+priv fn cube_error(line: u64, why: str) -> BadCube { BadCube { message: "line $line: $why" } }
+
+priv fn numbers_of(words: Vec<str>, count: u64, line: u64) -> Vec<f64> fails { BadCube } {
+    let out: Vec<f64> = []
+    for w in words {
+        let .Some(v) = parse_number(w) else { fail cube_error(line, "'$w' is not a number") }
+        if !v.is_finite() { fail cube_error(line, "'$w' is not a number") }
+        out.push(v)
+    }
+    if out.len() != count { fail cube_error(line, "needs $count numbers, not ${out.len()}") }
+    out
+}
+
+priv fn push_channel(mut out: Vec<u8>, v: f64) {
+    let n = (clamp(v, 0.0, 1.0) * 65535.0 + 0.5).to_u64()
+    out.push((n & 255).to_u8())
+    out.push((n >> 8).to_u8())
+}
+
+/// Reads a .cube file. One with a curve for each channel becomes a grid too.
+pub fn read_cube(source: str) -> Cube fails { BadCube } {
+    let size: i64 = 0
+    let curves = false
+    let low: Vec<f64> = [0.0, 0.0, 0.0]
+    let high: Vec<f64> = [1.0, 1.0, 1.0]
+    let rows: Vec<f64> = []
+    let wanted: u64 = 0
+    let at: u64 = 0
+    for raw in source.lines() {
+        at += 1
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let words = [w.clone() for w in line.split_whitespace()]
+        let key = words[0].clone()
+        let first = key.byte(0)
+        if (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') {
+            let rest = words[1..].to_vec()
+            match key {
+                "TITLE" => ()
+                "LUT_3D_SIZE" | "LUT_1D_SIZE" => {
+                    if size > 0 { fail cube_error(at, "a second size") }
+                    curves = key == "LUT_1D_SIZE"
+                    let n = numbers_of(rest, 1, at)?[0]
+                    let most = if curves { MAX_CURVE } else { MAX_CUBE }
+                    if n != n.floor() || n < 2.0 || n > most.to_f64() { fail cube_error(at, "$key must be a whole number from 2 to $most") }
+                    size = n.to_i64()
+                    wanted = (if curves { size } else { size * size * size }).to_u64() * 3
+                }
+                "DOMAIN_MIN" => low = numbers_of(rest, 3, at)?
+                "DOMAIN_MAX" => high = numbers_of(rest, 3, at)?
+                "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => {
+                    let r = numbers_of(rest, 2, at)?
+                    low = [r[0], r[0], r[0]]
+                    high = [r[1], r[1], r[1]]
+                }
+                _ => fail cube_error(at, "unknown keyword '$key'")
+            }
+            continue
+        }
+        if size == 0 { fail cube_error(at, "colors before LUT_3D_SIZE") }
+        if rows.len() == wanted { fail cube_error(at, "more colors than the size says, which is ${wanted / 3}") }
+        for v in numbers_of(words, 3, at)? { rows.push(v) }
+    }
+    if size == 0 { fail BadCube { message: "no LUT_3D_SIZE; is this a .cube file?" } }
+    if rows.len() != wanted { fail BadCube { message: "${rows.len() / 3} colors, but the size says ${wanted / 3}" } }
+    let scale: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3u64 {
+        if !(high[c] - low[c] > 1e-6) { fail BadCube { message: "DOMAIN_MAX must be above DOMAIN_MIN" } }
+        scale[c] = (1.0 / (high[c] - low[c])).to_f32()
+    }
+    let side = if curves { MAX_CUBE } else { size }
+    let points: Vec<u8> = []
+    if curves {
+        for i in 0..side * side * side {
+            for c in 0..3u64 {
+                let step = if c == 0 { i % side } else if c == 1 { i / side % side } else { i / (side * side) }
+                let x = step.to_f64() * (size - 1).to_f64() / (side - 1).to_f64()
+                let k = std.num.min(x.to_i64(), size - 2)
+                let from = rows[k.to_u64() * 3 + c]
+                push_channel(mut points, from + (rows[k.to_u64() * 3 + 3 + c] - from) * (x - k.to_f64()))
+            }
+            push_channel(mut points, 0.0)
+        }
+    } else {
+        for i in 0..rows.len() {
+            push_channel(mut points, rows[i])
+            if i % 3 == 2 { push_channel(mut points, 0.0) }
+        }
+    }
+    Cube { size: side, low: [low[0].to_f32(), low[1].to_f32(), low[2].to_f32()], scale, points }
+}

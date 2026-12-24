@@ -34,8 +34,10 @@ sans'`. `meshframe-cli fonts` lists families and weights. It can also be a font 
 script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `font` option takes both.
 
 `mf.look` grades the whole video, all off by default: `grain`, `vignette`, `bloom`, `chromatic`,
-`contrast`, `saturation`, `letterbox`. A value is a strength, or a table of that effect's settings
-(`schema videoEffects`). For `contrast` and `saturation`, 1 changes nothing and 0 is gray. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
+`contrast`, `saturation`, `lut`, `letterbox`. A value is a strength, or a table of that effect's settings
+(`schema videoEffects`). For `contrast` and `saturation`, 1 changes nothing and 0 is gray.
+`lut = 'film.cube'`, or `{file = 'film.cube', amount = 0.8}`, grades with the color table of a `.cube` file
+beside the script. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
 
 ### Overrides
 
@@ -175,7 +177,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief`, `drop_shadow` |
 | Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope) |
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
-| Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold` |
+| Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
 | Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
 
