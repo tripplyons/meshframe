@@ -559,7 +559,8 @@ mf.music{style = 'minimal', bpm = 126, key = 'D dorian', chords = 'i VII VI VII'
 ```
 
 Call it before the scenes, since it sets the tempo. The number is bars, and the last section goes on
-to the end. Make sections change where scenes do. Without `sections`, an arc is made to fit.
+to the end. Make sections change where scenes do. Without `sections`, an arc is made to fit. A mix with
+generated music or sounds is kept below -1 dBTP by itself.
 
 | Style | BPM | Sound |
 | --- | --- | --- |
