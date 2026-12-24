@@ -48,3 +48,53 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Blood
+
+meshframe is compiled with [Blood](https://github.com/anomalyco/blood) 0.0.22 and
+has parts of its standard library and its `image` and `xml` packages inside.
+They are under the MIT license, copyright (c) 2026 Anomaly.
+
+## Libraries in the standalone program
+
+`scripts/build-standalone.sh` puts these into the program, unchanged. The
+ordinary build has none of them inside.
+
+| Library | Version | License | Used for |
+| --- | --- | --- | --- |
+| [FFmpeg](https://ffmpeg.org) | 9.1 | LGPL 2.1 or later; GPL 2 or later with x264 | Media files, resampling, `denoise` |
+| [x264](https://www.videolan.org/developers/x264.html) | r3222 (`b35605a`) | GPL 2 or later | H.264 when VideoToolbox refuses; not with `--lgpl` |
+| [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.5 | BSD 2-clause | AV1 |
+| [libvpx](https://github.com/webmproject/libvpx) | 1.17.0 | BSD 3-clause | VP8 and VP9 with alpha |
+| [LuaJIT](https://luajit.org) | 2.1.1795877850 | MIT | Scripts |
+| [FreeType](https://freetype.org) | 2.15.0 | FreeType License or GPL 2 or later | Fonts |
+| [libpng](http://www.libpng.org/pub/png/libpng.html) | 1.6.59 | libpng license | Emoji fonts |
+| [Brotli](https://github.com/google/brotli) | 1.2.1 | MIT | WOFF2 fonts |
+
+The script writes `licenses.txt` beside the program: this page and the license
+of each. Whoever gets the program must get that file too.
+
+### Giving the program to others
+
+With x264 (the default), the GPL applies to the whole program:
+
+- Offer the source of everything in it under the GPL: meshframe, these
+  libraries, and the build script.
+- meshframe itself needs a license that allows this. It has none so far.
+
+Without x264 (`--lgpl`), meshframe may have any license, but FFmpeg's asks for
+this, because it is linked statically:
+
+- Say that the program uses FFmpeg under the LGPL, and include that license.
+- Offer the source of FFmpeg as it was built: the release and the options in the
+  script.
+- Give people what they need to put a changed FFmpeg into the program:
+  meshframe's source, or its object files and how to link them.
+- Do not forbid changing the program for one's own use, or reverse engineering it
+  to debug such changes.
+
+The other libraries only ask for their notices. FreeType's asks to be named in
+the documentation:
+
+> Portions of this software are copyright (c) 2026 The FreeType Project
+> (https://freetype.org). All rights reserved.

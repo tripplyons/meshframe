@@ -17,6 +17,60 @@ blood test
 `package.blood` lists where the libraries' headers are, for Homebrew and for
 common Linux folders. The Linux build has not been tried.
 
+## Build one file that needs nothing else
+
+The program from `blood build` loads its libraries from Homebrew. This makes
+one with the libraries inside, for Macs with Apple silicon and macOS 13 or
+later:
+
+```sh
+brew install meson ninja pkgconf
+scripts/build-standalone.sh
+```
+
+It writes `bin/standalone/meshframe-cli` and `licenses.txt`, which goes wherever
+the program goes. The program uses only what is part of macOS. It has been run
+on macOS 27, but not yet on older ones.
+
+The script downloads pinned releases of the libraries, checks their SHA-256, and
+builds them in `.standalone`, which takes about 2 minutes. After that it builds
+again only what has changed. It installs nothing outside this folder, and the
+ordinary build does not use any of it. `MESHFRAME_JOBS` sets how many compilers
+run at a time (6). To start over, delete `.standalone`.
+
+FFmpeg has only these parts, which the lists in the script name one by one:
+
+| Kind | Reads |
+| --- | --- |
+| Video | H.264, HEVC, AV1, VP8 and VP9 (also with alpha), ProRes (also 4444 and RAW), DNxHD, CineForm, HAP, MJPEG, MPEG-1, 2 and 4, WMV, Flash, Theora, DV, FFV1, HuffYUV, Ut Video, uncompressed |
+| Pictures | PNG, APNG, JPEG, WebP and GIF (also animated), TIFF, BMP, TGA, JPEG 2000, OpenEXR, HDR, DPX, PSD, QOI, PNM, DDS |
+| Sound | AAC, MP3, Opus, Vorbis, FLAC, ALAC, PCM, AC-3, E-AC-3, DTS, TrueHD, WMA, WavPack, APE, TTA, AMR, GSM, Speex, ADPCM |
+| Files | MP4, MOV, MKV, WebM, AVI, MXF, MPEG-TS and PS, ASF, FLV, WAV, AIFF, CAF, MP3, OGG, FLAC, numbered images |
+
+Files of other kinds, mostly from old games and devices, need the ordinary
+program. So do AVS, VVC, and RealVideo.
+
+### With or without x264
+
+Exports use the Mac's H.264 encoder (VideoToolbox). x264 is there for when that
+one refuses: frames larger than 4096x2304, a Mac without the encoder, such as
+most virtual machines, or an encoder that is busy.
+
+- By default x264 is part of the program, and exports are as with the ordinary
+  one. The GPL then applies to the whole program.
+- `scripts/build-standalone.sh --lgpl` leaves x264 out and writes to
+  `bin/standalone-lgpl`. When VideoToolbox refuses, the export is MPEG-4 Part 2,
+  which is larger or looks worse, and which many players and browsers do not
+  play.
+
+[Third-party material](third-party.md) says what each asks of you when you give
+the program to others.
+
+### What stays outside
+
+`whisper-cli` is the only other program that meshframe runs, and only for
+transcription.
+
 ## Optional: transcription
 
 Transcription (`media.transcribe`, `timeline.transcribe`, and the `captions`
@@ -53,6 +107,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/session` | Commands, sessions, the socket server and its client |
 | `src/native` | Bindings for the C libraries and Metal |
 | `native` | C glue for FFmpeg, FreeType, and a few LuaJIT calls |
+| `scripts` | The build with the libraries inside |
 
 FFmpeg and FreeType pass data in large structs that Blood would have to
 declare field by field for each library version, so `native` wraps them in

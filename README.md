@@ -34,6 +34,9 @@ export PATH="$PWD/bin:$PATH"
 examples/demo.sh        # writes demo-out/demo.mp4
 ```
 
+To make one program file that runs on Macs without Homebrew, use
+[`scripts/build-standalone.sh`](docs/building.md#build-one-file-that-needs-nothing-else).
+
 To let an AI agent use it, link the skill into the agent's skills directory.
 For Claude Code:
 
