@@ -167,8 +167,9 @@ void mf_vdec_close(VideoDec *d) {
     av_free(d);
 }
 
+// `threads` is 0 for one on each core, which take longer to give the first frame.
 // out: seconds per timestamp unit, start time, frame duration, width, height.
-VideoDec *mf_vdec_open(const char *path, double fps, double *out, char *err, size_t n) {
+VideoDec *mf_vdec_open(const char *path, double fps, int32_t threads, double *out, char *err, size_t n) {
     VideoDec *d = av_mallocz(sizeof *d);
     if (!(d->fmt = open_input(path, fps, err, n))) goto fail;
     d->fps = fps;
@@ -193,7 +194,7 @@ VideoDec *mf_vdec_open(const char *path, double fps, double *out, char *err, siz
     }
     d->codec = avcodec_alloc_context3(dec);
     avcodec_parameters_to_context(d->codec, st->codecpar);
-    d->codec->thread_count = 0;
+    d->codec->thread_count = threads;
     d->codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     if (avcodec_open2(d->codec, dec, NULL) < 0) {
         set_err(err, n, "cannot open video decoder for ", path, 0);
