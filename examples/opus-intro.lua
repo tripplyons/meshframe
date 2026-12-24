@@ -77,7 +77,7 @@ end)
 mf.effect('echoes', {at = 0, gap = 336, width = 4, color = WHITE}, function(o)
   local list, y = {}, o.gap * settle(t - o.at, 0.8)
   for i, way in ipairs{-1, 1} do
-    list[i] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'outline', width = t < o.at and 0 or o.width, color = o.color, keep = 'outline'}, {type = 'repeat', count = 3, y = way * y}}}
+    list[i] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'outline', width = t < o.at and 0 or o.width, color = o.color, keep = 'outline'}, {type = 'transform', y = way * y}, {type = 'repeat', count = 2, y = way * y}}}
   end
   return list
 end)
@@ -540,7 +540,7 @@ mf.scene({name = 'look and fix', bars = 2, color = SKY, camera = false, effects 
     o.x = function() return lerp(1400, LEFT + 1240, settle(t - s.start - s:beat(1.5), 0.6)) end
     return o
   end
-  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 310, zoom = 1.6}}, on_glass{matte = function(m) m:circle{r = 300, fill = WHITE} end})
+  s:adjust({{type = 'lens', radius = 310, zoom = 1.6}, {type = 'lut', file = 'swapped-inks.cube'}}, on_glass{matte = function(m) m:circle{r = 300, fill = WHITE} end})
   s:circle(on_glass{r = 300, fill = 'none', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
   s:sfx('knock', s:beat(1), {gain = -4})
   s:sfx('knock', fixed, {gain = -1})
