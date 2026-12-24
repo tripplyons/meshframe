@@ -634,16 +634,22 @@ priv fn pad_image(move img: mf.render.Image, margin: i64) -> mf.render.Image {
     out
 }
 
+/// Reports a file that cannot be drawn, or takes that back.
+priv fn tell_picture(mut e: Evaluator, cache: mf.media.MediaCache, m: mf.model.MediaSource) {
+    let why = cache.error(m.path)
+    if why.is_empty() { e.clear_runtime_error("media:${m.path}") } else { e.report_runtime_error("media:${m.path}", "cannot draw ${m.name}: $why") }
+}
+
 /// Decodes the images that a generator's commands show, once each. `known` holds the media, size and
 /// time of each.
-priv fn find_pictures(e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
+priv fn find_pictures(mut e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
     for cmd in cmds {
-        if cmd is .Group { cmds: inner, .. } { find_pictures(e, mut cache, inner, mut out, mut known, zoom) }
-        if cmd is .Treated(t) { find_pictures(e, mut cache, t.cmds, mut out, mut known, zoom) }
+        if cmd is .Group { cmds: inner, .. } { find_pictures(mut e, mut cache, inner, mut out, mut known, zoom) }
+        if cmd is .Treated(t) { find_pictures(mut e, mut cache, t.cmds, mut out, mut known, zoom) }
         let .Picture(pic) = cmd else { continue }
         // In the order of the draw list, so each finds its image by its place.
         while out.of.len() <= pic.order { out.of.push(.None) }
-        let m = e.project.media[pic.media]
+        let m = e.project.media[pic.media].clone()
         if !m.has_video || m.width <= 0 || m.height <= 0 { continue }
         if pic.look is .Some(k) {
             let size = pic.drawn_size(zoom)
@@ -652,6 +658,7 @@ priv fn find_pictures(e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf
                 known.push((std.u64.MAX, 0, 0, 0.0))
                 out.of[pic.order] = .Some(known.len() - 1)
             }
+            tell_picture(mut e, cache, m)
             continue
         }
         let size = pic.source_size(m.width, m.height, zoom)
@@ -660,7 +667,9 @@ priv fn find_pictures(e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf
         let found: Option<u64> = .None
         for k in 0..known.len() { if known[k].0 == pic.media && known[k].1 == size.0 && known[k].2 == size.1 && known[k].3 == at { found = .Some(k) } }
         if found.is_none() {
-            let .Some(f) = cache.frame(m, at, size.0, size.1) else { continue }
+            let shown = cache.frame(m, at, size.0, size.1)
+            tell_picture(mut e, cache, m)
+            let .Some(f) = shown else { continue }
             out.images.push(cache.image(f).to_owned())
             known.push((pic.media, size.0, size.1, at))
             found = .Some(known.len() - 1)
@@ -700,7 +709,7 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
             let zoom = (unit * layer.w.to_f64() / layer.display_w).to_f32()
             let pictures = mf.render.Pictures.new()
             let known: Vec<(u64, i64, i64, f64)> = []
-            find_pictures(e, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
+            find_pictures(mut e, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
             let shapes: Option<Vec<mf.render.GpuShape>> = if supported { mf.render.gpu_shapes(mut e.fonts, cmds, pictures, zoom, layer.w, layer.h) } else { .None }
             if shapes is .Some(list) { if !r.gpu.takes(list) { shapes = .None } }
             if shapes is .Some(list) {
