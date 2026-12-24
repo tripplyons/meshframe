@@ -358,6 +358,15 @@ local function option_effects(o, spec)
   return fx
 end
 
+-- What draws a matte, and how it cuts: a function, or one in a table with a blend.
+local function read_matte(matte)
+  local how = {}
+  if type(matte) == 'table' then how, matte = matte, matte[1] end
+  for k in pairs(how) do if k ~= 1 and k ~= 'blend' then fail("a matte has no option '" .. tostring(k) .. "'; use blend") end end
+  if type(matte) ~= 'function' then fail("write matte = function(m) m:hero('TIDE') end, or matte = {function(m) ... end, blend = 'cut'}") end
+  return matte, how.blend
+end
+
 -- Places a clip. `spec` holds its own properties, and `o` the options of every element:
 -- x y z scale rotation opacity, at out, enter exit, float pulse sway, glow shadow tilt, effects, matte.
 local function element(b, spec, o)
@@ -462,14 +471,11 @@ local function element(b, spec, o)
   end
   if spec.parent == nil then spec.parent = b.holder end
   if matte then
-    local how = {}
-    if type(matte) == 'table' then how, matte = matte, matte[1] end
-    for k in pairs(how) do if k ~= 1 and k ~= 'blend' then fail("a matte has no option '" .. tostring(k) .. "'; use blend") end end
-    if type(matte) ~= 'function' then fail("write matte = function(m) m:hero('TIDE') end, or matte = {function(m) ... end, blend = 'cut'}") end
+    local draw, blend = read_matte(matte)
     -- A group beside the element, so what moves one leaves the other where it is.
     local g = push(b, {kind = 'group', parent = b.holder, start = start, stop = stop, early = early})
-    matte(K.child(b, g, start, stop))
-    spec.matte, spec.matteBlend = g, how.blend
+    draw(K.child(b, g, start, stop))
+    spec.matte, spec.matteBlend = g, blend
   end
   spec.start, spec.stop, spec.early = start, stop, early
   return push(b, spec)
@@ -525,7 +531,8 @@ function B.rect(b, o) return B.shape(b, 'rectangle', o) end
 function B.circle(b, o)
   o = copy(o)
   local r = take(o, 'r') or take(o, 'radius')
-  if r then o.w, o.h = r * 2, r * 2 end
+  if type(r) == 'function' then o.w = function() return r() * 2 end; o.h = o.w
+  elseif r then o.w, o.h = r * 2, r * 2 end
   return B.shape(b, 'ellipse', o)
 end
 function B.path(b, d, o)
@@ -1045,6 +1052,13 @@ for name, size in pairs{blinds = 160, dots = 90, tiles = 270, clock = 1, torn = 
   end
 end
 
+-- The new scene shows through whatever its matte draws: matte = function(m, u) ... end, where u()
+-- goes from 0 to 1.
+function CUTS.through(a, z, o)
+  if o.matte == nil then fail("through needs a matte: transition = {'through', matte = function(m, u) m:rect{w = function() return mf.width * u() end, h = mf.height} end}") end
+  z.matte = o.matte
+end
+
 -- Waves run out from a point, and the new scene comes up inside them.
 function CUTS.ripple(a, z, o)
   local big = sqrt((mf.width / 2 + abs(o.x or 0)) ^ 2 + (mf.height / 2 + abs(o.y or 0)) ^ 2)
@@ -1089,17 +1103,17 @@ function CUTS.liquid(a, z, o)
   end
 end
 
-local SOUNDS = {ripple = 'whoosh', glass = 'swish', twist = 'whoosh', liquid = 'whoosh', blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
-local LENGTHS = {ripple = 0.9, glass = 0.8, twist = 0.7, liquid = 0.8, blinds = 0.6, dots = 0.7, tiles = 0.6, clock = 0.6, torn = 0.5, grain = 0.6, fade = 0.5, whip = 0.55, push = 0.7, zoom = 0.7, dissolve = 0.7, glitch = 0.4, pixel = 0.5, flash = 0.6, dip = 0.8, iris = 0.8, wipe = 0.8}
+local SOUNDS = {through = 'whoosh', ripple = 'whoosh', glass = 'swish', twist = 'whoosh', liquid = 'whoosh', blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
+local LENGTHS = {through = 0.8, ripple = 0.9, glass = 0.8, twist = 0.7, liquid = 0.8, blinds = 0.6, dots = 0.7, tiles = 0.6, clock = 0.6, torn = 0.5, grain = 0.6, fade = 0.5, whip = 0.55, push = 0.7, zoom = 0.7, dissolve = 0.7, glitch = 0.4, pixel = 0.5, flash = 0.6, dip = 0.8, iris = 0.8, wipe = 0.8}
 
 -- What each takes besides duration, ease, sound, and gain.
-local TAKES = {ripple = 'x y amount size softness', glass = 'pattern size angle amount spread', twist = 'x y amount', liquid = 'color angle amount size seed',
+local TAKES = {through = 'matte', ripple = 'x y amount size softness', glass = 'pattern size angle amount spread', twist = 'x y amount', liquid = 'color angle amount size seed',
   fade = '', whip = 'dir blur amount', push = 'dir', zoom = 'amount', dissolve = 'amount', glitch = 'amount size', pixel = 'amount size', flash = 'color amount', dip = 'color',
   iris = 'x y softness ring amount', wipe = 'dir bands', clock = 'angle softness', blinds = 'size angle softness spread', dots = 'size angle softness spread', torn = 'size angle softness seed',
   tiles = 'size softness spread seed', grain = 'size angle softness spread seed'}
 -- A transition of the script's own. fn(a, z, o) says how the scene that leaves and the one that comes
 -- move: a and z take x, y, scale, zoom and opacity as functions of u, which goes from 0 to 1, and a
--- list of effects whose settings may be such functions too.
+-- list of effects whose settings may be such functions too. z also takes a matte.
 local own = {}
 function mf.transition(name, defaults, fn)
   if type(defaults) == 'function' then defaults, fn = {}, defaults end
@@ -1114,8 +1128,13 @@ function mf.transition(name, defaults, fn)
     fn(a, z, o)
     for side, part in pairs{a = a, z = z} do
       for k, v in pairs(part) do
-        if k ~= 'x' and k ~= 'y' and k ~= 'scale' and k ~= 'zoom' and k ~= 'opacity' and k ~= 'effects' then fail("transition '" .. name .. "': " .. side .. " has no '" .. tostring(k) .. "'; use x, y, scale, zoom, opacity, effects") end
+        if k == 'matte' then
+          if side == 'a' then fail("transition '" .. name .. "': only z takes a matte, since the scene that comes is drawn over the one that leaves") end
+          goto next
+        end
+        if k ~= 'x' and k ~= 'y' and k ~= 'scale' and k ~= 'zoom' and k ~= 'opacity' and k ~= 'effects' then fail("transition '" .. name .. "': " .. side .. " has no '" .. tostring(k) .. "'; use x, y, scale, zoom, opacity, effects" .. (side == 'z' and ', matte' or '')) end
         if k ~= 'effects' and type(v) ~= 'function' then fail("transition '" .. name .. "': " .. side .. '.' .. k .. ' must be a function of u') end
+        ::next::
       end
     end
   end
@@ -1275,7 +1294,18 @@ function mf.scene(o, fn)
     scale = function() return zoom(pose()) end,
     rotation = function() return pose().rotation end,
   }
-  s.items[1], s.items[2] = s.stage, s.camera
+  if s.enter and s.enter.z.matte then
+    -- In the frame's space, and there only during the transition: at other times nothing cuts the scene.
+    local draw, blend = read_matte(s.enter.z.matte)
+    local T = s.enter.duration
+    local at, stop = max(0, s.start - T / 2), s.start + T / 2
+    local g = push(b, {kind = 'group', start = at, stop = stop, name = s.name .. ' matte'})
+    draw(K.child(b, g, at, stop, {early = false, camera_pose = false}), function() return clamp((t - s.start) / T + 0.5) end)
+    s.stage.matte, s.stage.matteBlend = g, blend
+  end
+  push(b, s.stage)
+  push(b, s.camera)
+  s.stage.__site, s.camera.__site = s.site, s.site
   b.holder = s.camera
   local back = o.background
   -- color = 'accent2' floods the scene, and the ink changes to one that reads on it.

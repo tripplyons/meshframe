@@ -101,15 +101,26 @@ All take `duration`, `ease`, `sound` (a name from [Sounds](#sounds), or `false`)
 | `glass`, fluted glass whose ribs turn one by one | `pattern` = `ribs`, `tiles`, `drops`, `size`, `angle`, `amount`, `spread` |
 | `liquid`, a wavy poured edge | `color` for a layer of paint ahead of it, `angle`, `amount`, `size`, `seed` |
 | `twist`, both scenes turn like water going down | `x`, `y`, `amount` |
+| `through`, the new scene opens through anything that you draw | `matte` |
 
 Pick one that moves like what the scene is about, and cut most of the rest. Most make a sound;
 `mf.sound(false)` stops all sounds that you did not ask for.
+
+The [matte](#mattes) of `through` gets the elements and `u`, whose value goes from 0 to 1. By the end it should
+cover the frame:
+
+```lua
+transition = {'through', duration = 0.9, matte = function(m, u)          -- the strokes of an I grow past the frame
+  m:hero('I', {size = 600, enter = 'none', scale = function() return 0.3 + 9.7 * u() ^ 3 end})
+  m:rect{w = 1920, h = function() return 1080 * u() ^ 6 end}
+end}
+```
 
 A transition is centered on the cut, so the new scene is seen half its length early. An element with `enter
 = false` comes in with its scene. With `enter = 'none'` it appears on the scene's first beat.
 
 Make your own with functions of `u`, which goes from 0 to 1. `a` is the scene that leaves and `z` the one
-that comes. Both take `x`, `y`, `scale`, `zoom`, `opacity`, and `effects`, whose settings may be such functions:
+that comes. Both take `x`, `y`, `scale`, `zoom`, `opacity`, and `effects`, whose settings may be such functions. `z` also takes a `matte` like that of `through`:
 
 ```lua
 mf.transition('fold', {duration = 0.6, far = 300}, function(a, z, o)

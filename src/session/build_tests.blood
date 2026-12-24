@@ -342,6 +342,41 @@ test "adjustments change what is below them, where and when they say" {
     }
 }
 
+priv const OPENED: str = r#"
+mf.project{width = 1024, height = 576, fps = 10}
+local function page(color) return function(s) s:rect{w = 1100, h = 600, fill = color} end end
+mf.scene({duration = 2, color = '#000', camera = false}, page('#c00'))
+mf.scene({duration = 2, color = '#000', camera = false, transition = {'through', duration = 1, sound = false, matte = function(m, u)
+  m:rect{w = function() return mf.width * u() end, h = 576}
+end}}, page('#00c'))
+-- One of the script's own, which leaves out what it draws.
+mf.transition('shut', {duration = 1, high = 1}, function(a, z, o)
+  z.matte = {function(m, u) m:draw(function(g) g:rect(0, 0, g.w, g.h * o.high * (1 - u()), '#fff') end) end, blend = 'cut'}
+end)
+mf.scene({duration = 2, color = '#000', camera = false, transition = {'shut', high = 0.5}}, page('#0c0'))
+"#
+
+test "a scene opens through what its matte draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let r = build_text(mut s, OPENED)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        // The color at the top left, at the left of the middle, and in the middle.
+        let want: Vec<(f64, str)> = [(1.4, "RRR"), (1.75, "RRB"), (2.25, "RBB"), (2.6, "BBB"), (3.6, "BGG"), (4.3, "BGG"), (4.6, "GGG")]
+        for w in want {
+            let img = s.render_frame(w.0, 1024, 576)
+            let seen = ""
+            for at in [(5i64, 5i64), (200, 288), (512, 288)] {
+                let i = img.at(at.0, at.1)
+                seen = "$seen${if img.px[i] > 200 { "R" } else if img.px[i + 1] > 200 { "G" } else if img.px[i + 2] > 200 { "B" } else { "?" }}"
+            }
+            assert "${w.0} $seen" == "${w.0} ${w.1}"
+            assert same_on_gpu(mut s, w.0, img)
+        }
+        s.close()
+    }
+}
+
 priv const REGIONS: str = r#"
 mf.project{width = 768, height = 352, fps = 10}
 local function page(s)
@@ -422,6 +457,9 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layers = {{'kick', form = 2}}}}}", "from, at, line")
             ("mf.sfx('knok', 0)", "knock")
             ("mf.look{grian = 0.1}", "use grain")
+            ("mf.scene({duration = 1}, function(s) end)\nmf.scene({duration = 1, transition = 'through'}, function(s) end)", "through needs a matte")
+            ("mf.scene({duration = 1}, function(s) end)\nmf.scene({duration = 1, transition = {'through', matte = 3}}, function(s) end)", "write matte = function(m)")
+            ("mf.transition('x', function(a, z) a.matte = function() end end)\nmf.scene({duration = 1}, function(s) end)\nmf.scene({duration = 1, transition = 'x'}, function(s) end)", "only z takes a matte")
             ("mf.scene({name = 'a', duration = 1, look = {grian = 1}}, function(s) end)", "use grain")
             ("mf.scene({name = 'a', duration = 1, transitions = 'push'}, function(s) end)", "transition, camera")
             ("mf.scene({name = 'a', duration = 1, textures = {grain = {sise = 1}}}, function(s) end)", "use texture, size")
