@@ -62,11 +62,11 @@ through the Objective-C runtime.
 
 ## Rendering
 
-An export draws frames of at least 262,144 pixels with Metal on macOS. Everything
-else uses the CPU, on all cores: smaller exports, `frame` and `sheet`, whose
-single frames take less time than starting the GPU, and any frame the GPU could
-not finish. Both give the same pixels within rounding, usually 1 level per
-channel.
+An export draws its frames with Metal on macOS, whatever their size: even a
+short export at 160x90 takes no longer that way, and longer or larger ones use
+much less of the CPU. `frame` and `sheet` use the CPU, on all cores, as does any
+frame the GPU could not finish. Both give the same pixels within rounding,
+usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion blur
 and their mean. `threshold` effects and generators that draw text, images,
