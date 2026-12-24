@@ -572,8 +572,82 @@ priv fn texel(s: Image, x: i64, y: i64) -> [f32; 4] {
     [s.px[i].to_f32(), s.px[i + 1].to_f32(), s.px[i + 2].to_f32(), s.px[i + 3].to_f32()]
 }
 
+/// How many steps back it takes to leave a cell of 8 pixels from `at` in it.
+@inline
+priv fn steps_out(at: f32, step: f32) -> f32 {
+    if step.abs() < 1e-6 { 1e6 } else if step < 0.0 { (8.0 - at) / -step } else { at / step }
+}
+
+/// What a warp works out once for all pixels.
+priv struct Aid {
+    /// Which cells of 8 x 8 pixels a sample from inside them can find anything in, and how many are in a row.
+    cells: Vec<u8> = []
+    across: i64 = 0
+    /// Where an outline looks around a pixel, a ring at a time.
+    around: Vec<(f32, f32)> = []
+    /// For an outline, the cells with one that holds something in its reach.
+    near: Vec<u8> = []
+}
+
+priv fn aid_for(s: Image, w: Warp) -> Aid needs { std.tasks.Tasks } {
+    let across = (s.w + 7) / 8
+    let cells: Vec<u8> = Vec.filled((across * ((s.h + 7) / 8)).to_u64(), 0)
+    std.tasks.par_for_chunks_mut(mut cells, across.to_u64(), { row, mut line =>
+        let y0 = std.num.max(0, row.to_i64() * 8 - 1)
+        for y in y0..std.num.min(s.h, row.to_i64() * 8 + 9) {
+            for c in 0..across {
+                if line[c.to_u64()] != 0 { continue }
+                let x0 = std.num.max(0, c * 8 - 1)
+                let i = s.at(x0, y) + 3
+                for _ in x0..std.num.min(s.w, c * 8 + 9) {
+                    if s.px[i] != 0 { line[c.to_u64()] = 1 }
+                    i += 4
+                }
+            }
+        }
+    })
+    let around: Vec<(f32, f32)> = []
+    let near: Vec<u8> = []
+    if w.kind is .Outline {
+        let p = w.p
+        let ring = p[2]
+        while ring >= 1.0 {
+            let ways = if ring == p[2] { p[1] } else { std.f32.min(p[1], 36.0) }
+            let i: f32 = 0.0
+            while i < ways {
+                let a = i / ways * 6.2831855
+                around.push((a.cos() * p[0] * ring / p[2], a.sin() * p[0] * ring / p[2]))
+                i += 1.0
+            }
+            ring -= 1.0
+        }
+        near = Vec.filled(cells.len(), 0)
+        let n = (p[0] / 8.0).ceil().to_i64()
+        let down = cells.len().to_i64() / across
+        for y in 0..down { for x in 0..across {
+            if cells[(y * across + x).to_u64()] == 0 { continue }
+            for v in std.num.max(0, y - n)..std.num.min(down, y + n + 1) {
+                for u in std.num.max(0, x - n)..std.num.min(across, x + n + 1) { near[(v * across + u).to_u64()] = 1 }
+            }
+        } }
+    }
+    Aid { cells, across, around, near }
+}
+
+/// The box around the cells that hold something.
+priv fn Aid.ink(a: Aid) -> Reach {
+    let r = Reach.new()
+    for i in 0..a.cells.len() {
+        if a.cells[i] == 0 { continue }
+        let x = (i.to_i64() % a.across * 8).to_f32()
+        let y = (i.to_i64() / a.across * 8).to_f32()
+        r = r.with(Reach { x0: x, y0: y, x1: x + 8.0, y1: y + 8.0 })
+    }
+    r
+}
+
 @overflow(wrap)
-priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64) -> [f32; 4] {
+priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) -> [f32; 4] {
     let p = w.p
     let x = px.to_f32() + 0.5
     let y = py.to_f32() + 0.5
@@ -670,7 +744,17 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64) -> [f32; 4] 
             let far: f32 = 0.0
             let i: f32 = 1.0
             while i <= p[2] {
-                let a = alpha_at(s, x - p[0] * i, y - p[1] * i)
+                let qx = x - p[0] * i
+                let qy = y - p[1] * i
+                if qx <= -0.5 || qy <= -0.5 || qx >= s.w.to_f32() + 0.5 || qy >= s.h.to_f32() + 0.5 { break }
+                let cx = clamp32((qx / 8.0).floor(), 0.0, (aid.across - 1).to_f32())
+                let cy = clamp32((qy / 8.0).floor(), 0.0, ((s.h + 7) / 8 - 1).to_f32())
+                if aid.cells[(cy.to_i64() * aid.across + cx.to_i64()).to_u64()] == 0 {
+                    // On to the first step out of this empty cell.
+                    i += std.f32.max(1.0, (std.f32.min(steps_out(qx - cx * 8.0, p[0]), steps_out(qy - cy * 8.0, p[1])) - 0.01).floor() + 1.0)
+                    continue
+                }
+                let a = alpha_at(s, qx, qy)
                 if a > cover {
                     if cover < 0.5 { far = i / p[2] }
                     cover = a
@@ -687,17 +771,10 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64) -> [f32; 4] 
             let only = p[7] != 0.0
             if v[3] >= 255.0 { return if only { [0.0, 0.0, 0.0, 0.0] } else { v } }
             let cover: f32 = 0.0
-            let ring = p[2]
-            while ring >= 1.0 && cover < 0.998 {
-                let r = p[0] * ring / p[2]
-                let ways = if ring == p[2] { p[1] } else { std.f32.min(p[1], 36.0) }
-                let i: f32 = 0.0
-                while i < ways && cover < 0.998 {
-                    let a = i / ways * 6.2831855
-                    cover = std.f32.max(cover, alpha_at(s, x + a.cos() * r, y + a.sin() * r))
-                    i += 1.0
-                }
-                ring -= 1.0
+            if aid.near[((py / 8) * aid.across + px / 8).to_u64()] == 0 { return [0.0, 0.0, 0.0, 0.0] }
+            for q in aid.around {
+                cover = std.f32.max(cover, alpha_at(s, x + q.0, y + q.1))
+                if cover >= 0.998 { break }
             }
             let k = cover * p[6] * (255.0 - v[3])
             let keep: f32 = if only { 0.0 } else { 1.0 }
@@ -827,12 +904,18 @@ fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
     let chunk = row_chunk(width, img.h)
     let chunk_rows = chunk.to_i64() / (width * 4)
     let src: view Image = img
+    let aid = aid_for(src, w)
+    // Outside this it stays clear.
+    let all = Bounds { x1: width, y1: img.h }
+    let b = if w.reach(aid.ink()) is .Some(reach) { reach.pixels(width, img.h) ?? Bounds {} } else { all }
     std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
         let count = rows.len().to_i64() / (width * 4)
-        let i: u64 = 0
         for r in 0..count {
-            for x in 0..width {
-                let v = warp_pixel(src, w, map, x, ci.to_i64() * chunk_rows + r)
+            let y = ci.to_i64() * chunk_rows + r
+            if y < b.y0 || y >= b.y1 { continue }
+            let i = ((r * width + b.x0) * 4).to_u64()
+            for x in b.x0..b.x1 {
+                let v = warp_pixel(src, w, map, x, y, aid)
                 for c in 0..4u64 { rows[i + c] = to_byte(v[c]) }
                 i += 4
             }
