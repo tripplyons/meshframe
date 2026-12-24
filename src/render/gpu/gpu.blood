@@ -14,12 +14,14 @@ pub struct Surface {
     pub w: i64
     pub h: i64
     buffer: mf.native.Obj
+    /// Bytes in the buffer, which can be more than the pixels need.
+    cap: u64
     /// Pixels outside this are clear, so effects and drawing skip them. It is all of a surface until
     /// `pad` or `apply_effects` know better.
     ink: Reach
 }
 
-priv fn surface(w: i64, h: i64, buffer: mf.native.Obj) -> Surface { Surface { w, h, buffer, ink: Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() } } }
+priv fn surface(w: i64, h: i64, buffer: mf.native.Obj, cap: u64) -> Surface { Surface { w, h, buffer, cap, ink: Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() } } }
 
 /// The pixels that may not be clear. Nothing is one pixel, so that every step has work.
 fn Surface.span(s: Surface) -> Bounds { s.ink.pixels(s.w, s.h) ?? Bounds { x0: 0, y0: 0, x1: 1, y1: 1 } }
@@ -27,7 +29,7 @@ fn Surface.span(s: Surface) -> Bounds { s.ink.pixels(s.w, s.h) ?? Bounds { x0: 0
 /// The same surface when all outside `b` is clear.
 pub fn Surface.within(s: Surface, b: Bounds) -> Surface { if b.is_empty() { s.inked(Reach.new()) } else { s.inked(b.reach()) } }
 
-fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { w: s.w, h: s.h, buffer: s.buffer, ink } }
+fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { w: s.w, h: s.h, buffer: s.buffer, cap: s.cap, ink } }
 
 /// Where a span starts, for kernels that take it.
 priv fn corner(b: Bounds) -> u32 { word(b.x0) | word(b.y0) << 16 }
@@ -184,22 +186,33 @@ fn Gpu.pipeline(mut g: Gpu, kernel: u64) -> Option<Pipeline> needs { mf.native.M
     found
 }
 
-/// Takes the newest surface of this size from a list.
+priv const NONE: u64 = 0xffffffff
+
+/// Rounds up to one of four sizes for each power of two, so that buffers fit more than one layer.
+priv fn size_class(bytes: u64) -> u64 {
+    let step: u64 = 4096
+    while step * 8 < bytes { step *= 2 }
+    (bytes + step - 1) / step * step
+}
+
+/// Takes the smallest surface that is large enough from a list.
 priv fn take(mut list: Vec<Surface>, bytes: u64) -> Option<Surface> {
+    let best = NONE
     let i = list.len()
     while i > 0 {
         i -= 1
-        if list[i].bytes() == bytes { return (try list.remove(i)).ok() }
+        if list[i].cap >= bytes && list[i].cap <= bytes * 2 && (best == NONE || list[i].cap < list[best].cap) { best = i }
     }
-    .None
+    if best == NONE { return .None }
+    (try list.remove(best)).ok()
 }
 
 fn Gpu.allocate(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return .None }
     let bytes = (w * h * 4).to_u64()
-    if take(mut g.free, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
+    if take(mut g.free, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
     if g.device is .Some(d) {
-        if mf.native.Metal.new_buffer(d.object, bytes, 0) is .Some(buffer) { return .Some(surface(w, h, buffer)) }
+        if mf.native.Metal.new_buffer(d.object, size_class(bytes), 0) is .Some(buffer) { return .Some(surface(w, h, buffer, size_class(bytes))) }
     }
     g.failed = true
     .None
@@ -273,10 +286,10 @@ pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: Image) -> bool needs { 
     for s in f.retired { g.free.push(s) }
     g.free.push(f.canvas)
     let bytes: u64 = 0
-    for s in g.free { bytes += s.bytes() }
+    for s in g.free { bytes += s.cap }
     while bytes > FREE_BYTES {
         let .Ok(s) = try g.free.remove(0) else { break }
-        bytes -= s.bytes()
+        bytes -= s.cap
         mf.native.Metal.release(s.buffer)
     }
     ok
@@ -290,7 +303,7 @@ pub fn Gpu.retire(mut g: Gpu, s: Surface) { g.retired.push(s) }
 /// A surface that only the GPU writes. It holds old pixels until then.
 pub fn Gpu.scratch(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if w <= 0 || h <= 0 { return .None }
-    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
+    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
     g.allocate(w, h)
 }
 
