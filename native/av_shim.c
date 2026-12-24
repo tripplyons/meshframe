@@ -151,6 +151,8 @@ typedef struct {
     struct SwsContext *sws;
     int stream;
     double fps;
+    int skip;     // packets up to the next keyframe
+    int64_t from; // frames before this timestamp
 } VideoDec;
 
 void mf_vdec_close(VideoDec *d) {
@@ -169,6 +171,7 @@ VideoDec *mf_vdec_open(const char *path, double fps, double *out, char *err, siz
     VideoDec *d = av_mallocz(sizeof *d);
     if (!(d->fmt = open_input(path, fps, err, n))) goto fail;
     d->fps = fps;
+    d->from = AV_NOPTS_VALUE;
     d->stream = av_find_best_stream(d->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (d->stream < 0) {
         snprintf(err, n, "%s has no video stream", path);
@@ -217,6 +220,8 @@ int32_t mf_vdec_decode(VideoDec *d, double *out) {
     for (;;) {
         int rc = avcodec_receive_frame(d->codec, d->next);
         if (rc == 0) {
+            // Those that come after the keyframe but show before it need frames that were not read.
+            if (d->from != AV_NOPTS_VALUE && d->next->best_effort_timestamp < d->from) continue;
             out[0] = d->next->best_effort_timestamp == AV_NOPTS_VALUE ? NAN : (double)d->next->best_effort_timestamp;
             out[1] = (double)d->next->duration;
             return 1;
@@ -227,7 +232,10 @@ int32_t mf_vdec_decode(VideoDec *d, double *out) {
             avcodec_send_packet(d->codec, NULL);
             continue;
         }
-        if (d->pkt->stream_index == d->stream) avcodec_send_packet(d->codec, d->pkt);
+        if (d->pkt->stream_index == d->stream) {
+            if (d->skip && d->pkt->flags & AV_PKT_FLAG_KEY) d->skip = 0, d->from = d->pkt->pts;
+            if (!d->skip) avcodec_send_packet(d->codec, d->pkt);
+        }
         av_packet_unref(d->pkt);
     }
 }
@@ -238,12 +246,13 @@ void mf_vdec_take(VideoDec *d) {
     av_frame_move_ref(d->cur, d->next);
 }
 
-// Returns whether it went back to the first frame.
+// Goes back to the first frame or, for a time after it, to one near `ts`: a file without an index can
+// have its next keyframe after that. Returns whether it is the first.
 int32_t mf_vdec_seek(VideoDec *d, int64_t ts) {
     AVStream *st = d->fmt->streams[d->stream];
     // FFmpeg cannot seek in animated WebP, and finds nothing more in a JPEG or TGA it has read once, so
     // start again there. A stream without timestamps has no other place that is known.
-    int first = !strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, st) || st->start_time == AV_NOPTS_VALUE ||
+    int first = ts == INT64_MIN || !strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, st) || st->start_time == AV_NOPTS_VALUE ||
                 av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0;
     if (first) {
         char err[64];
@@ -256,6 +265,8 @@ int32_t mf_vdec_seek(VideoDec *d, int64_t ts) {
     avcodec_flush_buffers(d->codec);
     av_frame_unref(d->cur);
     av_frame_unref(d->next);
+    d->skip = !first;
+    d->from = AV_NOPTS_VALUE;
     return first;
 }
 

@@ -197,6 +197,42 @@ pub fn VideoDecoder.close(mut d: VideoDecoder) needs { mf.native.Av } {
     d.handle = 0
 }
 
+/// Decodes the frame after the current one. False when there is none.
+priv fn VideoDecoder.decode(mut d: VideoDecoder) -> bool needs { mf.native.Av } {
+    if d.eof { return false }
+    let out: [f64; 2] = [0.0; 2]
+    let rc = mf.native.Av.vdec_decode(d.handle, mut out)
+    if rc == 0 { d.eof = true }
+    if rc != 1 { return false }
+    d.have_next = true
+    d.next_pts = out[0]
+    d.next_length = out[1]
+    true
+}
+
+/// The source time of the frame that `decode` found. One without a timestamp follows the one before.
+priv fn VideoDecoder.next_at(d: VideoDecoder) -> f64 {
+    if d.next_pts.is_nan() { d.frame_end } else { d.next_pts * d.time_base - d.start_time }
+}
+
+/// Seeks to a frame at or before source time t, which is `ts` in the file's units. A seek in a file
+/// without an index can end after the keyframe that t needs, so this tries earlier until one does not.
+priv fn VideoDecoder.restart(mut d: VideoDecoder, t: f64, ts: i64) needs { mf.native.Av } {
+    let back = 0.0
+    loop {
+        let to = if back == 0.0 { ts } else if back < t { ts - (back / d.time_base).to_i64() } else { std.i64.MIN }
+        let first = mf.native.Av.vdec_seek(d.handle, to) == 1
+        d.have_cur = false
+        d.have_next = false
+        d.eof = false
+        d.position = -1e9
+        d.frame_end = if first { 0.0 } else { -1e9 }
+        let found = d.decode()
+        if first || found && !d.next_pts.is_nan() && d.next_at() <= t + 1e-4 { return }
+        back = if back == 0.0 { 1.0 } else { back * 2.0 }
+    }
+}
+
 /// Moves to the frame shown at source time t. False past the end.
 pub fn VideoDecoder.seek_to(mut d: VideoDecoder, t: f64) -> bool needs { mf.native.Av } {
     let eps = 1e-4
@@ -211,28 +247,10 @@ pub fn VideoDecoder.seek_to(mut d: VideoDecoder, t: f64) -> bool needs { mf.nati
         let key = mf.native.Av.vdec_keyframe(d.handle, ts)
         if !key.is_nan() { jump = key * d.time_base - d.start_time > d.position + d.frame_duration }
     }
-    if !d.have_cur || t < d.position || jump {
-        let first = mf.native.Av.vdec_seek(d.handle, ts) == 1
-        d.have_cur = false
-        d.have_next = false
-        d.eof = false
-        d.position = -1e9
-        d.frame_end = if first { 0.0 } else { -1e9 }
-    }
+    if !d.have_cur || t < d.position || jump { d.restart(t, ts) }
     loop {
-        if !d.have_next {
-            if d.eof { break }
-            let out: [f64; 2] = [0.0; 2]
-            let rc = mf.native.Av.vdec_decode(d.handle, mut out)
-            if rc == 0 { d.eof = true }
-            if rc != 1 { break }
-            d.have_next = true
-            d.next_pts = out[0]
-            d.next_length = out[1]
-        }
-        let timed = !d.next_pts.is_nan()
-        // One without a timestamp follows the one before.
-        let at = if timed { d.next_pts * d.time_base - d.start_time } else { d.frame_end }
+        if !d.have_next && !d.decode() { break }
+        let at = d.next_at()
         if d.have_cur && at > t + eps { break }
         mf.native.Av.vdec_take(d.handle)
         d.have_next = false
