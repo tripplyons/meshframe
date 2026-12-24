@@ -8,6 +8,8 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# Timings mean little while other work runs.
+[[ -n ${MESHFRAME_HEAVY:-} ]] || exec "$root/scripts/heavy.py" --alone "$0" "$@"
 [[ $# -gt 0 ]] || set -- "$root/bin/meshframe-cli"
 runs="${RUNS:-5}"
 tmp="$(mktemp -d)"

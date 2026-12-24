@@ -24,6 +24,9 @@ bench/run.sh bin/meshframe-cli ../other/bin/meshframe-cli
   - `generators.mfproj`: a Lua generator and expressions rasterized every frame,
     with effects over solid, generator, text, and path clips.
 
+`run.sh` waits until no other command under `scripts/heavy.py` runs, and holds
+the rest back until it is done.
+
 On macOS, H.264 encoding uses VideoToolbox, which handles about 225 1080p frames
 per second on an M4 Pro. An export runs close to that, so faster rendering
 barely shortens it.

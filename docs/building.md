@@ -118,7 +118,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/session/commands` | The commands and how their arguments are read |
 | `src/native` | Bindings for the C libraries and Metal |
 | `native` | C glue for FFmpeg, FreeType, and a few LuaJIT calls |
-| `scripts` | The build with the libraries inside |
+| `scripts` | The build with the libraries inside, and what keeps many agents from overloading a machine |
 
 FFmpeg and FreeType pass data in large structs that Blood would have to
 declare field by field for each library version, so `native` wraps them in
