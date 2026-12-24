@@ -78,9 +78,8 @@ pub struct Gpu {
 pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], free: [] } }
 
 priv const FREE_BYTES: u64 = 256 << 20
-/// The widest blur box the kernels take, and the widest without prefix sums.
-priv const MAX_BOX: i64 = 256
-priv const MAX_PLAIN_BOX: i64 = 32
+/// The pixels a group of `blur_rows` reads.
+priv const BLUR_TILE: u64 = 128
 /// `setBytes` takes 4 KiB, which is this many color effects.
 priv const MAX_BATCH: u64 = 64
 
@@ -94,31 +93,31 @@ priv const SOLID: u64 = 2
 priv const TRANSITION: u64 = 3
 priv const BLUR: u64 = 4
 priv const BLUR_ROWS: u64 = 5
-priv const BLUR_ROWS_WIDE: u64 = 6
-priv const BLUR_ROWS_LARGE: u64 = 7
-priv const TRANSPOSE: u64 = 8
-priv const EFFECT: u64 = 9
-priv const RECT: u64 = 10
-priv const CONVEX: u64 = 11
-priv const SHADOW_MASK: u64 = 12
-priv const SHADOW_COMPOSITE: u64 = 13
-priv const SHADE: u64 = 14
-priv const GLOW: u64 = 15
-priv const BLOOM_LIGHT: u64 = 16
-priv const BLOOM_ADD: u64 = 17
-priv const WARP: u64 = 18
-priv const FIGURES: u64 = 19
-priv const MERGE: u64 = 20
-priv const COPY: u64 = 21
-priv const GROUP: u64 = 22
-priv const LUT: u64 = 23
-priv const EXPOSE: u64 = 24
-priv const DEVELOP: u64 = 25
-priv const LAY: u64 = 26
+priv const TRANSPOSE: u64 = 6
+priv const EFFECT: u64 = 7
+priv const RECT: u64 = 8
+priv const CONVEX: u64 = 9
+priv const SHADOW_MASK: u64 = 10
+priv const SHADOW_COMPOSITE: u64 = 11
+priv const SHADE: u64 = 12
+priv const GLOW: u64 = 13
+priv const BLOOM_LIGHT: u64 = 14
+priv const BLOOM_ADD: u64 = 15
+priv const WARP: u64 = 16
+priv const FIGURES: u64 = 17
+priv const MERGE: u64 = 18
+priv const COPY: u64 = 19
+priv const GROUP: u64 = 20
+priv const LUT: u64 = 21
+priv const EXPOSE: u64 = 22
+priv const DEVELOP: u64 = 23
+priv const LAY: u64 = 24
+priv const SHRINK: u64 = 25
+priv const GROW: u64 = 26
 priv const KERNELS: [str; 27] = [
-    "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
+    "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
-    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image",
+    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image",
 ]
 
 // Metal itself.
@@ -401,28 +400,16 @@ pub fn Gpu.pad(mut g: Gpu, s: Surface, margin: i64) -> Option<Surface> needs { m
 
 // Effects.
 
-/// The prefix-sum kernel for a box radius, with its tile size.
-priv fn Gpu.row_blur(mut g: Gpu, r: i64) -> Option<(u64, u64, u64)> needs { mf.native.Metal } {
-    if r < 4 || r > MAX_BOX { return .None }
-    let kernel = if r <= 32 { BLUR_ROWS } else if r <= 128 { BLUR_ROWS_WIDE } else { BLUR_ROWS_LARGE }
-    let tile: u64 = if r <= 32 { 128 } else if r <= 128 { 512 } else { 1024 }
-    let p = g.pipeline(kernel)?
-    if p.lanes < 32 || tile % p.lanes != 0 || p.threads < tile { return .None }
-    .Some((kernel, tile, p.lanes))
+/// The SIMD lanes of the prefix-sum kernel, when it can run. Below a radius of 4 it is no quicker.
+priv fn Gpu.row_blur(mut g: Gpu, r: i64) -> Option<u64> needs { mf.native.Metal } {
+    let p = g.pipeline(BLUR_ROWS)?
+    if r < 4 || p.lanes < 32 || BLUR_TILE % p.lanes != 0 || p.threads < BLUR_TILE { return .None }
+    .Some(p.lanes)
 }
 
 /// Whether the GPU gives the same result as the CPU. A threshold turns a rounding difference into
 /// the opposite color, so it always runs on the CPU.
-pub fn Gpu.supports(mut g: Gpu, step: EffectStep) -> bool needs { mf.native.Metal } {
-    let r = match step {
-        .Tone(.Threshold(_)) => return false
-        .Blur(r) => r
-        .Shadow(s) => s.blur
-        .Bloom(b) => b.blur
-        _ => 0
-    }
-    r <= MAX_PLAIN_BOX || g.row_blur(r).is_some()
-}
+pub fn supports(step: EffectStep) -> bool { !(step is .Tone(.Threshold(_))) }
 
 /// A copy that later steps cannot change.
 pub fn Gpu.duplicate(mut g: Gpu, s: Surface) -> Surface needs { mf.native.Metal } {
@@ -564,23 +551,39 @@ priv fn cover_words(c: Cover) -> Vec<u32> {
 /// How far three box passes spread.
 priv fn blurred(ink: Reach, r: i64) -> Reach { ink.grown((3 * r).to_f32(), (3 * r).to_f32()) }
 
-/// Three box passes each way, like the CPU.
+/// The same steps as on the CPU.
 priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Metal } {
-    let rows = g.row_blur(r)
+    let plan = blur_plan(r)
+    let n = plan.shrink
+    let ink = blurred(s.ink, r)
+    if n == 1 { return g.blur_passes(s, plan.radii).inked(ink) }
+    let .Some(small) = g.scratch(shrunk_size(s.w, n), shrunk_size(s.h, n)) else { return s }
+    let p: Vec<u32> = [word(s.w), word(s.h), word(small.w), word(small.h), word(n), 0, 0, 0]
+    g.run(SHRINK, [s, small], [p.clone()], (small.w, small.h), .None)
+    small = g.blur_passes(small, plan.radii)
+    g.run(GROW, [small, s], [p], (s.w, s.h), .None)
+    g.retire(small)
+    s.inked(ink)
+}
+
+/// Three box passes each way.
+priv fn Gpu.blur_passes(mut g: Gpu, s: Surface, radii: [i64; 3]) -> Surface needs { mf.native.Metal } {
     // Turning a larger image on its side lets the column passes read along rows too. A small one
     // is quicker without the two extra passes.
-    let turn = rows.is_some() && s.w * s.h >= 65536 && (g.pipeline(TRANSPOSE) is .Some(p) && p.threads >= 256)
+    let turn = g.row_blur(radii[2]).is_some() && s.w * s.h >= 65536 && (g.pipeline(TRANSPOSE) is .Some(p) && p.threads >= 256)
     let from = s
     let .Some(to) = g.scratch(s.w, s.h) else { return s }
     for pass in 0..6u64 {
         if pass == 3 && turn { g.turn(mut from, mut to) }
         let along = pass < 3 || turn
+        let r = radii[pass % 3]
+        let rows = g.row_blur(r)
         let direct = true
         if along {
-            if rows is .Some(k) {
-                let core = k.1.to_i64() - 2 * r
-                let p: Vec<u32> = [word(from.w), word(from.h), word(r), k.2.to_u32()]
-                g.run(k.0, [from, to], [p], ((from.w + core - 1) / core, from.h), .Some((k.1, 1)))
+            if rows is .Some(lanes) {
+                let core = BLUR_TILE.to_i64() - 2 * r
+                let p: Vec<u32> = [word(from.w), word(from.h), word(r), lanes.to_u32()]
+                g.run(BLUR_ROWS, [from, to], [p], ((from.w + core - 1) / core, from.h), .Some((BLUR_TILE, 1)))
                 direct = false
             }
         }
@@ -589,7 +592,7 @@ priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Me
     }
     if turn { g.turn(mut from, mut to) }
     g.retire(to)
-    from.inked(blurred(s.ink, r))
+    from
 }
 
 /// Swaps rows and columns, leaving the result in `from`.
@@ -693,7 +696,7 @@ pub fn Gpu.takes(mut g: Gpu, shapes: Vec<GpuShape>) -> bool needs { mf.native.Me
             if p.threads < 256 { return false }
         }
         let .Group { shapes: inner, steps, .. } = shape else { continue }
-        for step in steps { if !g.supports(step) { return false } }
+        for step in steps { if !supports(step) { return false } }
         if !g.takes(inner) { return false }
     }
     true

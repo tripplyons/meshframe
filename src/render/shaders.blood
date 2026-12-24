@@ -251,29 +251,47 @@ kernel void blur_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
     dst[xy.y * p.x + xy.x] = uchar4(float4(sum) * (1.0f / float(2 * r + 1)) + 0.5f);
 }
 
+// A wide blur runs on the means of n x n pixels, and grows back smoothly. The small image has a cell
+// more on each side, which repeats the edge pixels.
+struct ShrinkParams {
+    uint4 sizes;
+    uint4 n;
+};
+kernel void shrink_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ShrinkParams& p [[buffer(2)]],
+                         uint2 xy [[thread_position_in_grid]]) {
+    int n = int(p.n.x);
+    int2 from = (int2(xy) - 1) * n, last = int2(p.sizes.xy) - 1;
+    uint4 sum = 0;
+    for (int y = from.y; y < from.y + n; ++y) for (int x = from.x; x < from.x + n; ++x) {
+        int2 at = clamp(int2(x, y), 0, last);
+        sum += uint4(src[at.y * int(p.sizes.x) + at.x]);
+    }
+    uint count = p.n.x * p.n.x;
+    dst[xy.y * p.sizes.z + xy.x] = uchar4((sum + count / 2) / count);
+}
+kernel void grow_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ShrinkParams& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    float2 uv = (float2(xy) + 0.5f) / float(p.n.x) + 0.5f;
+    uint2 a = uint2(uv), b = a + 1;
+    float2 f = uv - float2(a);
+    float4 upper = mix(float4(src[a.y * p.sizes.z + a.x]), float4(src[a.y * p.sizes.z + b.x]), f.x);
+    float4 lower = mix(float4(src[b.y * p.sizes.z + a.x]), float4(src[b.y * p.sizes.z + b.x]), f.x);
+    dst[xy.y * p.sizes.x + xy.x] = uchar4(mix(upper, lower, f.y) + 0.5f);
+}
+
 // A row tile reads each texel once, including its clamped halo. SIMD prefix
 // sums turn every box window into two threadgroup reads and a subtraction.
-template<uint Tile>
-__attribute__((always_inline)) inline
-void blurRows(device const uchar4* src, device uchar4* dst, constant uint4& p, uint tid, uint lane, uint simd, uint2 group,
-              threadgroup uint4* totals, threadgroup uint4* prefix) {
-    uint core = Tile - 2 * p.z;
+kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                      constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
+                      uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uint4 totals[4], prefix[128];
+    uint core = 128 - 2 * p.z;
     int sx = clamp(int(group.x * core + tid) - int(p.z), 0, int(p.x) - 1);
     uint4 sum = simd_prefix_inclusive_sum(uint4(src[group.y * p.x + sx]));
     if (lane + 1 == p.w) totals[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (Tile > 128) {
-        // The first SIMD group scans the group totals. A wide tile needs one
-        // carry addition per thread instead of a loop over all earlier groups.
-        if (simd == 0) {
-            uint4 carry = simd_prefix_exclusive_sum(lane < Tile / p.w ? totals[lane] : uint4(0));
-            if (lane < Tile / p.w) totals[lane] = carry;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        sum += totals[simd];
-    } else {
-        for (uint i = 0; i < simd; ++i) sum += totals[i];
-    }
+    for (uint i = 0; i < simd; ++i) sum += totals[i];
     prefix[tid] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint x = group.x * core + tid;
@@ -281,30 +299,6 @@ void blurRows(device const uchar4* src, device uchar4* dst, constant uint4& p, u
     sum = prefix[tid + 2 * p.z];
     if (tid) sum -= prefix[tid - 1];
     dst[group.y * p.x + x] = uchar4(float4(sum) * (1.0f / float(2 * p.z + 1)) + 0.5f);
-}
-
-kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                      constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-                      uint2 group [[threadgroup_position_in_grid]]) {
-    threadgroup uint4 totals[4], prefix[128];
-    blurRows<128>(src, dst, p, tid, lane, simd, group, totals, prefix);
-}
-
-kernel void blur_rows_wide(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                           constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-                           uint2 group [[threadgroup_position_in_grid]]) {
-    threadgroup uint4 totals[16], prefix[512];
-    blurRows<512>(src, dst, p, tid, lane, simd, group, totals, prefix);
-}
-
-kernel void blur_rows_large(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                           constant uint4& p [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
-                           uint lane [[thread_index_in_simdgroup]], uint simd [[simdgroup_index_in_threadgroup]],
-                           uint2 group [[threadgroup_position_in_grid]]) {
-    threadgroup uint4 totals[32], prefix[1024];
-    blurRows<1024>(src, dst, p, tid, lane, simd, group, totals, prefix);
 }
 
 kernel void transpose_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
