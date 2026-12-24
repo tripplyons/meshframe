@@ -148,13 +148,29 @@ priv fn blend_pixel(mut d: [u8], i: u64, sr: f32, sg: f32, sb: f32, sa: f32, mod
 }
 
 /// The destination pixels a layer covers: x0, y0, x1, y1.
-pub struct Bounds { x0: i64, y0: i64, x1: i64, y1: i64 }
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub x0: i64 = 0
+    pub y0: i64 = 0
+    pub x1: i64 = 0
+    pub y1: i64 = 0
+}
 
-fn Bounds.meet(a: Bounds, b: Bounds) -> Bounds {
+/// What is in both.
+pub fn Bounds.meet(a: Bounds, b: Bounds) -> Bounds {
     Bounds { x0: std.num.max(a.x0, b.x0), y0: std.num.max(a.y0, b.y0), x1: std.num.min(a.x1, b.x1), y1: std.num.min(a.y1, b.y1) }
 }
 
-fn layer_bounds(dst_w: i64, dst_h: i64, w: i64, h: i64, at: Placement) -> Bounds {
+pub fn Bounds.is_empty(b: Bounds) -> bool { b.x0 >= b.x1 || b.y0 >= b.y1 }
+
+/// The smallest that holds both.
+pub fn Bounds.with(a: Bounds, b: Bounds) -> Bounds {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    Bounds { x0: std.num.min(a.x0, b.x0), y0: std.num.min(a.y0, b.y0), x1: std.num.max(a.x1, b.x1), y1: std.num.max(a.y1, b.y1) }
+}
+
+pub fn layer_bounds(dst_w: i64, dst_h: i64, w: i64, h: i64, at: Placement) -> Bounds {
     let cs = at.rotation.cos()
     let sn = at.rotation.sin()
     let hw = w.to_f64() / 2.0
@@ -342,7 +358,8 @@ pub enum Tone {
     Threshold(f32)
     /// Noise that changes with `seed`.
     /// `size` is that of a grain, and `color` how much red, green and blue differ.
-    Grain { amount: f32, seed: u32, size: f32, color: f32 }
+    /// `x` and `y` are where the image is in the picture that the grain is on.
+    Grain { amount: f32, seed: u32, size: f32, color: f32, x: i64, y: i64 }
     Fill { r: f32, g: f32, b: f32, amount: f32 }
     Posterize(f32)
     /// Dark to light, over `mid` where its alpha is not 0.
@@ -410,11 +427,13 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
                     g *= f
                     b *= f
                 }
-                .Grain { amount, seed, size, color } => {
-                    let n = film_grain(x, y, size, seed)
+                .Grain { amount, seed, size, color, x: ox, y: oy } => {
+                    let gx = x + ox
+                    let gy = y + oy
+                    let n = film_grain(gx, gy, size, seed)
                     r += n * amount
-                    let m = if color > 0.0 { n + (film_grain(x, y, size, seed + 101) - n) * color } else { n }
-                    let o = if color > 0.0 { n + (film_grain(x, y, size, seed + 202) - n) * color } else { n }
+                    let m = if color > 0.0 { n + (film_grain(gx, gy, size, seed + 101) - n) * color } else { n }
+                    let o = if color > 0.0 { n + (film_grain(gx, gy, size, seed + 202) - n) * color } else { n }
                     g += m * amount
                     b += o * amount
                 }
@@ -735,8 +754,9 @@ pub fn chain_margin(kinds: Vec<str>, margins: Vec<i64>, from_start: Vec<bool>) -
 }
 
 /// Reads an effect's settings. `unit` converts project pixels to image pixels. Crop, mask and
-/// vignette measure from `content`.
-pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> EffectStep {
+/// vignette measure from `content`. An image that is part of a larger picture starts at `origin` in
+/// that, so that grain, dots and waves stay where they are.
+pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, origin: [i64; 2] = [0, 0]) -> EffectStep {
     let bx = content.x
     let by = content.y
     let bw = content.w
@@ -832,11 +852,11 @@ pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -
     } else if kind == "grain" {
         let amount = p.num("amount", 0.05).to_f32()
         let seed = (p.num("moment", 0.0) + p.num("seed", 0.0) * 7919.0).to_u32()
-        if amount != 0.0 { return .Tone(.Grain { amount, seed, size: (p.num("size", 1.0) * unit).to_f32(), color: mf.core.clamp(p.num("color", 0.0), 0.0, 1.0).to_f32() }) }
+        if amount != 0.0 { return .Tone(.Grain { amount, seed, size: (p.num("size", 1.0) * unit).to_f32(), color: mf.core.clamp(p.num("color", 0.0), 0.0, 1.0).to_f32(), x: origin[0], y: origin[1] }) }
     } else if kind == "glow" {
         let gain = std.f64.max(0.0, p.num("intensity", 0.8)).to_f32()
         if gain > 0.0 { return .Bloom(Bloom { threshold: p.num("threshold", 0.0).to_f32(), blur: std.num.max(1, box_radius(p.num("radius", 40.0) * unit)), gain }) }
-    } else if read_warp(kind, p, unit, content) is .Some(w) {
+    } else if read_warp(kind, p, unit, content, origin) is .Some(w) {
         return .Warp(w)
     }
     .Nothing
@@ -881,6 +901,147 @@ pub fn apply_chain(mut img: Image, steps: Vec<EffectStep>) needs { std.tasks.Tas
     while (try left.pop()).ok() is .Some(under) {
         merge_images(mut under, img, Merge {})
         img = under
+    }
+}
+
+/// What it takes to run a chain on a part of a picture.
+pub struct ChainReach {
+    /// How far from a pixel the chain looks.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// It looks anywhere, so it needs the whole picture.
+    pub whole: bool = false
+    /// How far in the effects that take what is past the picture's edge as clear leave a mark.
+    pub rim_x: i64 = 0
+    pub rim_y: i64 = 0
+    /// It can make an opaque picture partly clear.
+    pub holes: bool = false
+    /// It ends in a mask or the like, which says where it shows.
+    pub cuts: bool = false
+}
+
+pub fn chain_reach(steps: Vec<EffectStep>) -> ChainReach {
+    let r = ChainReach {}
+    let depth: i64 = 0
+    let marks = false
+    for step in steps {
+        let before = (r.x, r.y)
+        match step {
+            .Nothing | .Tone(_) | .Lut(_) => ()
+            .Cover(_) => { r.cuts = r.cuts || depth == 0 }
+            .Blur(n) => {
+                r.x += 3 * n
+                r.y += 3 * n
+                marks = true
+            }
+            .Shadow(s) => {
+                r.x += 3 * s.blur + std.num.max(s.dx, 0 - s.dx)
+                r.y += 3 * s.blur + std.num.max(s.dy, 0 - s.dy)
+            }
+            .Bloom(b) => {
+                r.x += 3 * b.blur
+                r.y += 3 * b.blur
+            }
+            .Warp(w) => {
+                if w.kind is .Matte { r.cuts = r.cuts || depth == 0 }
+                let far = read_distance(w)
+                if far is .Some(d) {
+                    r.x += if d.0 > 0.0 { d.0.ceil().to_i64() + 1 } else { 0 }
+                    r.y += if d.1 > 0.0 { d.1.ceil().to_i64() + 1 } else { 0 }
+                } else {
+                    r.whole = true
+                }
+                marks = marks || w.kind is .Split || w.kind is .Streak || w.kind is .Wave || w.kind is .Glitch || w.kind is .Relief || w.kind is .Mosaic
+                r.holes = r.holes || far.is_none() || w.kind is .Halftone || w.kind is .Stipple || w.kind is .Outline
+            }
+            .Branch { .. } => { depth += 1 }
+            .Merge(m) => {
+                depth = std.num.max(0, depth - 1)
+                r.holes = r.holes || m.mode >= BEHIND
+                r.cuts = r.cuts || (depth == 0 && m.mode >= MASK && m.mode != REPLACE)
+            }
+        }
+        if marks {
+            r.rim_x += r.x - before.0
+            r.rim_y += r.y - before.1
+        }
+    }
+    r
+}
+
+/// A part of a picture. Past the edges it repeats the nearest pixels.
+pub fn cut_out(src: Image, b: Bounds) -> Image {
+    let out = Image.new(b.x1 - b.x0, b.y1 - b.y0)
+    if out.is_empty() || src.is_empty() { return out }
+    let from = clamp_i(b.x0, 0, src.w - 1)
+    let to = clamp_i(b.x1, from + 1, src.w)
+    let left = from - b.x0
+    for y in 0..out.h {
+        let row = src.at(0, clamp_i(b.y0 + y, 0, src.h - 1))
+        let first = out.at(0, y)
+        out.px.copy_from_slice(first + (left * 4).to_u64(), src.px, row + (from * 4).to_u64(), ((to - from) * 4).to_u64())
+        for c in 0..4u64 {
+            for x in 0..left { out.px[first + (x * 4).to_u64() + c] = src.px[row + (from * 4).to_u64() + c] }
+            for x in left + to - from..out.w { out.px[first + (x * 4).to_u64() + c] = src.px[row + ((to - 1) * 4).to_u64() + c] }
+        }
+    }
+    out
+}
+
+/// How a picture goes over another of the same scale, inside `area` of that.
+@derive(Copy)
+pub struct Lay {
+    pub area: Bounds
+    /// Where its corner is.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    /// How the matte cuts it, if there is one: MASK, CUT, MASK_LIGHT or CUT_LIGHT.
+    pub how: u32 = 0
+    /// A blend mode, or REPLACE to take the place of what is there.
+    pub join: Merge = Merge {}
+    /// Shows through what takes the place, where that is clear.
+    pub back: [u8; 4] = [0, 0, 0, 0]
+}
+
+/// Puts `over` on `dst` through a matte of the size of `dst`, or an empty one for none.
+pub fn lay_through(mut dst: Image, over: Image, matte: Image, l: Lay) needs { std.tasks.Tasks } {
+    if l.area.is_empty() || l.join.mix <= 0.0 { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows => lay_rows(mut rows, ci.to_i64() * chunk_rows, w, over, matte, l) })
+}
+
+@overflow(wrap)
+priv fn lay_rows(mut d: [u8], y_first: i64, w: i64, over: Image, matte: Image, l: Lay) {
+    let mode = blend_at(l.join.mode)
+    let replaces = l.join.mode == REPLACE
+    let count = d.len().to_i64() / (w * 4)
+    for r in 0..count {
+        let y = y_first + r
+        if y < l.area.y0 || y >= l.area.y1 { continue }
+        let i = ((r * w + l.area.x0) * 4).to_u64()
+        let s = over.at(l.area.x0 - l.x, y - l.y)
+        let m = ((y * w + l.area.x0) * 4).to_u64()
+        for _ in l.area.x0..l.area.x1 {
+            let k = l.join.mix
+            if l.how != 0 {
+                let cover = if l.how >= MASK_LIGHT { luma(matte.px[m].to_f32(), matte.px[m + 1].to_f32(), matte.px[m + 2].to_f32()) / 255.0 } else { matte.px[m + 3].to_f32() / 255.0 }
+                k *= if l.how == MASK || l.how == MASK_LIGHT { cover } else { 1.0 - cover }
+            }
+            if k > 0.0 {
+                if replaces {
+                    let clear = 1.0 - over.px[s + 3].to_f32() / 255.0
+                    for c in 0..4u64 { d[i + c] = to_byte((over.px[s + c].to_f32() + l.back[c].to_f32() * clear) * k + d[i + c].to_f32() * (1.0 - k)) }
+                } else if over.px[s + 3] > 0 {
+                    let q = k / 255.0
+                    blend_pixel(mut d, i, over.px[s].to_f32() * q, over.px[s + 1].to_f32() * q, over.px[s + 2].to_f32() * q, over.px[s + 3].to_f32() * q, mode)
+                }
+            }
+            i += 4
+            s += 4
+            m += 4
+        }
     }
 }
 

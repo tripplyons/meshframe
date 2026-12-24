@@ -342,6 +342,67 @@ test "adjustments change what is below them, where and when they say" {
     }
 }
 
+priv const REGIONS: str = r#"
+mf.project{width = 768, height = 352, fps = 10}
+local function page(s)
+  s:draw(function(g)
+    for i = 0, 50 do g:rect(i * 16, 0, 7, g.h, i % 3 == 0 and '#c40' or '#08c') end
+    for i = 0, 12 do g:circle(i * 60, 40 + i * 24, 14, '#fe8') end
+  end)
+end
+local still = {grain = {speed = 0, amount = 0.4}, glitch = {speed = 0}, blur = {radius = 9}, matte = {progress = 0.5}, displace = {size = 40}}
+for _, kind in ipairs{KINDS} do
+  for _, part in ipairs{true, false} do
+    mf.scene({duration = 1, color = '#123', camera = false}, function(s)
+      page(s)
+      local fx = {type = kind}
+      for k, v in pairs(still[kind] or {}) do fx[k] = v end
+      s:adjust({fx}, {matte = part and function(m) m:rect{x = 41, y = 23, w = 200, h = 120} end or nil})
+    end)
+  end
+end
+-- One color stays one color up to the edges of the frame.
+mf.scene({duration = 1, color = '#468', background = false, camera = false}, function(s)
+  s:rect{w = 800, h = 400, fill = '#468'}
+  s:adjust({{type = 'chromatic', amount = 9}, {type = 'blur', radius = 12}, {type = 'relief', from = 'light'}, {type = 'pixelate', size = 50}, {type = 'motion_blur'}, {type = 'wave'}})
+end)
+-- What bends in a group that is clear leaves nothing behind where it was.
+mf.scene({duration = 1, color = '#000', camera = false}, function(s)
+  s:group({effects = {{type = 'brightness_contrast'}}}, function(g)
+    g:rect{x = -200, w = 100, h = 100, fill = '#c00'}
+    g:adjust({{type = 'transform', x = 300}})
+  end)
+end)
+"#
+
+test "an adjustment of a part draws there what it would draw anywhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let kinds: Vec<str> = []
+        // The rest only make sense in chains, or need a file.
+        for f in mf.model.effect_specs(.Video) { if f.kind != "branch" && f.kind != "merge" && f.kind != "lut" { kinds.push(f.kind.clone()) } }
+        let r = build_text(mut s, REGIONS.replace("KINDS", "'${std.text.join(kinds, "', '")}'"))
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        for i in 0..kinds.len() {
+            let part = s.render_frame(i.to_f64() * 2.0 + 0.5, 768, 352)
+            let all = s.render_frame(i.to_f64() * 2.0 + 1.5, 768, 352)
+            let far: i64 = 0
+            for y in 141i64..257 { for x in 327i64..523 { for c in 0..3u64 { if (part.px[part.at(x, y) + c].to_i64() - all.px[all.at(x, y) + c].to_i64()).abs() > 3 { far += 1 } } } }
+            assert "${kinds[i]} ${far * 200 <= 116 * 196 * 3}" == "${kinds[i]} true"
+            // Threshold is for the CPU alone, and noise may round the other way.
+            if kinds[i] != "threshold" { assert "${kinds[i]} ${same_on_gpu(mut s, i.to_f64() * 2.0 + 0.5, part)}" == "${kinds[i]} true" }
+        }
+        let after = kinds.len().to_f64() * 2.0
+        let even = s.render_frame(after + 0.5, 768, 352)
+        for i in 0..even.px.len() { assert (even.px[i].to_i64() - even.px[i % 4].to_i64()).abs() <= 2 }
+        assert even.px[2] == 136 && same_on_gpu(mut s, after + 0.5, even)
+        let bent = s.render_frame(after + 1.5, 768, 352)
+        assert bent.px[bent.at(184, 176)] == 0 && bent.px[bent.at(484, 176)] == 204
+        assert same_on_gpu(mut s, after + 1.5, bent)
+        s.close()
+    }
+}
+
 /// Whether the GPU, if there is one, draws a frame like the CPU did.
 priv fn same_on_gpu(mut s: Session, t: f64, cpu: mf.render.Image) -> bool needs { mf.native.Machine } {
     let frame = s.frames.begin(mut s.evaluator, mut s.cache, [t], cpu.w, cpu.h)

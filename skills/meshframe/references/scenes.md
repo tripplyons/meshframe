@@ -234,7 +234,9 @@ s:adjust({{type = 'lens', radius = 260, zoom = 1.7}}, {x = x, matte = function(m
 s:adjust({{type = 'blur', radius = 14}}, {enter = 'up', matte = function(m) m:rect{w = 900, h = 400, radius = 40} end})   -- frosted glass
 ```
 
-The effects measure from its `x`, `y`, and here the matte moves with it. In a group with effects or a matte of
+The effects measure from its `x`, `y`, and here the matte moves with it. A small matte also costs less, since
+only what it shows is drawn. What the chain makes replaces the picture below, so what it moves leaves nothing
+behind. In a group with effects or a matte of
 its own, it changes only what is in that group.
 
 ## Text

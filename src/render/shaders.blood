@@ -150,9 +150,32 @@ kernel void merge_image(device uchar4* under [[buffer(0)]], device const uchar4*
     under[index] = pack(c);
 }
 kernel void copy_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant uint4& p [[buffer(2)]],
-                       uint2 tid [[thread_position_in_grid]]) {
-    uint2 xy = tid + corner(p.z);
-    dst[xy.y * p.x + xy.x] = src[xy.y * p.x + xy.x];
+                       constant int2& from [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(p.y);
+    int2 at = clamp(int2(xy) + from, 0, int2(p.zw) - 1);
+    dst[xy.y * p.x + xy.x] = src[at.y * p.z + at.x];
+}
+// Puts a picture over another through a matte. See lay_through in compositor.blood.
+struct LayParams {
+    uint4 sizes;
+    int4 at;
+    float4 back;
+    float4 props;
+};
+kernel void lay_image(device uchar4* dst [[buffer(0)]], device const uchar4* over [[buffer(1)]], device const uchar4* matte [[buffer(2)]],
+                      constant LayParams& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
+    int2 at = int2(xy) + p.at.xy;
+    uint index = at.y * p.sizes.x + at.x, mode = p.sizes.z, how = p.sizes.w;
+    float k = p.props.x;
+    if (how != 0) {
+        float4 m = unpack(matte[index]);
+        float cover = how >= 37 ? dot(m.rgb, float3(0.2126f, 0.7152f, 0.0722f)) : m.a;
+        k *= how == 34 || how == 37 ? cover : 1 - cover;
+    }
+    if (k <= 0) return;
+    float4 s = unpack(over[(at.y - p.at.w) * p.sizes.y + at.x - p.at.z]), d = unpack(dst[index]);
+    if (mode == 36) dst[index] = pack(mix(d, s + p.back * (1 - s.a), k));
+    else if (s.a > 0) dst[index] = pack(blend(s * k, d, mode));
 }
 // Motion blur: adds a moment to a frame's sum, or starts the sum with it.
 kernel void expose_image(device const uchar4* src [[buffer(0)]], device ushort4* sum [[buffer(1)]], constant uint4& p [[buffer(2)]],
@@ -336,6 +359,8 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
         if (raw.a != 0) {
             float a = float(raw.a) / 255.0f;
             uint seed = as_type<uint>(p.p0.y);
+            xy += as_type<uint2>(p.p1.xy);
+            pos += float2(as_type<int2>(p.p1.xy));
             float n = filmGrain(pos, xy, p.p0.z, seed);
             float3 noise = p.p0.w > 0 ? mix(float3(n), float3(n, filmGrain(pos, xy, p.p0.z, seed + 101), filmGrain(pos, xy, p.p0.z, seed + 202)), p.p0.w) : float3(n);
             float3 c = float3(raw.rgb) / 255.0f / a + noise * p.p0.x;
@@ -820,7 +845,7 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
         }
         c /= n;
     } else if (kind == 3) {
-        uint row = uint(floor(float(xy.y) / p[2])), moment = uint(p[1]);
+        uint row = uint(int(floor((float(xy.y) + p[3]) / p[2]))), moment = uint(p[1]);
         float dx = hash01(row, moment, 1) < 0.45f ? (hash01(row, moment, 2) * 2 - 1) * p[0] : 0.0f;
         c = splitAt(src, w.sizes, at - float2(dx, 0), float2(p[0] * 0.2f, 0));
     } else if (kind == 4) {
@@ -830,9 +855,9 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
     } else if (kind == 7) {
         c = float4(src[xy.y * w.sizes.x + xy.x]) * matteAt(p, at);
     } else if (kind == 8) {
-        float2 turn = float2(p[1], p[2]), d = float2(dot(at, turn), at.y * turn.x - at.x * turn.y) / p[0];
+        float2 turn = float2(p[1], p[2]), start = float2(p[9], p[10]), q = at + start, d = float2(dot(q, turn), q.y * turn.x - q.x * turn.y) / p[0];
         float2 mid = (floor(d) + 0.5f) * p[0];
-        float4 v = readAt(src, w.sizes, clamp(float2(mid.x * turn.x - mid.y * turn.y, mid.x * turn.y + mid.y * turn.x), 0.5f, float2(w.sizes.xy) - 0.5f));
+        float4 v = readAt(src, w.sizes, clamp(float2(mid.x * turn.x - mid.y * turn.y, mid.x * turn.y + mid.y * turn.x) - start, 0.5f, float2(w.sizes.xy) - 0.5f));
         float t = v.a / 255.0f, tall = max(v.a, 0.001f);
         float3 ink = v.rgb / tall;
         if (p[3] != 0) {
@@ -843,7 +868,7 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
         c = mix(float4(src[xy.y * w.sizes.x + xy.x]), float4(ink, 1) * cov * 255.0f, p[8]);
     } else if (kind == 9) {
         float4 v = float4(src[xy.y * w.sizes.x + xy.x]);
-        c = v * (grained(v.a / 255.0f, at, p[0], p[1], 7 + uint(p[2]) * 64) * 255.0f / max(v.a, 0.001f));
+        c = v * (grained(v.a / 255.0f, at + float2(p[3], p[4]), p[0], p[1], 7 + uint(p[2]) * 64) * 255.0f / max(v.a, 0.001f));
     } else if (kind >= 10) {
         c = movedAt(src, w, kind, xy);
     } else {

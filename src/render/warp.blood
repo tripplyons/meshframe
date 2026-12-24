@@ -9,7 +9,7 @@ pub enum WarpKind {
     Streak
     /// The mean of p3 samples toward (p0, p1), reaching p2 of the way.
     Zoom
-    /// Bands p2 high jump sideways by up to p0, for moment p1.
+    /// Bands p2 high jump sideways by up to p0, for moment p1. p3 is how far down the image starts.
     Glitch
     /// Squares p0 wide.
     Mosaic
@@ -23,9 +23,9 @@ pub enum WarpKind {
     Matte
     /// Dots p0 apart, on lines turned by the angle with cosine p1 and sine p2, as large as the
     /// layer is opaque, or, with p3 set, as it is dark. Then p4 to p6 are the ink. p7 is how many
-    /// pixels wide the edges are, p8 how much of the layer they replace.
+    /// pixels wide the edges are, p8 how much of the layer they replace, and p9 and p10 where the image starts.
     Halftone
-    /// Grain p0 wide and p1 strong where the layer is partly clear, from seed p2.
+    /// Grain p0 wide and p1 strong where the layer is partly clear, from seed p2. p3 and p4 are where the image starts.
     Stipple
     /// Reads (x p0 + y p1 + p4, x p2 + y p3 + p5).
     Move
@@ -194,12 +194,39 @@ pub fn move_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> (
     }
 }
 
-/// Reads a warp's settings. Its middle is that of `content`. None when it changes nothing.
-pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> Option<Warp> {
+/// How far across and down a warp's pixels are from where it reads them. None when that is anywhere.
+fn read_distance(w: Warp) -> Option<(f64, f64)> {
+    let a = w.p[0].to_f64().abs()
+    let b = w.p[1].to_f64().abs()
+    let n = w.p[2].to_f64().abs()
+    match w.kind {
+        .Split | .Relief => .Some((a, b))
+        .Streak => .Some((a / 2.0, b / 2.0))
+        .Glitch => .Some((a * 1.2, 0.0))
+        .Wave => .Some((a, 0.0))
+        .Extrude => .Some((a * n, b * n))
+        .Mosaic | .Halftone | .Outline | .Displace => .Some((a, a))
+        .Glass => .Some((w.p[4].to_f64().abs() * 1.5, w.p[4].to_f64().abs() * 1.5))
+        .Lens => {
+            let far = n * (w.p[3].to_f64() - 1.0).abs()
+            .Some((far, far))
+        }
+        .Ripple => .Some((n, n))
+        .Twist => .Some((2.0 * n, 2.0 * n))
+        .Matte | .Stipple => .Some((0.0, 0.0))
+        .Zoom | .Tilt | .Move | .Echo | .Mirror => .None
+    }
+}
+
+/// Reads a warp's settings. Its middle is that of `content`, and the image starts at `origin` in the
+/// whole picture. None when it changes nothing.
+pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, origin: [i64; 2]) -> Option<Warp> {
     let bw = content.w
     let bh = content.h
     let cx = (content.x + bw / 2.0).to_f32()
     let cy = (content.y + bh / 2.0).to_f32()
+    let ox = origin[0].to_f32()
+    let oy = origin[1].to_f32()
     if kind == "chromatic" {
         let amount = p.num("amount", 6.0) * unit
         if amount == 0.0 { return .None }
@@ -225,7 +252,7 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> 
         let amount = p.num("amount", 40.0) * unit
         if amount == 0.0 { return .None }
         let band = std.f64.max(1.0, (p.num("band", 24.0) * unit).round())
-        return .Some(warp(.Glitch, [amount.to_f32(), p.num("moment", 0.0).to_f32(), band.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        return .Some(warp(.Glitch, [amount.to_f32(), p.num("moment", 0.0).to_f32(), band.to_f32(), oy, 0.0, 0.0, 0.0, 0.0, 0.0]))
     }
     if kind == "pixelate" {
         let size = p.num("size", 16.0) * unit
@@ -249,14 +276,14 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox) -> 
         let a = p.num("angle", 45.0) * std.f64.PI / 180.0
         let ink = p.color("color", mf.core.Color.gray(0.0))
         let dark: f32 = if p.text("tone") == "dark" { 1.0 } else { 0.0 }
-        return .Some(warp(.Halftone, [std.f64.max(2.0, p.num("size", 14.0) * unit).to_f32(), a.cos().to_f32(), a.sin().to_f32(), dark, ink.r, ink.g, ink.b, std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * p.num("size", 14.0) * unit).to_f32(), mf.core.clamp(p.num("strength", 1.0), 0.0, 1.0).to_f32()]))
+        return .Some(warp(.Halftone, [std.f64.max(2.0, p.num("size", 14.0) * unit).to_f32(), a.cos().to_f32(), a.sin().to_f32(), dark, ink.r, ink.g, ink.b, std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * p.num("size", 14.0) * unit).to_f32(), mf.core.clamp(p.num("strength", 1.0), 0.0, 1.0).to_f32()], ox, oy))
     }
-    if kind == "stipple" { return .Some(warp(.Stipple, [std.f64.max(1.0, p.num("size", 1.5) * unit).to_f32(), p.num("strength", 0.35).to_f32(), p.num("seed", 0.0).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])) }
+    if kind == "stipple" { return .Some(warp(.Stipple, [std.f64.max(1.0, p.num("size", 1.5) * unit).to_f32(), p.num("strength", 0.35).to_f32(), p.num("seed", 0.0).to_f32(), ox, oy, 0.0, 0.0, 0.0, 0.0])) }
     if kind == "wave" {
         let amount = p.num("amount", 10.0) * unit
         if amount == 0.0 { return .None }
         let length = std.f64.max(1.0, p.num("length", 200.0) * unit)
-        return .Some(warp(.Wave, [amount.to_f32(), length.to_f32(), p.num("phase", 0.0).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        return .Some(warp(.Wave, [amount.to_f32(), length.to_f32(), (p.num("phase", 0.0) + origin[1].to_f64() / length).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
     }
     if kind == "tilt" {
         let x = p.num("x", 0.0)
@@ -359,7 +386,7 @@ fn hash01(x: u32, y: u32, z: u32) -> f32 {
 @inline
 fn film_grain(x: i64, y: i64, size: f32, seed: u32) -> f32 {
     if size > 1.0 { return (fine_grain(x.to_f32() + 0.5, y.to_f32() + 0.5, size, seed) - 0.5) * 3.0 }
-    hash01(x.to_u32(), y.to_u32(), seed) * 2.0 - 1.0
+    hash01((x & 0xffffffff).to_u32(), (y & 0xffffffff).to_u32(), seed) * 2.0 - 1.0
 }
 
 /// The layer at a point, in 0..255, clear outside.
@@ -534,7 +561,7 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
             [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]
         }
         .Glitch => {
-            let row = (py.to_f32() / p[2]).floor().to_u32()
+            let row = cell_word((py.to_f32() + p[3]) / p[2])
             let moment = p[1].to_u32()
             let on = hash01(row, moment, 1) < 0.45
             let dx = if on { (hash01(row, moment, 2) * 2.0 - 1.0) * p[0] } else { 0.0 }
@@ -549,12 +576,14 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
             [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
         .Halftone => {
-            let u = (x * p[1] + y * p[2]) / p[0]
-            let v = (y * p[1] - x * p[2]) / p[0]
+            let gx = x + p[9]
+            let gy = y + p[10]
+            let u = (gx * p[1] + gy * p[2]) / p[0]
+            let v = (gy * p[1] - gx * p[2]) / p[0]
             let mu = (u.floor() + 0.5) * p[0]
             let mv = (v.floor() + 0.5) * p[0]
             // Cells that start past the edge take the edge's color.
-            let c = read_at(s, clamp32(mu * p[1] - mv * p[2], 0.5, s.w.to_f32() - 0.5), clamp32(mu * p[2] + mv * p[1], 0.5, s.h.to_f32() - 0.5))
+            let c = read_at(s, clamp32(mu * p[1] - mv * p[2] - p[9], 0.5, s.w.to_f32() - 0.5), clamp32(mu * p[2] + mv * p[1] - p[10], 0.5, s.h.to_f32() - 0.5))
             let t = c[3] / 255.0
             let a = std.f32.max(c[3], 0.001)
             let ink: [f32; 3] = [c[0] / a, c[1] / a, c[2] / a]
@@ -569,7 +598,7 @@ priv fn warp_pixel(s: Image, w: Warp, px: i64, py: i64) -> [f32; 4] {
         }
         .Stipple => {
             let v = texel(s, px, py)
-            let k = grained(v[3] / 255.0, x, y, p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
+            let k = grained(v[3] / 255.0, x + p[3], y + p[4], p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
             [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
         .Move => read_at(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5])

@@ -114,10 +114,11 @@ priv const GROUP: u64 = 22
 priv const LUT: u64 = 23
 priv const EXPOSE: u64 = 24
 priv const DEVELOP: u64 = 25
-priv const KERNELS: [str; 26] = [
+priv const LAY: u64 = 26
+priv const KERNELS: [str; 27] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
     "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
-    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image",
+    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image",
 ]
 
 // Metal itself.
@@ -427,7 +428,7 @@ pub fn Gpu.supports(mut g: Gpu, step: EffectStep) -> bool needs { mf.native.Meta
 pub fn Gpu.duplicate(mut g: Gpu, s: Surface) -> Surface needs { mf.native.Metal } {
     let .Some(out) = g.scratch(s.w, s.h) else { return s }
     let b = g.clear_around(out, s.ink)
-    g.run(COPY, [s, out], [[word(s.w), word(s.h), corner(b), 0]], (b.x1 - b.x0, b.y1 - b.y0), .None)
+    g.run(COPY, [s, out], [[word(s.w), corner(b), word(s.w), word(s.h)], [0, 0]], (b.x1 - b.x0, b.y1 - b.y0), .None)
     out.inked(s.ink)
 }
 
@@ -436,6 +437,24 @@ priv fn Gpu.clear_around(mut g: Gpu, s: Surface, ink: Reach) -> Bounds needs { m
     let b = s.inked(ink).span()
     if b.x0 > 0 || b.y0 > 0 || b.x1 < s.w || b.y1 < s.h { g.fill(s, [0, 0, 0, 0]) }
     b
+}
+
+/// A copy of a part of a surface. Past the edges it repeats the nearest pixels.
+pub fn Gpu.cut_out(mut g: Gpu, s: Surface, b: Bounds) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch(b.x1 - b.x0, b.y1 - b.y0) else { return s }
+    g.run(COPY, [s, out], [[word(out.w), 0, word(s.w), word(s.h)], [word(b.x0), word(b.y0)]], (out.w, out.h), .None)
+    out
+}
+
+/// Puts a surface over another through a matte of the other's size.
+pub fn Gpu.lay_through(mut g: Gpu, dst: Surface, over: Surface, matte: Option<Surface>, l: Lay) needs { mf.native.Metal } {
+    let b = l.area
+    if b.is_empty() || l.join.mix <= 0.0 { return }
+    let p: Vec<u32> = [
+        word(dst.w), word(over.w), l.join.mode, if matte.is_some() { l.how } else { 0 }, word(b.x0), word(b.y0), word(l.x), word(l.y),
+        channel(l.back, 0), channel(l.back, 1), channel(l.back, 2), channel(l.back, 3), bits(l.join.mix), 0, 0, 0,
+    ]
+    g.run(LAY, [dst, over, matte ?? over], [p], (b.x1 - b.x0, b.y1 - b.y0), .None)
 }
 
 /// Joins a branch with the surface it left, in place of that.
@@ -517,7 +536,7 @@ priv fn tone_words(t: Tone) -> Vec<u32> {
         .Tint { r, g, b, amount } => [4, bits(amount), 0, 0, 0, 0, 0, 0, 0, bits(r), bits(g), bits(b), 0]
         .Vignette { cx, cy, max, inner, amount } => [5, bits(amount), bits(inner), bits(max), 0, bits(cx), bits(cy), 0, 0, 0, 0, 0, 0]
         .Threshold(level) => [6, bits(level), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-        .Grain { amount, seed, size, color } => [9, bits(amount), seed, bits(size), bits(color), 0, 0, 0, 0, 0, 0, 0, 0]
+        .Grain { amount, seed, size, color, x, y } => [9, bits(amount), seed, bits(size), bits(color), word(x), word(y), 0, 0, 0, 0, 0, 0]
         .Fill { r, g, b, amount } => [10, bits(amount), 0, 0, 0, 0, 0, 0, 0, bits(r), bits(g), bits(b), 0]
         .Posterize(steps) => [11, bits(steps), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         .Map { dark, mid, light, at, amount } => [
