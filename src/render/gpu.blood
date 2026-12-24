@@ -87,6 +87,10 @@ priv const MAX_PLAIN_BOX: i64 = 32
 /// `setBytes` takes 4 KiB, which is this many color effects.
 priv const MAX_BATCH: u64 = 64
 
+/// Figures in one pass, and the numbers for each: its bounds, then its own.
+priv const MAX_FIGURES: u64 = 256
+priv const FIGURE_WORDS: u64 = 36
+
 priv const FILL: u64 = 0
 priv const DRAW: u64 = 1
 priv const SOLID: u64 = 2
@@ -106,7 +110,7 @@ priv const GLOW: u64 = 15
 priv const BLOOM_LIGHT: u64 = 16
 priv const BLOOM_ADD: u64 = 17
 priv const WARP: u64 = 18
-priv const FIGURE: u64 = 19
+priv const FIGURES: u64 = 19
 priv const MERGE: u64 = 20
 priv const COPY: u64 = 21
 priv const GROUP: u64 = 22
@@ -115,7 +119,7 @@ priv const EXPOSE: u64 = 24
 priv const DEVELOP: u64 = 25
 priv const KERNELS: [str; 26] = [
     "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows", "blur_rows_wide", "blur_rows_large",
-    "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figure",
+    "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
     "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image",
 ]
 
@@ -660,9 +664,13 @@ pub enum GpuShape {
     Drawn { image: Image, x: i64, y: i64 }
 }
 
-/// Whether the GPU runs every effect of these shapes.
+/// Whether the GPU draws all of these shapes and runs their effects.
 pub fn Gpu.takes(mut g: Gpu, shapes: Vec<GpuShape>) -> bool needs { mf.native.Metal } {
     for shape in shapes {
+        if shape is .Figure { .. } {
+            let .Some(p) = g.pipeline(FIGURES) else { return false }
+            if p.threads < 256 { return false }
+        }
         let .Group { shapes: inner, steps, .. } = shape else { continue }
         for step in steps { if !g.supports(step) { return false } }
         if !g.takes(inner) { return false }
@@ -878,8 +886,19 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
     }
     g.fill(dst, color)
     let ink = if color[3] > 0 { dst.ink } else { Reach.new() }
+    // Figures next to each other share a pass over the pixels.
+    let run: Vec<u32> = []
+    let around = Reach.new()
     for shape in shapes[first..] {
         ink = ink.with(shape.reach(w, h))
+        if shape is .Figure { at, figure } {
+            for v in [at.x0, at.y0, at.x1, at.y1] { run.push(word(v)) }
+            for v in figure.p { run.push(bits(v)) }
+            around = around.with(at.reach())
+            if run.len() == MAX_FIGURES * FIGURE_WORDS { g.draw_figures(dst, mut run, mut around) }
+            continue
+        }
+        g.draw_figures(dst, mut run, mut around)
         match shape {
             .Clear(_) => ()
             .Box { at, edges: e, color: c } => {
@@ -903,11 +922,7 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
                 let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0), bits(x), bits(y), bits(1.0 / (r * r)), 0, bits(c.r), bits(c.g), bits(c.b), bits(c.a)]
                 g.run(GLOW, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
             }
-            .Figure { at, figure } => {
-                let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0)]
-                for v in figure.p { words.push(bits(v)) }
-                g.run(FIGURE, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
-            }
+            .Figure { .. } => ()
             .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
                 let .Some(drawn) = g.rasterize(inner, gw, gh) else { continue }
                 let made = g.apply_effects(drawn, steps)
@@ -933,7 +948,29 @@ pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, w: i64, h: i64) -> Optio
             }
         }
     }
+    g.draw_figures(dst, mut run, mut around)
     .Some(dst.inked(ink))
+}
+
+/// Draws a run of figures, whose pixels are all in `around`, and empties it.
+priv fn Gpu.draw_figures(mut g: Gpu, dst: Surface, mut run: Vec<u32>, mut around: Reach) needs { mf.native.Metal, mf.native.Mem } {
+    if run.is_empty() { return }
+    let count = run.len() / FIGURE_WORDS
+    let bytes = std.bytes.Bytes.with_capacity(run.len() * 4)
+    for v in run { bytes.push_u32_le(v) }
+    // They are too large for `setBytes`. One size for all lets the buffers be used again.
+    if g.allocate((MAX_FIGURES * FIGURE_WORDS).to_i64(), 1) is .Some(list) {
+        mf.native.Mem.copy_in(mf.native.Metal.contents(list.buffer), bytes.view_of(), bytes.len())
+        let x0 = around.x0.to_i64()
+        let y0 = around.y0.to_i64()
+        let x1 = around.x1.to_i64()
+        let y1 = around.y1.to_i64()
+        let p: Vec<u32> = [word(dst.w), word(dst.h), count.to_u32(), 0, word(x0), word(y0), word(x1), word(y1)]
+        g.run(FIGURES, [dst, list], [p], ((x1 - x0 + 15) / 16, (y1 - y0 + 15) / 16), .Some((16, 16)))
+        g.retire(list)
+    }
+    run = []
+    around = Reach.new()
 }
 
 /// Fills a convex polygon. Pixels inside the largest circle around its middle are full and those

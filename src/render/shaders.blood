@@ -560,13 +560,10 @@ float textureAt(float kind, float t, float2 d, float size, float2 turn, uint see
     return mix(t, clamp(k / edge + 0.5f, 0.0f, 1.0f) * clamp(t * size, 0.0f, 1.0f), strength);
 }
 struct FigureParams {
-    uint4 sizes;
+    int4 bounds;
     float p[32];
 };
-kernel void raster_figure(device uchar4* dst [[buffer(0)]], constant FigureParams& f [[buffer(1)]],
-                          uint2 xy [[thread_position_in_grid]]) {
-    constant float* p = f.p;
-    uint2 pos = xy + f.sizes.zw;
+uchar4 figureOver(uchar4 under, constant float* p, uint2 pos) {
     float2 at = float2(pos) + 0.5f, d = at - float2(p[0], p[1]);
     float2 q = float2(d.x * p[4] + d.y * p[5], abs(d.y * p[4] - d.x * p[5]));
     float away;
@@ -583,13 +580,37 @@ kernel void raster_figure(device uchar4* dst [[buffer(0)]], constant FigureParam
     float cov = clamp(0.5f - away / p[30], 0.0f, 1.0f);
     if (p[30] > 1) cov = cov * cov * (3 - 2 * cov);
     cov *= clamp(0.5f - cut, 0.0f, 1.0f);
-    if (cov <= 0) return;
+    if (cov <= 0) return under;
     float k = textureAt(p[23], clamp(d.x * p[20] + d.y * p[21] + p[22], 0.0f, 1.0f), d, p[24], float2(p[25], p[26]), uint(p[27]), p[28], p[29]);
     float4 from = float4(float3(p[12], p[13], p[14]) * p[15], p[15]), to = float4(float3(p[16], p[17], p[18]) * p[19], p[19]);
     float4 c = mix(from, to, k) * cov;
-    uint index = pos.y * f.sizes.x + pos.x;
     float n = p[23] < 1.5f ? dither(pos) : 0.0f;
-    dst[index] = uchar4(clamp(c * 255.0f + float4(dst[index]) * (1.0f - c.a) + float4(float3(n), 0) + 0.5f, 0.0f, 255.0f));
+    return uchar4(clamp(c * 255.0f + float4(under) * (1.0f - c.a) + float4(float3(n), 0) + 0.5f, 0.0f, 255.0f));
+}
+// Draws up to 256 figures in their order. Each tile of 16 x 16 pixels first finds those that touch it.
+kernel void raster_figures(device uchar4* dst [[buffer(0)]], constant FigureParams* figures [[buffer(1)]], constant int4* p [[buffer(2)]],
+                           uint2 tid [[thread_position_in_threadgroup]], uint i [[thread_index_in_threadgroup]],
+                           uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint near[8];
+    int4 area = p[1];
+    int2 tile = area.xy + int2(group) * 16, pos = tile + int2(tid);
+    if (i < 8) atomic_store_explicit(&near[i], 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(i) < p[0].z) {
+        int4 b = figures[i].bounds;
+        if (all(b.xy < tile + 16) && all(b.zw > tile)) atomic_fetch_or_explicit(&near[i / 32], 1u << (i % 32), memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (any(pos >= area.zw)) return;
+    uint index = uint(pos.y) * uint(p[0].x) + uint(pos.x);
+    uchar4 first = dst[index], c = first;
+    for (uint word = 0; word < 8; ++word) {
+        for (uint left = atomic_load_explicit(&near[word], memory_order_relaxed); left != 0; left &= left - 1) {
+            constant FigureParams& f = figures[word * 32 + ctz(left)];
+            if (all(pos >= f.bounds.xy) && all(pos < f.bounds.zw)) c = figureOver(c, f.p, uint2(pos));
+        }
+    }
+    if (any(c != first)) dst[index] = c;
 }
 
 struct BloomParams {
