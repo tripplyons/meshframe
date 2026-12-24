@@ -229,8 +229,10 @@ void mf_vdec_take(VideoDec *d) {
 }
 
 void mf_vdec_seek(VideoDec *d, int64_t ts) {
-    // FFmpeg cannot seek in animated WebP, so start again there.
-    if (!strcmp(d->fmt->iformat->name, "webp_anim") || av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
+    // FFmpeg cannot seek in animated WebP, and finds nothing more in a JPEG or TGA it has read once, so
+    // start again there.
+    if (!strcmp(d->fmt->iformat->name, "webp_anim") || is_still(d->fmt, d->fmt->streams[d->stream]) ||
+        av_seek_frame(d->fmt, d->stream, ts, AVSEEK_FLAG_BACKWARD) < 0) {
         char err[64];
         AVFormatContext *again = open_input(d->fmt->url, d->fps, err, sizeof err);
         if (again) {
