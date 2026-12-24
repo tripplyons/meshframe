@@ -1,0 +1,204 @@
+/// The elements of an SVG file, with their attributes and style rules.
+namespace mf.render
+
+/// Attributes sorted by name.
+struct Attrs { names: Vec<str>, values: Vec<str> }
+
+fn Attrs.new() -> Attrs { Attrs { names: [], values: [] } }
+
+fn Attrs.set(mut a: Attrs, name: str, value: str) {
+    let i: u64 = 0
+    while i < a.names.len() && a.names[i] < name { i += 1 }
+    if i < a.names.len() && a.names[i] == name {
+        a.values[i] = value.clone()
+    } else {
+        let _ = try a.names.insert(i, name.clone())
+        let _ = try a.values.insert(i, value.clone())
+    }
+}
+
+fn Attrs.get(a: Attrs, name: str) -> Option<str> {
+    for i in 0..a.names.len() { if a.names[i] == name { return .Some(a.values[i].clone()) } }
+    .None
+}
+
+fn Attrs.num(a: Attrs, name: str, fallback: f64) -> f64 fails { PathError } {
+    match a.get(name) {
+        .Some(s) => svg_scalar(s)?
+        .None => fallback
+    }
+}
+
+struct SvgNode {
+    tag: str
+    attrs: Attrs
+    /// The `style` attribute.
+    style: str
+    /// Only that of a style element, or of a "#text" node inside a text.
+    text: str
+    children: Vec<SvgNode>
+}
+
+/// Splits `style` into attributes, which win over the element's own.
+priv fn apply_style(mut a: Attrs, style: str) fails { PathError } {
+    for part in style.split(";") {
+        match (try part.find(":")).ok() {
+            .Some(k) => a.set(part[0..k].trim(), part[k + 1..].trim())
+            .None => { if !part.trim().is_empty() { fail path_error("invalid SVG style") } }
+        }
+    }
+}
+
+/// The most elements a file may have, and may draw once `use` has copied some.
+priv const MAX_NODES: u64 = 16384
+
+priv fn add_node(mut stack: Vec<SvgNode>, mut root: Option<SvgNode>, move node: SvgNode) fails { PathError } {
+    if stack.is_empty() {
+        if root.is_some() { fail path_error("invalid SVG XML") }
+        root = .Some(node)
+        return
+    }
+    let top = stack.len() - 1
+    stack[top].children.push(node)
+}
+
+priv fn read_xml(source: str) -> SvgNode fails { PathError } {
+    let s = xml.Scanner.new()
+    s.push(source)
+    s.finish()
+    let stack: Vec<SvgNode> = []
+    let root: Option<SvgNode> = .None
+    let count: u64 = 0
+    loop {
+        let step = try { s.next()? } catch { _ => fail path_error("invalid SVG XML") }
+        let .Token(token) = step else { break }
+        let buf = s.buffer()
+        match token.kind {
+            // A document type may only name one: its own entities could grow without end.
+            .Declaration => { if std.text.from_utf8_lossy(token.content(buf)).contains("[") { fail path_error("SVG document types with definitions are unsupported") } }
+            .StartTag | .EmptyTag => {
+                if stack.len() > 65 { fail path_error("SVG nesting exceeds 64") }
+                count += 1
+                if count > MAX_NODES { fail path_error("SVG has too many elements") }
+                // Editors keep their own data under names with a prefix.
+                let foreign = !token.prefix(buf).is_empty() && std.text.from_utf8_lossy(token.prefix(buf)) != "svg"
+                let node = SvgNode { tag: if foreign { "" } else { std.text.from_utf8_lossy(token.local(buf)) }, attrs: Attrs.new(), style: "", text: "", children: [] }
+                let it = token.attrs(buf)
+                while it.next(buf) is .Some(attr) {
+                    let whole = std.text.from_utf8_lossy(attr.qualified(buf))
+                    let name = if whole == "xlink:href" { "href" } else if whole == "xml:space" { "space" } else { whole }
+                    if name.contains(":") { continue }
+                    if name == "style" { node.style = attr.value(buf) } else { node.attrs.set(name, attr.value(buf)) }
+                }
+                if token.kind is .StartTag { stack.push(node) } else { add_node(mut stack, mut root, node)? }
+            }
+            .EndTag => {
+                let name = std.text.from_utf8_lossy(token.local(buf))
+                let node = try { stack.pop()? } catch { std.NotFound { .. } => fail path_error("invalid SVG XML") }
+                if node.tag != name && !node.tag.is_empty() { fail path_error("invalid SVG XML") }
+                add_node(mut stack, mut root, node)?
+            }
+            .Text | .Cdata => {
+                if !stack.is_empty() {
+                    let top = stack.len() - 1
+                    if stack[top].tag == "style" { stack[top].text.push(std.text.from_utf8_lossy(token.content(buf))) }
+                    let within = stack[top].tag == "tspan" || stack[top].tag == "a"
+                    if stack[top].tag == "text" || (within && stack.len() > 1) {
+                        count += 1
+                        if count > MAX_NODES { fail path_error("SVG has too many elements") }
+                        let words = if token.kind is .Text { xml.decode(token.content(buf)) } else { std.text.from_utf8_lossy(token.content(buf)) }
+                        stack[top].children.push(SvgNode { tag: "#text", attrs: Attrs.new(), style: "", text: words, children: [] })
+                    }
+                }
+            }
+            .Comment | .Pi => ()
+        }
+    }
+    if !stack.is_empty() { fail path_error("invalid SVG XML") }
+    match move root {
+        .Some(n) => n
+        .None => fail path_error("invalid SVG XML")
+    }
+}
+
+/// The element with an id.
+fn SvgNode.find(n: SvgNode, id: str) -> Option<view SvgNode> {
+    for i in 0..n.attrs.names.len() { if n.attrs.names[i] == "id" && n.attrs.values[i] == id { return .Some(n) } }
+    for i in 0..n.children.len() { if n.children[i].find(id) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// A rule of a style sheet for one simple selector: rank 0 is any element, 1 a tag, 2 a class, 3 an id.
+struct StyleRule { rank: u64, name: str, style: str }
+
+priv const MAX_RULES: u64 = 4096
+
+priv fn read_rules(source: str, mut out: Vec<StyleRule>) fails { PathError } {
+    let text = source.clone()
+    while (try text.find("/*")).ok() is .Some(from) {
+        let .Some(to) = (try text.find_from("*/", from + 2)).ok() else { fail path_error("invalid SVG style sheet") }
+        text = "${text[0..from]} ${text[to + 2..]}"
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let .Some(open) = (try text.find_from("{", i)).ok() else {
+            let rest = text[i..].trim()
+            if !rest.is_empty() && !rest.starts_with("@") { fail path_error("invalid SVG style sheet") }
+            return
+        }
+        let head = text[i..open].trim().clone()
+        // Rules such as @import end at a semicolon.
+        if head.starts_with("@") {
+            if (try head.find(";")).ok() is .Some(end) {
+                i = (try text.find_from(";", i)).ok() ?? (i + end)
+                i += 1
+                continue
+            }
+        }
+        let depth: u64 = 1
+        let end = open + 1
+        while end < text.len() {
+            if text.byte(end) == '{' { depth += 1 }
+            if text.byte(end) == '}' { depth -= 1 }
+            if depth == 0 { break }
+            end += 1
+        }
+        if depth != 0 { fail path_error("invalid SVG style sheet") }
+        i = end + 1
+        // Fonts, and pictures for other media.
+        if head.starts_with("@") { continue }
+        for part in head.split(",") {
+            let s = part.trim().clone()
+            let rank: u64 = if s == "*" { 0 } else if s.starts_with(".") { 2 } else if s.starts_with("#") { 3 } else { 1 }
+            let name = if rank > 1 { s[1..].clone() } else { s.clone() }
+            for k in 0..name.len() {
+                let c = name.byte(k)
+                if rank > 0 && !is_alpha(c) && !mf.core.is_digit(c) && c != '-' && c != '_' && c < 128 { fail path_error("unsupported SVG style selector: $s") }
+            }
+            if out.len() == MAX_RULES { fail path_error("SVG has too many style rules") }
+            out.push(StyleRule { rank, name, style: text[open + 1..end].clone() })
+        }
+    }
+}
+
+priv fn collect_rules(n: SvgNode, mut out: Vec<StyleRule>) fails { PathError } {
+    if n.tag == "style" { read_rules(n.text, mut out)? }
+    for c in n.children { collect_rules(c, mut out)? }
+}
+
+/// An element's attributes with what style sheets and its own style set.
+priv fn styled(rules: Vec<StyleRule>, n: SvgNode) -> Attrs fails { PathError } {
+    let a = n.attrs.clone()
+    if !rules.is_empty() {
+        let classes = split_words(a.get("class") ?? "")
+        let id = a.get("id") ?? ""
+        for rank in 0..4u64 {
+            for r in rules {
+                if r.rank != rank { continue }
+                if rank == 0 || (rank == 1 && r.name == n.tag) || (rank == 2 && classes.contains(r.name)) || (rank == 3 && r.name == id) { apply_style(mut a, r.style)? }
+            }
+        }
+    }
+    apply_style(mut a, n.style)?
+    a
+}

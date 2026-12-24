@@ -1,0 +1,417 @@
+/// Paths: SVG path data, basic shapes, dashes, and points along a path.
+namespace mf.render
+
+@derive(Copy, Eq, Show)
+pub struct PathPoint {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Eq, Show)
+pub struct Contour {
+    pub points: Vec<PathPoint>
+    pub closed: bool
+}
+
+/// Curves are flattened to polylines when parsed.
+@derive(Eq, Show)
+pub struct VectorPath { pub contours: Vec<Contour> }
+
+pub struct PathError { pub message: str }
+
+priv const MAX_POINTS: u64 = 32768
+
+priv fn path_error(what: str) -> PathError { PathError { message: "path: $what" } }
+
+priv fn mix_points(a: PathPoint, b: PathPoint, t: f64) -> PathPoint {
+    PathPoint { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+}
+
+priv fn dist(a: PathPoint, b: PathPoint) -> f64 { std.f64.hypot(a.x - b.x, a.y - b.y) }
+
+/// Reads numbers separated by spaces and commas.
+pub struct PathReader {
+    s: str
+    i: u64
+}
+
+pub fn PathReader.open(s: str) -> PathReader fails { PathError } {
+    if s.len() > 1024 * 1024 { fail path_error("input exceeds 1 MiB") }
+    PathReader { s: s.clone(), i: 0 }
+}
+
+pub fn PathReader.space(mut r: PathReader) {
+    while r.i < r.s.len() && (is_space(r.s.byte(r.i)) || r.s.byte(r.i) == ',') { r.i += 1 }
+}
+
+pub fn PathReader.end(mut r: PathReader) -> bool {
+    r.space()
+    r.i == r.s.len()
+}
+
+pub fn PathReader.num(mut r: PathReader) -> f64 fails { PathError } {
+    r.space()
+    if r.i >= r.s.len() { fail path_error("expected number") }
+    let c = r.s.byte(r.i)
+    if !mf.core.is_digit(c) && c != '-' && c != '+' && c != '.' { fail path_error("expected number") }
+    let from = if c == '+' { r.i + 1 } else { r.i }
+    let n = if c == '+' && from < r.s.len() && r.s.byte(from) == '-' { 0 } else { mf.core.number_len(r.s, from) }
+    let text: view str = r.s[from..from + n]
+    let v = (try std.num.parse_f64(text)).ok() ?? std.f64.NAN
+    if n == 0 || !v.is_finite() || v.abs() > 1e7 { fail path_error("invalid or excessive coordinate") }
+    r.i = from + n
+    v
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn edge_count(c: Contour) -> u64 {
+    let n = c.points.len()
+    if n < 2 { 0 } else if c.closed { n } else { n - 1 }
+}
+
+priv fn edge_end(c: Contour, i: u64) -> PathPoint { c.points[(i + 1) % c.points.len()] }
+
+priv fn contour_length(c: Contour) -> f64 {
+    let n: f64 = 0.0
+    for i in 0..edge_count(c) { n += dist(c.points[i], edge_end(c, i)) }
+    n
+}
+
+fn path_length(p: VectorPath) -> f64 {
+    let n: f64 = 0.0
+    for c in p.contours { n += contour_length(c) }
+    n
+}
+
+/// The most dashes a path is cut into.
+priv const MAX_CUTS: u64 = 4096
+
+/// The dashes of a stroke, each an open contour. `lengths` holds dashes and gaps in turn, and starts
+/// anew on each contour. Only what lies between the shares `from` and `to` of the whole path is kept.
+fn dashed_path(p: VectorPath, lengths: [f64], offset: f64, from: f64, to: f64) -> VectorPath fails { PathError } {
+    let out = VectorPath { contours: [] }
+    let period: f64 = 0.0
+    for l in lengths { period += l }
+    let total = path_length(p)
+    if !(period > 0.0) || !(total > 0.0) { return out }
+    if total / period * (lengths.len() / 2).to_f64() > MAX_CUTS.to_f64() { fail path_error("too many dashes") }
+    let before: f64 = 0.0
+    let count: u64 = 0
+    for c in p.contours {
+        let long = contour_length(c)
+        let begin = std.f64.max(0.0, total * from - before)
+        let finish = std.f64.min(long, total * to - before)
+        before += long
+        // The start of the last period that begins at or before the contour.
+        let at = 0.0 - (offset - (offset / period).floor() * period)
+        let k: u64 = 0
+        // The edge that holds the current dash, and the length up to it.
+        let edge: u64 = 0
+        let walked: f64 = 0.0
+        while at < finish {
+            let end = at + lengths[k]
+            // A dash without a length is a dot, which still has a direction.
+            let a = std.f64.max(at, begin)
+            let b = std.f64.min(std.f64.max(end, at + 1e-3), finish)
+            if k % 2 == 0 && b > a {
+                let points: Vec<PathPoint> = []
+                while edge < edge_count(c) {
+                    let l = dist(c.points[edge], edge_end(c, edge))
+                    if l > 0.0 && walked + l > a {
+                        if points.is_empty() { points.push(mix_points(c.points[edge], edge_end(c, edge), std.f64.max(0.0, a - walked) / l)) }
+                        if walked + l >= b {
+                            points.push(mix_points(c.points[edge], edge_end(c, edge), (b - walked) / l))
+                            break
+                        }
+                        points.push(edge_end(c, edge))
+                    }
+                    walked += l
+                    edge += 1
+                }
+                count += points.len()
+                if count > MAX_POINTS { fail path_error("too many points in dashes") }
+                if points.len() > 1 { out.contours.push(Contour { points, closed: false }) }
+            }
+            at = end
+            k = (k + 1) % lengths.len()
+        }
+    }
+    out
+}
+
+/// The point `t` of the way along a contour whose length is `total`.
+priv fn sample_contour(c: Contour, total: f64, t: f64) -> PathPoint {
+    let left = mf.core.clamp(t, 0.0, 1.0) * total
+    for i in 0..edge_count(c) {
+        let l = dist(c.points[i], edge_end(c, i))
+        if left <= l && l > 0.0 { return mix_points(c.points[i], edge_end(c, i), left / l) }
+        left -= l
+    }
+    if c.closed { c.points[0] } else { c.points[c.points.len() - 1] }
+}
+
+/// The path being built, and where its pen is.
+pub struct PathPen {
+    path: VectorPath
+    at: PathPoint
+    total: u64
+}
+
+pub fn PathPen.move_to(mut p: PathPen, q: PathPoint) fails { PathError } {
+    p.path.contours.push(Contour { points: [], closed: false })
+    p.add(q)?
+}
+
+pub fn PathPen.add(mut p: PathPen, q: PathPoint) fails { PathError } {
+    if !q.x.is_finite() || !q.y.is_finite() || q.x.abs() > 1e8 || q.y.abs() > 1e8 { fail path_error("excessive geometry") }
+    p.total += 1
+    if p.total > MAX_POINTS { fail path_error("too many points") }
+    if p.path.contours.is_empty() { fail path_error("path must start with M") }
+    p.at = q
+    let last = p.path.contours.len() - 1
+    let n = p.path.contours[last].points.len()
+    if n > 0 && dist(p.path.contours[last].points[n - 1], q) == 0.0 { return }
+    p.path.contours[last].points.push(q)
+}
+
+priv fn read_point(mut r: PathReader, relative: bool, base: PathPoint) -> PathPoint fails { PathError } {
+    let x = r.num()?
+    let y = r.num()?
+    if relative { PathPoint { x: x + base.x, y: y + base.y } } else { PathPoint { x, y } }
+}
+
+priv fn read_flag(mut r: PathReader) -> bool fails { PathError } {
+    r.space()
+    if r.i == r.s.len() || (r.s.byte(r.i) != '0' && r.s.byte(r.i) != '1') { fail path_error("arc flag must be 0 or 1") }
+    r.i += 1
+    r.s.byte(r.i - 1) == '1'
+}
+
+/// Reads SVG path data: every command, absolute and relative. Curves are smooth when the path is
+/// drawn `detail` times larger.
+pub fn parse_path(d: str, detail: f64 = 1.0) -> VectorPath fails { PathError } {
+    let r = PathReader.open(d)?
+    let p = PathPen { path: VectorPath { contours: [] }, at: PathPoint { x: 0.0, y: 0.0 }, total: 0 }
+    let start = p.at
+    let control = p.at
+    let cmd: u8 = 0
+    let previous: u8 = 0
+    while !r.end() {
+        if is_alpha(r.s.byte(r.i)) {
+            cmd = r.s.byte(r.i)
+            r.i += 1
+        } else if cmd == 0 {
+            fail path_error("expected command")
+        }
+        let rel = cmd >= 'a'
+        let op = if rel { cmd - 32 } else { cmd }
+        let base = p.at
+        if op == 'Z' {
+            if p.path.contours.is_empty() { fail path_error("close without move") }
+            let last = p.path.contours.len() - 1
+            let n = p.path.contours[last].points.len()
+            if n > 1 && dist(p.path.contours[last].points[0], p.path.contours[last].points[n - 1]) == 0.0 {
+                p.path.contours[last].points.truncate(n - 1)
+            }
+            p.path.contours[last].closed = true
+            p.at = start
+            previous = 'Z'
+            cmd = 0
+            continue
+        }
+        if op == 'M' {
+            start = read_point(mut r, rel, base)?
+            p.move_to(start)?
+            cmd = if rel { 'l' } else { 'L' }
+            previous = 'M'
+            continue
+        }
+        if p.path.contours.is_empty() { fail path_error("path must start with M") }
+        if previous == 'Z' {
+            p.move_to(base)?
+            start = base
+        }
+        if op == 'L' {
+            p.add(read_point(mut r, rel, base)?)?
+        } else if op == 'H' {
+            let x = r.num()?
+            p.add(PathPoint { x: if rel { x + base.x } else { x }, y: base.y })?
+        } else if op == 'V' {
+            let y = r.num()?
+            p.add(PathPoint { x: base.x, y: if rel { y + base.y } else { y } })?
+        } else if op == 'C' || op == 'S' || op == 'Q' || op == 'T' {
+            let cubic = op == 'C' || op == 'S'
+            let smooth = if cubic { previous == 'C' || previous == 'S' } else { previous == 'Q' || previous == 'T' }
+            let c1 = base
+            if op == 'C' || op == 'Q' {
+                c1 = read_point(mut r, rel, base)?
+            } else if smooth {
+                c1 = PathPoint { x: 2.0 * base.x - control.x, y: 2.0 * base.y - control.y }
+            }
+            let c2 = if cubic { read_point(mut r, rel, base)? } else { c1 }
+            let end = read_point(mut r, rel, base)?
+            let l = if cubic { dist(base, c1) + dist(c1, c2) + dist(c2, end) } else { dist(base, c1) + dist(c1, end) }
+            let n = mf.core.clamp(((l * detail).sqrt() * 3.0).ceil(), 8.0, 512.0).to_u64()
+            for j in 1..n + 1 {
+                let t = j.to_f64() / n.to_f64()
+                let u = 1.0 - t
+                if cubic {
+                    p.add(PathPoint {
+                        x: u * u * u * base.x + 3.0 * u * u * t * c1.x + 3.0 * u * t * t * c2.x + t * t * t * end.x
+                        y: u * u * u * base.y + 3.0 * u * u * t * c1.y + 3.0 * u * t * t * c2.y + t * t * t * end.y
+                    })?
+                } else {
+                    p.add(PathPoint {
+                        x: u * u * base.x + 2.0 * u * t * c1.x + t * t * end.x
+                        y: u * u * base.y + 2.0 * u * t * c1.y + t * t * end.y
+                    })?
+                }
+            }
+            control = c2
+        } else if op == 'A' {
+            let rx = r.num()?.abs()
+            let ry = r.num()?.abs()
+            let phi = r.num()? * std.f64.PI / 180.0
+            let large = read_flag(mut r)?
+            let sweep = read_flag(mut r)?
+            let end = read_point(mut r, rel, base)?
+            add_arc(mut p, base, end, rx, ry, phi, large, sweep, detail)?
+        } else {
+            let name = std.text.from_utf8_lossy([cmd])
+            fail path_error("unsupported command $name")
+        }
+        previous = op
+    }
+    if p.path.contours.is_empty() { fail path_error("empty path") }
+    p.path
+}
+
+priv fn add_arc(mut p: PathPen, base: PathPoint, end: PathPoint, rx0: f64, ry0: f64, phi: f64, large: bool, sweep: bool, detail: f64) fails { PathError } {
+    let rx = rx0
+    let ry = ry0
+    if rx == 0.0 || ry == 0.0 {
+        p.add(end)?
+        return
+    }
+    if dist(base, end) <= 1e-12 { return }
+    let co = phi.cos()
+    let si = phi.sin()
+    let dx = (base.x - end.x) / 2.0
+    let dy = (base.y - end.y) / 2.0
+    let x = co * dx + si * dy
+    let y = co * dy - si * dx
+    let norm = std.f64.hypot(x / rx, y / ry)
+    if !norm.is_finite() { fail path_error("arc radii ratio exceeds numeric range") }
+    if norm > 1.0 {
+        rx *= norm
+        ry *= norm
+    }
+    let nx = x / rx
+    let ny = y / ry
+    let norm2 = nx * nx + ny * ny
+    if !norm2.is_finite() || norm2 <= 0.0 { fail path_error("unstable arc geometry") }
+    let side: f64 = if large == sweep { -1.0 } else { 1.0 }
+    let f = std.f64.max(0.0, 1.0 / norm2 - 1.0).sqrt() * side
+    let cx = f * rx * ny
+    let cy = 0.0 - f * ry * nx
+    let center_x = co * cx - si * cy + (base.x + end.x) / 2.0
+    let center_y = si * cx + co * cy + (base.y + end.y) / 2.0
+    if !center_x.is_finite() || !center_y.is_finite() || !rx.is_finite() || !ry.is_finite() || rx > 1e8 || ry > 1e8 {
+        fail path_error("excessive arc geometry")
+    }
+    let a = std.f64.atan2((y - cy) / ry, (x - cx) / rx)
+    let b = std.f64.atan2((0.0 - y - cy) / ry, (0.0 - x - cx) / rx)
+    let delta = b - a
+    if sweep && delta < 0.0 { delta += 2.0 * std.f64.PI }
+    if !sweep && delta > 0.0 { delta -= 2.0 * std.f64.PI }
+    let n = mf.core.clamp((delta.abs() * (std.f64.max(rx, ry) * detail).sqrt() * 2.0).ceil(), 8.0, 1024.0).to_u64()
+    for j in 1..n + 1 {
+        let q = a + delta * j.to_f64() / n.to_f64()
+        p.add(PathPoint {
+            x: center_x + co * rx * q.cos() - si * ry * q.sin()
+            y: center_y + si * rx * q.cos() + co * ry * q.sin()
+        })?
+    }
+}
+
+/// A named shape centered on the origin. `radius` rounds the corners of a rectangle; `sides` counts
+/// a polygon's corners or a star's tips; `inner` is a star's inner radius, as a part of its outer.
+pub fn shape_path(shape: str, w: f64, h: f64, radius: f64 = 0.0, sides: i64 = 5, inner: f64 = 0.45) -> VectorPath fails { PathError } {
+    if !w.is_finite() || !h.is_finite() || w < 0.0 || h < 0.0 || w > 1e7 || h > 1e7 { fail path_error("invalid shape size") }
+    let x = w / 2.0
+    let y = h / 2.0
+    let l = 0.0 - x
+    let t = 0.0 - y
+    let points: Vec<PathPoint> = []
+    if shape == "rectangle" && radius > 0.0 {
+        for p in round_points(l.to_f32(), t.to_f32(), w.to_f32(), h.to_f32(), radius.to_f32()) { points.push(PathPoint { x: p.x.to_f64(), y: p.y.to_f64() }) }
+    } else if shape == "polygon" || shape == "star" {
+        let n = std.num.clamp(sides, 3, 64)
+        let steps = if shape == "star" { 2 * n } else { n }
+        for i in 0..steps {
+            let a = 2.0 * std.f64.PI * i.to_f64() / steps.to_f64() - std.f64.PI / 2.0
+            let k = if shape == "star" && i % 2 == 1 { mf.core.clamp(inner, 0.01, 1.0) } else { 1.0 }
+            points.push(PathPoint { x: x * k * a.cos(), y: y * k * a.sin() })
+        }
+    } else if shape == "rectangle" {
+        points = [PathPoint { x: l, y: t }, PathPoint { x, y: t }, PathPoint { x, y }, PathPoint { x: l, y }]
+    } else if shape == "triangle" {
+        points = [PathPoint { x: 0.0, y: t }, PathPoint { x, y }, PathPoint { x: l, y }]
+    } else if shape == "line" {
+        points = [PathPoint { x: l, y: t }, PathPoint { x, y }]
+    } else if shape == "ellipse" || shape == "circle" {
+        for i in 0..128u64 {
+            let a = 2.0 * std.f64.PI * i.to_f64() / 128.0
+            points.push(PathPoint { x: x * a.cos(), y: y * a.sin() })
+        }
+    } else {
+        fail path_error("unknown shape")
+    }
+    VectorPath { contours: [Contour { points, closed: shape != "line" }] }
+}
+
+/// The point `progress` of the way along the whole path.
+pub fn point_on_path(p: VectorPath, progress: f64) -> PathPoint fails { PathError } {
+    if !progress.is_finite() { fail path_error("path progress must be finite") }
+    let lengths: Vec<f64> = []
+    let total: f64 = 0.0
+    for c in p.contours {
+        let l = contour_length(c)
+        lengths.push(l)
+        total += l
+    }
+    let left = mf.core.clamp(progress, 0.0, 1.0) * total
+    for i in 0..p.contours.len() {
+        let n = lengths[i]
+        // The last contour takes what rounding leaves over.
+        if (left <= n || i + 1 == lengths.len()) && !p.contours[i].points.is_empty() {
+            return sample_contour(p.contours[i], n, if n > 0.0 { left / n } else { 0.0 })
+        }
+        left -= n
+    }
+    fail path_error("empty path")
+}
+
+/// The path's direction at `t`, in degrees.
+pub fn path_angle(p: VectorPath, t: f64) -> f64 fails { PathError } {
+    let a = point_on_path(p, std.f64.max(0.0, t - 0.0001))?
+    let b = point_on_path(p, std.f64.min(1.0, t + 0.0001))?
+    std.f64.atan2(b.y - a.y, b.x - a.x) * 180.0 / std.f64.PI
+}
+
+/// The path as SVG path data made of M, L and Z.
+pub fn path_data(p: VectorPath) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for c in p.contours {
+        for i in 0..c.points.len() {
+            out.push_str(if i > 0 { " L" } else { "M" })
+            out.push_str(mf.core.general(c.points[i].x, 12))
+            out.push_byte(' ')
+            out.push_str(mf.core.general(c.points[i].y, 12))
+        }
+        if c.closed { out.push_str(" Z") }
+        out.push_byte(' ')
+    }
+    std.text.from_utf8_lossy(out)
+}

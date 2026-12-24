@@ -1,0 +1,113 @@
+/// Lengths, colors and viewports in SVG files.
+namespace mf.render
+
+priv fn svg_scalar(s: str) -> f64 fails { PathError } {
+    let r = PathReader.open(s)?
+    let v = r.num()?
+    r.space()
+    if r.i + 2 == r.s.len() && r.s.ends_with("px") { r.i += 2 }
+    if !r.end() { fail path_error("SVG lengths require plain numbers or px") }
+    v
+}
+
+/// A number, or a percentage of `whole`.
+priv fn svg_share(s: str, whole: f64) -> f64 fails { PathError } {
+    let t = s.trim().clone()
+    if !t.ends_with("%") { return svg_scalar(t)? }
+    let number = t[0..t.len() - 1].clone()
+    svg_scalar(number)? / 100.0 * whole
+}
+
+/// The width or height of the document. A percentage is of nothing we know, so it is left out.
+priv fn svg_length(a: Attrs, name: str, fallback: f64) -> f64 fails { PathError } {
+    let .Some(s) = a.get(name) else { return fallback }
+    if s.trim().ends_with("%") || s.trim() == "auto" { return fallback }
+    let names: [str; 5] = ["mm", "cm", "in", "pt", "pc"]
+    let sizes: [f64; 5] = [96.0 / 25.4, 96.0 / 2.54, 96.0, 96.0 / 72.0, 16.0]
+    let t = s.trim().clone()
+    for i in 0..5u64 {
+        if t.ends_with(names[i]) {
+            let number = t[0..t.len() - 2].clone()
+            return svg_scalar(number)? * sizes[i]
+        }
+    }
+    svg_scalar(s)?
+}
+
+priv const COLOR_NAMES: str = "aliceblue f0f8ff antiquewhite faebd7 aqua 00ffff aquamarine 7fffd4 azure f0ffff beige f5f5dc bisque ffe4c4 black 000000 blanchedalmond ffebcd blue 0000ff blueviolet 8a2be2 brown a52a2a burlywood deb887 cadetblue 5f9ea0 chartreuse 7fff00 chocolate d2691e coral ff7f50 cornflowerblue 6495ed cornsilk fff8dc crimson dc143c cyan 00ffff darkblue 00008b darkcyan 008b8b darkgoldenrod b8860b darkgray a9a9a9 darkgreen 006400 darkgrey a9a9a9 darkkhaki bdb76b darkmagenta 8b008b darkolivegreen 556b2f darkorange ff8c00 darkorchid 9932cc darkred 8b0000 darksalmon e9967a darkseagreen 8fbc8f darkslateblue 483d8b darkslategray 2f4f4f darkslategrey 2f4f4f darkturquoise 00ced1 darkviolet 9400d3 deeppink ff1493 deepskyblue 00bfff dimgray 696969 dimgrey 696969 dodgerblue 1e90ff firebrick b22222 floralwhite fffaf0 forestgreen 228b22 fuchsia ff00ff gainsboro dcdcdc ghostwhite f8f8ff gold ffd700 goldenrod daa520 gray 808080 green 008000 greenyellow adff2f grey 808080 honeydew f0fff0 hotpink ff69b4 indianred cd5c5c indigo 4b0082 ivory fffff0 khaki f0e68c lavender e6e6fa lavenderblush fff0f5 lawngreen 7cfc00 lemonchiffon fffacd lightblue add8e6 lightcoral f08080 lightcyan e0ffff lightgoldenrodyellow fafad2 lightgray d3d3d3 lightgreen 90ee90 lightgrey d3d3d3 lightpink ffb6c1 lightsalmon ffa07a lightseagreen 20b2aa lightskyblue 87cefa lightslategray 778899 lightslategrey 778899 lightsteelblue b0c4de lightyellow ffffe0 lime 00ff00 limegreen 32cd32 linen faf0e6 magenta ff00ff maroon 800000 mediumaquamarine 66cdaa mediumblue 0000cd mediumorchid ba55d3 mediumpurple 9370db mediumseagreen 3cb371 mediumslateblue 7b68ee mediumspringgreen 00fa9a mediumturquoise 48d1cc mediumvioletred c71585 midnightblue 191970 mintcream f5fffa mistyrose ffe4e1 moccasin ffe4b5 navajowhite ffdead navy 000080 oldlace fdf5e6 olive 808000 olivedrab 6b8e23 orange ffa500 orangered ff4500 orchid da70d6 palegoldenrod eee8aa palegreen 98fb98 paleturquoise afeeee palevioletred db7093 papayawhip ffefd5 peachpuff ffdab9 peru cd853f pink ffc0cb plum dda0dd powderblue b0e0e6 purple 800080 rebeccapurple 663399 red ff0000 rosybrown bc8f8f royalblue 4169e1 saddlebrown 8b4513 salmon fa8072 sandybrown f4a460 seagreen 2e8b57 seashell fff5ee sienna a0522d silver c0c0c0 skyblue 87ceeb slateblue 6a5acd slategray 708090 slategrey 708090 snow fffafa springgreen 00ff7f steelblue 4682b4 tan d2b48c teal 008080 thistle d8bfd8 tomato ff6347 turquoise 40e0d0 violet ee82ee wheat f5deb3 white ffffff whitesmoke f5f5f5 yellow ffff00 yellowgreen 9acd32"
+
+priv fn svg_color(s: str) -> mf.core.Color fails { PathError } {
+    let name = std.text.lower(s.trim())
+    if name == "none" || name == "transparent" { return mf.core.Color { a: 0.0 } }
+    if name.starts_with("#") { if mf.core.parse_color(name) is .Some(c) { return c } }
+    if (name.starts_with("rgb(") || name.starts_with("rgba(")) && name.ends_with(")") {
+        let from: u64 = if name.starts_with("rgba") { 5 } else { 4 }
+        let inner = name[from..name.len() - 1].clone()
+        let parts = split_words(inner.replace(",", " ").replace("/", " "))
+        if parts.len() == 3 || parts.len() == 4 {
+            let v: [f64; 4] = [0.0, 0.0, 0.0, 1.0]
+            for i in 0..parts.len() { v[i] = mf.core.clamp(svg_share(parts[i], if i < 3 { 255.0 } else { 1.0 })? / (if i < 3 { 255.0 } else { 1.0 }), 0.0, 1.0) }
+            return mf.core.Color { r: v[0].to_f32(), g: v[1].to_f32(), b: v[2].to_f32(), a: v[3].to_f32() }
+        }
+    }
+    let words = COLOR_NAMES.split(" ")
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        if words[i] == name { if mf.core.parse_color("#${words[i + 1]}") is .Some(c) { return c } }
+        i += 2
+    }
+    fail path_error("unsupported SVG paint: $s")
+}
+
+/// Where the document lies on the picture, the middle of the picture, and the size of the document
+/// in its own units.
+struct Viewport { map: Affine, cx: f64, cy: f64, w: f64, h: f64 }
+
+priv fn read_viewport(a: Attrs) -> Viewport fails { PathError } {
+    let .Some(vb) = a.get("viewBox") else {
+        let cx = svg_length(a, "width", 0.0)? / 2.0
+        let cy = svg_length(a, "height", 0.0)? / 2.0
+        if cx < 0.0 || cy < 0.0 { fail path_error("SVG viewport dimensions must be positive") }
+        if a.get("preserveAspectRatio").is_some() { fail path_error("preserveAspectRatio requires viewBox") }
+        if cx == 0.0 || cy == 0.0 { fail path_error("SVG needs a viewBox, or a width and height") }
+        return Viewport { map: Affine {}, cx, cy, w: cx * 2.0, h: cy * 2.0 }
+    }
+    let r = PathReader.open(vb)?
+    let x = r.num()?
+    let y = r.num()?
+    let w = r.num()?
+    let h = r.num()?
+    if !r.end() || w <= 0.0 || h <= 0.0 { fail path_error("invalid SVG viewBox") }
+    let vw = svg_length(a, "width", w)?
+    let vh = svg_length(a, "height", h)?
+    if vw <= 0.0 || vh <= 0.0 { fail path_error("SVG viewport dimensions must be positive") }
+    let sx = vw / w
+    let sy = vh / h
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let aspect = (a.get("preserveAspectRatio") ?? "xMidYMid meet").trim()
+    if aspect != "none" {
+        let words = split_words(aspect)
+        if words.len() > 2 || words.is_empty() { fail path_error("invalid preserveAspectRatio") }
+        let mode = if words.len() == 2 { words[1].clone() } else { "meet" }
+        let align = words[0]
+        if (mode != "meet" && mode != "slice") || align.len() != 8 || align.byte(0) != 'x' || align.byte(4) != 'Y' {
+            fail path_error("unsupported preserveAspectRatio")
+        }
+        let ax = align_offset(align[1..4])?
+        let ay = align_offset(align[5..8])?
+        let s = if mode == "meet" { std.f64.min(sx, sy) } else { std.f64.max(sx, sy) }
+        sx = s
+        sy = s
+        tx = (vw - w * s) * ax
+        ty = (vh - h * s) * ay
+    }
+    Viewport { map: Affine { a: sx, d: sy, e: tx - x * sx, f: ty - y * sy }, cx: vw / 2.0, cy: vh / 2.0, w, h }
+}
+
+priv fn align_offset(s: str) -> f64 fails { PathError } {
+    if s == "Min" { return 0.0 }
+    if s == "Mid" { return 0.5 }
+    if s == "Max" { return 1.0 }
+    fail path_error("unsupported SVG viewport alignment")
+}

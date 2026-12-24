@@ -1,0 +1,131 @@
+/// Colors and gradients that fill and stroke SVG shapes.
+namespace mf.render
+
+/// How far a gradient goes on past its ends.
+@derive(Copy, Eq)
+priv enum Spread { Pad, Repeat, Reflect }
+
+@derive(Copy)
+priv struct GradientStop { at: f64, color: mf.core.Color }
+
+/// Colors along a line, or out from a point.
+struct Gradient {
+    radial: bool
+    /// From the picture to the space of the numbers below.
+    map: Affine
+    /// The ends of the line, or the circle's middle and radius and the point it runs out from.
+    p: [f64; 5]
+    spread: Spread
+    stops: Vec<GradientStop>
+}
+
+/// The color at a point of the picture.
+fn Gradient.color(g: Gradient, x: f64, y: f64) -> mf.core.Color {
+    let q = g.map.map(PathPoint { x, y })
+    let p = g.p
+    let t: f64 = 0.0
+    if g.radial {
+        // The way from the focus through the point, up to the circle.
+        let dx = q.x - p[3]
+        let dy = q.y - p[4]
+        let ex = p[3] - p[0]
+        let ey = p[4] - p[1]
+        let dd = dx * dx + dy * dy
+        if dd > 0.0 {
+            let ed = ex * dx + ey * dy
+            let root = std.f64.max(0.0, ed * ed - dd * (ex * ex + ey * ey - p[2] * p[2])).sqrt()
+            t = dd / std.f64.max(1e-12, root - ed)
+        }
+    } else {
+        let ux = p[2] - p[0]
+        let uy = p[3] - p[1]
+        t = ((q.x - p[0]) * ux + (q.y - p[1]) * uy) / std.f64.max(1e-18, ux * ux + uy * uy)
+    }
+    if g.spread is .Repeat { t -= t.floor() }
+    if g.spread is .Reflect { t = 1.0 - ((t / 2.0 - (t / 2.0).floor()) * 2.0 - 1.0).abs() }
+    let last = g.stops.len() - 1
+    if !(t > g.stops[0].at) { return g.stops[0].color }
+    for i in 1..last + 1 {
+        let b = g.stops[i]
+        if t < b.at {
+            let a = g.stops[i - 1]
+            let k = ((t - a.at) / (b.at - a.at)).to_f32()
+            return mf.core.Color { r: a.color.r + (b.color.r - a.color.r) * k, g: a.color.g + (b.color.g - a.color.g) * k, b: a.color.b + (b.color.b - a.color.b) * k, a: a.color.a + (b.color.a - a.color.a) * k }
+        }
+    }
+    g.stops[last].color
+}
+
+fn SvgReader.paint(r: SvgReader, doc: SvgNode, text: str, inh: Attrs, path: VectorPath, m: Affine) -> SvgPaint fails { PathError } {
+    let t = text.trim()
+    if std.text.lower(t) == "currentcolor" { return SvgPaint { color: svg_color(inh.get("color") ?? "black")? } }
+    if !t.starts_with("url(") { return SvgPaint { color: svg_color(t)? } }
+    let id = reference(t) ?? ""
+    // Gradients take what they leave out from the one they refer to.
+    let all = Attrs.new()
+    let links: u64 = 0
+    let stops: Vec<GradientStop> = []
+    let radial = false
+    while true {
+        let .Some(node) = doc.find(id) else { fail path_error("SVG paint refers to nothing: $t") }
+        if node.tag != "linearGradient" && node.tag != "radialGradient" { fail path_error("unsupported SVG paint: ${node.tag}") }
+        let a = styled(r.rules, node)?
+        if links == 0 { radial = node.tag == "radialGradient" }
+        if stops.is_empty() {
+            for c in node.children {
+                if c.tag != "stop" { continue }
+                let s = styled(r.rules, c)?
+                let v = s.get("stop-color") ?? "black"
+                let color = svg_color(if std.text.lower(v.trim()) == "currentcolor" { inh.get("color") ?? "black" } else { v })?
+                color.a *= mf.core.clamp(svg_share(s.get("stop-opacity") ?? "1", 1.0)?, 0.0, 1.0).to_f32()
+                let at = mf.core.clamp(svg_share(s.get("offset") ?? "0", 1.0)?, 0.0, 1.0)
+                if !stops.is_empty() { at = std.f64.max(at, stops[stops.len() - 1].at) }
+                stops.push(GradientStop { at, color })
+            }
+        }
+        let next = reference(a.get("href") ?? "")
+        for i in 0..a.names.len() { if all.get(a.names[i]).is_none() { all.set(a.names[i], a.values[i]) } }
+        links += 1
+        let .Some(more) = next else { break }
+        if links > 16 { fail path_error("SVG gradients refer to each other in a circle") }
+        id = more
+    }
+    if stops.is_empty() { return SvgPaint { color: mf.core.Color { a: 0.0 } } }
+    let last = stops[stops.len() - 1].color
+    if stops.len() == 1 { return SvgPaint { color: last } }
+    let space = m
+    let boxed = (all.get("gradientUnits") ?? "objectBoundingBox") != "userSpaceOnUse"
+    if boxed {
+        let b = path_bounds(path)
+        space = affine_mul(m, Affine { a: b.2 - b.0, d: b.3 - b.1, e: b.0, f: b.1 })
+    }
+    if all.get("gradientTransform") is .Some(s) { space = affine_mul(space, parse_transform(s)?) }
+    // A shape or gradient without an area has the last color.
+    let .Some(map) = space.inverse() else { return SvgPaint { color: last } }
+    let w = if boxed { 1.0 } else { r.view.w }
+    let h = if boxed { 1.0 } else { r.view.h }
+    let p: [f64; 5] = [0.0; 5]
+    if radial {
+        p[0] = svg_share(all.get("cx") ?? "50%", w)?
+        p[1] = svg_share(all.get("cy") ?? "50%", h)?
+        p[2] = svg_share(all.get("r") ?? "50%", std.f64.hypot(w, h) / std.f64.sqrt(2.0))?
+        p[3] = if all.get("fx") is .Some(s) { svg_share(s, w)? } else { p[0] }
+        p[4] = if all.get("fy") is .Some(s) { svg_share(s, h)? } else { p[1] }
+        if p[2] <= 0.0 { return SvgPaint { color: last } }
+        // A focus outside the circle moves to its edge.
+        let off = std.f64.hypot(p[3] - p[0], p[4] - p[1]) / (p[2] * 0.999)
+        if off > 1.0 {
+            p[3] = p[0] + (p[3] - p[0]) / off
+            p[4] = p[1] + (p[4] - p[1]) / off
+        }
+    } else {
+        p[0] = svg_share(all.get("x1") ?? "0%", w)?
+        p[1] = svg_share(all.get("y1") ?? "0%", h)?
+        p[2] = svg_share(all.get("x2") ?? "100%", w)?
+        p[3] = svg_share(all.get("y2") ?? "0%", h)?
+        if p[0] == p[2] && p[1] == p[3] { return SvgPaint { color: last } }
+    }
+    let how = all.get("spreadMethod") ?? "pad"
+    let spread: Spread = if how == "repeat" { .Repeat } else if how == "reflect" { .Reflect } else { .Pad }
+    SvgPaint { color: mf.core.Color {}, gradient: .Some(Gradient { radial, map, p, spread, stops }) }
+}

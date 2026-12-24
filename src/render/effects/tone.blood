@@ -1,0 +1,200 @@
+/// Effects that change each pixel by itself: tones, and covers such as vignettes.
+///
+/// The pixel loops use `@overflow(wrap)`: slice indexes are still checked, and leaving out the
+/// overflow checks lets the compiler vectorize.
+namespace mf.render
+
+/// A color change applied to straight-alpha pixels.
+pub enum Tone {
+    Contrast { bright: f32, contrast: f32 }
+    Saturation(f32)
+    Invert(f32)
+    Tint { r: f32, g: f32, b: f32, amount: f32 }
+    Vignette { cx: f32, cy: f32, max: f32, inner: f32, amount: f32 }
+    Threshold(f32)
+    /// Noise that changes with `seed`.
+    /// `size` is that of a grain, and `color` how much red, green and blue differ.
+    /// `x` and `y` are where the image is in the picture that the grain is on.
+    Grain { amount: f32, seed: u32, size: f32, color: f32, x: i64, y: i64 }
+    Fill { r: f32, g: f32, b: f32, amount: f32 }
+    Posterize(f32)
+    /// Dark to light, over `mid` where its alpha is not 0.
+    Map { dark: mf.core.Color, mid: mf.core.Color, light: mf.core.Color, at: f32, amount: f32 }
+}
+
+@inline
+fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+priv fn tone_image(mut img: Image, tone: Tone) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        tone_rows(mut rows, ci.to_i64() * chunk_rows, w, tone)
+    })
+}
+
+@overflow(wrap)
+priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
+    let count = p.len().to_i64() / (w * 4)
+    let i: u64 = 0
+    for row in 0..count {
+        let y = y_first + row
+        for x in 0..w {
+            let at = i
+            i += 4
+            if p[at + 3] == 0 { continue }
+            let a = p[at + 3].to_f32() / 255.0
+            let r = p[at].to_f32() / 255.0 / a
+            let g = p[at + 1].to_f32() / 255.0 / a
+            let b = p[at + 2].to_f32() / 255.0 / a
+            match tone {
+                .Contrast { bright, contrast } => {
+                    r = (r - 0.5) * contrast + 0.5 + bright
+                    g = (g - 0.5) * contrast + 0.5 + bright
+                    b = (b - 0.5) * contrast + 0.5 + bright
+                }
+                .Saturation(amount) => {
+                    let l = luma(r, g, b)
+                    r = l + (r - l) * amount
+                    g = l + (g - l) * amount
+                    b = l + (b - l) * amount
+                }
+                .Invert(mix) => {
+                    r += (1.0 - 2.0 * r) * mix
+                    g += (1.0 - 2.0 * g) * mix
+                    b += (1.0 - 2.0 * b) * mix
+                }
+                .Tint { r: tr, g: tg, b: tb, amount } => {
+                    let l = luma(r, g, b)
+                    r += (l * tr - r) * amount
+                    g += (l * tg - g) * amount
+                    b += (l * tb - b) * amount
+                }
+                .Vignette { cx, cy, max, inner, amount } => {
+                    let dx = x.to_f32() + 0.5 - cx
+                    let dy = y.to_f32() + 0.5 - cy
+                    let d = (dx * dx + dy * dy).sqrt() / max
+                    let t = unit32((d - inner) / (1.0 - inner + 0.000001))
+                    let f = 1.0 - amount * t * t * (3.0 - 2.0 * t)
+                    if f == 1.0 { continue }
+                    r *= f
+                    g *= f
+                    b *= f
+                }
+                .Grain { amount, seed, size, color, x: ox, y: oy } => {
+                    let gx = x + ox
+                    let gy = y + oy
+                    let n = film_grain(gx, gy, size, seed)
+                    r += n * amount
+                    let m = if color > 0.0 { n + (film_grain(gx, gy, size, seed + 101) - n) * color } else { n }
+                    let o = if color > 0.0 { n + (film_grain(gx, gy, size, seed + 202) - n) * color } else { n }
+                    g += m * amount
+                    b += o * amount
+                }
+                .Threshold(level) => {
+                    let v: f32 = if luma(r, g, b) >= level { 1.0 } else { 0.0 }
+                    r = v
+                    g = v
+                    b = v
+                }
+                .Fill { r: fr, g: fg, b: fb, amount } => {
+                    r += (fr - r) * amount
+                    g += (fg - g) * amount
+                    b += (fb - b) * amount
+                }
+                .Posterize(steps) => {
+                    r = (unit32(r) * steps + 0.5).floor() / steps
+                    g = (unit32(g) * steps + 0.5).floor() / steps
+                    b = (unit32(b) * steps + 0.5).floor() / steps
+                }
+                .Map { dark, mid, light, at: middle, amount } => {
+                    let l = unit32(luma(r, g, b))
+                    let from = dark
+                    let to = light
+                    if mid.a > 0.0 {
+                        if l < middle {
+                            to = mid
+                            l /= middle
+                        } else {
+                            from = mid
+                            l = (l - middle) / (1.0 - middle)
+                        }
+                    }
+                    r += (from.r + (to.r - from.r) * l - r) * amount
+                    g += (from.g + (to.g - from.g) * l - g) * amount
+                    b += (from.b + (to.b - from.b) * l - b) * amount
+                }
+            }
+            p[at] = to_byte(unit32(r) * a * 255.0)
+            p[at + 1] = to_byte(unit32(g) * a * 255.0)
+            p[at + 2] = to_byte(unit32(b) * a * 255.0)
+        }
+    }
+}
+
+/// How much of each pixel an effect keeps.
+pub enum Cover {
+    Crop { l: f64, r: f64, t: f64, b: f64 }
+    Mask { cx: f64, cy: f64, hw: f64, hh: f64, radius: f64, feather: f64, ellipse: bool, outside: bool }
+    /// From nothing to all, along (ux, uy) from `at`, or out from (ux, uy), which `radial` divides
+    /// the distance by.
+    Fade { ux: f32, uy: f32, at: f32, radial: f32, start: f32, inv: f32 }
+}
+
+priv fn overlap(i: i64, lo: f64, hi: f64) -> f32 {
+    let a = i.to_f64()
+    mf.core.clamp(std.f64.min(hi, a + 1.0) - std.f64.max(lo, a), 0.0, 1.0).to_f32()
+}
+
+priv fn cover_at(c: Cover, x: i64, y: i64) -> f32 {
+    match c {
+        .Crop { l, r, t, b } => overlap(x, l, r) * overlap(y, t, b)
+        .Mask { cx, cy, hw, hh, radius, feather, ellipse, outside } => {
+            let px = x.to_f64() + 0.5 - cx
+            let py = y.to_f64() + 0.5 - cy
+            let d: f64 = 0.0
+            if ellipse {
+                // Distance to the ellipse, scaled near its edge by the smaller radius.
+                let rx = std.f64.max(hw, 1e-6)
+                let ry = std.f64.max(hh, 1e-6)
+                d = (std.f64.hypot(px / rx, py / ry) - 1.0) * std.f64.min(rx, ry)
+            } else {
+                let qx = px.abs() - hw + radius
+                let qy = py.abs() - hh + radius
+                d = std.f64.hypot(std.f64.max(qx, 0.0), std.f64.max(qy, 0.0)) + std.f64.min(std.f64.max(qx, qy), 0.0) - radius
+            }
+            let k = mf.core.clamp(0.5 - d / feather, 0.0, 1.0).to_f32()
+            if outside { 1.0 - k } else { k }
+        }
+        .Fade { ux, uy, at, radial, start, inv } => {
+            let px = x.to_f32() + 0.5
+            let py = y.to_f32() + 0.5
+            let s = if radial > 0.0 { std.f32.hypot(px - ux, py - uy) / radial } else { px * ux + py * uy + at }
+            let k = unit32((s - start) * inv)
+            k * k * (3.0 - 2.0 * k)
+        }
+    }
+}
+
+priv fn cover_image(mut img: Image, c: Cover) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        let i: u64 = 0
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            for x in 0..w {
+                let k = cover_at(c, x, y)
+                if k < 1.0 {
+                    for ch in 0..4u64 { rows[i + ch] = to_byte(rows[i + ch].to_f32() * k) }
+                }
+                i += 4
+            }
+        }
+    })
+}

@@ -1,0 +1,75 @@
+/// Transforms in SVG files.
+namespace mf.render
+
+/// An affine map: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+struct Affine { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+/// The same map backwards, or none when it squashes everything onto a line.
+fn Affine.inverse(m: Affine) -> Option<Affine> {
+    let det = m.a * m.d - m.b * m.c
+    if !det.is_finite() || det.abs() < 1e-18 { return .None }
+    .Some(Affine {
+        a: m.d / det, b: 0.0 - m.b / det, c: 0.0 - m.c / det, d: m.a / det
+        e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det
+    })
+}
+
+fn Affine.map(m: Affine, q: PathPoint) -> PathPoint { PathPoint { x: m.a * q.x + m.c * q.y + m.e, y: m.b * q.x + m.d * q.y + m.f } }
+
+/// How much the map enlarges lengths, on average.
+fn Affine.scale(m: Affine) -> f64 { (m.a * m.d - m.b * m.c).abs().sqrt() }
+
+fn affine_mul(m: Affine, n: Affine) -> Affine {
+    Affine {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f
+    }
+}
+
+priv fn parse_transform(text: str) -> Affine fails { PathError } {
+    let r = PathReader.open(text)?
+    let out = Affine {}
+    while !r.end() {
+        let from = r.i
+        while r.i < r.s.len() && is_alpha(r.s.byte(r.i)) { r.i += 1 }
+        let name = r.s[from..r.i].clone()
+        r.space()
+        if r.i == r.s.len() || r.s.byte(r.i) != '(' { fail path_error("invalid SVG transform") }
+        r.i += 1
+        let v: Vec<f64> = []
+        loop {
+            r.space()
+            if r.i < r.s.len() && r.s.byte(r.i) == ')' {
+                r.i += 1
+                break
+            }
+            if v.len() == 6 { fail path_error("invalid SVG transform arguments") }
+            v.push(r.num()?)
+        }
+        let n = v.len()
+        let m = Affine {}
+        if name == "matrix" && n == 6 {
+            m = Affine { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }
+        } else if name == "translate" && (n == 1 || n == 2) {
+            m = Affine { e: v[0], f: if n == 2 { v[1] } else { 0.0 } }
+        } else if name == "scale" && (n == 1 || n == 2) {
+            m = Affine { a: v[0], d: v[n - 1] }
+        } else if name == "rotate" && (n == 1 || n == 3) {
+            let a = v[0] * std.f64.PI / 180.0
+            m = Affine { a: a.cos(), b: a.sin(), c: 0.0 - a.sin(), d: a.cos() }
+            if n == 3 {
+                m = affine_mul(affine_mul(Affine { e: v[1], f: v[2] }, m), Affine { e: 0.0 - v[1], f: 0.0 - v[2] })
+            }
+        } else if name == "skewX" && n == 1 {
+            m = Affine { c: (v[0] * std.f64.PI / 180.0).tan() }
+        } else if name == "skewY" && n == 1 {
+            m = Affine { b: (v[0] * std.f64.PI / 180.0).tan() }
+        } else {
+            fail path_error("unsupported SVG transform")
+        }
+        out = affine_mul(out, m)
+    }
+    out
+}

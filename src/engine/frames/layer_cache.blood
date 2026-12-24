@@ -1,0 +1,119 @@
+/// Keeps drawn layers, so that a clip whose inputs did not change is not drawn again.
+namespace mf.engine
+
+/// Properties that place a finished layer. They never change its pixels, so layers are reused when
+/// only these change.
+priv const PLACEMENT: [str; 14] = [
+    "x", "y", "scale", "rotation", "opacity", "blend", "motionPath", "motionProgress", "motionRotate", "anchorX", "anchorY", "parent", "matte", "matteBlend",
+]
+
+/// Layers kept between frames, bounded by memory rather than count.
+priv const MIN_LAYERS: u64 = 16
+priv const LAYER_BYTES: u64 = 256 << 20
+
+/// The pictures that commands show, which they name only by their places in lists.
+priv fn append_pictures(media: Vec<mf.model.MediaSource>, cmds: Vec<mf.render.DrawCmd>, mut key: std.bytes.Bytes) {
+    for cmd in cmds {
+        if cmd is .Group { cmds: inner, .. } { append_pictures(media, inner, mut key) }
+        if cmd is .Treated(t) { append_pictures(media, t.cmds, mut key) }
+        if cmd is .Picture(p) {
+            key.push_str(media[p.media].path)
+            key.push_byte(31)
+        }
+    }
+}
+
+/// Everything a clip's own pixels depend on besides `cmds`, what a generator drew, so equal keys and
+/// commands mean equal images. None for clips that are drawn again every frame: a map can hold
+/// anything. The key's first bytes, as many as the number, are what the pixels depend on before effects.
+priv fn layer_key(mut e: Evaluator, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool, cmds: Vec<mf.render.DrawCmd>) -> Option<(std.bytes.Bytes, u64)> needs { mf.native.Machine } {
+    if maps_in(mut e, c) { return .None }
+    let key = std.bytes.Bytes.new()
+    key.push_byte(if on_gpu { 1 } else { 0 })
+    for v in [unit, detail, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
+    if c.kind is .Media {
+        // A video picks its frame from the clock; a still does not.
+        let i = e.project.media_index(c.media)?
+        if !(e.project.media[i].kind is .Image) { for v in [t, c.start, c.source_in, c.speed, if c.loops { 1.0 } else { 0.0 }] { key.push_u64_le(std.f64.to_bits(v)) } }
+        key.push_str(e.project.media[i].path)
+        key.push_byte(31)
+    }
+    if c.kind is .Generator {
+        append_pictures(e.project.media, cmds, mut key)
+        for look in e.looks {
+            key.push_u64_le(look.len())
+            for v in look { key.push_u64_le(std.f64.to_bits(v)) }
+            // The files of shapes that others turn into.
+            for o in mf.render.look_targets(look) {
+                if o.0 < e.project.media.len() { key.push_str(e.project.media[o.0].path) }
+                key.push_byte(31)
+            }
+        }
+    } else {
+        e.append_props(c.id, PLACEMENT, mut key)
+    }
+    let bare = key.len()
+    for fx in c.effects {
+        key.push_str(fx.1)
+        key.push_byte(31)
+        if moves_by_itself(fx.1) {
+            let p = e.effect_params(fx.0, fx.1, .Video)
+            key.push_u64_le(std.f64.to_bits(moment_of(p, e.time, e.project.settings.fps)))
+        }
+        if fx.1 == "lut" { key.push_u64_le(e.luts.version) }
+        e.append_props(fx.0, [], mut key)
+    }
+    .Some((key, bare))
+}
+
+priv fn fully_opaque(img: mf.render.Image) -> bool {
+    let i: u64 = 3
+    while i < img.px.len() {
+        if img.px[i] != 255 { return false }
+        i += 4
+    }
+    true
+}
+
+fn FrameRenderer.keep(mut r: FrameRenderer, clip: u64, bare: bool, move key: std.bytes.Bytes, move cmds: Vec<mf.render.DrawCmd>, move layer: Layer) {
+    for i in 0..r.layers.len() {
+        if r.layers[i].clip == clip && r.layers[i].bare == bare {
+            r.drop_layer(i)
+            break
+        }
+    }
+    let _ = try r.layers.insert(0, CachedLayer { clip, bare, key, cmds, layer })
+    let bytes: u64 = 0
+    let count: u64 = 0
+    while count < r.layers.len() {
+        bytes += r.layers[count].layer.bytes()
+        if count >= MIN_LAYERS && bytes > LAYER_BYTES { break }
+        count += 1
+    }
+    while r.drop_layer(count) {}
+}
+
+/// Finds a kept layer and moves it to the front.
+fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: view [u8], cmds: Vec<mf.render.DrawCmd>) -> bool {
+    for i in 0..r.layers.len() {
+        if r.layers[i].clip == clip && r.layers[i].bare == bare && r.layers[i].key.view_of() == key && r.layers[i].cmds == cmds {
+            if i > 0 { if (try r.layers.remove(i)).ok() is .Some(l) { let _ = try r.layers.insert(0, l) } }
+            return true
+        }
+    }
+    false
+}
+
+fn FrameRenderer.has_layer(r: FrameRenderer, clip: u64) -> bool {
+    for l in r.layers { if l.clip == clip && !l.bare { return true } }
+    false
+}
+
+/// Whether two keys start with the same `n` bytes.
+priv fn same_start(a: std.bytes.Bytes, b: std.bytes.Bytes, n: u64) -> bool { a.len() >= n && b.len() >= n && a.view_of()[0..n] == b.view_of()[0..n] }
+
+/// Whether the clip's kept layer differs from one with this key only in its effects.
+fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64, cmds: Vec<mf.render.DrawCmd>) -> bool {
+    for i in 0..r.layers.len() { if r.layers[i].clip == clip && !r.layers[i].bare && r.layers[i].key.len() > bare { return same_start(r.layers[i].key, key, bare) && r.layers[i].cmds == cmds } }
+    false
+}

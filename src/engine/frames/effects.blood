@@ -1,0 +1,190 @@
+/// A clip's effect chain: what it does at a moment, and running it on a layer or an adjustment.
+namespace mf.engine
+
+/// A clip's effects, ready to run on a layer with `margin` more pixels on each side.
+priv struct EffectPlan {
+    margin: i64
+    steps: Vec<mf.render.EffectStep>
+}
+
+/// Effects that change from frame to frame with settings that do not.
+fn moves_by_itself(kind: str) -> bool { kind == "grain" || kind == "glitch" }
+
+/// Which of its pictures such an effect is at. `speed` is how many it shows each second.
+fn moment_of(p: mf.core.Params, time: f64, fps: f64) -> f64 {
+    let rate = mf.core.clamp(p.num("speed", 60.0), 0.0, fps)
+    std.f64.max(0.0, (time * rate + 1e-6).floor()) % 1000003.0
+}
+
+/// Reads a clip's effects, finding the room that those that draw past its edges need.
+priv fn plan_effects(mut e: Evaluator, c: Subject, layer: Layer, unit: f64) -> EffectPlan needs { mf.native.Machine } fails { mf.render.PathError } {
+    if c.effects.is_empty() { return EffectPlan { margin: 0, steps: [] } }
+    let scale = unit * layer.w.to_f64() / layer.display_w
+    let is_path = c.kind is .Path
+    let holds: mf.render.LayerKind = match c.kind {
+        .Text | .Path => .Loose
+        .Media => .Picture
+        _ => .Frame
+    }
+    let kinds: Vec<str> = []
+    let margins: Vec<i64> = []
+    let from_start: Vec<bool> = []
+    let params: Vec<mf.core.Params> = []
+    for fx in c.effects {
+        let p = e.video_params(fx.0, fx.1)
+        let margin = mf.render.effect_margin(fx.1, p, scale, layer.w.to_f64(), layer.h.to_f64(), holds)
+        if is_path && fx.1 == "blur" {
+            let radius = p.num("radius", 4.0)
+            let extent = std.f64.max(0.0, radius) * scale * 2.0
+            if !radius.is_finite() || !extent.is_finite() || extent > MAX_SIDE { fail mf.render.PathError { message: "path blur exceeds raster limits" } }
+            margin += extent.ceil().to_i64() + 1
+        }
+        if is_path && fx.1 == "mask" {
+            // A mask's x and y use the clip's origin, even when the path's bounds are off-center.
+            p.set("x", .Number(p.num("x", 0.0) - layer.offset_x / unit))
+            p.set("y", .Number(p.num("y", 0.0) - layer.offset_y / unit))
+        }
+        kinds.push(fx.1.clone())
+        margins.push(margin)
+        from_start.push(p.text("from") == "start")
+        params.push(p)
+    }
+    let margin = mf.render.chain_margin(kinds, margins, from_start)
+    let pw = (layer.w + 2 * margin).to_f64()
+    let ph = (layer.h + 2 * margin).to_f64()
+    if is_path && (pw > MAX_SIDE || ph > MAX_SIDE || pw * ph > MAX_PIXELS) { fail mf.render.PathError { message: "path effects exceed raster limits" } }
+    let box = mf.render.PixelBox { x: margin.to_f64(), y: margin.to_f64(), w: layer.w.to_f64(), h: layer.h.to_f64() }
+    EffectPlan { margin, steps: steps_of(c, params, scale, box, [0, 0]) }
+}
+
+/// Whether an effect takes its slopes from another clip.
+priv fn has_map(mut e: Evaluator, fx: (u64, str)) -> bool needs { mf.native.Machine } { (fx.1 == "displace" || fx.1 == "relief") && !e.text(fx.0, "map").is_empty() }
+
+priv fn maps_in(mut e: Evaluator, c: Subject) -> bool needs { mf.native.Machine } {
+    for fx in c.effects { if has_map(mut e, fx) { return true } }
+    false
+}
+
+/// A clip's effects over `box` of an image that starts at `origin` in the picture they are on.
+priv fn steps_of(c: Subject, params: Vec<mf.core.Params>, scale: f64, box: mf.render.PixelBox, origin: [i64; 2]) -> Vec<mf.render.EffectStep> {
+    let steps: Vec<mf.render.EffectStep> = []
+    let maps: u64 = 0
+    for i in 0..params.len() {
+        let p = params[i].clone()
+        if !p.text("map").is_empty() {
+            p.set("mapAt", .Number(maps.to_f64()))
+            maps += 1
+        }
+        steps.push(mf.render.effect_step(c.effects[i].1, p, scale, box, origin))
+    }
+    steps
+}
+
+/// An image in the middle of a clear one with `margin` more pixels on each side.
+priv fn pad_image(move img: mf.render.Image, margin: i64) -> mf.render.Image {
+    if margin <= 0 { return img }
+    let out = mf.render.Image.new(img.w + 2 * margin, img.h + 2 * margin)
+    for y in 0..img.h { out.px.copy_from_slice(out.at(margin, margin + y), img.px, img.at(0, y), (img.w * 4).to_u64()) }
+    out
+}
+
+/// Whether the GPU runs all of a chain.
+priv fn all_supported(steps: Vec<mf.render.EffectStep>) -> bool {
+    for step in steps { if !mf.render.supports(step) { return false } }
+    true
+}
+
+/// Runs a chain on pixels in either place, and is done with its maps, which are in the same.
+fn FrameRenderer.run_chain(mut r: FrameRenderer, mut image: mf.render.Image, mut surface: Option<mf.render.Surface>, steps: Vec<mf.render.EffectStep>, move maps: Vec<Canvas>, part: Option<mf.render.Bounds> = .None) needs { mf.native.Machine } {
+    if surface is .Some(s) {
+        let found: Vec<mf.render.Surface> = []
+        for m in maps { if m.surface is .Some(x) { found.push(x) } }
+        surface = .Some(r.gpu.apply_effects(s, steps, found, part))
+        for x in found { r.gpu.retire(x) }
+    } else {
+        let found: Vec<mf.render.Image> = []
+        for m in mut maps { found.push(std.mem.replace(mut m.image, mf.render.Image.new(0, 0))) }
+        mf.render.apply_chain(mut image, steps, found)
+    }
+}
+
+/// Runs effects on a layer that has its pixels, giving it the room they need.
+fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: EffectPlan, move maps: Vec<Canvas>, part: Option<mf.render.Bounds>) needs { mf.native.Machine } {
+    if layer.surface is .Some(s) {
+        if plan.margin > 0 {
+            layer.surface = r.gpu.pad(s, plan.margin)
+            r.gpu.retire(s)
+        }
+    } else {
+        layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
+    }
+    r.run_chain(mut layer.image, mut layer.surface, plan.steps, maps, part)
+    layer.w += 2 * plan.margin
+    layer.h += 2 * plan.margin
+    layer.display_w = layer.w.to_f64()
+    layer.display_h = layer.h.to_f64()
+}
+
+/// Runs an adjustment clip's effects on everything drawn so far, or on the part that its matte
+/// shows. They measure from where the clip is.
+fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, c: Subject, t: f64, unit: f64) needs { mf.native.Machine } {
+    if c.effects.is_empty() { return }
+    let .Some(spot) = r.spot_of(mut e, c.id, 0.0, 0.0) else { return }
+    let scale = spot.scale.abs()
+    if spot.opacity <= 0.0 || !(scale > 1e-6) { return }
+    r.finish_background(mut dst.image)
+    let on_gpu = dst.surface.is_some()
+    let cut = r.draw_matte(mut e, mut cache, c.id, dst.w, dst.h, on_gpu, t, unit)
+    let shown: (mf.render.Bounds, u32) = match cut {
+        .Some(m) => shown_through(mut e, c.id, m)
+        .None => (dst.all(), 0)
+    }
+    if shown.0.is_empty() {
+        if move cut is .Some(m) { if m.surface is .Some(s) { r.gpu.retire(s) } }
+        return
+    }
+    let w = dst.w.to_f64()
+    let h = dst.h.to_f64()
+    let box = mf.render.PixelBox { x: (w - w * scale) / 2.0 + spot.center.0 * unit, y: (h - h * scale) / 2.0 + spot.center.1 * unit, w: w * scale, h: h * scale }
+    let params: Vec<mf.core.Params> = []
+    for fx in c.effects {
+        params.push(e.video_params(fx.0, fx.1))
+    }
+    let steps = steps_of(c, params, unit * scale, box, [0, 0])
+    let reach = mf.render.chain_reach(steps)
+    let blend = mf.render.parse_blend(e.text(c.id, "blend"))
+    // What the chain makes takes the place of what is there, unless it says itself where it shows.
+    let replaces = blend is .Normal && !reach.cuts
+    let mix = spot.opacity.to_f32()
+    let clears = r.stage.is_none() && reach.holes
+    if replaces && cut.is_none() && mix >= 1.0 && !clears && (reach.whole || reach.rim_x + reach.rim_y == 0) {
+        let maps = r.draw_maps(mut e, mut cache, c, dst, dst.w, dst.h, mf.render.Placement { cx: w / 2.0, cy: h / 2.0 }, on_gpu, t, unit)
+        r.run_chain(mut dst.image, mut dst.surface, steps, maps)
+        dst.used = dst.all()
+        return
+    }
+    let from = dst.all()
+    if !reach.whole {
+        from = mf.render.Bounds { x0: shown.0.x0 - reach.x, y0: shown.0.y0 - reach.y, x1: shown.0.x1 + reach.x, y1: shown.0.y1 + reach.y }
+        // In steps, so that a region that moves or grows finds surfaces to use again.
+        from.x1 = from.x0 + (from.x1 - from.x0 + 63) / 64 * 64
+        from.y1 = from.y0 + (from.y1 - from.y0 + 63) / 64 * 64
+        // Past the frame, only as far as it would show.
+        from = from.meet(mf.render.Bounds { x0: 0 - reach.rim_x, y0: 0 - reach.rim_y, x1: dst.w + reach.rim_x, y1: dst.h + reach.rim_y })
+        box.x -= from.x0.to_f64()
+        box.y -= from.y0.to_f64()
+        steps = steps_of(c, params, unit * scale, box, [from.x0, from.y0])
+    }
+    let layer = Canvas { w: from.x1 - from.x0, h: from.y1 - from.y0, ..Canvas.none() }
+    if dst.surface is .Some(on) {
+        layer.surface = .Some(r.gpu.cut_out(on, from))
+    } else {
+        layer.image = mf.render.cut_out(dst.image, from)
+    }
+    let middle = mf.render.Placement { cx: (from.x0 + from.x1).to_f64() / 2.0, cy: (from.y0 + from.y1).to_f64() / 2.0 }
+    let maps = r.draw_maps(mut e, mut cache, c, dst, layer.w, layer.h, middle, on_gpu, t, unit)
+    r.run_chain(mut layer.image, mut layer.surface, steps, maps)
+    let join = if replaces { mf.render.merge_named("replace", mix) } else { mf.render.merge_named(e.text(c.id, "blend"), mix) }
+    let back: [u8; 4] = if clears { mf.render.color_bytes(r.background) } else { [0, 0, 0, 0] }
+    r.lay(mut dst, layer, cut, mf.render.Lay { area: shown.0, x: from.x0, y: from.y0, how: shown.1, join, back })
+}

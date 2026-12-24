@@ -1,0 +1,116 @@
+/// Edits of effects and transitions.
+namespace mf.model
+
+priv fn insert_effect(mut chain: Vec<Effect>, move e: Effect, index: i64) {
+    let at = if index < 0 || index.to_u64() > chain.len() { chain.len() } else { index.to_u64() }
+    let _ = try chain.insert(at, e)
+}
+
+/// Adds an effect with default parameters and returns its id. Clip 0 means the master audio
+/// chain. A negative or too large index appends.
+pub fn Project.add_effect(mut p: Project, clip: u64, audio: bool, kind: str, index: i64 = -1) -> u64 fails { EditError } {
+    let side: str = if audio { "audio" } else { "video" }
+    let .Some(spec) = find_effect(if audio { .Audio } else { .Video }, kind) else {
+        fail refuse("unknown $side effect '$kind'")
+    }
+    let at: u64 = 0
+    if clip == 0 {
+        if !audio { fail refuse("the master chain only takes audio effects") }
+    } else {
+        at = clip_or(p, clip)?
+        if audio != (track_kind_of(p, p.clips[at]) == .Audio) { fail refuse("$side effects go on $side clips") }
+    }
+    let id = p.new_id()
+    let e = Effect { id, kind: kind.clone() }
+    apply_defaults(mut e.props, spec.props)
+    if clip == 0 { insert_effect(mut p.master_audio, e, index) }
+    else if audio { insert_effect(mut p.clips[at].audio_effects, e, index) }
+    else { insert_effect(mut p.clips[at].video_effects, e, index) }
+    id
+}
+
+pub fn Project.remove_effect(mut p: Project, effect: u64) fails { EditError } {
+    match effect_or(p, effect)? {
+        .Video { clip, index } => { let _ = try p.clips[clip].video_effects.remove(index) }
+        .Audio { clip, index } => { let _ = try p.clips[clip].audio_effects.remove(index) }
+        .Master(i) => { let _ = try p.master_audio.remove(i) }
+    }
+}
+
+priv fn shift_effect(mut chain: Vec<Effect>, from: u64, delta: i64) {
+    let to = clamp_index(from.to_i64() + delta, chain.len())
+    let e = chain[from].clone()
+    let _ = try chain.remove(from)
+    let _ = try chain.insert(to, e)
+}
+
+/// Moves an effect by `delta` places in its chain, stopping at the ends.
+pub fn Project.move_effect(mut p: Project, effect: u64, delta: i64) fails { EditError } {
+    match effect_or(p, effect)? {
+        .Video { clip, index } => shift_effect(mut p.clips[clip].video_effects, index, delta)
+        .Audio { clip, index } => shift_effect(mut p.clips[clip].audio_effects, index, delta)
+        .Master(i) => shift_effect(mut p.master_audio, i, delta)
+    }
+}
+
+pub fn Project.set_effect_enabled(mut p: Project, effect: u64, enabled: bool) fails { EditError } {
+    match effect_or(p, effect)? {
+        .Video { clip, index } => { p.clips[clip].video_effects[index].enabled = enabled }
+        .Audio { clip, index } => { p.clips[clip].audio_effects[index].enabled = enabled }
+        .Master(i) => { p.master_audio[i].enabled = enabled }
+    }
+}
+
+// ---- transitions ----
+
+pub fn Project.add_transition(
+    mut p: Project, clip_a: u64, clip_b: u64, kind: str, duration: f64,
+) -> u64 fails { EditError } {
+    let .Some(spec) = find_effect(.Transition, kind) else { fail refuse("unknown transition '$kind'") }
+    let a = clip_or(p, clip_a)?
+    let b = clip_or(p, clip_b)?
+    if p.clips[a].track != p.clips[b].track { fail refuse("transition clips must be on the same track") }
+    if p.clips[a].start >= p.clips[b].start { fail refuse("clip A must start before clip B") }
+    if !(duration > 0.0) { fail refuse("transition duration must be positive") }
+    for t in p.transitions {
+        if t.clip_a == clip_a && t.clip_b == clip_b { fail refuse("these clips already have a transition") }
+    }
+    let id = p.new_id()
+    let t = Transition { id, clip_a, clip_b, kind: kind.clone(), duration, curve: mf.core.Curve.ramp("ease-in-out") }
+    apply_defaults(mut t.props, spec.props)
+    p.transitions.push(t)
+    id
+}
+
+pub fn Project.remove_transition(mut p: Project, transition: u64) fails { EditError } {
+    let at = transition_or(p, transition)?
+    let _ = try p.transitions.remove(at)
+}
+
+/// A new type resets the parameters to that type's defaults.
+pub fn Project.set_transition(
+    mut p: Project, transition: u64, kind: Option<str>, duration: Option<f64>,
+) fails { EditError } {
+    let at = transition_or(p, transition)?
+    let props = Props.new()
+    if kind is .Some(k) {
+        let .Some(spec) = find_effect(.Transition, k) else { fail refuse("unknown transition '$k'") }
+        apply_defaults(mut props, spec.props)
+    }
+    if duration is .Some(d) {
+        if !(d > 0.0) { fail refuse("transition duration must be positive") }
+        p.transitions[at].duration = d
+    }
+    if kind is .Some(k) {
+        p.transitions[at].kind = k.clone()
+        p.transitions[at].props = props
+    }
+}
+
+pub fn Project.set_transition_curve(mut p: Project, transition: u64, move curve: mf.core.Curve) fails { EditError } {
+    let at = transition_or(p, transition)?
+    if curve.keys.len() < 2 { fail refuse("a transition curve needs at least two keys") }
+    let sorted = curve
+    sorted.sort()
+    p.transitions[at].curve = sorted
+}

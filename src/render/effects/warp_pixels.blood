@@ -1,0 +1,524 @@
+/// The pixels of the effects in `warp.blood`.
+namespace mf.render
+
+/// Repeatable noise in 0..1.
+@inline
+@overflow(wrap)
+fn hash01(x: u32, y: u32, z: u32) -> f32 {
+    let n: u32 = x * 374761393 + y * 668265263 + z * 1442695041
+    n = (n ^ (n >> 13)) * 1274126177
+    n = n ^ (n >> 16)
+    (n & 65535).to_f32() / 65535.0
+}
+
+/// Film grain from -1 to 1.
+@inline
+fn film_grain(x: i64, y: i64, size: f32, seed: u32) -> f32 {
+    if size > 1.0 { return (fine_grain(x.to_f32() + 0.5, y.to_f32() + 0.5, size, seed) - 0.5) * 3.0 }
+    hash01((x & 0xffffffff).to_u32(), (y & 0xffffffff).to_u32(), seed) * 2.0 - 1.0
+}
+
+/// The layer at a point, in 0..255, clear outside.
+@inline
+@overflow(wrap)
+priv fn read_at(s: Image, x: f32, y: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let u = x - 0.5
+    let v = y - 0.5
+    if !(u > -1.0 && v > -1.0 && u < s.w.to_f32() && v < s.h.to_f32()) { return out }
+    let fx = u.floor()
+    let fy = v.floor()
+    let a = u - fx
+    let b = v - fy
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let left = ix >= 0
+    let right = ix + 1 < s.w
+    if iy >= 0 {
+        if left { add_texel(mut out, s.px, s.at(ix, iy), (1.0 - a) * (1.0 - b)) }
+        if right { add_texel(mut out, s.px, s.at(ix + 1, iy), a * (1.0 - b)) }
+    }
+    if iy + 1 < s.h {
+        if left { add_texel(mut out, s.px, s.at(ix, iy + 1), (1.0 - a) * b) }
+        if right { add_texel(mut out, s.px, s.at(ix + 1, iy + 1), a * b) }
+    }
+    out
+}
+
+/// The layer at a point, or at the nearest one on its edge.
+@inline
+priv fn read_in(s: Image, x: f32, y: f32) -> [f32; 4] {
+    read_at(s, clamp32(x, 0.5, s.w.to_f32() - 0.5), clamp32(y, 0.5, s.h.to_f32() - 0.5))
+}
+
+/// How light a map is at a point, in 0..1.
+@inline
+priv fn light_at(s: Image, x: f32, y: f32) -> f32 {
+    let v = read_in(s, x, y)
+    luma(v[0], v[1], v[2]) / 255.0
+}
+
+/// How opaque the layer is at a point, in 0..1.
+@inline
+@overflow(wrap)
+priv fn alpha_at(s: Image, x: f32, y: f32) -> f32 {
+    let u = x - 0.5
+    let v = y - 0.5
+    if !(u >= 0.0 && v >= 0.0 && u < s.w.to_f32() - 1.0 && v < s.h.to_f32() - 1.0) { return read_at(s, x, y)[3] / 255.0 }
+    let ix = u.to_i64()
+    let iy = v.to_i64()
+    let a = u - ix.to_f32()
+    let b = v - iy.to_f32()
+    let i = s.at(ix, iy) + 3
+    let j = i + (s.w * 4).to_u64()
+    let upper = s.px[i].to_f32() * (1.0 - a) + s.px[i + 4].to_f32() * a
+    let lower = s.px[j].to_f32() * (1.0 - a) + s.px[j + 4].to_f32() * a
+    (upper * (1.0 - b) + lower * b) / 255.0
+}
+
+/// Smooth noise in -1..1 with some that is finer, between moments k and k + 1.
+@inline
+@overflow(wrap)
+priv fn drift(u: f32, v: f32, detail: f32, seed: u32, k: u32, part_of: f32) -> f32 {
+    let at = seed + k * 131
+    let n = soft_noise(u, v, at) + detail * soft_noise(u * 2.7, v * 2.7, at + 7)
+    if part_of > 0.0 {
+        let next = soft_noise(u, v, at + 131) + detail * soft_noise(u * 2.7, v * 2.7, at + 138)
+        n += (next - n) * part_of
+    }
+    n / (1.0 + detail) * 2.0 - 1.0
+}
+
+/// How one patterned lens bends and lights a point from -1 to 1 across it.
+@inline
+priv fn lens_light(f: f32) -> f32 { 0.0 - 0.4 * f * f * f }
+
+/// Red from one place, blue from another, green and the most opaque alpha from the middle.
+@inline
+priv fn split_at(s: Image, x: f32, y: f32, dx: f32, dy: f32) -> [f32; 4] {
+    let m = read_at(s, x, y)
+    let r = read_at(s, x - dx, y - dy)
+    let b = read_at(s, x + dx, y + dy)
+    [r[0], m[1], b[2], std.f32.max(m[3], std.f32.max(r[3], b[3]))]
+}
+
+/// Noise in 0..1 that changes smoothly.
+@overflow(wrap)
+fn soft_noise(x: f32, y: f32, seed: u32) -> f32 {
+    let fx = x - x.floor()
+    let fy = y - y.floor()
+    let a = fx * fx * (3.0 - 2.0 * fx)
+    let b = fy * fy * (3.0 - 2.0 * fy)
+    let ix = cell_word(x)
+    let iy = cell_word(y)
+    let top = hash01(ix, iy, seed) * (1.0 - a) + hash01(ix + 1, iy, seed) * a
+    let low = hash01(ix, iy + 1, seed) * (1.0 - a) + hash01(ix + 1, iy + 1, seed) * a
+    top * (1.0 - b) + low * b
+}
+
+@inline
+priv fn part(x: f32) -> f32 { x - x.floor() }
+
+/// How much of a pixel a matte shows.
+priv fn matte_at(p: [f32; 12], x: f32, y: f32) -> f32 {
+    let dx = x - p[5]
+    let dy = y - p[6]
+    let size = p[2]
+    let edge = p[8]
+    let seed = p[10].to_u32() * 64
+    let along = dx * p[3] + dy * p[4]
+    let across = dy * p[3] - dx * p[4]
+    // How far a part is that waits for `late`, from 0 to 1, of the spread.
+    let u = p[1] * (1.0 + p[9])
+    if p[0] == 0.0 {
+        let v = along / size
+        let k = unit32(u - p[9] * unit32((v.floor() + 0.5) * size * p[7] + 0.5))
+        return unit32((k * (size + edge) - part(v) * size) / edge)
+    }
+    if p[0] == 1.0 {
+        let v = along / size
+        let k = unit32(u - p[9] * unit32((v.floor() + 0.5) * size * p[7] + 0.5))
+        return unit32((k * (0.7072 * size + edge) - std.f32.hypot(part(v) - 0.5, part(across / size) - 0.5) * size) / edge)
+    }
+    if p[0] == 2.0 {
+        let vx = dx / size
+        let vy = dy / size
+        let k = unit32(u - p[9] * hash01(cell_word(vx), cell_word(vy), 3 + seed))
+        return unit32((k * (0.5 * size + edge) - std.f32.max((part(vx) - 0.5).abs(), (part(vy) - 0.5).abs()) * size) / edge)
+    }
+    if p[0] == 3.0 {
+        let round = std.f32.max(1.0, std.f32.hypot(dx, dy) * 6.2831855)
+        let around = part(std.f32.atan2(along, 0.0 - across) / 6.2831855)
+        return unit32((p[1] * (round + edge) - around * round) / edge)
+    }
+    let s = along * p[7] + 0.5
+    if p[0] == 4.0 {
+        // The edge is one line, so it leaves no crumbs.
+        let rough = (soft_noise(across / size, 0.5, 11 + seed) - 0.5) + 0.45 * (soft_noise(across / size * 4.0, 0.5, 12 + seed) - 0.5) + 0.14 * (soft_noise(across / size * 13.0, 0.5, 13 + seed) - 0.5) + 0.05 * (soft_noise(across / size * 41.0, 0.5, 14 + seed) - 0.5)
+        let reach = (size * 1.7 + edge) * p[7]
+        return unit32(((p[1] * (1.0 + 2.0 * reach) - reach - s) / p[7] + rough * size * 2.0) / edge + 0.5)
+    }
+    // Every point fades in, those with the lightest grain first.
+    let k = unit32(u - p[9] * s)
+    unit32((k * (1.0 + 1.0 / edge) - fine_grain(dx, dy, size, 5 + seed)) * edge)
+}
+
+/// The pixel itself, in 0..255.
+@inline
+@overflow(wrap)
+priv fn texel(s: Image, x: i64, y: i64) -> [f32; 4] {
+    let i = s.at(x, y)
+    [s.px[i].to_f32(), s.px[i + 1].to_f32(), s.px[i + 2].to_f32(), s.px[i + 3].to_f32()]
+}
+
+/// How many steps back it takes to leave a cell of 8 pixels from `at` in it.
+@inline
+priv fn steps_out(at: f32, step: f32) -> f32 {
+    if step.abs() < 1e-6 { 1e6 } else if step < 0.0 { (8.0 - at) / -step } else { at / step }
+}
+
+/// What a warp works out once for all pixels.
+priv struct Aid {
+    /// Which cells of 8 x 8 pixels a sample from inside them can find anything in, and how many are in a row.
+    cells: Vec<u8> = []
+    across: i64 = 0
+    /// Where an outline looks around a pixel, a ring at a time.
+    around: Vec<(f32, f32)> = []
+    /// For an outline, the cells with one that holds something in its reach.
+    near: Vec<u8> = []
+}
+
+priv fn aid_for(s: Image, w: Warp) -> Aid needs { std.tasks.Tasks } {
+    let across = (s.w + 7) / 8
+    let cells: Vec<u8> = Vec.filled((across * ((s.h + 7) / 8)).to_u64(), 0)
+    std.tasks.par_for_chunks_mut(mut cells, across.to_u64(), { row, mut line =>
+        let y0 = std.num.max(0, row.to_i64() * 8 - 1)
+        for y in y0..std.num.min(s.h, row.to_i64() * 8 + 9) {
+            for c in 0..across {
+                if line[c.to_u64()] != 0 { continue }
+                let x0 = std.num.max(0, c * 8 - 1)
+                let i = s.at(x0, y) + 3
+                for _ in x0..std.num.min(s.w, c * 8 + 9) {
+                    if s.px[i] != 0 { line[c.to_u64()] = 1 }
+                    i += 4
+                }
+            }
+        }
+    })
+    let around: Vec<(f32, f32)> = []
+    let near: Vec<u8> = []
+    if w.kind is .Outline {
+        let p = w.p
+        let ring = p[2]
+        while ring >= 1.0 {
+            let ways = if ring == p[2] { p[1] } else { std.f32.min(p[1], 36.0) }
+            let i: f32 = 0.0
+            while i < ways {
+                let a = i / ways * 6.2831855
+                around.push((a.cos() * p[0] * ring / p[2], a.sin() * p[0] * ring / p[2]))
+                i += 1.0
+            }
+            ring -= 1.0
+        }
+        near = Vec.filled(cells.len(), 0)
+        let n = (p[0] / 8.0).ceil().to_i64()
+        let down = cells.len().to_i64() / across
+        for y in 0..down { for x in 0..across {
+            if cells[(y * across + x).to_u64()] == 0 { continue }
+            for v in std.num.max(0, y - n)..std.num.min(down, y + n + 1) {
+                for u in std.num.max(0, x - n)..std.num.min(across, x + n + 1) { near[(v * across + u).to_u64()] = 1 }
+            }
+        } }
+    }
+    Aid { cells, across, around, near }
+}
+
+/// The box around the cells that hold something.
+priv fn Aid.ink(a: Aid) -> Reach {
+    let r = Reach.new()
+    for i in 0..a.cells.len() {
+        if a.cells[i] == 0 { continue }
+        let x = (i.to_i64() % a.across * 8).to_f32()
+        let y = (i.to_i64() / a.across * 8).to_f32()
+        r = r.with(Reach { x0: x, y0: y, x1: x + 8.0, y1: y + 8.0 })
+    }
+    r
+}
+
+@overflow(wrap)
+priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) -> [f32; 4] {
+    let p = w.p
+    let x = px.to_f32() + 0.5
+    let y = py.to_f32() + 0.5
+    match w.kind {
+        .Split => split_at(s, x, y, p[0], p[1])
+        .Streak | .Zoom => {
+            let streak = w.kind is .Streak
+            let n = if streak { p[2] } else { p[3] }
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let i: f32 = 0.0
+            while i < n {
+                let t = i / (n - 1.0)
+                let v = if streak {
+                    read_at(s, x + p[0] * (t - 0.5), y + p[1] * (t - 0.5))
+                } else {
+                    let k = 1.0 - p[2] * t
+                    read_at(s, p[0] + (x - p[0]) * k, p[1] + (y - p[1]) * k)
+                }
+                for c in 0..4u64 { sum[c] += v[c] }
+                i += 1.0
+            }
+            [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]
+        }
+        .Glitch => {
+            let row = cell_word((py.to_f32() + p[3]) / p[2])
+            let moment = p[1].to_u32()
+            let on = hash01(row, moment, 1) < 0.45
+            let dx = if on { (hash01(row, moment, 2) * 2.0 - 1.0) * p[0] } else { 0.0 }
+            split_at(s, x - dx, y, p[0] * 0.2, 0.0)
+        }
+        .Mosaic => read_at(s, p[1] + (((x - p[1]) / p[0]).floor() + 0.5) * p[0], p[2] + (((y - p[2]) / p[0]).floor() + 0.5) * p[0])
+        .Wave => read_at(s, x - p[0] * ((y / p[1] + p[2]) * 6.2831855).sin(), y)
+        .Matte => {
+            let k = matte_at(p, x, y)
+            if k <= 0.0 { return [0.0, 0.0, 0.0, 0.0] }
+            let v = texel(s, px, py)
+            [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
+        }
+        .Halftone => {
+            let gx = x + p[9]
+            let gy = y + p[10]
+            let u = (gx * p[1] + gy * p[2]) / p[0]
+            let v = (gy * p[1] - gx * p[2]) / p[0]
+            let mu = (u.floor() + 0.5) * p[0]
+            let mv = (v.floor() + 0.5) * p[0]
+            // Cells that start past the edge take the edge's color.
+            let c = read_at(s, clamp32(mu * p[1] - mv * p[2] - p[9], 0.5, s.w.to_f32() - 0.5), clamp32(mu * p[2] + mv * p[1] - p[10], 0.5, s.h.to_f32() - 0.5))
+            let t = c[3] / 255.0
+            let a = std.f32.max(c[3], 0.001)
+            let ink: [f32; 3] = [c[0] / a, c[1] / a, c[2] / a]
+            if p[3] != 0.0 {
+                t *= 1.0 - unit32(luma(ink[0], ink[1], ink[2]))
+                ink = [p[4], p[5], p[6]]
+            }
+            let k = unit32((t * 0.75 - std.f32.hypot(part(u) - 0.5, part(v) - 0.5)) * p[0] / p[7] + 0.5) * unit32(t * p[0]) * 255.0 * p[8]
+            let old = texel(s, px, py)
+            let rest = 1.0 - p[8]
+            [ink[0] * k + old[0] * rest, ink[1] * k + old[1] * rest, ink[2] * k + old[2] * rest, k + old[3] * rest]
+        }
+        .Stipple => {
+            let v = texel(s, px, py)
+            let k = grained(v[3] / 255.0, x + p[3], y + p[4], p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
+            [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
+        }
+        .Move => read_at(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5])
+        .Echo => {
+            let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            let c = p[5].cos() * p[4]
+            let q = p[5].sin() * p[4]
+            // The turn and scale of this copy, undone.
+            let mc: f32 = 1.0
+            let ms: f32 = 0.0
+            let k: f32 = 1.0
+            let i: f32 = 0.0
+            while i < p[7] {
+                let dx = x - p[0] - p[2] * i
+                let dy = y - p[1] - p[3] * i
+                let v = read_at(s, p[0] + dx * mc + dy * ms, p[1] + dy * mc - dx * ms)
+                let room = (1.0 - out[3] / 255.0) * k
+                for n in 0..4u64 { out[n] += v[n] * room }
+                if out[3] > 254.5 { break }
+                let next = mc * c - ms * q
+                ms = mc * q + ms * c
+                mc = next
+                k *= p[6]
+                i += 1.0
+            }
+            out
+        }
+        .Extrude => {
+            let v = texel(s, px, py)
+            if v[3] >= 255.0 { return v }
+            let cover: f32 = 0.0
+            let far: f32 = 0.0
+            let i: f32 = 1.0
+            while i <= p[2] {
+                let qx = x - p[0] * i
+                let qy = y - p[1] * i
+                if qx <= -0.5 || qy <= -0.5 || qx >= s.w.to_f32() + 0.5 || qy >= s.h.to_f32() + 0.5 { break }
+                let cx = clamp32((qx / 8.0).floor(), 0.0, (aid.across - 1).to_f32())
+                let cy = clamp32((qy / 8.0).floor(), 0.0, ((s.h + 7) / 8 - 1).to_f32())
+                if aid.cells[(cy.to_i64() * aid.across + cx.to_i64()).to_u64()] == 0 {
+                    // On to the first step out of this empty cell.
+                    i += std.f32.max(1.0, (std.f32.min(steps_out(qx - cx * 8.0, p[0]), steps_out(qy - cy * 8.0, p[1])) - 0.01).floor() + 1.0)
+                    continue
+                }
+                let a = alpha_at(s, qx, qy)
+                if a > cover {
+                    if cover < 0.5 { far = i / p[2] }
+                    cover = a
+                    if cover > 0.998 { break }
+                }
+                i += 1.0
+            }
+            let k = cover * p[6] * (255.0 - v[3])
+            let t = if p[10] != 0.0 { far } else { 0.0 }
+            [v[0] + (p[3] + (p[7] - p[3]) * t) * k, v[1] + (p[4] + (p[8] - p[4]) * t) * k, v[2] + (p[5] + (p[9] - p[5]) * t) * k, v[3] + k]
+        }
+        .Outline => {
+            let v = texel(s, px, py)
+            let only = p[7] != 0.0
+            if v[3] >= 255.0 { return if only { [0.0, 0.0, 0.0, 0.0] } else { v } }
+            let cover: f32 = 0.0
+            if aid.near[((py / 8) * aid.across + px / 8).to_u64()] == 0 { return [0.0, 0.0, 0.0, 0.0] }
+            for q in aid.around {
+                cover = std.f32.max(cover, alpha_at(s, x + q.0, y + q.1))
+                if cover >= 0.998 { break }
+            }
+            let k = cover * p[6] * (255.0 - v[3])
+            let keep: f32 = if only { 0.0 } else { 1.0 }
+            [v[0] * keep + p[3] * k, v[1] * keep + p[4] * k, v[2] * keep + p[5] * k, v[3] * keep + k]
+        }
+        .Relief => {
+            let v = texel(s, px, py)
+            if v[3] <= 0.0 { return v }
+            let mapped = p[3] > 1.5
+            let mx = p[0]
+            let my = p[1]
+            let light: f32 = 1.0
+            if p[6] > 0.0 {
+                let tx = p[4] - x
+                let ty = p[5] - y
+                let away = (tx * tx + ty * ty).sqrt()
+                let left = 1.0 - away / p[6]
+                if left <= 0.0 { return v }
+                light = left * left
+                mx = tx * p[8] / (if away > 1.0 { away } else { 1.0 })
+                my = ty * p[8] / (if away > 1.0 { away } else { 1.0 })
+            }
+            let far = if mapped { read_in(map, x - mx, y - my) } else { read_at(s, x - mx, y - my) }
+            let near = if mapped { read_in(map, x + mx, y + my) } else { read_at(s, x + mx, y + my) }
+            let slope = if p[3] != 0.0 { luma(far[0], far[1], far[2]) - luma(near[0], near[1], near[2]) } else { far[3] - near[3] }
+            let lit = clamp32(slope * 3.0 / 255.0, 0.0, 1.0)
+            let k = (slope * p[2] / 255.0 + p[7] * lit * lit) * light * v[3]
+            [clamp32(v[0] + k, 0.0, v[3]), clamp32(v[1] + k, 0.0, v[3]), clamp32(v[2] + k, 0.0, v[3]), v[3]]
+        }
+        .Displace => {
+            let u = (x - p[5]) / p[1]
+            let v = (y - p[6]) / p[1]
+            let k = cell_word(p[3])
+            let f = part(p[3])
+            f = f * f * (3.0 - 2.0 * f)
+            let seed = 21 + p[4].to_u32() * 977
+            read_in(s, x + p[0] * drift(u, v, p[2], seed, k, f), y + p[0] * drift(u, v, p[2], seed + 53, k, f))
+        }
+        .Push => {
+            let dx = light_at(map, x + p[1], y) - light_at(map, x - p[1], y)
+            let dy = light_at(map, x, y + p[1]) - light_at(map, x, y - p[1])
+            read_in(s, x + p[0] * dx, y + p[0] * dy)
+        }
+        .Glass => {
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            // Three samples across, so that the seams are smooth.
+            for n in 0..3u64 {
+                let off = (n.to_f32() - 1.0) / 3.0
+                let dx = x + p[2] * off - p[5]
+                let dy = y + p[3] * off - p[6]
+                let u = dx * p[2] + dy * p[3]
+                let v = dy * p[2] - dx * p[3]
+                let fu = part(u / p[1] + p[8]) * 2.0 - 1.0
+                let light = lens_light(fu)
+                if p[0] == 0.0 {
+                    u += fu * p[4]
+                } else {
+                    let fv = part(v / p[1]) * 2.0 - 1.0
+                    if p[0] == 1.0 {
+                        u += fu * p[4]
+                        v += fv * p[4]
+                        light = 0.7 * (light + lens_light(fv))
+                    } else {
+                        let r = fu * fu + fv * fv
+                        let inside = unit32((0.92 - r.sqrt()) * p[1] / 2.0 + 0.5)
+                        u += fu * r * p[4] * inside
+                        v += fv * r * p[4] * inside
+                        light = (0.0 - 0.45) * (fu + fv) * r * inside
+                    }
+                }
+                let c = read_in(s, p[5] + u * p[2] - v * p[3], p[6] + u * p[3] + v * p[2])
+                let k = 1.0 + p[7] * light
+                for m in 0..3u64 { sum[m] += std.f32.min(c[m] * k, c[3]) }
+                sum[3] += c[3]
+            }
+            [sum[0] / 3.0, sum[1] / 3.0, sum[2] / 3.0, sum[3] / 3.0]
+        }
+        .Lens => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy) / p[2]
+            if r >= 1.0 { return texel(s, px, py) }
+            let near = unit32((1.0 - r) / p[4])
+            let k = 1.0 + (p[3] - 1.0) * near * near * (3.0 - 2.0 * near)
+            read_in(s, p[0] + dx * k, p[1] + dy * k)
+        }
+        .Ripple => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy)
+            let fall = 1.0 - r / p[5]
+            if fall <= 0.0 || r < 0.001 { return texel(s, px, py) }
+            let k = p[2] * ((r / p[3] - p[4]) * 6.2831855).sin() * fall * fall / r
+            read_in(s, x - dx * k, y - dy * k)
+        }
+        .Twist => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let fall = 1.0 - std.f32.hypot(dx, dy) / p[2]
+            if fall <= 0.0 { return texel(s, px, py) }
+            let a = p[3] * fall * fall
+            read_in(s, p[0] + dx * a.cos() + dy * a.sin(), p[1] + dy * a.cos() - dx * a.sin())
+        }
+        .Mirror => {
+            let dx = x - p[0]
+            let dy = y - p[1]
+            let r = std.f32.hypot(dx, dy)
+            let a = part((std.f32.atan2(dy, dx) - p[3]) / (2.0 * p[2])) * 2.0 * p[2]
+            if a > p[2] { a = 2.0 * p[2] - a }
+            a += p[3] + p[4]
+            read_in(s, p[0] + r * a.cos(), p[1] + r * a.sin())
+        }
+        .Tilt => {
+            let dx = x - p[9]
+            let dy = y - p[10]
+            let q = p[6] * dx + p[7] * dy + p[8]
+            if !(q > 0.0001) { return [0.0, 0.0, 0.0, 0.0] }
+            read_at(s, (p[0] * dx + p[1] * dy + p[2]) / q + p[9], (p[3] * dx + p[4] * dy + p[5]) / q + p[10])
+        }
+    }
+}
+
+fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let out = Image.new(img.w, img.h)
+    let width = img.w
+    let chunk = row_chunk(width, img.h)
+    let chunk_rows = chunk.to_i64() / (width * 4)
+    let src: view Image = img
+    let aid = aid_for(src, w)
+    // Outside this it stays clear.
+    let all = Bounds { x1: width, y1: img.h }
+    let b = if w.reach(aid.ink()) is .Some(reach) { reach.pixels(width, img.h) ?? Bounds {} } else { all }
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (width * 4)
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            if y < b.y0 || y >= b.y1 { continue }
+            let i = ((r * width + b.x0) * 4).to_u64()
+            for x in b.x0..b.x1 {
+                let v = warp_pixel(src, w, map, x, y, aid)
+                for c in 0..4u64 { rows[i + c] = to_byte(v[c]) }
+                i += 4
+            }
+        }
+    })
+    img = out
+}

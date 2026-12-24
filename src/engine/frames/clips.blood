@@ -1,0 +1,314 @@
+/// Draws one clip onto a canvas, with its matte, maps, trail and group.
+namespace mf.engine
+
+priv fn FrameRenderer.subject(e: Evaluator, id: u64) -> Option<Subject> {
+    let c = e.project.clips[e.project.clip_index(id)?]
+    let effects: Vec<(u64, str)> = []
+    for fx in c.video_effects { if fx.enabled && fx.kind != "trail" { effects.push((fx.id, fx.kind.clone())) } }
+    .Some(Subject { id, kind: c.kind, start: c.start, source_in: c.source_in, loops: c.loops, speed: c.speed, media: c.media, effects })
+}
+
+/// Draws a clip's matte on a canvas of its own. None when nothing cuts it.
+fn FrameRenderer.draw_matte(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, id: u64, w: i64, h: i64, on_gpu: bool, t: f64, unit: f64) -> Option<Canvas> needs { mf.native.Machine } {
+    let matte = e.matte_of(id)?
+    let cut = r.canvas(w, h, on_gpu)
+    let key = "clip:$id:matte"
+    if r.mattes.contains(matte) || matte == id {
+        e.report_runtime_error(key, "the matte holds the clip that it cuts")
+        return .Some(cut)
+    }
+    e.clear_runtime_error(key)
+    let waiting = std.mem.replace(mut r.fill_pending, false)
+    r.mattes.push(matte)
+    r.draw_clip(mut e, mut cache, mut cut, matte, t, unit, false)
+    let _ = try r.mattes.pop()
+    r.fill_pending = waiting
+    .Some(cut)
+}
+
+/// Draws the maps of a clip's effects for a w x h layer that sits at `at` on a canvas like `dst`. A map
+/// is in the space of what is around the clip, as a matte is.
+fn FrameRenderer.draw_maps(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, dst: Canvas, w: i64, h: i64, at: mf.render.Placement, on_gpu: bool, t: f64, unit: f64) -> Vec<Canvas> needs { mf.native.Machine } {
+    let maps: Vec<Canvas> = []
+    for fx in c.effects {
+        if !has_map(mut e, fx) { continue }
+        let out = r.canvas(w, h, on_gpu)
+        if e.map_of(fx.0) is .Some(id) {
+            let key = "clip:${c.id}:map"
+            if r.mattes.contains(id) || id == c.id {
+                e.report_runtime_error(key, "the map of its ${fx.1} holds the clip itself")
+            } else if at.sx != 0.0 && at.sy != 0.0 {
+                e.clear_runtime_error(key)
+                let drawn = r.canvas(dst.w, dst.h, on_gpu)
+                let waiting = std.mem.replace(mut r.fill_pending, false)
+                r.mattes.push(id)
+                r.draw_clip(mut e, mut cache, mut drawn, id, t, unit, false)
+                let _ = try r.mattes.pop()
+                r.fill_pending = waiting
+                // The canvas as it lies from the layer.
+                let cs = at.rotation.cos()
+                let sn = at.rotation.sin()
+                let dx = dst.w.to_f64() / 2.0 - at.cx
+                let dy = dst.h.to_f64() / 2.0 - at.cy
+                let left = at.cx - w.to_f64() / 2.0
+                let top = at.cy - h.to_f64() / 2.0
+                let part = mf.render.Bounds { x0: left.to_i64(), y0: top.to_i64(), x1: left.to_i64() + w, y1: top.to_i64() + h }
+                let back = mf.render.Placement {
+                    cx: w.to_f64() / 2.0 + (dx * cs + dy * sn) / at.sx, cy: h.to_f64() / 2.0 + (dy * cs - dx * sn) / at.sy
+                    sx: 1.0 / at.sx, sy: 1.0 / at.sy, rotation: 0.0 - at.rotation
+                }
+                let exact = at.rotation == 0.0 && at.sx == 1.0 && at.sy == 1.0 && left == left.floor() && top == top.floor()
+                if out.surface is .Some(on) {
+                    if drawn.surface is .Some(s) {
+                        if exact {
+                            r.gpu.retire(on)
+                            out.surface = .Some(r.gpu.cut_out(s, part))
+                        } else {
+                            r.gpu.draw_layer(on, s, back, 1.0, .Normal)
+                        }
+                        r.gpu.retire(s)
+                    }
+                } else if exact {
+                    // This also has no edge where the frame ends.
+                    out.image = mf.render.cut_out(drawn.image, part)
+                } else {
+                    mf.render.draw_layer(mut out.image, drawn.image, back, 1.0, .Normal)
+                }
+            }
+        }
+        maps.push(out)
+    }
+    maps
+}
+
+/// Puts `over` on a canvas, through a matte of the canvas's size if there is one, and is done with
+/// both.
+fn FrameRenderer.lay(mut r: FrameRenderer, mut dst: Canvas, move over: Canvas, move matte: Option<Canvas>, l: mf.render.Lay) needs { mf.native.Machine } {
+    dst.used = dst.used.with(l.area)
+    let cut = match move matte {
+        .Some(m) => m
+        .None => Canvas.none()
+    }
+    if dst.surface is .Some(on) {
+        if over.surface is .Some(s) {
+            r.gpu.lay_through(on, s, cut.surface, l)
+            r.gpu.retire(s)
+        }
+        if cut.surface is .Some(s) { r.gpu.retire(s) }
+    } else {
+        mf.render.lay_through(mut dst.image, over.image, cut.image, l)
+    }
+}
+
+/// Where a cut shows something, out of a whole canvas, and how it cuts.
+priv fn shown_through(mut e: Evaluator, id: u64, cut: Canvas) -> (mf.render.Bounds, u32) needs { mf.native.Machine } {
+    let name = e.text(id, "matteBlend")
+    // Everything shows outside of what cuts a hole.
+    let area = if name.starts_with("cut") { cut.all() } else { cut.used }
+    (area, mf.render.merge_named(name, 1.0).mode)
+}
+
+/// Draws a clip over its trail: the clip as it was at a few earlier times, each fainter. Every moment is
+/// worked out again from its time, so a frame does not depend on those drawn before it.
+fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let trail: Option<u64> = .None
+    if e.project.clip_index(id) is .Some(i) { for fx in e.project.clips[i].video_effects { if fx.enabled && fx.kind == "trail" { trail = .Some(fx.id) } } }
+    if trail is .Some(fx) {
+        let p = e.effect_params(fx, "trail", .Video)
+        let count = mf.core.clamp(p.num("count", 8.0).round(), 0.0, 32.0).to_i64()
+        let gap = mf.core.clamp(p.num("gap", 0.04), 0.001, 2.0)
+        let keep = 1.0 - mf.core.clamp(p.num("fade", 0.3), 0.0, 1.0)
+        let around = Spot { center: (0.0, 0.0), scale: 1.0, rotation: 0.0, opacity: 1.0 }
+        if e.parent_of(id) is .Some(parent) {
+            if e.parent_of(id) != r.space {
+                let .Some(s) = r.spot_of(mut e, parent, 0.0, 0.0) else { return }
+                around = s
+            }
+        }
+        for k in 0..count {
+            let back = (count - k).to_f64()
+            let opacity = keep.pow(back)
+            let then = t - back * gap
+            if opacity < 0.002 || !e.clip_visible_at(id, then) { continue }
+            e.set_time(then)
+            r.moments.push(Moment { clip: id, opacity, around })
+            r.draw_once(mut e, mut cache, mut dst, id, then, unit, use_blend)
+            let _ = try r.moments.pop()
+        }
+        e.set_time(t)
+    }
+    r.draw_once(mut e, mut cache, mut dst, id, t, unit, use_blend)
+}
+
+/// Draws a clip at one moment, cut by its matte when it has one.
+priv fn FrameRenderer.draw_once(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let adjusts = if e.project.clip_index(id) is .Some(i) { e.project.clips[i].kind is .Adjustment } else { false }
+    let found: Option<Canvas> = if adjusts { .None } else { r.draw_matte(mut e, mut cache, id, dst.w, dst.h, dst.surface.is_some(), t, unit) }
+    let .Some(cut) = move found else {
+        r.draw_whole(mut e, mut cache, mut dst, id, t, unit, use_blend, 0, 0)
+        return
+    }
+    let shown = shown_through(mut e, id, cut)
+    let waiting = std.mem.replace(mut r.fill_pending, false)
+    let layer = r.canvas(dst.w, dst.h, dst.surface.is_some())
+    if !shown.0.is_empty() { r.draw_whole(mut e, mut cache, mut layer, id, t, unit, false, 0, 0) }
+    r.fill_pending = waiting
+    if use_blend { r.finish_background(mut dst.image) }
+    let join = mf.render.merge_named(if use_blend { e.text(id, "blend") } else { "normal" }, 1.0)
+    let area = shown.0.meet(layer.used)
+    r.lay(mut dst, layer, .Some(cut), mf.render.Lay { area, how: shown.1, join })
+}
+
+/// Draws a clip with its effects and placement. The frame is `dst` less the padding on each side.
+fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool, pad_x: i64, pad_y: i64) needs { mf.native.Machine } {
+    let .Some(c) = FrameRenderer.subject(e, id) else { return }
+    let w = dst.w - 2 * pad_x
+    let h = dst.h - 2 * pad_y
+    if c.kind is .Group {
+        if !c.effects.is_empty() {
+            r.draw_stage(mut e, mut cache, mut dst, c, w, h, t, unit, use_blend)
+        } else if has_canvas(e, id) {
+            let outer = std.mem.replace(mut r.stage, .Some(id))
+            r.draw_tracks(mut e, mut cache, mut dst, t, unit)
+            r.stage = outer
+        }
+        return
+    }
+    if c.kind is .Adjustment {
+        if use_blend { r.adjust(mut e, mut cache, mut dst, c, t, unit) }
+        return
+    }
+    let detail = r.detail_of(mut e, c)
+    let on_gpu = dst.surface.is_some()
+    let source: Source = .Nothing
+    let layer = Layer.empty()
+    let cmds: Vec<mf.render.DrawCmd> = []
+    if c.kind is .Generator {
+        let made = content(mut e, mut cache, c, t, unit, detail, w, h)
+        layer = made.1
+        let .Commands(list) = made.0 else { return }
+        cmds = list
+    }
+    let key = layer_key(mut e, c, unit, detail, w, h, t, on_gpu, cmds)
+    let kept = false
+    // A layer that changes each time is drawn only where it shows.
+    let whole = false
+    if key is .Some(k) {
+        whole = !r.has_layer(id)
+        kept = r.recall(id, false, k.0.view_of(), cmds)
+        if kept {
+            source = .Drawn
+            if r.layers[0].layer.part is .Some(part) {
+                // It may show more now. If so it moves over the frame, and is drawn whole for the next time.
+                let from = r.layers[0].layer.shape()
+                let shown = r.shown_part(mut e, dst, id, from, 0, unit) ?? mf.render.Bounds { x1: from.w, y1: from.h }
+                if part.with(shown) != part {
+                    kept = false
+                    whole = true
+                }
+            }
+        }
+    }
+    if !kept {
+        let found = false
+        let moving = false
+        if key is .Some(k) {
+            let bare = k.0.view_of()[0..k.1]
+            found = r.recall(id, true, bare, cmds)
+            moving = !found && r.effects_move(id, k.0, k.1, cmds)
+        }
+        if found {
+            layer = r.layers[0].layer.shape()
+            source = .Kept
+        } else if c.kind is .Generator {
+            source = .Commands(cmds.clone())
+        } else {
+            let made = content(mut e, mut cache, c, t, unit, detail, w, h)
+            source = made.0
+            layer = made.1
+        }
+        if source is .Nothing { return }
+        if layer.w <= 0 || layer.h <= 0 { return }
+        let planned = try plan_effects(mut e, c, layer, unit)
+        let plan = match move planned {
+            .Ok(p) => p
+            .Err(why) => {
+                e.report_runtime_error("clip:$id:path", why.message)
+                return
+            }
+        }
+        if c.kind is .Generator {
+            if on_gpu && !all_supported(plan.steps) {
+                // The CPU runs these effects, and what is kept is on the GPU.
+                moving = false
+                layer.surface = .None
+                source = .Commands(cmds.clone())
+            } else if moving {
+                source = r.draw_content(mut e, mut cache, source, mut layer, EffectPlan { margin: 0, steps: [] }, [], unit, on_gpu)
+            }
+        }
+        if moving && source is .Drawn {
+            if on_gpu && layer.surface.is_none() {
+                layer.surface = r.gpu.upload(layer.image)
+                if layer.surface.is_none() { return }
+            }
+            let shape = layer.shape()
+            if key is .Some(k) {
+                let bare = std.bytes.Bytes.new()
+                bare.push_bytes(k.0.view_of()[0..k.1])
+                r.keep(id, true, bare, cmds.clone(), layer)
+            }
+            layer = shape
+            source = .Kept
+        }
+        let maps: Vec<Canvas> = []
+        if maps_in(mut e, c) {
+            let .Some(spot) = r.spot_of(mut e, id, layer.offset_x / unit, layer.offset_y / unit) else { return }
+            let there = on_gpu && all_supported(plan.steps)
+            maps = r.draw_maps(mut e, mut cache, c, dst, layer.w + 2 * plan.margin, layer.h + 2 * plan.margin, placed(dst, layer, spot, unit), there, t, unit)
+        }
+        let part: Option<mf.render.Bounds> = if whole || !on_gpu || plan.steps.is_empty() { .None } else { r.shown_part(mut e, dst, id, layer, plan.margin, unit) }
+        source = r.draw_content(mut e, mut cache, source, mut layer, plan, maps, unit, on_gpu, part)
+        if source is .Nothing { return }
+        if source is .Drawn {
+            if move key is .Some(k) {
+                r.keep(id, false, k.0, cmds, layer)
+                layer = Layer.empty()
+                kept = true
+            }
+        }
+    }
+    r.place(mut e, cache, mut dst, id, unit, use_blend, source, if kept { .Some(0) } else { .None }, layer)
+    // A layer that is not kept is done with.
+    if layer.surface is .Some(s) { r.gpu.retire(s) }
+}
+
+/// Draws a group with effects: its clips go onto a canvas of the frame's size, which then takes the
+/// effects and the group's placement as one layer.
+priv fn FrameRenderer.draw_stage(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, c: Subject, w: i64, h: i64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let on_gpu = dst.surface.is_some()
+    let outer = r.stage
+    let space = r.space
+    let waiting = r.fill_pending
+    r.stage = .Some(c.id)
+    r.space = .Some(c.id)
+    r.fill_pending = false
+    let canvas = r.canvas(w, h, on_gpu)
+    r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
+    r.stage = outer
+    r.space = space
+    r.fill_pending = waiting
+    let layer = Layer { w, h, image: canvas.image, display_w: w.to_f64(), display_h: h.to_f64() }
+    if canvas.surface is .Some(s) { layer.surface = .Some(s.within(canvas.used)) }
+    let planned = try plan_effects(mut e, c, layer, unit)
+    let .Ok(plan) = planned else { return }
+    let maps: Vec<Canvas> = []
+    if maps_in(mut e, c) {
+        let .Some(spot) = r.spot_of(mut e, c.id, 0.0, 0.0) else { return }
+        maps = r.draw_maps(mut e, mut cache, c, dst, w + 2 * plan.margin, h + 2 * plan.margin, placed(dst, layer, spot, unit), on_gpu, t, unit)
+    }
+    let part: Option<mf.render.Bounds> = if on_gpu { r.shown_part(mut e, dst, c.id, layer, plan.margin, unit) } else { .None }
+    r.run_steps(mut layer, plan, maps, part)
+    r.place(mut e, cache, mut dst, c.id, unit, use_blend, .Drawn, .None, layer)
+    if layer.surface is .Some(s) { r.gpu.retire(s) }
+}

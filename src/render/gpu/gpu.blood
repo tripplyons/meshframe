@@ -1,0 +1,405 @@
+/// Draws, runs effects and mixes transitions on the GPU, with Metal. Results match the CPU to
+/// within rounding.
+///
+/// A frame records its work in one serial encoder, so each step sees the pixels of the ones before
+/// it. Scratch buffers are reused inside a frame for that reason. A buffer the CPU writes must come
+/// from a frame that has finished.
+///
+/// On other systems `begin` returns false, and frames are drawn on the CPU.
+namespace mf.render
+
+/// Pixels in GPU memory. Whoever holds one gives it back with `retire`.
+@derive(Copy)
+pub struct Surface {
+    pub w: i64
+    pub h: i64
+    buffer: mf.native.Obj
+    /// Pixels outside this are clear, so effects and drawing skip them. It is all of a surface until
+    /// `pad` or `apply_effects` know better.
+    ink: Reach
+}
+
+priv fn surface(w: i64, h: i64, buffer: mf.native.Obj) -> Surface { Surface { w, h, buffer, ink: Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() } } }
+
+/// The pixels that may not be clear. Nothing is one pixel, so that every step has work.
+fn Surface.span(s: Surface) -> Bounds { s.ink.pixels(s.w, s.h) ?? Bounds { x0: 0, y0: 0, x1: 1, y1: 1 } }
+
+/// The same surface when all outside `b` is clear.
+pub fn Surface.within(s: Surface, b: Bounds) -> Surface { if b.is_empty() { s.inked(Reach.new()) } else { s.inked(b.reach()) } }
+
+fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { w: s.w, h: s.h, buffer: s.buffer, ink } }
+
+/// Where a span starts, for kernels that take it.
+priv fn corner(b: Bounds) -> u32 { word(b.x0) | word(b.y0) << 16 }
+
+pub fn Surface.bytes(s: Surface) -> u64 { (s.w * s.h * 4).to_u64() }
+
+/// A compiled kernel with how it splits work: SIMD lanes, and threads in one group.
+@derive(Copy)
+priv struct Pipeline {
+    object: mf.native.Obj
+    lanes: u64
+    threads: u64
+}
+
+@derive(Copy)
+priv struct Device {
+    object: mf.native.Obj
+    queue: mf.native.Obj
+    library: mf.native.Obj
+}
+
+/// The frame being recorded.
+@derive(Copy)
+priv struct Recording {
+    commands: mf.native.Obj
+    encoder: mf.native.Obj
+}
+
+/// A frame the GPU is working on. Pass it to `finish`.
+pub struct GpuFrame {
+    commands: mf.native.Obj
+    canvas: Surface
+    /// Free again once the frame is done.
+    retired: Vec<Surface>
+}
+
+pub struct Gpu {
+    opened: bool
+    device: Option<Device>
+    /// By kernel, compiled at first use.
+    pipelines: Vec<Option<Pipeline>>
+    recording: Option<Recording>
+    /// Something in this frame could not be allocated or compiled.
+    failed: bool
+    /// Done with in this frame, so later steps may write to them but the CPU may not.
+    retired: Vec<Surface>
+    /// Not used by any frame, oldest first.
+    free: Vec<Surface>
+}
+
+pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], free: [] } }
+
+priv const FREE_BYTES: u64 = 256 << 20
+/// The pixels a group of `blur_rows` reads.
+priv const BLUR_TILE: u64 = 128
+/// `setBytes` takes 4 KiB, which is this many color effects.
+priv const MAX_BATCH: u64 = 64
+
+/// Figures in one pass, and the numbers for each: its bounds, then its own.
+priv const MAX_FIGURES: u64 = 256
+priv const FIGURE_WORDS: u64 = 36
+
+priv const FILL: u64 = 0
+priv const DRAW: u64 = 1
+priv const SOLID: u64 = 2
+priv const TRANSITION: u64 = 3
+priv const BLUR: u64 = 4
+priv const BLUR_ROWS: u64 = 5
+priv const TRANSPOSE: u64 = 6
+priv const EFFECT: u64 = 7
+priv const RECT: u64 = 8
+priv const CONVEX: u64 = 9
+priv const SHADOW_MASK: u64 = 10
+priv const SHADOW_COMPOSITE: u64 = 11
+priv const SHADE: u64 = 12
+priv const GLOW: u64 = 13
+priv const BLOOM_LIGHT: u64 = 14
+priv const BLOOM_ADD: u64 = 15
+priv const WARP: u64 = 16
+priv const FIGURES: u64 = 17
+priv const MERGE: u64 = 18
+priv const COPY: u64 = 19
+priv const GROUP: u64 = 20
+priv const LUT: u64 = 21
+priv const EXPOSE: u64 = 22
+priv const DEVELOP: u64 = 23
+priv const LAY: u64 = 24
+priv const SHRINK: u64 = 25
+priv const GROW: u64 = 26
+priv const CELLS: u64 = 27
+priv const EXTRUDE: u64 = 28
+priv const PICTURE: u64 = 29
+priv const KERNELS: [str; 30] = [
+    "fill_image", "draw_layer", "solid_region", "transition_image", "blur_image", "blur_rows",
+    "transpose_image", "effect_image", "raster_rect", "raster_convex", "shadow_mask", "shadow_composite", "raster_shade", "raster_glow", "bloom_light", "bloom_add", "warp_image", "raster_figures",
+    "merge_image", "copy_image", "draw_group", "lut_image", "expose_image", "develop_image", "lay_image", "shrink_image", "grow_image", "find_cells", "extrude_image", "draw_picture",
+]
+
+// Metal itself.
+
+priv fn open_device() -> Option<Device> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let object = mf.native.Metal.device()?
+    let queue = mf.native.Metal.new_queue(object)?
+    let source = mf.native.Metal.string(mf.native.Metal.string_class(), mf.native.c_text(SHADERS))
+    let error: [u64; 1] = [0]
+    let library = mf.native.Metal.new_library(object, source, .None, mut error)?
+    .Some(Device { object, queue, library })
+}
+
+/// Finds the GPU and compiles the kernels' source, which takes a while the first time.
+pub fn Gpu.open(mut g: Gpu) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) || g.opened { return }
+    let pool = mf.native.Metal.pool_push()
+    g.opened = true
+    g.device = open_device()
+    g.pipelines = Vec.filled(KERNELS.len(), .None)
+    mf.native.Metal.pool_pop(pool)
+}
+
+/// Starts a frame. Returns false when there is no GPU to use.
+pub fn Gpu.begin(mut g: Gpu) -> bool needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return false }
+    g.open()
+    let pool = mf.native.Metal.pool_push()
+    g.failed = false
+    if g.device is .Some(d) {
+        if mf.native.Metal.command_buffer(d.queue) is .Some(commands) {
+            if mf.native.Metal.encoder(commands) is .Some(encoder) {
+                g.recording = .Some(Recording { commands: mf.native.Metal.retain(commands), encoder: mf.native.Metal.retain(encoder) })
+            }
+        }
+    }
+    mf.native.Metal.pool_pop(pool)
+    g.recording.is_some()
+}
+
+fn Gpu.pipeline(mut g: Gpu, kernel: u64) -> Option<Pipeline> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let d = g.device?
+    if g.pipelines[kernel] is .Some(p) { return .Some(p) }
+    let pool = mf.native.Metal.pool_push()
+    let name = mf.native.Metal.string(mf.native.Metal.string_class(), mf.native.c_text(KERNELS[kernel]))
+    let error: [u64; 1] = [0]
+    let found: Option<Pipeline> = .None
+    if mf.native.Metal.new_function(d.library, name) is .Some(function) {
+        if mf.native.Metal.new_pipeline(d.object, function, mut error) is .Some(object) {
+            found = .Some(Pipeline { object, lanes: mf.native.Metal.lanes(object), threads: mf.native.Metal.max_threads(object) })
+        }
+        mf.native.Metal.release(function)
+    }
+    mf.native.Metal.pool_pop(pool)
+    g.pipelines[kernel] = found
+    found
+}
+
+/// Takes the newest surface of this size from a list.
+priv fn take(mut list: Vec<Surface>, bytes: u64) -> Option<Surface> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i].bytes() == bytes { return (try list.remove(i)).ok() }
+    }
+    .None
+}
+
+fn Gpu.allocate(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let bytes = (w * h * 4).to_u64()
+    if take(mut g.free, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
+    if g.device is .Some(d) {
+        if mf.native.Metal.new_buffer(d.object, bytes, 0) is .Some(buffer) { return .Some(surface(w, h, buffer)) }
+    }
+    g.failed = true
+    .None
+}
+
+/// A copy of an image in GPU memory.
+pub fn Gpu.upload(mut g: Gpu, img: Image) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if img.is_empty() { return .None }
+    let s = g.allocate(img.w, img.h)?
+    mf.native.Mem.copy_in(mf.native.Metal.contents(s.buffer), img.px, s.bytes())
+    .Some(s)
+}
+
+/// Runs a kernel over `grid`: threads, or groups of `group` threads when that is given. Buffers
+/// bind first, then the parameter blocks.
+fn Gpu.run(mut g: Gpu, kernel: u64, buffers: [Surface], blocks: [Vec<u32>], grid: (i64, i64), group: Option<(u64, u64)>) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(p) = g.pipeline(kernel) else {
+        g.failed = true
+        return
+    }
+    let .Some(r) = g.recording else { return }
+    if g.failed { return }
+    let e = r.encoder
+    mf.native.Metal.set_pipeline(e, p.object)
+    let at: u64 = 0
+    for b in buffers {
+        mf.native.Metal.set_buffer(e, b.buffer, 0, at)
+        at += 1
+    }
+    for b in blocks {
+        mf.native.Metal.set_words(e, b, b.len() * 4, at)
+        at += 1
+    }
+    let size = mf.native.Size3 { w: grid.0.to_u64(), h: grid.1.to_u64(), d: 1 }
+    match group {
+        .Some(t) => mf.native.Metal.dispatch_groups(e, size, mf.native.Size3 { w: t.0, h: t.1, d: 1 })
+        .None => mf.native.Metal.dispatch_threads(e, size, mf.native.Size3 { w: p.lanes, h: std.num.min(8, p.threads / p.lanes), d: 1 })
+    }
+}
+
+/// Hands the frame to the GPU, which starts on it. None when part of it could not be recorded.
+pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let r = g.recording?
+    g.recording = .None
+    mf.native.Metal.end_encoding(r.encoder)
+    mf.native.Metal.release(r.encoder)
+    let .Some(canvas) = target else {
+        mf.native.Metal.release(r.commands)
+        return .None
+    }
+    if g.failed {
+        mf.native.Metal.release(r.commands)
+        g.retire(canvas)
+        return .None
+    }
+    mf.native.Metal.commit(r.commands)
+    .Some(GpuFrame { commands: r.commands, canvas, retired: std.mem.replace(mut g.retired, []) })
+}
+
+/// Waits for a frame and frees what it used. Copies its pixels to `out` unless that is empty.
+/// Returns false when the GPU could not finish it.
+pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: Image) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return false }
+    mf.native.Metal.wait(f.commands)
+    let ok = mf.native.Metal.status(f.commands) == 4
+    mf.native.Metal.release(f.commands)
+    if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out.px, mf.native.Metal.contents(f.canvas.buffer), f.canvas.bytes()) }
+    for s in f.retired { g.free.push(s) }
+    g.free.push(f.canvas)
+    let bytes: u64 = 0
+    for s in g.free { bytes += s.bytes() }
+    while bytes > FREE_BYTES {
+        let .Ok(s) = try g.free.remove(0) else { break }
+        bytes -= s.bytes()
+        mf.native.Metal.release(s.buffer)
+    }
+    ok
+}
+
+// What frames are made of.
+
+/// Gives a surface back. Steps recorded before this may still read it.
+pub fn Gpu.retire(mut g: Gpu, s: Surface) { g.retired.push(s) }
+
+/// A surface that only the GPU writes. It holds old pixels until then.
+pub fn Gpu.scratch(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
+    if w <= 0 || h <= 0 { return .None }
+    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(surface(w, h, s.buffer)) }
+    g.allocate(w, h)
+}
+
+@inline
+priv fn word(v: i64) -> u32 { (v & 0xffffffff).to_u32() }
+@inline
+priv fn real(v: f64) -> u32 { std.f32.to_bits(v.to_f32()) }
+@inline
+priv fn bits(v: f32) -> u32 { std.f32.to_bits(v) }
+@inline
+priv fn channel(p: [u8; 4], i: u64) -> u32 { std.f32.to_bits(p[i].to_f32() / 255.0) }
+
+/// Sets every pixel.
+pub fn Gpu.fill(mut g: Gpu, dst: Surface, p: [u8; 4]) needs { mf.native.Metal } {
+    let color = p[0].to_u32() | p[1].to_u32() << 8 | p[2].to_u32() << 16 | p[3].to_u32() << 24
+    g.run(FILL, [dst], [[word(dst.w), word(dst.h), 0, 0], [color]], (dst.w, dst.h), .None)
+}
+
+/// A clear surface.
+pub fn Gpu.clear(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
+    let s = g.scratch(w, h)?
+    g.fill(s, [0, 0, 0, 0])
+    .Some(s)
+}
+
+pub fn Gpu.draw_layer(mut g: Gpu, dst: Surface, src: Surface, at: Placement, opacity: f32, blend: Blend) needs { mf.native.Metal } {
+    g.place(dst, src, true, src.w, src.h, [0, 0, 0, 0], at, opacity, blend)
+}
+
+/// Composites a w x h layer of one color.
+pub fn Gpu.draw_solid(mut g: Gpu, dst: Surface, w: i64, h: i64, color: [u8; 4], at: Placement, opacity: f32, blend: Blend) needs { mf.native.Metal } {
+    g.place(dst, dst, false, w, h, color, at, opacity, blend)
+}
+
+/// The destination pixels that a surface's ink covers.
+pub fn Surface.bounds_on(s: Surface, w: i64, h: i64, at: Placement) -> Bounds {
+    let b = s.span()
+    let x = ((b.x0 + b.x1 - s.w).to_f64() / 2.0) * at.sx
+    let y = ((b.y0 + b.y1 - s.h).to_f64() / 2.0) * at.sy
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    layer_bounds(w, h, b.x1 - b.x0, b.y1 - b.y0, Placement { cx: at.cx + x * cs - y * sn, cy: at.cy + x * sn + y * cs, sx: at.sx, sy: at.sy, rotation: at.rotation })
+}
+
+/// `src` is read only when `textured`. Otherwise the layer is all one color.
+priv fn Gpu.place(mut g: Gpu, dst: Surface, src: Surface, textured: bool, w: i64, h: i64, color: [u8; 4], at: Placement, opacity: f32, blend: Blend) needs { mf.native.Metal } {
+    if w <= 0 || h <= 0 || !(opacity > 0.0) || at.sx == 0.0 || at.sy == 0.0 || (!textured && color[3] == 0) { return }
+    if !at.cx.is_finite() || !at.cy.is_finite() || !at.sx.is_finite() || !at.sy.is_finite() || !at.rotation.is_finite() { return }
+    let b = layer_bounds(dst.w, dst.h, w, h, at)
+    if textured { b = b.meet(src.bounds_on(dst.w, dst.h, at)) }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { return }
+    let hw = w.to_f64() / 2.0
+    let hh = h.to_f64() / 2.0
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    let ox = at.cx - hw
+    let oy = at.cy - hh
+    let aligned = is_aligned(at, ox, oy)
+    let mode = blend_word(blend).to_f64()
+    let u = if aligned { 0.0 - ox } else { hw - 0.5 - (at.cx * cs + at.cy * sn) / at.sx }
+    let v = if aligned { 0.0 - oy } else { hh - 0.5 - (at.cy * cs - at.cx * sn) / at.sy }
+    let p: Vec<u32> = [
+        word(dst.w), word(dst.h), word(w), word(h), word(b.x0), word(b.y0), word(b.x1), word(b.y1),
+        real(cs / at.sx), real(sn / at.sx), real(0.0 - sn / at.sy), real(cs / at.sy), real(u), real(v), 0, 0,
+        bits(opacity), real(mode), real(if aligned { 1.0 } else { 0.0 }), real(if textured { 0.0 } else { 1.0 }),
+        channel(color, 0), channel(color, 1), channel(color, 2), channel(color, 3),
+    ]
+    let grid = (b.x1 - b.x0, b.y1 - b.y0)
+    if !textured && aligned { g.run(SOLID, [dst], [p], grid, .None) } else { g.run(DRAW, [src, dst], [p], grid, .None) }
+}
+
+/// Mixes two surfaces of one size into a new one.
+pub fn Gpu.mix_transition(mut g: Gpu, a: Surface, b: Surface, m: Mix) -> Option<Surface> needs { mf.native.Metal } {
+    let out = g.scratch(a.w, a.h)?
+    let kind: u32 = match m.kind {
+        .Fade => 0
+        .Wipe => 1
+        .Dip => 2
+        .Slide => 3
+    }
+    let p: Vec<u32> = [
+        word(a.w), word(a.h), kind, m.side, word(m.a_x), word(m.a_y), word(m.b_x), word(m.b_y), bits(m.k), bits(m.soft), 0, 0,
+        channel(m.color, 0), channel(m.color, 1), channel(m.color, 2), channel(m.color, 3),
+    ]
+    g.run(TRANSITION, [a, b, out], [p], (a.w, a.h), .None)
+    .Some(out)
+}
+
+/// Adds one moment of up to 256 to their sum, which starts as None. It retires the moment.
+pub fn Gpu.expose(mut g: Gpu, sum: Option<Surface>, s: Surface) -> Option<Surface> needs { mf.native.Metal } {
+    // Two bytes a channel.
+    let to = if sum is .Some(_) { sum } else { g.scratch(s.w * 2, s.h) }
+    if to is .Some(out) { g.run(EXPOSE, [s, out], [[word(s.w), word(s.h), if sum.is_none() { 1 } else { 0 }, 0]], (s.w, s.h), .None) }
+    g.retire(s)
+    to
+}
+
+/// The mean of `count` moments from their sum, which it retires.
+pub fn Gpu.develop(mut g: Gpu, sum: Surface, count: u64) -> Option<Surface> needs { mf.native.Metal } {
+    let w = sum.w / 2
+    let out = g.scratch(w, sum.h)
+    if out is .Some(to) { g.run(DEVELOP, [sum, to], [[word(w), word(sum.h), count.to_u32(), 0]], (w, sum.h), .None) }
+    g.retire(sum)
+    out
+}
+
+/// Copies a surface into a clear one with `margin` more pixels on each side.
+pub fn Gpu.pad(mut g: Gpu, s: Surface, margin: i64) -> Option<Surface> needs { mf.native.Metal } {
+    let out = g.clear(s.w + 2 * margin, s.h + 2 * margin)?
+    g.draw_layer(out, s, Placement { cx: out.w.to_f64() / 2.0, cy: out.h.to_f64() / 2.0 }, 1.0, .Normal)
+    .Some(out.inked(s.ink.moved(margin.to_f32(), margin.to_f32())))
+}

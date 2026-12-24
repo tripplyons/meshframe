@@ -1,0 +1,282 @@
+/// Adds the clips that a script declares to the project, and finds what they link to.
+namespace mf.engine
+
+priv fn Evaluator.fail_clip(mut e: Evaluator, i: u64, message: str) {
+    let s = e.script.clips[i]
+    let text = "mf.clip #${i + 1}: $message"
+    if s.outer_line != 0 && (s.outer_file != s.file || s.outer_line != s.line) {
+        text.push(if s.outer_file == "script" { " (called from line ${s.outer_line})" } else { " (called from ${s.outer_file}:${s.outer_line})" })
+    }
+    let error = if s.line != 0 { e.script.error_at(s.file, s.line, text) } else { ScriptError { message: text } }
+    e.script_errors.push(error)
+}
+
+priv struct ClipProblem { message: str }
+
+/// Properties with constants coerced to their specs. `who` starts the message for unknown names.
+priv fn coerce_props(props: mf.model.Props, specs: Vec<mf.model.PropSpec>, before: str, who: str) -> mf.model.Props fails { ClipProblem } {
+    let out = mf.model.Props.new()
+    for i in 0..props.names.len() {
+        let name = props.names[i]
+        let .Some(spec) = mf.model.find_spec(specs, name) else {
+            let near = mf.core.closest(name, [s.name.clone() for s in specs])
+            fail ClipProblem { message: "$who '$name'${if near.is_empty() { "" } else { "; did you mean '$near'?" }}" }
+        }
+        if props.values[i] is .Constant(v) {
+            let fixed = try { spec.coerce(v)? } catch { mf.model.EditError { message } => fail ClipProblem { message: "$before$message" } }
+            out.set(name, .Constant(fixed))
+        } else {
+            out.set(name, props.values[i].clone())
+        }
+    }
+    out
+}
+
+/// Whether a script clip is for the ear.
+priv fn is_sound(p: mf.model.Project, s: ScriptClip) -> bool {
+    if s.kind is .Media { if p.media_named(s.media) is .Some(m) { return s.audio || !p.media[m].has_video } }
+    s.audio || s.kind is .Synth
+}
+
+/// The track a script clip asks for.
+priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails { ClipProblem } {
+    let name = if s.track.is_empty() && s.z.is_some() { layer_name(s.z ?? 0.0) } else { s.track.clone() }
+    if !name.is_empty() {
+        match p.track_named(name) {
+            .Some(i) => return p.tracks[i].clone()
+            .None => fail ClipProblem { message: "no track named '$name'" }
+        }
+    }
+    let audio = is_sound(p, s)
+    let want = std.num.max(0, s.index)
+    for t in p.tracks {
+        if (t.kind is .Audio) != audio { continue }
+        if want == 0 { return t.clone() }
+        want -= 1
+    }
+    fail ClipProblem { message: "no matching track; name one with track = \"V1\"" }
+}
+
+/// Builds a script clip. Also returns the handles that its links were given as, or 0.
+priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, Vec<GivenLink>) fails { ClipProblem } {
+    let track = script_track(p, s)?
+    let c = mf.model.Clip {
+        kind: s.kind, track: track.id, name: if s.name.is_empty() { "script $number" } else { s.name.clone() }
+        start: s.start, duration: s.duration, source_in: s.source_in, speed: s.speed, loops: s.loops
+    }
+    if s.kind is .Media {
+        match p.media_named(s.media) {
+            .Some(m) => c.media = p.media[m].id
+            .None => fail ClipProblem { message: "no media named '${s.media}'" }
+        }
+    }
+    if s.audio {
+        if !(track.kind is .Audio) { fail ClipProblem { message: "audio = true needs an audio track, and '${track.name}' is a video track" } }
+        if !(s.kind is .Media) { fail ClipProblem { message: "audio = true is for the sound of a media file" } }
+        if p.media_named(s.media) is .Some(m) { if !p.media[m].has_audio { fail ClipProblem { message: "'${s.media}' has no sound" } } }
+    }
+    let links: Vec<GivenLink> = []
+    let props = s.props.clone()
+    if track.kind is .Video { for name in LINKS { take_link(mut props, name, .None, count, mut links)? } }
+    c.props = coerce_props(props, mf.model.clip_prop_specs(s.kind, track.kind), "", "${mf.model.clip_kind_name(s.kind)} clips have no property")?
+    let audio = track.kind is .Audio
+    let chain: Vec<mf.model.Effect> = []
+    for k in 0..s.effects.len() {
+        let fx = s.effects[k].clone()
+        if !audio { take_link(mut fx.props, "map", .Some(k), count, mut links)? }
+        let .Some(spec) = mf.model.find_effect(if audio { .Audio } else { .Video }, fx.kind) else {
+            if !audio && mf.model.find_effect(.Audio, fx.kind).is_some() { fail ClipProblem { message: "${fx.kind} is for sound, and this clip shows a picture; for the sound of a video, add audio = true" } }
+            fail ClipProblem { message: "effects[${k + 1}]: unknown ${if audio { "audio" } else { "video" }} effect '${fx.kind}'" }
+        }
+        let out = mf.model.Effect {
+            kind: fx.kind.clone(), enabled: fx.enabled
+            props: coerce_props(fx.props, spec.props, "effects[${k + 1}]: ", "effects[${k + 1}]: ${fx.kind} has no parameter")?
+        }
+        mf.model.apply_defaults(mut out.props, spec.props)
+        chain.push(out)
+    }
+    if audio { c.audio_effects = chain } else { c.video_effects = chain }
+    (c, links)
+}
+
+/// Takes a handle out of some properties. The clip that it is for may not exist yet.
+priv fn take_link(mut props: mf.model.Props, name: str, effect: Option<u64>, count: i64, mut links: Vec<GivenLink>) fails { ClipProblem } {
+    let .Some(.Constant(.Number(d))) = props.get(name) else { return }
+    let handle = d.to_i64()
+    if handle < 1 || handle > count { fail ClipProblem { message: "$name $handle is not a clip handle from mf.clip" } }
+    let _ = props.remove(name)
+    links.push(GivenLink { effect, name: name.clone(), handle })
+}
+
+/// The name of the track for one of the script's layers.
+priv fn layer_name(z: f64) -> str { "script z${mf.core.shortest(z)}" }
+
+/// Adds the tracks that script clips need: one per layer, lowest first, then one for each track
+/// name that the project does not have. Returns the next free id.
+priv fn Evaluator.add_script_tracks(mut e: Evaluator, first: u64) -> u64 {
+    let next = first
+    let layers: Vec<f64> = []
+    for c in e.script.clips { if c.z is .Some(z) { if c.track.is_empty() && !layers.contains(z) { layers.push(z) } } }
+    layers.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    for z in layers {
+        e.project.tracks.push(mf.model.Track { id: next, name: layer_name(z), kind: .Video })
+        next += 1
+    }
+    for c in e.script.clips {
+        if c.track.is_empty() || e.project.track_named(c.track).is_some() { continue }
+        let sound = is_sound(e.project, c)
+        e.project.tracks.push(mf.model.Track { id: next, name: c.track.clone(), kind: if sound { .Audio } else { .Video } })
+        next += 1
+    }
+    next
+}
+
+fn Evaluator.add_script_clips(mut e: Evaluator) {
+    e.script_errors.clear()
+    let next = mf.model.SCRIPT_ID_BASE
+    let count = e.script.clips.len()
+    next = e.add_script_tracks(next)
+    let ids: Vec<u64> = Vec.filled(count, 0)
+    let links: Vec<(u64, GivenLink)> = []
+    for i in 0..count {
+        let built = try build_clip(e.project, e.script.clips[i], i + 1, count.to_i64())
+        match move built {
+            .Err(why) => e.fail_clip(i, why.message)
+            .Ok(made) => {
+                let given = made.1
+                let added = try e.project.add_clip(made.0)
+                match added {
+                    .Err(why) => e.fail_clip(i, why.message)
+                    .Ok(id) => {
+                        let .Some(at) = e.project.clip_index(id) else { continue }
+                        // Script ids keep edit commands away from script-owned clips and effects.
+                        e.project.clips[at].id = next
+                        ids[i] = next
+                        for l in given { links.push((next, GivenLink { effect: l.effect, name: l.name.clone(), handle: l.handle })) }
+                        next += 1
+                        for k in 0..e.project.clips[at].video_effects.len() {
+                            e.project.clips[at].video_effects[k].id = next
+                            next += 1
+                        }
+                        for k in 0..e.project.clips[at].audio_effects.len() {
+                            e.project.clips[at].audio_effects[k].id = next
+                            next += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in links {
+        let .Some(at) = e.project.clip_index(c.0) else { continue }
+        let link = c.1
+        let other = ids[(link.handle - 1).to_u64()]
+        if other == 0 {
+            // The other's own error says what is wrong.
+            if e.script_errors.is_empty() { e.script_errors.push(ScriptError { message: "clip '${e.project.clips[at].name}': its ${link.name}, mf.clip #${link.handle}, was not created" }) }
+            continue
+        }
+        if link.effect is .Some(k) {
+            e.project.clips[at].video_effects[k].props.set(link.name, .Constant(.Text("#$other")))
+        } else {
+            e.project.clips[at].props.set(link.name, .Constant(.Text("#$other")))
+        }
+    }
+}
+
+fn Evaluator.index_clips(mut e: Evaluator) {
+    e.clip_times.clear()
+    e.clip_at.clear()
+    e.clip_names.clear()
+    for i in 0..e.project.clips.len() {
+        let c = e.project.clips[i]
+        e.clip_times.push(ClipTime { start: c.start, end: c.end(), windows: [], parent: .None, matte: .None, is_matte: false })
+        e.clip_at.insert(c.id, i)
+        if !e.clip_names.contains_str(c.name) { e.clip_names.insert(c.name.clone(), c.id) }
+    }
+    for t in e.project.transitions {
+        let w = transition_window(e.project, t)
+        let window = ClipWindow { transition: t.id, start: w.0, end: w.1 }
+        if e.clip_at.lookup(t.clip_a) is .Some(i) { e.clip_times[i].windows.push(window) }
+        if t.clip_b != t.clip_a { if e.clip_at.lookup(t.clip_b) is .Some(i) { e.clip_times[i].windows.push(window) } }
+    }
+}
+
+/// The clip that one of `props`, of clip `i` or an effect on it, names.
+priv fn Evaluator.find_link(e: Evaluator, i: u64, props: mf.model.Props, link: str) -> Option<u64> fails { ClipProblem } {
+    let .Some(v) = props.get(link) else { return .None }
+    let who = "clip '${e.project.clips[i].name}'"
+    let name: str = match v {
+        .Constant(k) => if k is .None { "" } else { mf.core.as_text(k) }
+        _ => fail ClipProblem { message: "$who: $link must be a constant clip name or #id" }
+    }
+    if name.is_empty() { return .None }
+    let found: Option<u64> = .None
+    if name.starts_with("#") {
+        if (try std.num.parse_u64(name[1..])).ok() is .Some(id) { found = e.clip_at.lookup(id) }
+    } else {
+        let count: u64 = 0
+        for k in 0..e.project.clips.len() {
+            if e.project.clips[k].name != name { continue }
+            count += 1
+            if count == 1 { found = .Some(k) }
+        }
+        if count > 1 { fail ClipProblem { message: "$who: $count clips are named '$name'; give the $link as #id" } }
+    }
+    let .Some(at) = found else { fail ClipProblem { message: "$who: no $link clip '$name'" } }
+    let video = match e.project.track_index(e.project.clips[at].track) {
+        .Some(t) => e.project.tracks[t].kind is .Video
+        .None => false
+    }
+    if !video { fail ClipProblem { message: "$who: $link '$name' is not a video clip" } }
+    .Some(at)
+}
+
+fn Evaluator.resolve_parents(mut e: Evaluator) {
+    e.parent_errors.clear()
+    e.maps.clear()
+    let n = e.project.clips.len()
+    for i in 0..n {
+        let found = try e.find_link(i, e.project.clips[i].props, "parent")
+        match found {
+            .Ok(p) => { e.clip_times[i].parent = p }
+            .Err(why) => e.parent_errors.push(why.message.clone())
+        }
+        for fx in e.project.clips[i].video_effects {
+            let map = try e.find_link(i, fx.props, "map")
+            match map {
+                .Ok(m) => if m is .Some(at) {
+                    e.maps.push((fx.id, e.project.clips[at].id))
+                    e.clip_times[at].is_matte = true
+                }
+                .Err(why) => e.parent_errors.push(why.message.clone())
+            }
+        }
+        let matte = try e.find_link(i, e.project.clips[i].props, "matte")
+        match matte {
+            .Ok(m) => {
+                e.clip_times[i].matte = m
+                if m is .Some(at) { e.clip_times[at].is_matte = true }
+            }
+            .Err(why) => e.parent_errors.push(why.message.clone())
+        }
+    }
+    // Drop every link that is part of a cycle.
+    let cyclic: Vec<u64> = []
+    for i in 0..n {
+        let at = e.clip_times[i].parent
+        let depth: u64 = 0
+        while at is .Some(p) && depth <= n {
+            if p == i {
+                cyclic.push(i)
+                break
+            }
+            at = e.clip_times[p].parent
+            depth += 1
+        }
+    }
+    for i in cyclic {
+        e.parent_errors.push("clip '${e.project.clips[i].name}': its parents form a cycle")
+        e.clip_times[i].parent = .None
+    }
+}

@@ -1,0 +1,150 @@
+/// Edits of clips that move what comes after them.
+namespace mf.model
+
+// ---- ripple edits ----
+//
+// These shift every clip that starts at or after the edit point, on all tracks, and the markers
+// there too. A clip that starts before the point stays, even when it runs past it. Shifting a
+// clip on a locked track fails.
+
+priv fn check_unlocked(p: Project, c: Clip) fails { EditError } {
+    if p.track_index(c.track) is .Some(i) {
+        if p.tracks[i].locked { fail refuse("track ${p.tracks[i].name} is locked, so clip ${c.name} cannot shift") }
+    }
+}
+
+priv fn shifts(c: Clip, at: f64, keep: Vec<u64>) -> bool { !keep.contains(c.id) && c.start >= at - 1e-9 }
+
+/// Moves clips that start at or after `at` (except `keep`) and markers there by `length`. Removes
+/// transitions whose clips the shift separates.
+priv fn insert_time(mut p: Project, at: f64, length: f64, keep: Vec<u64>) fails { EditError } {
+    for i in 0..p.clips.len() {
+        if shifts(p.clips[i], at, keep) {
+            check_unlocked(p, p.clips[i])?
+            p.clips[i].start += length
+        }
+    }
+    let split: Vec<u64> = []
+    for t in p.transitions {
+        if p.clip_index(t.clip_a) is .Some(a) {
+            if p.clip_index(t.clip_b) is .Some(b) {
+                let apart = shifts(p.clips[b], at, keep) != shifts(p.clips[a], at, keep)
+                if apart && !keep.contains(t.clip_a) { split.push(t.id) }
+            }
+        }
+    }
+    p.transitions.retain { t => !split.contains(t.id) }
+    for i in 0..p.markers.len() {
+        if p.markers[i].time >= at - 1e-9 { p.markers[i].time += length }
+    }
+}
+
+/// Deletes the time from `a` to `b`: later clips and markers move left, and markers inside move to `a`.
+priv fn remove_time(mut p: Project, a: f64, b: f64, keep: Vec<u64>) fails { EditError } {
+    for c in p.clips {
+        if !keep.contains(c.id) && c.start >= a + 1e-9 && c.start < b - 1e-9 {
+            fail refuse("clip ${c.name} starts inside the removed time (${mf.core.fixed(a, 3)} to ${mf.core.fixed(b, 3)}); remove or move it first")
+        }
+    }
+    for i in 0..p.clips.len() {
+        if shifts(p.clips[i], b, keep) {
+            check_unlocked(p, p.clips[i])?
+            p.clips[i].start -= b - a
+        }
+    }
+    for i in 0..p.markers.len() {
+        let t = p.markers[i].time
+        if t >= b { p.markers[i].time = t - (b - a) } else if t > a { p.markers[i].time = a }
+    }
+}
+
+/// Removes the clip (and its linked clips) and pulls later clips left by the time it covered.
+/// Fails when another clip starts inside that time.
+pub fn Project.ripple_remove_clip(mut p: Project, clip: u64, with_linked: bool = true) fails { EditError } {
+    let _ = clip_or(p, clip)?
+    let a = std.f64.INFINITY
+    let b = std.f64.NEG_INFINITY
+    for i in linked_indexes(p, clip, with_linked) {
+        a = std.f64.min(a, p.clips[i].start)
+        b = std.f64.max(b, p.clips[i].end())
+    }
+    let next = p.clone()
+    next.remove_clip(clip, with_linked)?
+    remove_time(mut next, a, b, [])?
+    p = next
+}
+
+/// Makes room for clips just added at one start: later clips move right by their length. A clip
+/// that spans the start on the same track is split first.
+pub fn Project.ripple_insert(mut p: Project, clips: Vec<u64>) fails { EditError } {
+    if clips.is_empty() { return }
+    let at = std.f64.INFINITY
+    let end = std.f64.NEG_INFINITY
+    let tracks: Vec<u64> = []
+    for id in clips {
+        let i = clip_or(p, id)?
+        at = std.f64.min(at, p.clips[i].start)
+        end = std.f64.max(end, p.clips[i].end())
+        tracks.push(p.clips[i].track)
+    }
+    let next = p.clone()
+    let spanning: Vec<u64> = []
+    for c in next.clips {
+        if !clips.contains(c.id) && tracks.contains(c.track) && c.start < at - MIN_DURATION && c.end() > at + MIN_DURATION {
+            spanning.push(c.id)
+        }
+    }
+    for id in spanning {
+        // Splitting one clip splits its linked ones too, so check again.
+        if next.clip_index(id) is .Some(i) {
+            if next.clips[i].start < at && next.clips[i].end() > at { let _ = next.split_clip(id, at)? }
+        }
+    }
+    insert_time(mut next, at, end - at, clips)?
+    p = next
+}
+
+/// Trims, then shifts the clips after the old end by the change in end time.
+pub fn Project.ripple_trim_clip(
+    mut p: Project, clip: u64, start: f64, duration: f64, with_linked: bool = true,
+) fails { EditError } {
+    let at = clip_or(p, clip)?
+    let old_end = p.clips[at].end()
+    let next = p.clone()
+    next.trim_clip(clip, start, duration, with_linked)?
+    let new_end = next.clips[at].end()
+    let group = linked_group(next, clip, with_linked)
+    if new_end > old_end { insert_time(mut next, old_end, new_end - old_end, group)? }
+    else if new_end < old_end { remove_time(mut next, new_end, old_end, group)? }
+    p = next
+}
+
+priv fn order(a: f64, b: f64) -> Ordering { if a < b { .Less } else if b < a { .Greater } else { .Equal } }
+
+/// Removes times between `start` and `end` where no track has a clip. Returns the removed ranges
+/// as (start, end) in the original timing.
+pub fn Project.close_gaps(mut p: Project, start: f64, end: f64) -> Vec<(f64, f64)> fails { EditError } {
+    if !(end > start) { fail refuse("end must be after start") }
+    let covered: Vec<(f64, f64)> = []
+    let furthest = std.f64.NEG_INFINITY
+    for c in p.clips {
+        covered.push((c.start, c.end()))
+        furthest = std.f64.max(furthest, c.end())
+    }
+    covered.sort_by { a, b => order(a.0, b.0) }
+    let gaps: Vec<(f64, f64)> = []
+    let reach = start
+    let last = if covered.is_empty() { start } else { std.f64.min(end, furthest) }
+    for c in covered {
+        if c.0 > reach + MIN_DURATION && reach < last { gaps.push((reach, std.f64.min(c.0, last))) }
+        reach = std.f64.max(reach, c.1)
+    }
+    let next = p.clone()
+    let i = gaps.len()
+    while i > 0 {
+        i -= 1
+        remove_time(mut next, gaps[i].0, gaps[i].1, [])?
+    }
+    p = next
+    gaps
+}

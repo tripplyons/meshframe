@@ -1,0 +1,193 @@
+/// Edits of clips that leave the others where they are.
+namespace mf.model
+
+/// Checks constants that have rules beyond their type. Animated ones are checked when rendering.
+priv fn check_geometry(kind: ClipKind, name: str, prop: Property) fails { EditError } {
+    let .Constant(v) = prop else { return }
+    let path_data = name == "motionPath" || (kind == .Path && (name == "path" || name == "targetPath"))
+    if path_data {
+        let d = mf.core.as_text(v)
+        if !d.is_empty() {
+            let _ = mf.render.parse_path(d) catch { mf.render.PathError { message } => fail refuse("$name: $message") }
+        }
+    }
+    if kind != .Path { return }
+    let n = mf.core.as_number(v, 0.0)
+    if name == "strokeMiterLimit" && (!n.is_finite() || n < 1.0) {
+        fail refuse("strokeMiterLimit must be finite and at least 1")
+    }
+    if (name == "width" || name == "height" || name == "strokeWidth") && (!n.is_finite() || n < 0.0) {
+        fail refuse("$name must be finite and nonnegative")
+    }
+}
+
+/// Adds a clip, filling its id, name and default properties. The track must exist and take the kind.
+pub fn Project.add_clip(mut p: Project, move clip: Clip) -> u64 fails { EditError } {
+    let c = clip
+    let at = track_or(p, c.track)?
+    let track_kind = p.tracks[at].kind
+    if !kind_fits(p, c.kind, track_kind, c.media) { fail misfit(c.kind, p.tracks[at]) }
+    if !(c.duration >= MIN_DURATION) { fail refuse("clip duration must be positive") }
+    if !c.start.is_finite() { fail refuse("clip start must be finite") }
+    if c.speed <= 0.0 { fail refuse("clip speed must be positive") }
+    if c.kind == .Media && c.name.is_empty() { c.name = p.media[media_or(p, c.media)?].name.clone() }
+    if c.name.is_empty() { c.name = clip_kind_name(c.kind) }
+    for i in 0..c.props.names.len() {
+        let .Some(s) = find_clip_prop(c.kind, track_kind, c.props.names[i]) else {
+            fail refuse("${clip_kind_name(c.kind)} clips have no property '${c.props.names[i]}'")
+        }
+        let fixed: Option<mf.core.Value> = .None
+        if c.props.values[i] is .Constant(v) { fixed = .Some(s.coerce(v)?) }
+        if fixed is .Some(v) { c.props.values[i] = .Constant(v.clone()) }
+        check_geometry(c.kind, c.props.names[i], c.props.values[i])?
+    }
+    apply_defaults(mut c.props, clip_prop_specs(c.kind, track_kind))
+    let id = p.new_id()
+    c.id = id
+    fresh_effect_ids(mut p.next_id, mut c.video_effects)
+    fresh_effect_ids(mut p.next_id, mut c.audio_effects)
+    p.clips.push(c)
+    id
+}
+
+/// The track to place media on: `wanted` if it exists, else the first of that kind when none was
+/// asked for, else a new one.
+priv fn media_track(mut p: Project, kind: TrackKind, wanted: u64) -> u64 {
+    let found: Option<u64> = if wanted == 0 { first_track(p, kind) } else if p.track_index(wanted).is_some() { .Some(wanted) } else { .None }
+    match found {
+        .Some(id) => id
+        .None => p.add_track(kind)
+    }
+}
+
+/// Places a media source at `start`. A source with video and audio gets a linked pair, video
+/// first. Track 0 means the first track of the needed kind.
+pub fn Project.add_media_clips(
+    mut p: Project, media: u64, start: f64, video_track: u64 = 0, audio_track: u64 = 0,
+) -> Vec<u64> fails { EditError } {
+    let at = media_or(p, media)?
+    let video = p.media[at].has_video
+    let audio = p.media[at].has_audio
+    let duration = if p.media[at].kind == .Image { 5.0 } else { std.f64.max(p.media[at].duration, MIN_DURATION) }
+    let next = p.clone()
+    let ids: Vec<u64> = []
+    let link: u64 = if video && audio { next.new_id() } else { 0 }
+    if video {
+        let track = media_track(mut next, .Video, video_track)
+        ids.push(next.add_clip(Clip { kind: .Media, media, track, start, duration, link })?)
+    }
+    if audio {
+        let track = media_track(mut next, .Audio, audio_track)
+        ids.push(next.add_clip(Clip { kind: .Media, media, track, start, duration, link })?)
+    }
+    p = next
+    ids
+}
+
+pub fn Project.move_clip(
+    mut p: Project, clip: u64, start: f64, track: Option<u64> = .None, with_linked: bool = true,
+) fails { EditError } {
+    let at = clip_or(p, clip)?
+    if !start.is_finite() { fail refuse("start must be finite") }
+    if track is .Some(id) {
+        if id != p.clips[at].track {
+            let t = track_or(p, id)?
+            if p.tracks[t].locked { fail refuse("track ${p.tracks[t].name} is locked") }
+            if !kind_fits(p, p.clips[at].kind, p.tracks[t].kind, p.clips[at].media) {
+                fail misfit(p.clips[at].kind, p.tracks[t])
+            }
+        }
+    }
+    let delta = start - p.clips[at].start
+    for i in linked_indexes(p, clip, with_linked) { p.clips[i].start += delta }
+    if track is .Some(id) { p.clips[at].track = id }
+}
+
+/// Sets new timeline bounds. Moving the start also moves the source offset.
+pub fn Project.trim_clip(
+    mut p: Project, clip: u64, start: f64, duration: f64, with_linked: bool = true,
+) fails { EditError } {
+    let at = clip_or(p, clip)?
+    if !(duration >= MIN_DURATION) { fail refuse("clip duration must be positive") }
+    let d_start = start - p.clips[at].start
+    let d_end = (start + duration) - p.clips[at].end()
+    let group = linked_indexes(p, clip, with_linked)
+    for i in group {
+        let new_start = p.clips[i].start + d_start
+        if (p.clips[i].end() + d_end) - new_start < MIN_DURATION { fail refuse("trim would make a linked clip empty") }
+        if p.clips[i].kind == .Media && p.clips[i].source_in + d_start * p.clips[i].speed < -1e-9 {
+            fail refuse("cannot trim before the start of the source")
+        }
+    }
+    for i in group {
+        let new_start = p.clips[i].start + d_start
+        let new_duration = (p.clips[i].end() + d_end) - new_start
+        if p.clips[i].kind == .Media {
+            p.clips[i].source_in = std.f64.max(0.0, p.clips[i].source_in + d_start * p.clips[i].speed)
+        }
+        shift_curves(mut p.clips[i].props, 0.0 - d_start)
+        p.clips[i].start = new_start
+        p.clips[i].duration = new_duration
+    }
+}
+
+/// Splits at timeline time `t`. Returns the ids of the new right-hand clips.
+pub fn Project.split_clip(mut p: Project, clip: u64, t: f64, with_linked: bool = true) -> Vec<u64> fails { EditError } {
+    let _ = clip_or(p, clip)?
+    let next = p.clone()
+    let created: Vec<u64> = []
+    let group = linked_indexes(next, clip, with_linked)
+    let new_link: u64 = if group.len() > 1 { next.new_id() } else { 0 }
+    for i in group {
+        let id = next.clips[i].id
+        if t <= next.clips[i].start + MIN_DURATION || t >= next.clips[i].end() - MIN_DURATION {
+            if id == clip { fail refuse("split time is outside the clip") }
+            continue
+        }
+        let right = next.clips[i].clone()
+        let offset = t - right.start
+        right.duration = right.end() - t
+        right.start = t
+        right.source_in += offset * right.speed
+        right.link = new_link
+        shift_curves(mut right.props, 0.0 - offset)
+        next.clips[i].duration = offset
+        right.id = next.new_id()
+        fresh_effect_ids(mut next.next_id, mut right.video_effects)
+        fresh_effect_ids(mut next.next_id, mut right.audio_effects)
+        for k in 0..next.transitions.len() {
+            if next.transitions[k].clip_a == id { next.transitions[k].clip_a = right.id }
+        }
+        created.push(right.id)
+        next.clips.push(right)
+    }
+    p = next
+    created
+}
+
+pub fn Project.remove_clip(mut p: Project, clip: u64, with_linked: bool = true) fails { EditError } {
+    let _ = clip_or(p, clip)?
+    let group = linked_group(p, clip, with_linked)
+    drop_clips(mut p, group)
+}
+
+pub fn Project.rename_clip(mut p: Project, clip: u64, name: str) fails { EditError } {
+    if name.is_empty() { fail refuse("clip name cannot be empty") }
+    let at = clip_or(p, clip)?
+    p.clips[at].name = name.clone()
+}
+
+/// Keeps timeline bounds and source offsets.
+pub fn Project.set_clip_speed(mut p: Project, clip: u64, speed: f64, with_linked: bool = true) fails { EditError } {
+    if !(speed > 0.01 && speed <= 100.0) { fail refuse("speed must be between 0.01 and 100") }
+    let _ = clip_or(p, clip)?
+    for i in linked_indexes(p, clip, with_linked) { p.clips[i].speed = speed }
+}
+
+/// Unlinks the whole group the clip is in.
+pub fn Project.unlink_clip(mut p: Project, clip: u64) fails { EditError } {
+    let at = clip_or(p, clip)?
+    let link = p.clips[at].link
+    if link == 0 { return }
+    for i in 0..p.clips.len() { if p.clips[i].link == link { p.clips[i].link = 0 } }
+}

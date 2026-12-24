@@ -1,0 +1,161 @@
+/// Answers what a script asks for while it runs, such as a property, a data file or a measurement.
+namespace mf.engine
+
+priv const MAX_DATA: u64 = 16 << 20
+
+/// The lists and objects of a JSON file, or the rows of a CSV file and the names of its columns.
+priv fn read_data(path: str, file: str, folder: str) -> (mf.core.Json, Option<Vec<str>>) needs { std.sys.Fs } fails { ScriptFailure } {
+    let lower = std.text.lower(path)
+    let is_json = lower.ends_with(".json")
+    if !is_json && !lower.ends_with(".csv") && !lower.ends_with(".tsv") { fail ScriptFailure { message: "$file: reads .csv, .tsv and .json files" } }
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => fail ScriptFailure { message: "no file at $file${if file.starts_with("/") || folder.is_empty() { "" } else { " (paths start from $folder)" }}" }
+    }
+    if bytes.len() > MAX_DATA { fail ScriptFailure { message: "$file: file exceeds 16 MiB" } }
+    let text = std.text.from_utf8_lossy(bytes)
+    let none: Option<Vec<str>> = .None
+    if is_json {
+        if text.starts_with("\u{feff}") { text = text[3..].clone() }
+        let v = mf.core.Json.parse(text) catch { mf.core.BadJson { message } => fail ScriptFailure { message: "$file: $message" } }
+        let holds = if v is .List(_) { true } else { v is .Object(_) }
+        if !holds { fail ScriptFailure { message: "$file: line 1: needs a list or an object" } }
+        return (v, none)
+    }
+    let t = mf.core.read_csv(text) catch { mf.core.BadCsv { message } => fail ScriptFailure { message: "$file: $message" } }
+    (.List(t.rows), .Some(t.columns))
+}
+
+/// Answers the request a coroutine yielded, and returns how many values it pushed.
+fn Evaluator.answer(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machine } {
+    let what = mf.native.Lua.tonumber(co, 1).to_i64()
+    let a = lua_text(co, 2)
+    if what == 1 {
+        mf.native.Lua.settop(co, 0)
+        lua_push(co, e.signal(a))
+        return 1
+    }
+    if what == 2 {
+        let name = lua_text(co, 3)
+        mf.native.Lua.settop(co, 0)
+        let v: mf.core.Value = match e.clip_names.get_cloned_str(a) {
+            .Some(id) => e.prop(id, name)
+            .None => {
+                e.graph.report_error("no clip named '$a'")
+                .None
+            }
+        }
+        lua_push(co, v)
+        return 1
+    }
+    if what == 4 {
+        let file = lua_text(co, 3)
+        let folder = lua_text(co, 4)
+        mf.native.Lua.settop(co, 0)
+        e.data_files.push((a.clone(), mf.media.file_stamp(a)))
+        let read = try read_data(a, file, folder)
+        match move read {
+            .Ok(d) => {
+                lua_push_json(co, d.0)
+                if d.1 is .Some(columns) {
+                    lua_push_json(co, .List([.Text(c.clone()) for c in columns]))
+                    mf.native.Lua.setfield(co, 1, mf.native.c_text("columns"))
+                }
+                return 1
+            }
+            .Err(why) => {
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    if what == 6 {
+        let bpm = mf.native.Lua.tonumber(co, 3)
+        mf.native.Lua.settop(co, 0)
+        e.data_files.push((a.clone(), mf.media.file_stamp(a)))
+        let found = try e.levels.tempo(a, bpm)
+        match move found {
+            .Ok(v) => {
+                for x in [v.bpm, v.offset, v.strength] { mf.native.Lua.pushnumber(co, x) }
+                return 3
+            }
+            .Err(why) => {
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    if what == 7 {
+        mf.native.Lua.settop(co, 0)
+        e.data_files.push((a.clone(), mf.media.file_stamp(a)))
+        let found = try e.levels.talk(a)
+        match move found {
+            .Ok(ranges) => {
+                lua_push_json(co, .List([.List([.Num(r.start), .Num(r.end)]) for r in ranges]))
+                return 1
+            }
+            .Err(why) => {
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    if what == 5 {
+        let time = mf.native.Lua.tonumber(co, 3)
+        let band = mf.native.Lua.tonumber(co, 4).to_u64()
+        mf.native.Lua.settop(co, 0)
+        let found = try e.levels.at(a, time, std.num.min(band, 3))
+        match move found {
+            .Ok(v) => {
+                mf.native.Lua.pushnumber(co, v)
+                return 1
+            }
+            .Err(why) => {
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    let layout = mf.render.TextLayout {
+        px: mf.native.Lua.tonumber(co, 3).to_f32(), wrap: mf.native.Lua.tonumber(co, 4).to_f32()
+        line_spacing: mf.native.Lua.tonumber(co, 5).to_f32(), outline: mf.native.Lua.tonumber(co, 6).to_f32()
+        tracking: mf.native.Lua.tonumber(co, 9).to_f32()
+    }
+    let path = lua_text(co, 7)
+    let weight = mf.native.Lua.tonumber(co, 8).to_i64()
+    mf.native.Lua.settop(co, 0)
+    let found = try e.fonts.find(path, weight, false)
+    let id: u64 = match move found {
+        .Ok(i) => i
+        .Err(why) => {
+            mf.native.Lua.pushnil(co)
+            mf.native.Lua.pushlstring(co, why.message)
+            return 2
+        }
+    }
+    let b = mf.render.layout_text(mut e.fonts, id, a, layout)
+    let ascent = e.fonts.metrics(id, layout.px).ascent
+    mf.native.Lua.createtable(co, 0, 7)
+    mf.native.Lua.pushnumber(co, ascent.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("ascent"))
+    mf.native.Lua.pushnumber(co, e.fonts.cap_height(id, layout.px).to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("capHeight"))
+    mf.native.Lua.pushnumber(co, (b.margin + ascent).to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("baseline"))
+    mf.native.Lua.pushnumber(co, b.w.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("width"))
+    mf.native.Lua.pushnumber(co, b.h.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("height"))
+    mf.native.Lua.pushnumber(co, b.line_height.to_f64())
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("lineHeight"))
+    mf.native.Lua.createtable(co, b.lines.len().to_i32(), 0)
+    for i in 0..b.lines.len() {
+        mf.native.Lua.pushlstring(co, b.lines[i])
+        mf.native.Lua.rawseti(co, 2, i.to_i32() + 1)
+    }
+    mf.native.Lua.setfield(co, 1, mf.native.c_text("lines"))
+    1
+}

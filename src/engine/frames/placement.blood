@@ -1,0 +1,169 @@
+/// Where a clip sits: its own pose, those of its parents, and the part of a canvas it covers.
+namespace mf.engine
+
+/// Where a clip sits in its parent's space. The anchor is the point that scale and rotation keep in
+/// place, in pixels from the clip's center.
+priv struct Pose {
+    x: f64
+    y: f64
+    rotation: f64
+    scale: f64
+    opacity: f64
+    anchor_x: f64
+    anchor_y: f64
+}
+
+/// Maps a point in the clip's own space into its parent's.
+priv fn Pose.map(p: Pose, x: f64, y: f64) -> (f64, f64) {
+    let dx = (x - p.anchor_x) * p.scale
+    let dy = (y - p.anchor_y) * p.scale
+    let cs = p.rotation.cos()
+    let sn = p.rotation.sin()
+    (p.x + p.anchor_x + dx * cs - dy * sn, p.y + p.anchor_y + dx * sn + dy * cs)
+}
+
+priv fn motion_of(mut e: Evaluator, clip: u64) -> (f64, f64, f64) needs { mf.native.Machine } fails { mf.render.PathError } {
+    let data = e.text(clip, "motionPath")
+    if data.is_empty() { return (0.0, 0.0, 0.0) }
+    let path = mf.render.parse_path(data)?
+    let progress = e.num(clip, "motionProgress", 0.0)
+    let rotate = e.num(clip, "motionRotate", 0.0)
+    if !progress.is_finite() || !rotate.is_finite() { fail mf.render.PathError { message: "motion progress and orientation must be finite" } }
+    let at = mf.render.point_on_path(path, progress)?
+    (at.x, at.y, if rotate >= 0.5 { mf.render.path_angle(path, progress)? } else { 0.0 })
+}
+
+/// None when the motion path is broken, which hides the clip.
+priv fn pose_of(mut e: Evaluator, clip: u64) -> Option<Pose> needs { mf.native.Machine } {
+    let key = "clip:$clip:motionPath"
+    let found = try motion_of(mut e, clip)
+    let motion = match found {
+        .Ok(m) => m
+        .Err(why) => {
+            e.report_runtime_error(key, why.message)
+            return .None
+        }
+    }
+    e.clear_runtime_error(key)
+    .Some(Pose {
+        x: e.num(clip, "x", 0.0) + motion.0, y: e.num(clip, "y", 0.0) + motion.1
+        rotation: (e.num(clip, "rotation", 0.0) + motion.2) * std.f64.PI / 180.0, scale: e.num(clip, "scale", 1.0)
+        opacity: mf.core.clamp(e.num(clip, "opacity", 1.0), 0.0, 1.0)
+        anchor_x: e.num(clip, "anchorX", 0.0), anchor_y: e.num(clip, "anchorY", 0.0)
+    })
+}
+
+/// Where a layer goes on a canvas.
+priv fn placed(dst: Canvas, layer: Layer, spot: Spot, unit: f64) -> mf.render.Placement {
+    mf.render.Placement {
+        cx: dst.w.to_f64() / 2.0 + spot.center.0 * unit, cy: dst.h.to_f64() / 2.0 + spot.center.1 * unit
+        sx: spot.scale * layer.display_w / layer.w.to_f64(), sy: spot.scale * layer.display_h / layer.h.to_f64(), rotation: spot.rotation
+    }
+}
+
+/// The pixels of a layer, once it has its margin, that are on the canvas. None when that is most of it.
+fn FrameRenderer.shown_part(r: FrameRenderer, mut e: Evaluator, dst: Canvas, id: u64, layer: Layer, margin: i64, unit: f64) -> Option<mf.render.Bounds> needs { mf.native.Machine } {
+    let spot = r.spot_of(mut e, id, layer.offset_x / unit, layer.offset_y / unit)?
+    let b = mf.render.seen(dst.w, dst.h, layer.w + 2 * margin, layer.h + 2 * margin, placed(dst, layer, spot, unit))?
+    if (b.x1 - b.x0) * (b.y1 - b.y0) * 4 > (layer.w + 2 * margin) * (layer.h + 2 * margin) * 3 { .None } else { .Some(b) }
+}
+
+/// Where a clip is on the canvas, with all its parents.
+@derive(Copy)
+priv struct Spot {
+    center: (f64, f64)
+    scale: f64
+    rotation: f64
+    opacity: f64
+}
+
+/// Carries a point in project pixels from the clip's origin through the clip's pose and then each
+/// parent's. None when one of them is hidden.
+fn FrameRenderer.spot_of(r: FrameRenderer, mut e: Evaluator, id: u64, x: f64, y: f64) -> Option<Spot> needs { mf.native.Machine } {
+    let s = Spot { center: (x, y), scale: 1.0, rotation: 0.0, opacity: 1.0 }
+    let fades = true
+    let at: Option<u64> = .Some(id)
+    while at is .Some(cur) {
+        let pose = pose_of(mut e, cur)?
+        s.center = pose.map(s.center.0, s.center.1)
+        s.scale *= pose.scale
+        s.rotation += pose.rotation
+        if fades { s.opacity *= pose.opacity }
+        for m in r.moments {
+            if m.clip != cur { continue }
+            s.opacity *= m.opacity
+            let cs = m.around.rotation.cos() * m.around.scale
+            let sn = m.around.rotation.sin() * m.around.scale
+            s.center = (m.around.center.0 + s.center.0 * cs - s.center.1 * sn, m.around.center.1 + s.center.0 * sn + s.center.1 * cs)
+            s.scale *= m.around.scale
+            s.rotation += m.around.rotation
+            if fades && !r.mattes.contains(cur) { s.opacity *= m.around.opacity }
+            return .Some(s)
+        }
+        // What is above a matte also fades the clip that it cuts.
+        if r.mattes.contains(cur) { fades = false }
+        at = e.parent_of(cur)
+        if at == r.space { at = .None }
+    }
+    .Some(s)
+}
+
+/// Composites a clip's layer, which is the one kept at `kept` or else `loose`.
+fn FrameRenderer.place(mut r: FrameRenderer, mut e: Evaluator, cache: mf.media.MediaCache, mut dst: Canvas, id: u64, unit: f64, use_blend: bool, source: Source, kept: Option<u64>, loose: Layer) needs { mf.native.Machine } {
+    let from: Layer = if kept is .Some(i) { r.layers[i].layer } else { loose }
+    let w = from.w
+    let h = from.h
+    let surface = from.surface
+    let .Some(spot) = r.spot_of(mut e, id, from.offset_x / unit, from.offset_y / unit) else { return }
+    let blend: mf.render.Blend = if use_blend { mf.render.parse_blend(e.text(id, "blend")) } else { .Normal }
+    let place = placed(dst, from, spot, unit)
+    let alpha = spot.opacity.to_f32()
+    if alpha > 0.0 {
+        let area = match surface {
+            .Some(s) => s.bounds_on(dst.w, dst.h, place)
+            .None => mf.render.layer_bounds(dst.w, dst.h, w, h, place)
+        }
+        dst.used = dst.used.with(area)
+    }
+    if dst.surface is .Some(on) {
+        if source is .Solid(color) {
+            r.gpu.draw_solid(on, w, h, mf.render.color_bytes(color), place, alpha, blend)
+        } else if surface is .Some(s) {
+            r.gpu.draw_layer(on, s, place, alpha, blend)
+        }
+        return
+    }
+    if use_blend && r.fill_pending {
+        r.fill_pending = false
+        // Only an unscaled opaque layer hides the background exactly: resampling leaves alpha just
+        // under 1.
+        let left = place.cx - w.to_f64() * place.sx / 2.0
+        let top = place.cy - h.to_f64() * place.sy / 2.0
+        let exact = place.rotation == 0.0 && place.sx == 1.0 && place.sy == 1.0 && left == left.floor() && top == top.floor()
+        let covers = left <= 0.0 && top <= 0.0 && left + w.to_f64() >= dst.w.to_f64() && top + h.to_f64() >= dst.h.to_f64()
+        let hides = exact && covers && alpha >= 1.0 && blend is .Normal
+        if hides {
+            hides = match source {
+                .Solid(color) => mf.render.color_bytes(color)[3] == 255
+                .Media(f) => fully_opaque(cache.image(f))
+                _ => fully_opaque(if kept is .Some(i) { r.layers[i].layer.image } else { loose.image })
+            }
+        }
+        if !hides { mf.render.fill(mut dst.image, r.background) }
+    }
+    match source {
+        .Solid(color) => {
+            if mf.render.draw_solid(mut dst.image, place, w, h, color, alpha, blend) { return }
+            // This placement resamples, so it needs pixels after all.
+            let image = mf.render.Image.new(w, h)
+            mf.render.fill(mut image, color)
+            mf.render.draw_layer(mut dst.image, image, place, alpha, blend)
+        }
+        .Media(f) => mf.render.draw_layer(mut dst.image, cache.image(f), place, alpha, blend)
+        _ => if kept is .Some(i) {
+            mf.render.draw_layer(mut dst.image, r.layers[i].layer.image, place, alpha, blend)
+        } else {
+            mf.render.draw_layer(mut dst.image, loose.image, place, alpha, blend)
+        }
+    }
+}

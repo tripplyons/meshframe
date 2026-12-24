@@ -1,0 +1,178 @@
+/// Turns one path into another.
+namespace mf.render
+
+/// Twice the area of a contour, below zero when it goes around the other way.
+priv fn contour_area(c: Contour) -> f64 {
+    let n: f64 = 0.0
+    for i in 0..c.points.len() {
+        let a = c.points[i]
+        let b = c.points[(i + 1) % c.points.len()]
+        n += a.x * b.y - b.x * a.y
+    }
+    n
+}
+
+priv fn contour_middle(c: Contour) -> PathPoint {
+    let b = path_bounds(VectorPath { contours: [c.clone()] })
+    PathPoint { x: (b.0 + b.2) / 2.0, y: (b.1 + b.3) / 2.0 }
+}
+
+/// The closed contour, started where its points then lie nearest to those of `to`.
+priv fn started_like(c: Contour, to: Contour) -> Contour {
+    let steps: u64 = 64
+    let long = contour_length(c)
+    let goal = contour_length(to)
+    if !(long > 0.0) || !(goal > 0.0) { return c.clone() }
+    let m = contour_middle(c)
+    let n = contour_middle(to)
+    let a: Vec<PathPoint> = []
+    let b: Vec<PathPoint> = []
+    for i in 0..steps {
+        a.push(sample_contour(c, long, i.to_f64() / steps.to_f64()))
+        b.push(sample_contour(to, goal, i.to_f64() / steps.to_f64()))
+    }
+    let best: u64 = 0
+    let least = std.f64.INFINITY
+    for k in 0..steps {
+        let far: f64 = 0.0
+        for i in 0..steps {
+            let p = a[(i + k) % steps]
+            let dx = p.x - m.x - b[i].x + n.x
+            let dy = p.y - m.y - b[i].y + n.y
+            far += dx * dx + dy * dy
+        }
+        if far < least * 0.999 {
+            least = far
+            best = k
+        }
+    }
+    if best == 0 { return c.clone() }
+    let left = long * best.to_f64() / steps.to_f64()
+    let points: Vec<PathPoint> = [a[best]]
+    let edge: u64 = 0
+    while edge + 1 < c.points.len() && left >= dist(c.points[edge], edge_end(c, edge)) {
+        left -= dist(c.points[edge], edge_end(c, edge))
+        edge += 1
+    }
+    for i in 1..c.points.len() + 1 { points.push(c.points[(edge + i) % c.points.len()]) }
+    Contour { points, closed: true }
+}
+
+/// Blends any two paths. Their contours are paired by size, and one without a partner shrinks to
+/// a point that lies in the other path where it lay in its own.
+fn morph_any(a: VectorPath, b: VectorPath, progress: f64) -> VectorPath fails { PathError } {
+    let sides: [Vec<Contour>; 2] = [[], []]
+    for side in 0..2u64 {
+        let from = if side == 0 { a.contours.clone() } else { b.contours.clone() }
+        let sizes: Vec<f64> = [contour_length(c) for c in from]
+        // The largest first.
+        while sides[side].len() < from.len() {
+            let top: u64 = 0
+            for i in 1..sizes.len() { if sizes[i] > sizes[top] { top = i } }
+            sizes[top] = -1.0
+            sides[side].push(from[top].clone())
+        }
+    }
+    if sides[0].is_empty() || sides[1].is_empty() { fail path_error("morph needs two paths") }
+    // Turning all of them keeps holes open.
+    if sides[0][0].closed && sides[1][0].closed && contour_area(sides[0][0]) * contour_area(sides[1][0]) < 0.0 {
+        for i in 0..sides[1].len() { sides[1][i].points.reverse() }
+    }
+    let middles: [PathPoint; 2] = [contour_middle(sides[0][0]), contour_middle(sides[1][0])]
+    let sizes: [f64; 2] = [contour_length(sides[0][0]), contour_length(sides[1][0])]
+    for i in 0..std.num.max(sides[0].len(), sides[1].len()) {
+        for side in 0..2u64 {
+            if i < sides[side].len() { continue }
+            let other = sides[1 - side][i].clone()
+            let m = contour_middle(other)
+            let k = if sizes[1 - side] > 0.0 { sizes[side] / sizes[1 - side] } else { 0.0 }
+            let to = PathPoint { x: middles[side].x + (m.x - middles[1 - side].x) * k, y: middles[side].y + (m.y - middles[1 - side].y) * k }
+            sides[side].push(Contour { points: [to], closed: other.closed })
+        }
+        if sides[0][i].closed != sides[1][i].closed {
+            // An open line becomes an outline that ends where it starts.
+            for side in 0..2u64 {
+                if !sides[side][i].closed { continue }
+                let first = sides[side][i].points[0]
+                sides[side][i].points.push(first)
+                sides[side][i].closed = false
+            }
+        } else if sides[0][i].closed {
+            sides[1][i] = started_like(sides[1][i], sides[0][i])
+        }
+    }
+    morph_path(VectorPath { contours: sides[0].clone() }, VectorPath { contours: sides[1].clone() }, progress)?
+}
+
+/// The points of a contour at rising shares of its length; `shares` are those of its own points.
+priv fn points_along(c: Contour, shares: [f64], total: f64, at: [f64]) -> Vec<PathPoint> {
+    let out: Vec<PathPoint> = []
+    let i: u64 = 0
+    for q in at {
+        if !(total > 0.0) {
+            out.push(c.points[0])
+            continue
+        }
+        while i + 2 < shares.len() && shares[i + 1] <= q { i += 1 }
+        let span = shares[i + 1] - shares[i]
+        out.push(mix_points(c.points[i], edge_end(c, i), if span > 0.0 { mf.core.clamp((q - shares[i]) / span, 0.0, 1.0) } else { 0.0 }))
+    }
+    out
+}
+
+/// How far along a contour each of its points lies, from 0 to 1.
+priv fn contour_shares(c: Contour, total: f64) -> Vec<f64> {
+    let out: Vec<f64> = [0.0]
+    let at: f64 = 0.0
+    for i in 0..edge_count(c) {
+        at += dist(c.points[i], edge_end(c, i))
+        out.push(if total > 0.0 { std.f64.min(1.0, at / total) } else { 1.0 })
+    }
+    out
+}
+
+/// Blends two paths with matching contours, whose points correspond by how far along they lie.
+pub fn morph_path(a: VectorPath, b: VectorPath, progress: f64) -> VectorPath fails { PathError } {
+    if a.contours.len() != b.contours.len() { fail path_error("morph requires matching contour counts") }
+    if !progress.is_finite() { fail path_error("morph progress must be finite") }
+    let t = mf.core.clamp(progress, 0.0, 1.0)
+    let out = VectorPath { contours: [] }
+    let total: u64 = 0
+    for i in 0..a.contours.len() {
+        let x = a.contours[i]
+        let y = b.contours[i]
+        if x.closed != y.closed || x.points.is_empty() || y.points.is_empty() {
+            fail path_error("morph requires corresponding open/closed contours")
+        }
+        let xl = contour_length(x)
+        let yl = contour_length(y)
+        // The corners of both, so that neither loses any.
+        let xs = contour_shares(x, xl)
+        let ys = contour_shares(y, yl)
+        let at: Vec<f64> = []
+        let j: u64 = 0
+        let k: u64 = 0
+        while j < xs.len() || k < ys.len() {
+            let q: f64 = 0.0
+            if k >= ys.len() || (j < xs.len() && xs[j] <= ys[k]) {
+                q = xs[j]
+                j += 1
+            } else {
+                q = ys[k]
+                k += 1
+            }
+            if at.is_empty() || q > at[at.len() - 1] + 1e-9 { at.push(q) }
+        }
+        // A closed one ends where it starts.
+        if x.closed && at.len() > 1 && at[at.len() - 1] > 1.0 - 1e-9 { let _ = try at.pop() }
+        // Too many to draw are thinned out evenly.
+        if at.len() > 4096 { at = [v.to_f64() / (if x.closed { 4096.0 } else { 4095.0 }) for v in 0..4096u64] }
+        total += at.len()
+        if total > MAX_POINTS { fail path_error("morph exceeds point limit") }
+        let xp = points_along(x, xs, xl, at)
+        let yp = points_along(y, ys, yl, at)
+        let points: Vec<PathPoint> = [mix_points(xp[i], yp[i], t) for i in 0..at.len()]
+        out.contours.push(Contour { points, closed: x.closed })
+    }
+    out
+}

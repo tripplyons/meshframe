@@ -1,0 +1,121 @@
+/// Edits of tracks and media.
+namespace mf.model
+
+/// Adds a track and returns its id. An empty name picks the next V1, V2, ... or A1, A2, ...
+pub fn Project.add_track(mut p: Project, kind: TrackKind, name: str = "") -> u64 {
+    let names: Vec<str> = []
+    let count: u64 = 1
+    for t in p.tracks {
+        names.push(t.name.clone())
+        if t.kind == kind { count += 1 }
+    }
+    let wanted: str = if !name.is_empty() { name.clone() } else if kind == .Video { "V$count" } else { "A$count" }
+    let id = p.new_id()
+    let track = Track { id, name: unique_name(names, wanted), kind }
+    // Audio tracks stay below video tracks in the stack.
+    let at = p.tracks.len()
+    if kind == .Audio {
+        for i in 0..p.tracks.len() {
+            if p.tracks[i].kind == .Video { at = i; break }
+        }
+    }
+    let _ = try p.tracks.insert(at, track)
+    id
+}
+
+/// Removes a track with its clips and their transitions.
+pub fn Project.remove_track(mut p: Project, track: u64) fails { EditError } {
+    let at = track_or(p, track)?
+    let doomed: Vec<u64> = []
+    for c in p.clips { if c.track == track { doomed.push(c.id) } }
+    drop_clips(mut p, doomed)
+    let _ = try p.tracks.remove(at)
+}
+
+/// The track settings to change; `.None` keeps one.
+@derive(Eq, Show)
+pub struct TrackFlags {
+    pub name: Option<str> = .None
+    pub muted: Option<bool> = .None
+    pub hidden: Option<bool> = .None
+    pub locked: Option<bool> = .None
+    pub gain: Option<f64> = .None
+    /// A ceiling in dBFS, or `.Some(.None)` to remove the limiter.
+    pub limit: Option<Option<f64>> = .None
+}
+
+pub fn Project.set_track(mut p: Project, track: u64, f: TrackFlags) fails { EditError } {
+    let at = track_or(p, track)?
+    if f.name is .Some(name) {
+        if name.is_empty() { fail refuse("track name cannot be empty") }
+        for o in p.tracks {
+            if o.id != track && o.name == name { fail refuse("track name '$name' is taken") }
+        }
+    }
+    if (f.gain.is_some() || f.limit.is_some()) && p.tracks[at].kind != .Audio {
+        fail refuse("gain and limit apply to audio tracks")
+    }
+    if f.gain is .Some(g) {
+        if !g.is_finite() || g < -60.0 || g > 40.0 { fail refuse("track gain must be -60 to 40 dB") }
+    }
+    if f.limit is .Some(.Some(l)) {
+        if !l.is_finite() || l > 0.0 || l < -60.0 { fail refuse("track limit must be -60 to 0 dBFS") }
+    }
+    if f.name is .Some(name) { p.tracks[at].name = name.clone() }
+    if f.muted is .Some(v) { p.tracks[at].muted = v }
+    if f.hidden is .Some(v) { p.tracks[at].hidden = v }
+    if f.locked is .Some(v) { p.tracks[at].locked = v }
+    if f.gain is .Some(v) { p.tracks[at].gain = v }
+    if f.limit is .Some(v) { p.tracks[at].limit = v }
+}
+
+/// Clamps `index` to the stack.
+priv fn clamp_index(index: i64, len: u64) -> u64 {
+    if index < 0 || len == 0 { 0 } else if index.to_u64() >= len { len - 1 } else { index.to_u64() }
+}
+
+pub fn Project.move_track(mut p: Project, track: u64, index: i64) fails { EditError } {
+    let at = track_or(p, track)?
+    let to = clamp_index(index, p.tracks.len())
+    let t = p.tracks[at].clone()
+    let _ = try p.tracks.remove(at)
+    let _ = try p.tracks.insert(to, t)
+}
+
+// ---- media ----
+
+/// Adds a media source and returns its id. An empty name becomes the file's name.
+pub fn Project.add_media(mut p: Project, move info: MediaSource) -> u64 fails { EditError } {
+    if info.path.is_empty() { fail refuse("media path is empty") }
+    if !info.has_video && !info.has_audio { fail refuse("media has no video or audio stream") }
+    let names: Vec<str> = []
+    for m in p.media { names.push(m.name.clone()) }
+    let m = info
+    if m.name.is_empty() {
+        let parts = m.path.split("/")
+        m.name = parts[parts.len() - 1].clone()
+    }
+    m.name = unique_name(names, m.name)
+    m.id = p.new_id()
+    let id = m.id
+    p.media.push(m)
+    id
+}
+
+/// Removes a media source with its clips and their transitions.
+pub fn Project.remove_media(mut p: Project, media: u64) fails { EditError } {
+    let at = media_or(p, media)?
+    let doomed: Vec<u64> = []
+    for c in p.clips { if c.kind == .Media && c.media == media { doomed.push(c.id) } }
+    drop_clips(mut p, doomed)
+    let _ = try p.media.remove(at)
+}
+
+pub fn Project.set_transcript(mut p: Project, media: u64, move transcript: Option<Transcript>) fails { EditError } {
+    let at = media_or(p, media)?
+    p.media[at].transcript = transcript
+}
+
+pub fn Project.set_timeline_transcript(mut p: Project, move transcript: Option<Transcript>) {
+    p.timeline_transcript = transcript
+}

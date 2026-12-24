@@ -1,0 +1,91 @@
+/// Transitions between two frames.
+namespace mf.render
+
+@derive(Copy, Eq)
+pub enum MixKind { Fade, Wipe, Dip, Slide }
+
+/// A transition at one moment, with its settings read. The CPU and the GPU both run these.
+pub struct Mix {
+    kind: MixKind
+    /// 0 is all A, 1 is all B.
+    k: f32
+    /// The way the motion goes: 0 left, 1 right, 2 up, 3 down.
+    side: u32
+    soft: f32
+    color: [u8; 4]
+    /// How far a slide moves A and B, in pixels.
+    a_x: i64
+    a_y: i64
+    b_x: i64
+    b_y: i64
+}
+
+/// Reads a transition's settings for frames of w x h.
+pub fn transition_step(kind: str, m: f64, p: mf.core.Params, w: i64, h: i64) -> Mix {
+    let k = mf.core.clamp(m, 0.0, 1.0).to_f32()
+    let dir = p.text("direction")
+    let side: u32 = if dir == "right" { 1 } else if dir == "up" { 2 } else if dir == "down" { 3 } else { 0 }
+    let dx: f32 = if side == 0 { 1.0 } else if side == 1 { -1.0 } else { 0.0 }
+    let dy: f32 = if side == 2 { 1.0 } else if side == 3 { -1.0 } else { 0.0 }
+    // B enters from the side the motion comes from and pushes A out.
+    Mix {
+        kind: if kind == "wipe" { .Wipe } else if kind == "dip" { .Dip } else if kind == "slide" { .Slide } else { .Fade }
+        k, side, soft: p.num("softness", 0.02).to_f32(), color: color_bytes(p.color("color", mf.core.Color.gray(0.0)))
+        a_x: 0 - mf.core.lround((dx * k * w.to_f32()).to_f64()), a_y: 0 - mf.core.lround((dy * k * h.to_f32()).to_f64())
+        b_x: mf.core.lround((dx * (1.0 - k) * w.to_f32()).to_f64()), b_y: mf.core.lround((dy * (1.0 - k) * h.to_f32()).to_f64())
+    }
+}
+
+/// Mixes two frames of one size on the CPU.
+pub fn mix_transition(a: Image, b: Image, m: Mix) -> Image needs { std.tasks.Tasks } {
+    let out = Image.new(a.w, a.h)
+    if out.is_empty() { return out }
+    if m.kind is .Slide {
+        shift_into(mut out, a, m.a_x, m.a_y)
+        shift_into(mut out, b, m.b_x, m.b_y)
+        return out
+    }
+    let wipe = m.kind is .Wipe
+    let dip = m.kind is .Dip
+    let k = m.k
+    let solid = m.color
+    let side = m.side
+    let soft = m.soft
+    let w = out.w
+    let h = out.h
+    let chunk = row_chunk(w, h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        let pa: [u8] = a.px
+        let pb: [u8] = b.px
+        for r in 0..count {
+            let y = ci.to_i64() * chunk_rows + r
+            let from = (y * w * 4).to_u64()
+            let base = (r * w * 4).to_u64()
+            for x in 0..w {
+                let i = (x * 4).to_u64()
+                let t = k
+                if wipe {
+                    // s is how far along the wipe this pixel lies; B covers pixels with s < m.
+                    let s = if side == 1 { (x.to_f32() + 0.5) / w.to_f32() }
+                        else if side == 2 { 1.0 - (y.to_f32() + 0.5) / h.to_f32() }
+                        else if side == 3 { (y.to_f32() + 0.5) / h.to_f32() }
+                        else { 1.0 - (x.to_f32() + 0.5) / w.to_f32() }
+                    t = if soft > 0.0 { unit32((k * (1.0 + soft) - s) / soft) } else if s < k { 1.0 } else { 0.0 }
+                }
+                for c in 0..4u64 {
+                    let va = pa[from + i + c].to_f32()
+                    let vb = pb[from + i + c].to_f32()
+                    if dip {
+                        let vs = solid[c].to_f32()
+                        rows[base + i + c] = if k < 0.5 { to_byte(va + (vs - va) * (k * 2.0)) } else { to_byte(vs + (vb - vs) * (k * 2.0 - 1.0)) }
+                    } else {
+                        rows[base + i + c] = to_byte(va + (vb - va) * t)
+                    }
+                }
+            }
+        }
+    })
+    out
+}

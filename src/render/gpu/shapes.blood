@@ -1,0 +1,428 @@
+/// What generators draw, on the GPU.
+namespace mf.render
+
+/// The pixels a rectangle touches, or nothing: x0, y0, x1, y1.
+fn touched(left: f32, top: f32, right: f32, bottom: f32, w: i64, h: i64) -> Option<Bounds> {
+    if !left.is_finite() || !right.is_finite() || !top.is_finite() || !bottom.is_finite() || left >= right || top >= bottom { return .None }
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    let b = Bounds {
+        x0: clamp32(left.floor(), 0.0, fw).to_i64(), y0: clamp32(top.floor(), 0.0, fh).to_i64()
+        x1: clamp32(right.ceil(), 0.0, fw).to_i64(), y1: clamp32(bottom.ceil(), 0.0, fh).to_i64()
+    }
+    if b.x0 >= b.x1 || b.y0 >= b.y1 { .None } else { .Some(b) }
+}
+
+/// A command ready to draw on the GPU, with the pixels it touches.
+pub enum GpuShape {
+    Clear([u8; 4])
+    Box { at: Bounds, edges: [f32; 4], color: mf.core.Color }
+    Convex { at: Bounds, points: Vec<Vec2>, color: mf.core.Color }
+    Shade { at: Bounds, paint: Paint }
+    Glow { at: Bounds, x: f32, y: f32, r: f32, color: mf.core.Color }
+    Figure { at: Bounds, figure: Figure }
+    /// Shapes on a surface of their own, with effects, whose corner goes at (x, y).
+    Group { shapes: Vec<GpuShape>, steps: Vec<EffectStep>, x: i64, y: i64, w: i64, h: i64, clip: Box4, opacity: f32, blend: Blend }
+    /// An image as the picture shows it, by its place among the images, with the picture's scale.
+    Picture { at: Bounds, image: u64, picture: Picture, s: f32 }
+    /// What the CPU has drawn, whose corner goes at (x, y).
+    Drawn { image: Image, x: i64, y: i64 }
+}
+
+/// Whether the GPU draws all of these shapes and runs their effects.
+pub fn Gpu.takes(mut g: Gpu, shapes: Vec<GpuShape>) -> bool needs { mf.native.Metal } {
+    for shape in shapes {
+        if shape is .Figure { .. } {
+            let .Some(p) = g.pipeline(FIGURES) else { return false }
+            if p.threads < 256 { return false }
+        }
+        let .Group { shapes: inner, steps, .. } = shape else { continue }
+        for step in steps { if !supports(step) { return false } }
+        if !g.takes(inner) { return false }
+    }
+    true
+}
+
+/// Whether a polygon turns one way only, once around.
+priv fn is_convex(pts: Vec<Vec2>) -> bool {
+    let n = pts.len()
+    let turned: f32 = 0.0
+    let side: f32 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let c = pts[(i + 2) % n]
+        let ux = b.x - a.x
+        let uy = b.y - a.y
+        let vx = c.x - b.x
+        let vy = c.y - b.y
+        let cross = ux * vy - uy * vx
+        if cross != 0.0 {
+            if side != 0.0 && (cross > 0.0) != (side > 0.0) { return false }
+            side = cross
+        }
+        turned += std.f32.atan2(cross, ux * vx + uy * vy)
+    }
+    turned.abs() < 6.5
+}
+
+/// Whether some of it is drawn through effects.
+priv fn has_effects(cmds: Vec<DrawCmd>) -> bool {
+    for cmd in cmds {
+        if cmd is .Treated(_) { return true }
+        if cmd is .Group { cmds: inner, .. } { if has_effects(inner) { return true } }
+    }
+    false
+}
+
+/// Whether only the CPU can draw it.
+priv fn needs_cpu(cmd: DrawCmd, s: f32) -> bool {
+    if cmd is .Poly { points, .. } {
+        let corners: Vec<Vec2> = []
+        for i in 0..points.len() / 2 { corners.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
+        return !is_convex(corners)
+    }
+    cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. }
+}
+
+/// A generator's commands for the GPU. None when one needs the CPU, or when there are so many small
+/// shapes that the CPU is quicker. Effects are much quicker on the GPU, so with any of those the CPU
+/// draws only the commands that need it, each run of them on a layer.
+pub fn gpu_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f32, w: i64, h: i64) -> Option<Vec<GpuShape>> needs { std.tasks.Tasks, mf.native.Ft } {
+    let pixels: i64 = 0
+    let count: i64 = 0
+    let split = has_effects(cmds)
+    let out = collect_shapes(mut fonts, cmds, pictures, split, s, w, h, mut pixels, mut count)?
+    if split { return .Some(out) }
+    // A command costs the GPU path about as much time as 1536 pixels cost the CPU, which must also
+    // copy the finished layer over.
+    if count * 1536 > pixels + w * h / 4 { return .None }
+    .Some(out)
+}
+
+/// Draws commands on a layer as large as they are, and empties the list.
+priv fn draw_run(mut fonts: Fonts, mut run: Vec<DrawCmd>, pictures: Pictures, s: f32, w: i64, h: i64, mut out: Vec<GpuShape>) needs { std.tasks.Tasks, mf.native.Ft } {
+    if run.is_empty() { return }
+    let cmds = std.mem.replace(mut run, [])
+    let .Some(b) = reach_of(mut fonts, cmds, w, h, s).pixels(w, h) else { return }
+    let image = Image.new(b.x1 - b.x0, b.y1 - b.y0)
+    draw_list(mut image, mut fonts, shifted(cmds, 0.0 - b.x0.to_f32() / s, 0.0 - b.y0.to_f32() / s), pictures, s)
+    out.push(.Drawn { image, x: b.x0, y: b.y0 })
+}
+
+priv fn collect_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64) -> Option<Vec<GpuShape>> needs { std.tasks.Tasks, mf.native.Ft } {
+    // The rest may hold something that only the CPU draws.
+    if !split { for cmd in cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } { return .None } } }
+    let out: Vec<GpuShape> = []
+    let run: Vec<DrawCmd> = []
+    count += cmds.len().to_i64()
+    for cmd in cmds {
+        if split {
+            if needs_cpu(cmd, s) {
+                run.push(cmd.clone())
+                continue
+            }
+            draw_run(mut fonts, mut run, pictures, s, w, h, mut out)
+        }
+        let points: Vec<Vec2> = []
+        let tint = mf.core.Color {}
+        match cmd {
+            .Clear(c) => {
+                pixels += w * h
+                out.push(.Clear(color_bytes(c)))
+                continue
+            }
+            .Rect { x, y, w: rw, h: rh, color } => {
+                if !(color.a > 0.0) { continue }
+                let edges: [f32; 4] = [std.f32.min(x * s, (x + rw) * s), std.f32.min(y * s, (y + rh) * s), std.f32.max(x * s, (x + rw) * s), std.f32.max(y * s, (y + rh) * s)]
+                if touched(edges[0], edges[1], edges[2], edges[3], w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0)
+                    out.push(.Box { at, edges, color })
+                }
+                continue
+            }
+            .Circle { x, y, r, color } => {
+                points = circle_points(x * s, y * s, r * s)
+                tint = color
+            }
+            .Line { x1, y1, x2, y2, width, color } => {
+                points = line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s)
+                tint = color
+            }
+            .Round { x, y, w: rw, h: rh, r, color } => {
+                points = round_points(x * s, y * s, rw * s, rh * s, r * s)
+                tint = color
+            }
+            .Poly { points: flat_points, color } => {
+                for i in 0..flat_points.len() / 2 { points.push(Vec2 { x: flat_points[i * 2] * s, y: flat_points[i * 2 + 1] * s }) }
+                if !is_convex(points) { return .None }
+                tint = color
+            }
+            .Shade { x, y, w: rw, h: rh, paint } => {
+                if touched(x * s, y * s, (x + rw) * s, (y + rh) * s, w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 3
+                    out.push(.Shade { at, paint: paint.scaled(s) })
+                }
+                continue
+            }
+            .Glow { x, y, r, color } => {
+                if !(color.a > 0.0) || !(r > 0.0) { continue }
+                if touched((x - r) * s, (y - r) * s, (x + r) * s, (y + r) * s, w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 2
+                    out.push(.Glow { at, x: x * s, y: y * s, r: r * s, color })
+                }
+                continue
+            }
+            .Figure(f) => {
+                let figure = f.scaled(s)
+                if figure.bounds(w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 6
+                    out.push(.Figure { at, figure })
+                }
+                continue
+            }
+            .Group { cmds: inner, opacity, clip } => {
+                let t = Treatment { cmds: inner.clone(), opacity, clip }
+                if !collect_group(mut fonts, t, pictures, split, s, w, h, mut pixels, mut count, mut out) { return .None }
+                continue
+            }
+            .Treated(t) => {
+                if !collect_group(mut fonts, t, pictures, split, s, w, h, mut pixels, mut count, mut out) { return .None }
+                continue
+            }
+            .Picture(p) => {
+                if p.order >= pictures.of.len() || !(p.opacity > 0.0) || !(p.w > 0.0) || !(p.h > 0.0) { continue }
+                let .Some(image) = pictures.of[p.order] else { continue }
+                if pictures.images[image].is_empty() { continue }
+                if Reach.new().with(p.reach(s)).within(p.clip, s).pixels(w, h) is .Some(at) {
+                    pixels += (at.x1 - at.x0) * (at.y1 - at.y0) * 6
+                    out.push(.Picture { at, image, picture: p, s })
+                }
+                continue
+            }
+            .Text(_) | .Stroke { .. } | .Textured { .. } => return .None
+        }
+        if !(tint.a > 0.0) || points.len() < 3 { continue }
+        let lo = points[0]
+        let hi = points[0]
+        let finite = true
+        for p in points {
+            finite = finite && p.x.is_finite() && p.y.is_finite()
+            lo = Vec2 { x: std.f32.min(lo.x, p.x), y: std.f32.min(lo.y, p.y) }
+            hi = Vec2 { x: std.f32.max(hi.x, p.x), y: std.f32.max(hi.y, p.y) }
+        }
+        if !finite { continue }
+        if touched(lo.x, lo.y, hi.x + 1.0, hi.y + 1.0, w, h) is .Some(at) {
+            pixels += (at.x1 - at.x0) * (at.y1 - at.y0)
+            out.push(.Convex { at, points, color: tint })
+        }
+    }
+    draw_run(mut fonts, mut run, pictures, s, w, h, mut out)
+    .Some(out)
+}
+
+/// Adds a group. Returns false when it needs the CPU.
+priv fn collect_group(mut fonts: Fonts, t: Treatment, pictures: Pictures, split: bool, s: f32, w: i64, h: i64, mut pixels: i64, mut count: i64, mut out: Vec<GpuShape>) -> bool needs { std.tasks.Tasks, mf.native.Ft } {
+    if !(t.opacity > 0.0) { return true }
+    // Text has no place here, so nothing is measured in vain.
+    if !split { for cmd in t.cmds { if cmd is .Text(_) || cmd is .Stroke { .. } || cmd is .Textured { .. } { return false } } }
+    let .Some(r) = t.stage(mut fonts, w, h, s) else { return true }
+    let .Some(shapes) = collect_shapes(mut fonts, r.cmds, pictures, split, s, r.w, r.h, mut pixels, mut count) else { return false }
+    pixels += r.w * r.h * (2 + 6 * r.steps.len().to_i64())
+    let all = Box4 { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
+    let clip = if t.clip is .Some(c) { c.scaled(s) } else { all }
+    out.push(.Group { shapes, steps: r.steps, x: r.x, y: r.y, w: r.w, h: r.h, clip, opacity: t.opacity, blend: t.blend })
+    true
+}
+
+/// The pixels a shape touches on a w x h surface.
+priv fn GpuShape.reach(shape: GpuShape, w: i64, h: i64) -> Reach {
+    match shape {
+        .Clear(_) => Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() }
+        .Box { at, .. } | .Convex { at, .. } | .Shade { at, .. } | .Glow { at, .. } | .Figure { at, .. } | .Picture { at, .. } => at.reach()
+        .Group { x, y, w: gw, h: gh, clip, .. } => Bounds { x0: x, y0: y, x1: x + gw, y1: y + gh }.reach().within(.Some(clip), 1.0)
+        .Drawn { image, x, y } => Bounds { x0: x, y0: y, x1: x + image.w, y1: y + image.h }.reach()
+    }
+}
+
+fn Bounds.reach(b: Bounds) -> Reach { Reach { x0: b.x0.to_f32(), y0: b.y0.to_f32(), x1: b.x1.to_f32(), y1: b.y1.to_f32() } }
+
+/// The numbers for `draw_picture`, as `picture_rows` has them.
+priv fn picture_words(p: Picture, img: Surface, at: Bounds, w: i64, h: i64, s: f32) -> Vec<u32> {
+    let hw = p.w * s / 2.0
+    let hh = p.h * s / 2.0
+    let c = p.clip ?? Box4 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let x0 = p.crop.x0 * img.w.to_f32()
+    let y0 = p.crop.y0 * img.h.to_f32()
+    [
+        word(w), word(h), word(at.x0), word(at.y0), word(img.w), word(img.h), if p.clip.is_some() { 1 } else { 0 }, 0
+        bits(p.turn.cos()), bits(p.turn.sin()), bits(hw), bits(hh)
+        bits(x0), bits(y0), bits(p.crop.x1 * img.w.to_f32() - x0), bits(p.crop.y1 * img.h.to_f32() - y0)
+        bits(p.x * s), bits(p.y * s), bits(std.f32.min(std.f32.max(0.0, p.radius * s), std.f32.min(hw, hh))), bits(p.opacity)
+        bits(c.x0 * s), bits(c.y0 * s), bits(c.x1 * s), bits(c.y1 * s)
+    ]
+}
+
+/// Draws a generator's shapes on a clear surface.
+pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+    let known: Vec<Option<Surface>> = Vec.filled(images.len(), .None)
+    let out = g.draw_shapes(shapes, images, mut known, w, h)
+    for k in known { if k is .Some(s) { g.retire(s) } }
+    out
+}
+
+/// `known` holds the images that are on the GPU.
+priv fn Gpu.draw_shapes(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, mut known: Vec<Option<Surface>>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+    let dst = g.scratch(w, h)?
+    // The last clear hides everything before it.
+    let first: u64 = 0
+    let color: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..shapes.len() {
+        if shapes[i] is .Clear(c) {
+            first = i + 1
+            color = c
+        }
+    }
+    g.fill(dst, color)
+    let ink = if color[3] > 0 { dst.ink } else { Reach.new() }
+    // Figures next to each other share a pass over the pixels.
+    let run: Vec<u32> = []
+    let around = Reach.new()
+    for shape in shapes[first..] {
+        ink = ink.with(shape.reach(w, h))
+        if shape is .Figure { at, figure } {
+            for v in [at.x0, at.y0, at.x1, at.y1] { run.push(word(v)) }
+            for v in figure.p { run.push(bits(v)) }
+            around = around.with(at.reach())
+            if run.len() == MAX_FIGURES * FIGURE_WORDS { g.draw_figures(dst, mut run, mut around) }
+            continue
+        }
+        g.draw_figures(dst, mut run, mut around)
+        match shape {
+            .Clear(_) => ()
+            .Box { at, edges: e, color: c } => {
+                let p: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0), bits(e[0]), bits(e[1]), bits(e[2]), bits(e[3]), bits(c.r), bits(c.g), bits(c.b), bits(c.a)]
+                g.run(RECT, [dst], [p], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Convex { at, points, color: c } => g.convex(dst, at, points, c)
+            .Shade { at, paint: p } => {
+                let kind: u32 = match p.kind {
+                    .Flat => 0
+                    .Linear => 1
+                    .Radial => 2
+                }
+                let words: Vec<u32> = [
+                    word(w), word(h), word(at.x0), word(at.y0), bits(p.from.r), bits(p.from.g), bits(p.from.b), bits(p.from.a), bits(p.to.r), bits(p.to.g), bits(p.to.b), bits(p.to.a),
+                    bits(p.ux), bits(p.uy), bits(p.at), bits(p.inv), kind, 0, 0, 0,
+                ]
+                g.run(SHADE, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Glow { at, x, y, r, color: c } => {
+                let words: Vec<u32> = [word(w), word(h), word(at.x0), word(at.y0), bits(x), bits(y), bits(1.0 / (r * r)), 0, bits(c.r), bits(c.g), bits(c.b), bits(c.a)]
+                g.run(GLOW, [dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Figure { .. } => ()
+            .Picture { at, image, picture, s } => {
+                if known[image].is_none() { known[image] = g.upload(images[image]) }
+                let .Some(src) = known[image] else { continue }
+                g.run(PICTURE, [src, dst], [picture_words(picture, src, at, w, h, s)], (at.x1 - at.x0, at.y1 - at.y0), .None)
+            }
+            .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
+                let .Some(drawn) = g.draw_shapes(inner, images, mut known, gw, gh) else { continue }
+                let made = g.apply_effects(drawn, steps)
+                let on = made.span()
+                let box = Bounds { x0: x + on.x0, y0: y + on.y0, x1: x + on.x1, y1: y + on.y1 }.reach().within(.Some(clip), 1.0)
+                if touched(box.x0, box.y0, box.x1, box.y1, w, h) is .Some(at) {
+                    let words: Vec<u32> = [
+                        word(w), word(h), word(gw), blend_word(blend), word(at.x0), word(at.y0), word(x), word(y)
+                        bits(clip.x0), bits(clip.y0), bits(clip.x1), bits(clip.y1), bits(opacity), 0, 0, 0,
+                    ]
+                    g.run(GROUP, [made, dst], [words], (at.x1 - at.x0, at.y1 - at.y0), .None)
+                }
+                g.retire(made)
+            }
+            .Drawn { image, x, y } => {
+                let .Some(made) = g.upload(image) else { continue }
+                let words: Vec<u32> = [
+                    word(w), word(h), word(image.w), blend_word(.Normal), word(x), word(y), word(x), word(y)
+                    bits(x.to_f32()), bits(y.to_f32()), bits((x + image.w).to_f32()), bits((y + image.h).to_f32()), bits(1.0), 0, 0, 0,
+                ]
+                g.run(GROUP, [made, dst], [words], (image.w, image.h), .None)
+                g.retire(made)
+            }
+        }
+    }
+    g.draw_figures(dst, mut run, mut around)
+    .Some(dst.inked(ink))
+}
+
+/// Draws a run of figures, whose pixels are all in `around`, and empties it.
+priv fn Gpu.draw_figures(mut g: Gpu, dst: Surface, mut run: Vec<u32>, mut around: Reach) needs { mf.native.Metal, mf.native.Mem } {
+    if run.is_empty() { return }
+    let count = run.len() / FIGURE_WORDS
+    let bytes = std.bytes.Bytes.with_capacity(run.len() * 4)
+    for v in run { bytes.push_u32_le(v) }
+    // They are too large for `setBytes`. One size for all lets the buffers be used again.
+    if g.allocate((MAX_FIGURES * FIGURE_WORDS).to_i64(), 1) is .Some(list) {
+        mf.native.Mem.copy_in(mf.native.Metal.contents(list.buffer), bytes.view_of(), bytes.len())
+        let x0 = around.x0.to_i64()
+        let y0 = around.y0.to_i64()
+        let x1 = around.x1.to_i64()
+        let y1 = around.y1.to_i64()
+        let p: Vec<u32> = [word(dst.w), word(dst.h), count.to_u32(), 0, word(x0), word(y0), word(x1), word(y1)]
+        g.run(FIGURES, [dst, list], [p], ((x1 - x0 + 15) / 16, (y1 - y0 + 15) / 16), .Some((16, 16)))
+        g.retire(list)
+    }
+    run = []
+    around = Reach.new()
+}
+
+/// Fills a convex polygon. Pixels inside the largest circle around its middle are full and those
+/// outside the smallest are empty, so only the ones between look at the edges.
+priv fn Gpu.convex(mut g: Gpu, dst: Surface, at: Bounds, pts: Vec<Vec2>, c: mf.core.Color) needs { mf.native.Metal } {
+    let n = pts.len()
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    let area: f32 = 0.0
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        cx += a.x
+        cy += a.y
+        area += a.x * b.y - b.x * a.y
+    }
+    if area == 0.0 { return }
+    cx /= n.to_f32()
+    cy /= n.to_f32()
+    let turn: f32 = if area > 0.0 { 1.0 } else { -1.0 }
+    let inner: f32 = std.f32.INFINITY
+    let outer: f32 = 0.0
+    let points: Vec<u32> = []
+    // The y range of each run of 16 edges.
+    let ranges: Vec<u32> = []
+    let lo: f32 = std.f32.INFINITY
+    let hi: f32 = -std.f32.INFINITY
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        points.push(bits(a.x))
+        points.push(bits(a.y))
+        lo = std.f32.min(lo, std.f32.min(a.y, b.y))
+        hi = std.f32.max(hi, std.f32.max(a.y, b.y))
+        if i % 16 == 15 || i + 1 == n {
+            ranges.push(bits(lo))
+            ranges.push(bits(hi))
+            lo = std.f32.INFINITY
+            hi = -std.f32.INFINITY
+        }
+        let ex = b.x - a.x
+        let ey = b.y - a.y
+        let len = std.f32.hypot(ex, ey)
+        if len > 0.0 { inner = std.f32.min(inner, turn * (ex * (cy - a.y) - ey * (cx - a.x)) / len) }
+        outer = std.f32.max(outer, std.f32.hypot(a.x - cx, a.y - cy))
+    }
+    let p: Vec<u32> = [
+        word(dst.w), word(dst.h), word(at.x0), word(at.y0), bits(c.r), bits(c.g), bits(c.b), bits(c.a), bits(cx), bits(cy), bits(inner), bits(outer), n.to_u32(), 0, 0, 0,
+    ]
+    g.run(CONVEX, [dst], [p, points, ranges], (at.x1 - at.x0, at.y1 - at.y0), .None)
+}

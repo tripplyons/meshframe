@@ -101,12 +101,21 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | Directory | Contents |
 | --- | --- |
 | `src/core` | Values, colors, curves, JSON, time codes |
-| `src/model` | Projects, schemas, edits, undo, files, captions |
-| `src/render` | Images, compositing, effects, text, paths, SVG, and the Metal backend |
+| `src/model` | Projects, schemas, undo, files, captions |
+| `src/model/edit` | The edits of a project, by what they change |
+| `src/render` | Images, compositing, shapes, text |
+| `src/render/effects` | Video effects and transitions on the CPU |
+| `src/render/gpu` | The Metal backend and its shaders |
+| `src/render/path` | Paths: reading, morphing, drawing |
+| `src/render/svg` | SVG files: reading and drawing |
 | `src/audio` | Audio effects, loudness and silence analysis |
 | `src/media` | Decoding, caches, scene cuts, transcription |
-| `src/engine` | Lua, the reactive graph, frames, mixing, export |
-| `src/session` | Commands, sessions, the socket server and its client |
+| `src/engine` | Lua, the reactive graph, mixing, export |
+| `src/engine/evaluator` | Properties over time, and what scripts declare and draw |
+| `src/engine/frames` | Frames: what clips show, where, and the layers kept between frames |
+| `src/engine/library` | The Lua that scripts build on: `mf`, scenes, music, sounds |
+| `src/session` | Sessions, checks, the socket server and its client |
+| `src/session/commands` | The commands and how their arguments are read |
 | `src/native` | Bindings for the C libraries and Metal |
 | `native` | C glue for FFmpeg, FreeType, and a few LuaJIT calls |
 | `scripts` | The build with the libraries inside |

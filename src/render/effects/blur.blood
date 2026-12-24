@@ -1,0 +1,240 @@
+/// Blur and bloom.
+///
+/// The pixel loops use `@overflow(wrap)`: slice indexes are still checked, and leaving out the
+/// overflow checks lets the compiler vectorize.
+namespace mf.render
+
+priv fn blur_rows(src: Image, mut dst: Image, r: i64) needs { std.tasks.Tasks } {
+    let w = src.w
+    let chunk = row_chunk(w, src.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    let norm = 1.0 / (2 * r + 1).to_f32()
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let count = rows.len().to_i64() / (w * 4)
+        for row in 0..count {
+            let from = src.at(0, ci.to_i64() * chunk_rows + row)
+            let base = (row * w * 4).to_u64()
+            blur_row(src.px[from..from + (w * 4).to_u64()], mut rows[base..base + (w * 4).to_u64()], r, norm)
+        }
+    })
+}
+
+/// A running sum per channel. All four advance together, which is much faster than one at a time.
+@overflow(wrap)
+priv fn blur_row(s: [u8], mut d: [u8], r: i64, norm: f32) {
+    let last = s.len().to_i64() / 4 - 1
+    let a: i32 = 0
+    let b: i32 = 0
+    let c: i32 = 0
+    let e: i32 = 0
+    for x in 0 - r..r + 1 {
+        let i = (clamp_i(x, 0, last) * 4).to_u64()
+        a += s[i].to_i32()
+        b += s[i + 1].to_i32()
+        c += s[i + 2].to_i32()
+        e += s[i + 3].to_i32()
+    }
+    for x in 0..last + 1 {
+        let i = (x * 4).to_u64()
+        d[i] = (a.to_f32() * norm + 0.5).to_u8()
+        d[i + 1] = (b.to_f32() * norm + 0.5).to_u8()
+        d[i + 2] = (c.to_f32() * norm + 0.5).to_u8()
+        d[i + 3] = (e.to_f32() * norm + 0.5).to_u8()
+        let add = (std.num.min(x + r + 1, last) * 4).to_u64()
+        let sub = (std.num.max(x - r, 0) * 4).to_u64()
+        a += s[add].to_i32() - s[sub].to_i32()
+        b += s[add + 1].to_i32() - s[sub + 1].to_i32()
+        c += s[add + 2].to_i32() - s[sub + 2].to_i32()
+        e += s[add + 3].to_i32() - s[sub + 3].to_i32()
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn clamp_i(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// Each chunk of rows starts its own running sums, so chunks do not depend on each other.
+@overflow(wrap)
+priv fn blur_cols(src: Image, mut dst: Image, r: i64) needs { std.tasks.Tasks } {
+    let w = src.w
+    let h = src.h
+    let rows_each = if h / 16 + 1 < 32 { 32 } else { h / 16 + 1 }
+    let norm = 1.0 / (2 * r + 1).to_f32()
+    let n = (w * 4).to_u64()
+    std.tasks.par_for_chunks_mut(mut dst.px, rows_each.to_u64() * n, { ci, mut rows =>
+        let first = ci.to_i64() * rows_each
+        let count = rows.len().to_i64() / (w * 4)
+        let sum: Vec<i32> = Vec.filled(n, 0)
+        let s: [u8] = src.px
+        for y in first - r..first + r + 1 {
+            let at = src.at(0, clamp_i(y, 0, h - 1))
+            for c in 0..n { sum[c] += s[at + c].to_i32() }
+        }
+        for row in 0..count {
+            let y = first + row
+            let base = row.to_u64() * n
+            let add = src.at(0, clamp_i(y + r + 1, 0, h - 1))
+            let sub = src.at(0, clamp_i(y - r, 0, h - 1))
+            for c in 0..n {
+                rows[base + c] = (sum[c].to_f32() * norm + 0.5).to_u8()
+                sum[c] += s[add + c].to_i32() - s[sub + c].to_i32()
+            }
+        }
+    })
+}
+
+/// The reach of each box pass for a blur radius.
+priv fn box_radius(radius: f64) -> i64 { mf.core.lround(mf.core.clamp(radius / 2.0, 0.0, 16384.0)) }
+
+/// Three box passes each way, which approximate a gaussian with sigma near radius / 2.
+fn blur(mut img: Image, r: i64) needs { std.tasks.Tasks } {
+    if r < 1 || img.is_empty() { return }
+    let plan = blur_plan(r)
+    if plan.shrink == 1 {
+        blur_passes(mut img, plan.radii)
+        return
+    }
+    let small = shrunk(img, plan.shrink)
+    blur_passes(mut small, plan.radii)
+    grow_into(mut img, small, plan.shrink)
+}
+
+priv fn blur_passes(mut img: Image, radii: [i64; 3]) needs { std.tasks.Tasks } {
+    let tmp = Image.new(img.w, img.h)
+    for r in radii {
+        blur_rows(img, mut tmp, r)
+        std.mem.swap(mut img, mut tmp)
+    }
+    for r in radii {
+        blur_cols(img, mut tmp, r)
+        std.mem.swap(mut img, mut tmp)
+    }
+}
+
+/// How a blur is done: on an image this many times smaller, with these box radii.
+struct BlurPlan {
+    shrink: i64
+    radii: [i64; 3]
+}
+
+/// A wide blur leaves no detail that a smaller image cannot hold. The radii may differ by one, so
+/// that together they spread as far as three of `r` at full size, also while a radius is animated.
+/// Boxes stay at 16 or wider, as edges would jump where the image gets smaller.
+fn blur_plan(r: i64) -> BlurPlan {
+    let n: i64 = 1
+    while r / (n * 2) >= 16 { n *= 2 }
+    if n == 1 { return BlurPlan { shrink: 1, radii: [r, r, r] } }
+    // A box of radius a has a variance of a (a + 1) / 3, so three have a (a + 1). Shrinking and growing blur a little too.
+    let size = (n * n).to_f64()
+    let aim = ((r * (r + 1)).to_f64() - (size - 1.0) / 12.0 - size / 6.0) / size
+    let a: i64 = 1
+    while ((a + 1) * (a + 2)).to_f64() <= aim { a += 1 }
+    let more = mf.core.lround((aim - (a * (a + 1)).to_f64()) * 3.0 / (2 * (a + 1)).to_f64())
+    BlurPlan { shrink: n, radii: [a + (if more > 0 { 1 } else { 0 }), a + (if more > 1 { 1 } else { 0 }), a + (if more > 2 { 1 } else { 0 })] }
+}
+
+/// The means of n x n pixels, with a cell more on each side that repeats the edge pixels, as a blur does.
+priv fn shrunk(img: Image, n: i64) -> Image needs { std.tasks.Tasks } {
+    let out = Image.new(shrunk_size(img.w, n), shrunk_size(img.h, n))
+    let w = out.w
+    let chunk = row_chunk(w, out.h)
+    let rows_each = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows => shrink_rows(mut rows, ci.to_i64() * rows_each, img, n, w) })
+    out
+}
+
+@overflow(wrap)
+priv fn shrink_rows(mut rows: [u8], first: i64, img: Image, n: i64, w: i64) {
+    let count = (n * n).to_u32()
+    for k in 0..rows.len().to_i64() / (w * 4) {
+        let y0 = (first + k - 1) * n
+        for x in 0..w {
+            let x0 = (x - 1) * n
+            let sum: [u32; 4] = [0, 0, 0, 0]
+            for y in y0..y0 + n {
+                let row = img.at(0, std.num.max(0, std.num.min(img.h - 1, y)))
+                for at in x0..x0 + n {
+                    let i = row + (std.num.max(0, std.num.min(img.w - 1, at)) * 4).to_u64()
+                    for c in 0..4u64 { sum[c] += img.px[i + c].to_u32() }
+                }
+            }
+            for c in 0..4u64 { rows[((k * w + x) * 4).to_u64() + c] = ((sum[c] + count / 2) / count).to_u8() }
+        }
+    }
+}
+
+/// How many cells `shrunk` makes of a side.
+pub fn shrunk_size(side: i64, n: i64) -> i64 { (side + n - 1) / n + 2 }
+
+/// Fills an image from what `shrunk` made of it, smoothly.
+priv fn grow_into(mut img: Image, small: Image, n: i64) needs { std.tasks.Tasks } {
+    let w = img.w
+    let chunk = row_chunk(w, img.h)
+    let rows_each = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows => grow_rows(mut rows, ci.to_i64() * rows_each, small, n, w) })
+}
+
+@overflow(wrap)
+priv fn grow_rows(mut rows: [u8], first: i64, s: Image, n: i64, w: i64) {
+    for k in 0..rows.len().to_i64() / (w * 4) {
+        let v = ((first + k).to_f32() + 0.5) / n.to_f32() + 0.5
+        let y = v.to_i64()
+        let fy = v - y.to_f32()
+        let below = (s.w * 4).to_u64()
+        for x in 0..w {
+            let u = (x.to_f32() + 0.5) / n.to_f32() + 0.5
+            let ix = u.to_i64()
+            let fx = u - ix.to_f32()
+            let i = s.at(ix, y)
+            for c in 0..4u64 {
+                let p = i + c
+                let a = s.px[p].to_f32() * (1.0 - fx) + s.px[p + 4].to_f32() * fx
+                let b = s.px[p + below].to_f32() * (1.0 - fx) + s.px[p + below + 4].to_f32() * fx
+                rows[((k * w + x) * 4).to_u64() + c] = to_byte(a * (1.0 - fy) + b * fy)
+            }
+        }
+    }
+}
+
+/// Draws `src` over `out`, moved by whole pixels.
+priv fn shift_into(mut out: Image, src: Image, dx: i64, dy: i64) needs { std.tasks.Tasks } {
+    let at = Placement { cx: dx.to_f64() + src.w.to_f64() / 2.0, cy: dy.to_f64() + src.h.to_f64() / 2.0 }
+    draw_layer(mut out, src, at, 1.0, .Normal)
+}
+
+/// Light that spills from pixels brighter than `threshold`.
+@derive(Copy)
+pub struct Bloom {
+    pub threshold: f32
+    pub blur: i64
+    pub gain: f32
+}
+
+@overflow(wrap)
+fn bloom_image(mut img: Image, b: Bloom) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let light = Image.new(img.w, img.h)
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        let a = img.px[i + 3].to_f32()
+        if a > 0.0 {
+            let l = luma(img.px[i].to_f32(), img.px[i + 1].to_f32(), img.px[i + 2].to_f32()) / a
+            let k = if b.threshold <= 0.0 { 1.0 } else { unit32((l - b.threshold) / (1.001 - b.threshold)) }
+            for c in 0..4u64 { light.px[i + c] = to_byte(img.px[i + c].to_f32() * k) }
+        }
+        i += 4
+    }
+    blur(mut light, b.blur)
+    let width = img.w
+    let chunk = row_chunk(width, img.h)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let at = ci * chunk
+        let k: u64 = 0
+        while k + 3 < rows.len() {
+            for c in 0..3u64 { rows[k + c] = to_byte(rows[k + c].to_f32() + light.px[at + k + c].to_f32() * b.gain) }
+            let a = rows[k + 3].to_f32()
+            rows[k + 3] = to_byte(a + (1.0 - a / 255.0) * unit32(light.px[at + k + 3].to_f32() * b.gain * 0.6 / 255.0) * 255.0)
+            k += 4
+        }
+    })
+}

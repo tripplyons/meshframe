@@ -1,0 +1,403 @@
+/// Effects that move pixels: each output pixel reads the layer somewhere else.
+namespace mf.render
+
+@derive(Copy, Eq)
+pub enum WarpKind {
+    /// Red and blue pull apart by (p0, p1).
+    Split
+    /// The mean of p2 samples along (p0, p1).
+    Streak
+    /// The mean of p3 samples toward (p0, p1), reaching p2 of the way.
+    Zoom
+    /// Bands p2 high jump sideways by up to p0, for moment p1. p3 is how far down the image starts.
+    Glitch
+    /// Squares p0 wide.
+    Mosaic
+    /// Rows sway by p0, over p1 pixels, at phase p2.
+    Wave
+    /// p0 to p8 are the inverse of a projection around the middle, (p9, p10).
+    Tilt
+    /// Shows part of the layer. p0 is the pattern, p1 how much shows, p2 its size, p3 and p4 its
+    /// direction, p5 and p6 the middle, and p7 one over the layer's length in that direction. p8 is
+    /// how many pixels wide its edges are, or how hard each grain comes in, p9 how much later the far side starts, p10 the seed.
+    Matte
+    /// Dots p0 apart, on lines turned by the angle with cosine p1 and sine p2, as large as the
+    /// layer is opaque, or, with p3 set, as it is dark. Then p4 to p6 are the ink. p7 is how many
+    /// pixels wide the edges are, p8 how much of the layer they replace, and p9 and p10 where the image starts.
+    Halftone
+    /// Grain p0 wide and p1 strong where the layer is partly clear, from seed p2. p3 and p4 are where the image starts.
+    Stipple
+    /// Reads (x p0 + y p1 + p4, x p2 + y p3 + p5).
+    Move
+    /// p7 copies, each under the last: moved by (p2, p3), and scaled by one over p4 and turned by the
+    /// angle p5 around (p0, p1). Each keeps p6 of the opacity of the one before.
+    Echo
+    /// The layer's shape drawn out toward (p0, p1), one step long, in p2 steps. p3 to p6 are its
+    /// color, and p7 to p9 the one it ends in when p10 is set.
+    Extrude
+    /// A line p0 wide around the shape, looked for in p1 directions at that distance and in up
+    /// to 36 at each of the p2 - 1 shorter ones, which only fill it. p3 to p6 are its color, and with p7
+    /// set only the line is kept.
+    Outline
+    /// Light along (p0, p1), p2 strong, on the slopes of the opacity or, with p3 set, of the light. With
+    /// p3 at 2 that is the light of a map. With p6 set the light is at (p4, p5) and ends p6 away, and
+    /// slopes are taken over p8 to each side. p7 is how much slopes shine that face it.
+    Relief
+    // The rest read the edge of the layer past its edge, so they leave no holes.
+    /// Noise p1 wide moves pixels up to p0. p2 is how much fine noise there is, p3 the moment, p4 the
+    /// seed, p5 and p6 the middle.
+    Displace
+    /// Pixels move by up to p0 along the slopes of the light of a map, taken over p1 to each side.
+    Push
+    /// Pattern p0 of lenses p1 wide, along the angle with cosine p2 and sine p3, each showing up to p4
+    /// more on each side. p5 and p6 are the middle, p7 how much light they catch, p8 how many lenses
+    /// the pattern is moved by.
+    Glass
+    /// Magnifies by one over p3 around (p0, p1) out to p2. p4 is how much of the radius the edge takes.
+    Lens
+    /// Rings p3 apart around (p0, p1) that push by p2, at phase p4, and fade out at p5.
+    Ripple
+    /// Turns the middle, (p0, p1), by p3, and less toward p2 away from it.
+    Twist
+    /// Folds the layer around (p0, p1) into sectors p2 wide from the angle p3, showing the part turned
+    /// by p4.
+    Mirror
+}
+
+priv const PATTERNS: [str; 6] = ["blinds", "dots", "tiles", "clock", "torn", "grain"]
+
+pub struct Warp {
+    pub kind: WarpKind
+    pub p: [f32; 12]
+    /// Which of the chain's maps it reads.
+    pub map: Option<u64> = .None
+}
+
+priv fn warp(kind: WarpKind, first: [f32; 9], a: f32 = 0.0, b: f32 = 0.0, c: f32 = 0.0) -> Warp {
+    let p: [f32; 12] = [0.0; 12]
+    for i in 0..9u64 { p[i] = first[i] }
+    p[9] = a
+    p[10] = b
+    p[11] = c
+    Warp { kind, p }
+}
+
+/// The projection of a layer turned `x` and `y` degrees, seen from `depth` pixels away. Maps layer
+/// points around the middle to (X, Y, W).
+priv fn tilt_matrix(x: f64, y: f64, depth: f64) -> [f64; 9] {
+    let rx = mf.core.clamp(x, -80.0, 80.0) * std.f64.PI / 180.0
+    let ry = mf.core.clamp(y, -80.0, 80.0) * std.f64.PI / 180.0
+    let sx = rx.sin()
+    let cx = rx.cos()
+    let sy = ry.sin()
+    let cy = ry.cos()
+    [cy * depth, 0.0, 0.0, sy * sx * depth, cx * depth, 0.0, 0.0 - sy * cx, sx, depth]
+}
+
+priv fn inverse3(m: [f64; 9]) -> [f64; 9] {
+    [
+        m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
+        m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
+        m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3],
+    ]
+}
+
+priv fn tilt_depth(p: mf.core.Params, w: f64, h: f64) -> f64 { mf.core.clamp(p.num("depth", 1.5), 0.6, 20.0) * std.f64.max(w, h) }
+
+/// A box around a layer's corners, each turned by (mx, my) around (ox, oy), scaled down by its length
+/// and moved to (x, y). It has room for the pixels that sampling smooths over.
+priv fn turned(b: Reach, ox: f32, oy: f32, mx: f32, my: f32, x: f32, y: f32) -> Reach {
+    let size = mx * mx + my * my
+    let more = 2.0 + 2.0 / size.sqrt()
+    let r = Reach.new()
+    for cx in [b.x0 - ox, b.x1 - ox] {
+        for cy in [b.y0 - oy, b.y1 - oy] { r = r.with(around(x + (cx * mx - cy * my) / size, y + (cx * my + cy * mx) / size, more, more)) }
+    }
+    r
+}
+
+/// Where a warp may draw when its layer is clear outside `b`. None is anywhere.
+fn Warp.reach(w: Warp, b: Reach) -> Option<Reach> {
+    let p = w.p
+    match w.kind {
+        .Matte | .Stipple | .Relief => .Some(b)
+        .Split => .Some(b.grown(p[0].abs() + 1.0, p[1].abs() + 1.0))
+        .Streak => .Some(b.grown(p[0].abs() / 2.0 + 1.0, p[1].abs() / 2.0 + 1.0))
+        .Outline => .Some(b.grown(p[0] + 1.0, p[0] + 1.0))
+        .Extrude => .Some(b.with(b.moved(p[0] * p[2], p[1] * p[2])).grown(1.0, 1.0))
+        .Move => .Some(turned(b, p[4], p[5], p[0], p[1], 0.0, 0.0))
+        .Echo => {
+            let r = b
+            let mx: f32 = 1.0
+            let my: f32 = 0.0
+            let i: f32 = 0.0
+            while i < p[7] {
+                r = r.with(turned(b, p[0], p[1], mx, my, p[0] + p[2] * i, p[1] + p[3] * i))
+                let next = (mx * p[5].cos() - my * p[5].sin()) * p[4]
+                my = (mx * p[5].sin() + my * p[5].cos()) * p[4]
+                mx = next
+                i += 1.0
+            }
+            .Some(r)
+        }
+        _ => .None
+    }
+}
+
+/// What a warp reads to draw `b`. None is anything.
+fn Warp.needs(w: Warp, b: Reach) -> Option<Reach> {
+    let p = w.p
+    match w.kind {
+        .Split | .Streak | .Outline => w.reach(b)
+        .Extrude => .Some(b.with(b.moved(0.0 - p[0] * p[2], 0.0 - p[1] * p[2])).grown(1.0, 1.0))
+        _ => .None
+    }
+}
+
+/// Pixels a warp draws past a w x h layer's edges.
+pub fn warp_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> f64 {
+    match kind {
+        "chromatic" => p.num("amount", 6.0).abs() * unit
+        "motion_blur" => p.num("length", 40.0).abs() * unit / 2.0
+        "zoom_blur" => 0.0
+        "glitch" => p.num("amount", 40.0).abs() * unit * 1.25
+        "wave" => p.num("amount", 10.0).abs() * unit
+        "tilt" => {
+            let m = tilt_matrix(p.num("x", 0.0), p.num("y", 20.0), tilt_depth(p, w, h))
+            let out: f64 = 0.0
+            for sx in [-0.5f64, 0.5] {
+                for sy in [-0.5f64, 0.5] {
+                    let q = std.f64.max(1e-3, m[6] * sx * w + m[7] * sy * h + m[8])
+                    let px = (m[0] * sx * w + m[1] * sy * h) / q
+                    let py = (m[3] * sx * w + m[4] * sy * h) / q
+                    out = std.f64.max(out, std.f64.max(px.abs() - w / 2.0, py.abs() - h / 2.0))
+                }
+            }
+            std.f64.min(out, std.f64.max(w, h))
+        }
+        _ => 0.0
+    }
+}
+
+/// How far past a w x h layer's edges the kinds that move or bend it reach, and whether it is one
+/// that bends it. 0 for other kinds.
+pub fn move_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> (f64, bool) {
+    match kind {
+        "transform" | "repeat" => {
+            let once = kind == "transform"
+            let n = if once { 2.0 } else { mf.core.clamp(p.num("count", 5.0).round(), 1.0, 64.0) }
+            let turn = p.num("rotation", 0.0) * std.f64.PI / 180.0
+            let out: f64 = 0.0
+            let i: f64 = 1.0
+            let scale: f64 = 1.0
+            while i < n {
+                scale *= p.num("scale", 1.0)
+                let c = (turn * i).cos().abs() * scale
+                let s = (turn * i).sin().abs() * scale
+                out = std.f64.max(out, (p.num("x", 0.0) * unit * i).abs() + (c * w + s * h - w) / 2.0)
+                out = std.f64.max(out, (p.num("y", 0.0) * unit * i).abs() + (s * w + c * h - h) / 2.0)
+                i += 1.0
+            }
+            (out, false)
+        }
+        "extrude" => (p.num("length", 80.0) * unit, false)
+        "outline" => (p.num("width", 8.0) * unit, false)
+        "displace" => (p.num("amount", 20.0).abs() * unit, true)
+        "glass" => (p.num("amount", 40.0).abs() * unit, true)
+        "ripple" => (p.num("amount", 24.0).abs() * unit, true)
+        "lens" => (p.num("radius", 300.0) * unit * std.f64.max(0.0, 1.0 - 1.0 / std.f64.max(0.1, p.num("zoom", 1.6))), true)
+        "twist" | "mirror" => ((std.f64.hypot(w, h) - std.f64.min(w, h)) / 2.0, true)
+        _ => (0.0, false)
+    }
+}
+
+/// How far across and down a warp's pixels are from where it reads them. None when that is anywhere.
+fn read_distance(w: Warp) -> Option<(f64, f64)> {
+    let a = w.p[0].to_f64().abs()
+    let b = w.p[1].to_f64().abs()
+    let n = w.p[2].to_f64().abs()
+    match w.kind {
+        .Split | .Relief => .Some((a, b))
+        .Streak => .Some((a / 2.0, b / 2.0))
+        .Glitch => .Some((a * 1.2, 0.0))
+        .Wave => .Some((a, 0.0))
+        .Extrude => .Some((a * n, b * n))
+        .Mosaic | .Halftone | .Outline | .Displace | .Push => .Some((a, a))
+        .Glass => .Some((w.p[4].to_f64().abs() * 1.5, w.p[4].to_f64().abs() * 1.5))
+        .Lens => {
+            let far = n * (w.p[3].to_f64() - 1.0).abs()
+            .Some((far, far))
+        }
+        .Ripple => .Some((n, n))
+        .Twist => .Some((2.0 * n, 2.0 * n))
+        .Matte | .Stipple => .Some((0.0, 0.0))
+        .Zoom | .Tilt | .Move | .Echo | .Mirror => .None
+    }
+}
+
+/// Reads a warp's settings. Its middle is that of `content`, and the image starts at `origin` in the
+/// whole picture. None when it changes nothing.
+pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, origin: [i64; 2]) -> Option<Warp> {
+    let bw = content.w
+    let bh = content.h
+    let cx = (content.x + bw / 2.0).to_f32()
+    let cy = (content.y + bh / 2.0).to_f32()
+    let ox = origin[0].to_f32()
+    let oy = origin[1].to_f32()
+    if kind == "chromatic" {
+        let amount = p.num("amount", 6.0) * unit
+        if amount == 0.0 { return .None }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        return .Some(warp(.Split, [(amount * a.cos()).to_f32(), (amount * a.sin()).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "motion_blur" {
+        let length = p.num("length", 40.0) * unit
+        if length.abs() < 0.5 { return .None }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        let n = mf.core.clamp((length.abs() / 2.0).ceil(), 4.0, 48.0)
+        return .Some(warp(.Streak, [(length * a.cos()).to_f32(), (length * a.sin()).to_f32(), n.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "zoom_blur" {
+        let amount = mf.core.clamp(p.num("amount", 0.2), -0.95, 0.95)
+        if amount == 0.0 { return .None }
+        let n = mf.core.clamp((amount.abs() * std.f64.max(bw, bh) / 8.0).ceil(), 6.0, 48.0)
+        let x = cx + (p.num("x", 0.0) * unit).to_f32()
+        let y = cy + (p.num("y", 0.0) * unit).to_f32()
+        return .Some(warp(.Zoom, [x, y, amount.to_f32(), n.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "glitch" {
+        let amount = p.num("amount", 40.0) * unit
+        if amount == 0.0 { return .None }
+        let band = std.f64.max(1.0, (p.num("band", 24.0) * unit).round())
+        return .Some(warp(.Glitch, [amount.to_f32(), p.num("moment", 0.0).to_f32(), band.to_f32(), oy, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "pixelate" {
+        let size = p.num("size", 16.0) * unit
+        if size < 1.5 { return .None }
+        return .Some(warp(.Mosaic, [size.to_f32(), cx, cy, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "matte" {
+        let progress = mf.core.clamp(p.num("progress", 1.0), 0.0, 1.0)
+        if progress >= 1.0 { return .None }
+        let name = p.text("pattern")
+        let pattern: f32 = 0.0
+        for i in 0..PATTERNS.len() { if PATTERNS[i] == name { pattern = i.to_f32() } }
+        let a = p.num("angle", 0.0) * std.f64.PI / 180.0
+        let long = std.f64.max(1.0, (bw * a.cos()).abs() + (bh * a.sin()).abs())
+        let size = std.f64.max(1.0, p.num("size", 120.0) * unit)
+        let edge = std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * if name == "clock" { 1000.0 } else { size })
+        if name == "grain" { edge = 3.0 - 2.7 * mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) }
+        return .Some(warp(.Matte, [pattern, progress.to_f32(), size.to_f32(), a.cos().to_f32(), a.sin().to_f32(), cx, cy, (1.0 / long).to_f32(), edge.to_f32()], mf.core.clamp(p.num("spread", 0.7), 0.0, 10.0).to_f32(), p.num("seed", 0.0).to_f32()))
+    }
+    if kind == "halftone" {
+        let a = p.num("angle", 45.0) * std.f64.PI / 180.0
+        let ink = p.color("color", mf.core.Color.gray(0.0))
+        let dark: f32 = if p.text("tone") == "dark" { 1.0 } else { 0.0 }
+        return .Some(warp(.Halftone, [std.f64.max(2.0, p.num("size", 14.0) * unit).to_f32(), a.cos().to_f32(), a.sin().to_f32(), dark, ink.r, ink.g, ink.b, std.f64.max(1.0, mf.core.clamp(p.num("softness", 0.0), 0.0, 1.0) * p.num("size", 14.0) * unit).to_f32(), mf.core.clamp(p.num("strength", 1.0), 0.0, 1.0).to_f32()], ox, oy))
+    }
+    if kind == "stipple" { return .Some(warp(.Stipple, [std.f64.max(1.0, p.num("size", 1.5) * unit).to_f32(), p.num("strength", 0.35).to_f32(), p.num("seed", 0.0).to_f32(), ox, oy, 0.0, 0.0, 0.0, 0.0])) }
+    if kind == "wave" {
+        let amount = p.num("amount", 10.0) * unit
+        if amount == 0.0 { return .None }
+        let length = std.f64.max(1.0, p.num("length", 200.0) * unit)
+        return .Some(warp(.Wave, [amount.to_f32(), length.to_f32(), (p.num("phase", 0.0) + origin[1].to_f64() / length).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "tilt" {
+        let x = p.num("x", 0.0)
+        let y = p.num("y", 20.0)
+        if x == 0.0 && y == 0.0 { return .None }
+        let m = inverse3(tilt_matrix(x, y, tilt_depth(p, bw, bh)))
+        // Dividing by the last item keeps the numbers small enough for f32.
+        let out: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for i in 0..9u64 { out[i] = (m[i] / m[8]).to_f32() }
+        return .Some(warp(.Tilt, out, cx, cy))
+    }
+    read_move(kind, p, unit, cx, cy)
+}
+
+/// The place of an effect's map among those of the chain.
+priv fn map_at(p: mf.core.Params) -> Option<u64> { if p.num("mapAt", -1.0) >= 0.0 { .Some(p.num("mapAt", 0.0).to_u64()) } else { .None } }
+
+/// The kinds of `move_margin`, and relief.
+priv fn read_move(kind: str, p: mf.core.Params, unit: f64, cx: f32, cy: f32) -> Option<Warp> {
+    let angle = p.num("angle", 0.0) * std.f64.PI / 180.0
+    let turn = p.num("rotation", 0.0) * std.f64.PI / 180.0
+    let x = (p.num("x", 0.0) * unit).to_f32()
+    let y = (p.num("y", 0.0) * unit).to_f32()
+    if kind == "transform" {
+        let k = 1.0 / std.f64.max(0.001, p.num("scale", 1.0))
+        if x == 0.0 && y == 0.0 && k == 1.0 && turn == 0.0 { return .None }
+        let c = (turn.cos() * k).to_f32()
+        let s = (turn.sin() * k).to_f32()
+        let mx = cx + x
+        let my = cy + y
+        return .Some(warp(.Move, [c, s, 0.0 - s, c, cx - mx * c - my * s, cy + mx * s - my * c, 0.0, 0.0, 0.0]))
+    }
+    if kind == "repeat" {
+        let n = mf.core.clamp(p.num("count", 5.0).round(), 1.0, 64.0)
+        if n < 2.0 { return .None }
+        return .Some(warp(.Echo, [cx, cy, x, y, (1.0 / std.f64.max(0.01, p.num("scale", 1.0))).to_f32(), turn.to_f32(), (1.0 - mf.core.clamp(p.num("fade", 0.0), 0.0, 1.0)).to_f32(), n.to_f32(), 0.0]))
+    }
+    if kind == "extrude" {
+        let length = p.num("length", 80.0) * unit
+        if length < 0.5 { return .None }
+        let n = mf.core.clamp(length.ceil(), 1.0, 256.0)
+        let from = p.color("color", mf.core.Color.gray(0.0))
+        let to = p.color("color2", mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 })
+        return .Some(warp(.Extrude, [(angle.cos() * length / n).to_f32(), (angle.sin() * length / n).to_f32(), n.to_f32(), from.r, from.g, from.b, from.a, to.r, to.g], to.b, if to.a > 0.0 { 1.0 } else { 0.0 }))
+    }
+    if kind == "outline" {
+        let width = p.num("width", 8.0) * unit
+        if width < 0.25 { return .None }
+        let c = p.color("color", mf.core.Color.gray(0.0))
+        // A pixel apart along the edge of the line. Wider steps show at corners.
+        let ways = mf.core.clamp((width * 6.2831853).ceil(), 8.0, 1280.0)
+        let rings = mf.core.clamp((width / 6.0).ceil(), 1.0, 5.0)
+        return .Some(warp(.Outline, [width.to_f32(), ways.to_f32(), rings.to_f32(), c.r, c.g, c.b, c.a, if p.text("keep") == "outline" { 1.0 } else { 0.0 }, 0.0]))
+    }
+    if kind == "relief" {
+        let strength = p.num("strength", 0.4).to_f32()
+        let shine = p.num("shine", 0.0).to_f32()
+        if strength == 0.0 && shine <= 0.0 { return .None }
+        let size = std.f64.max(0.5, p.num("size", 3.0) * unit)
+        let reach = std.f64.max(0.0, p.num("reach", 0.0) * unit)
+        // A light that is near is in another direction from each pixel.
+        let toward = if reach > 0.0 { (size, size) } else { (angle.cos() * size, angle.sin() * size) }
+        let lit = Warp { map: map_at(p), ..warp(.Relief, [toward.0.to_f32(), toward.1.to_f32(), strength, if map_at(p).is_some() { 2.0 } else if p.text("from") == "light" { 1.0 } else { 0.0 }, cx + x, cy + y, reach.to_f32(), shine, size.to_f32()]) }
+        return .Some(lit)
+    }
+    if kind == "displace" {
+        let amount = (p.num("amount", 20.0) * unit).to_f32()
+        if amount == 0.0 { return .None }
+        if map_at(p).is_some() {
+            let pushed = Warp { map: map_at(p), ..warp(.Push, [amount, std.f64.max(0.5, p.num("size", 10.0) * unit).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+            return .Some(pushed)
+        }
+        return .Some(warp(.Displace, [amount, std.f64.max(1.0, p.num("size", 160.0) * unit).to_f32(), p.num("detail", 0.4).to_f32(), p.num("phase", 0.0).to_f32(), p.num("seed", 0.0).to_f32(), cx, cy, 0.0, 0.0]))
+    }
+    if kind == "glass" {
+        let name = p.text("pattern")
+        let pattern: f32 = if name == "tiles" { 1.0 } else if name == "drops" { 2.0 } else { 0.0 }
+        let amount = (p.num("amount", 40.0) * unit).to_f32()
+        let shine = p.num("shine", 0.35).to_f32()
+        if amount == 0.0 && shine == 0.0 { return .None }
+        return .Some(warp(.Glass, [pattern, std.f64.max(2.0, p.num("size", 60.0) * unit).to_f32(), angle.cos().to_f32(), angle.sin().to_f32(), amount, cx, cy, shine, p.num("shift", 0.0).to_f32()]))
+    }
+    let radius = std.f64.max(1.0, p.num("radius", 300.0) * unit).to_f32()
+    if kind == "lens" {
+        let zoom = std.f64.max(0.1, p.num("zoom", 1.6))
+        if zoom == 1.0 { return .None }
+        return .Some(warp(.Lens, [cx + x, cy + y, radius, (1.0 / zoom).to_f32(), std.f32.max(1.5 / radius, p.num("softness", 1.0).to_f32()), 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "ripple" {
+        let amount = (p.num("amount", 24.0) * unit).to_f32()
+        if amount == 0.0 { return .None }
+        return .Some(warp(.Ripple, [cx + x, cy + y, amount, std.f64.max(1.0, p.num("length", 180.0) * unit).to_f32(), p.num("phase", 0.0).to_f32(), radius, 0.0, 0.0, 0.0]))
+    }
+    if kind == "twist" {
+        if turn == 0.0 { return .None }
+        return .Some(warp(.Twist, [cx + x, cy + y, radius, turn.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "mirror" { return .Some(warp(.Mirror, [cx + x, cy + y, (std.f64.PI / mf.core.clamp(p.num("count", 1.0).round(), 1.0, 64.0)).to_f32(), angle.to_f32(), turn.to_f32(), 0.0, 0.0, 0.0, 0.0])) }
+    .None
+}

@@ -1,0 +1,321 @@
+/// Renders frames: evaluates every visible video clip, applies its effects and transitions, and
+/// composites tracks bottom to top. An export draws its frames on the GPU when there is one.
+namespace mf.engine
+
+priv const MAX_SIDE: f64 = 16384.0
+priv const MAX_PIXELS: f64 = 64000000.0
+
+/// A clip's pixels and where they go before its own placement.
+struct Layer {
+    /// Size in pixels.
+    w: i64 = 0
+    h: i64 = 0
+    /// The pixels, once drawn: here on the CPU, or in `surface`.
+    image: mf.render.Image
+    surface: Option<mf.render.Surface> = .None
+    /// Center relative to the clip's origin, in output pixels.
+    offset_x: f64 = 0.0
+    offset_y: f64 = 0.0
+    /// Size in output pixels before the clip's scale.
+    display_w: f64 = 0.0
+    display_h: f64 = 0.0
+    /// The pixels that are right, when some were out of sight.
+    part: Option<mf.render.Bounds> = .None
+}
+
+fn Layer.empty() -> Layer { Layer { image: mf.render.Image.new(0, 0) } }
+
+/// The same layer without the image.
+fn Layer.shape(l: Layer) -> Layer {
+    Layer { w: l.w, h: l.h, image: mf.render.Image.new(0, 0), surface: l.surface, offset_x: l.offset_x, offset_y: l.offset_y, display_w: l.display_w, display_h: l.display_h }
+}
+
+fn Layer.bytes(l: Layer) -> u64 { (l.w * l.h * 4).to_u64() }
+
+/// Where a clip's layer comes from.
+priv enum Source {
+    Nothing
+    /// One color, with no pixels built.
+    Solid(mf.core.Color)
+    /// A frame in the media cache.
+    Media(u64)
+    /// A generator's commands, not drawn yet.
+    Commands(Vec<mf.render.DrawCmd>)
+    /// The layer has its pixels.
+    Drawn
+    /// The pixels are those of the first kept layer, so effects run on a copy.
+    Kept
+}
+
+priv struct CachedLayer {
+    clip: u64
+    /// The clip before its effects, for effects that move over pixels that do not.
+    bare: bool
+    key: std.bytes.Bytes
+    /// What a generator drew. Scripts can read anything, so only the result tells whether it changed.
+    cmds: Vec<mf.render.DrawCmd>
+    layer: Layer
+}
+
+/// What drawing needs to know about a clip, copied out of the project.
+priv struct Subject {
+    id: u64
+    kind: mf.model.ClipKind
+    start: f64
+    source_in: f64
+    loops: bool
+    speed: f64
+    media: u64
+    effects: Vec<(u64, str)>
+}
+
+/// What clips are drawn on: an image, or a surface on the GPU.
+struct Canvas {
+    w: i64
+    h: i64
+    image: mf.render.Image
+    surface: Option<mf.render.Surface>
+    /// Holds all that was drawn on it.
+    used: mf.render.Bounds
+}
+
+fn Canvas.none() -> Canvas { Canvas { w: 0, h: 0, image: mf.render.Image.new(0, 0), surface: .None, used: mf.render.Bounds {} } }
+
+fn Canvas.all(c: Canvas) -> mf.render.Bounds { mf.render.Bounds { x1: c.w, y1: c.h } }
+
+/// A frame that may still be on the GPU. Pass it to `finish` or `discard`.
+pub struct PendingFrame {
+    image: mf.render.Image
+    gpu: Option<mf.render.GpuFrame>
+    moments: Vec<f64>
+    w: i64
+    h: i64
+}
+
+/// One moment of a clip that leaves a trail.
+@derive(Copy)
+priv struct Moment {
+    clip: u64
+    opacity: f64
+    /// Where the clip's parent is now, so that a camera that moves leaves no trail of its own.
+    around: Spot
+}
+
+pub struct FrameRenderer {
+    /// Most recent first.
+    layers: Vec<CachedLayer>
+    /// The background is not drawn yet: an opaque first layer may cover it.
+    fill_pending: bool
+    /// The group whose clips are being drawn onto a canvas of its own.
+    stage: Option<u64>
+    /// The group whose space that canvas is in, or the frame's. Only effects need a group's own.
+    space: Option<u64>
+    /// The mattes being drawn, innermost last.
+    mattes: Vec<u64>
+    /// Those of trails that are being drawn, innermost last.
+    moments: Vec<Moment>
+    background: mf.core.Color
+    gpu: mf.render.Gpu
+}
+
+pub fn FrameRenderer.new() -> FrameRenderer {
+    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], moments: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
+}
+
+/// Forgets every kept layer.
+pub fn FrameRenderer.clear(mut r: FrameRenderer) { while r.drop_layer(0) {} }
+
+/// Removes a kept layer. Returns false when there is none at `i`.
+fn FrameRenderer.drop_layer(mut r: FrameRenderer, i: u64) -> bool {
+    if i >= r.layers.len() { return false }
+    if r.layers[i].layer.surface is .Some(s) { r.gpu.retire(s) }
+    let _ = try r.layers.remove(i)
+    true
+}
+
+/// Whether a group's clips go onto a canvas of their own, because of its effects, a trail or a matte.
+priv fn has_canvas(e: Evaluator, id: u64) -> bool {
+    let .Some(i) = e.project.clip_index(id) else { return false }
+    if !(e.project.clips[i].kind is .Group) { return false }
+    for fx in e.project.clips[i].video_effects { if fx.enabled { return true } }
+    e.is_matte(id) || e.matte_of(id).is_some()
+}
+
+/// The nearest group above a clip that has a canvas of its own.
+priv fn stage_of(e: Evaluator, clip: u64) -> Option<u64> {
+    let at = e.parent_of(clip)
+    while at is .Some(id) {
+        if has_canvas(e, id) { return at }
+        at = e.parent_of(id)
+    }
+    .None
+}
+
+/// Whether a group or adjustment has an effect that only the CPU runs.
+priv fn needs_cpu(e: Evaluator) -> bool {
+    for c in e.project.clips {
+        if !(c.kind is .Group) && !(c.kind is .Adjustment) { continue }
+        for fx in c.video_effects { if fx.enabled && fx.kind == "threshold" { return true } }
+    }
+    false
+}
+
+/// A clear canvas.
+fn FrameRenderer.canvas(mut r: FrameRenderer, w: i64, h: i64, on_gpu: bool) -> Canvas needs { mf.native.Machine } {
+    if on_gpu { return Canvas { w, h, image: mf.render.Image.new(0, 0), surface: r.gpu.clear(w, h), used: mf.render.Bounds {} } }
+    Canvas { w, h, image: mf.render.Image.new(w, h), surface: .None, used: mf.render.Bounds {} }
+}
+
+/// Renders one video clip alone and without its matte over transparency at project size times `scale`, with padding on
+/// each side so content beyond the frame shows.
+pub fn FrameRenderer.render_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, clip: u64, t: f64, scale: f64, pad_x: i64, pad_y: i64) -> mf.render.Image needs { mf.native.Machine } {
+    e.set_time(t)
+    r.fill_pending = false
+    let width = e.project.settings.width.to_f64()
+    let w = std.num.max(2, (width * scale).round().to_i64())
+    let h = std.num.max(2, (e.project.settings.height.to_f64() * scale).round().to_i64())
+    let out = r.canvas(w + 2 * pad_x, h + 2 * pad_y, false)
+    r.draw_whole(mut e, mut cache, mut out, clip, t, w.to_f64() / width, false, pad_x, pad_y)
+    e.refresh_outputs()
+    out.image
+}
+
+/// The visible clips of a track in drawing order.
+priv fn visible_clips(e: Evaluator, track: u64, t: f64) -> Vec<u64> {
+    let found: Vec<(f64, u64)> = []
+    for c in e.project.clips { if c.track == track && e.clip_visible_at(c.id, t) { found.push((c.start, c.id)) } }
+    found.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<u64> = []
+    // The script's own tracks stack clips in the order it made them.
+    if track >= mf.model.SCRIPT_ID_BASE { found.sort_by { a, b => if a.1 < b.1 { .Less } else { .Greater } } }
+    for f in found { out.push(f.1) }
+    out
+}
+
+/// Renders the project at time t on the CPU. A size below the project's gives a scaled preview.
+///
+/// Starting the GPU takes longer than drawing a frame, so only a run of frames gains from it.
+pub fn FrameRenderer.render(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, t: f64, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    r.compose(mut e, mut cache, t, w, h, false).image
+}
+
+/// Gets the GPU ready.
+pub fn FrameRenderer.prepare(mut r: FrameRenderer) needs { mf.native.Machine } { r.gpu.open() }
+
+/// Starts one of a run of frames: the mean of up to 256 moments. The GPU may draw it while the
+/// caller does something else. Frames finish in the order they began.
+pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move moments: Vec<f64>, w: i64, h: i64) -> PendingFrame needs { mf.native.Machine } {
+    if !needs_cpu(e) && r.gpu.begin() {
+        let drawn = r.draw_moments(mut e, mut cache, moments, w, h)
+        if r.gpu.submit(drawn) is .Some(f) { return PendingFrame { image: mf.render.Image.new(0, 0), gpu: .Some(f), moments, w, h } }
+        // Kept layers may hold pixels that were never drawn.
+        r.clear()
+    }
+    PendingFrame { image: r.average(mut e, mut cache, moments, w, h), gpu: .None, moments, w, h }
+}
+
+/// Records every moment and their mean, all in one GPU frame, so that they share scratch memory.
+priv fn FrameRenderer.draw_moments(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, moments: Vec<f64>, w: i64, h: i64) -> Option<mf.render.Surface> needs { mf.native.Machine } {
+    let sum: Option<mf.render.Surface> = .None
+    for t in moments {
+        let drawn = r.compose(mut e, mut cache, t, w, h, true).surface
+        if moments.len() == 1 { return drawn }
+        sum = r.gpu.expose(sum, drawn?)
+    }
+    r.gpu.develop(sum?, moments.len())
+}
+
+/// The mean of some moments, drawn on the CPU.
+priv fn FrameRenderer.average(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, moments: Vec<f64>, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    if moments.len() == 1 { return r.render(mut e, mut cache, moments[0], w, h) }
+    let sum: Vec<u16> = Vec.filled((w * h * 4).to_u64(), 0)
+    for t in moments { mf.render.add_exposure(mut sum, r.render(mut e, mut cache, t, w, h)) }
+    let out = mf.render.Image.new(w, h)
+    mf.render.develop(sum, moments.len(), mut out)
+    out
+}
+
+/// Waits for a frame. If the GPU failed, the CPU draws it again.
+pub fn FrameRenderer.finish(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move p: PendingFrame) -> mf.render.Image needs { mf.native.Machine } {
+    let .Some(f) = std.mem.replace(mut p.gpu, .None) else { return p.image }
+    let out = mf.render.Image.new(p.w, p.h)
+    if r.gpu.finish(f, mut out) { return out }
+    r.clear()
+    r.average(mut e, mut cache, p.moments, p.w, p.h)
+}
+
+/// Lets go of a frame that is no longer wanted.
+pub fn FrameRenderer.discard(mut r: FrameRenderer, move p: PendingFrame) needs { mf.native.Machine } {
+    let none = mf.render.Image.new(0, 0)
+    if std.mem.replace(mut p.gpu, .None) is .Some(f) { let _ = r.gpu.finish(f, mut none) }
+}
+
+/// Draws every visible clip at time t.
+priv fn FrameRenderer.compose(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, t: f64, w: i64, h: i64, on_gpu: bool) -> Canvas needs { mf.native.Machine } {
+    e.set_time(t)
+    let unit = w.to_f64() / e.project.settings.width.to_f64()
+    let canvas = r.canvas(w, h, on_gpu)
+    r.background = e.project.settings.background
+    r.fill_pending = !on_gpu
+    if canvas.surface is .Some(s) { r.gpu.fill(s, mf.render.color_bytes(r.background)) }
+    r.stage = .None
+    r.space = .None
+    r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
+    r.finish_background(mut canvas.image)
+    e.refresh_outputs()
+    canvas
+}
+
+/// Draws the visible clips that belong on the current stage, track by track.
+fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut canvas: Canvas, t: f64, unit: f64) needs { mf.native.Machine } {
+    let w = canvas.w
+    let h = canvas.h
+    let on_gpu = canvas.surface.is_some()
+    for k in 0..e.project.tracks.len() {
+        if !(e.project.tracks[k].kind is .Video) || e.project.tracks[k].hidden { continue }
+        let done: Vec<u64> = []
+        for id in visible_clips(e, e.project.tracks[k].id, t) {
+            if done.contains(id) || stage_of(e, id) != r.stage || e.is_matte(id) { continue }
+            let active: Option<u64> = .None
+            for win in e.windows_of(id) { if t >= win.start && t < win.end { active = e.project.transition_index(win.transition) } }
+            let .Some(i) = active else {
+                r.draw_clip(mut e, mut cache, mut canvas, id, t, unit, true)
+                continue
+            }
+            let tid = e.project.transitions[i].id
+            let kind = e.project.transitions[i].kind.clone()
+            let a = e.project.transitions[i].clip_a
+            let b = e.project.transitions[i].clip_b
+            let from = r.canvas(w, h, on_gpu)
+            let to = r.canvas(w, h, on_gpu)
+            r.draw_clip(mut e, mut cache, mut from, a, t, unit, false)
+            r.draw_clip(mut e, mut cache, mut to, b, t, unit, false)
+            let mix = mf.render.transition_step(kind, e.transition_mix(tid), e.effect_params(tid, kind, .Transition), w, h)
+            let blend = mf.render.parse_blend(e.text(b, "blend"))
+            let place = mf.render.Placement { cx: w.to_f64() / 2.0, cy: h.to_f64() / 2.0 }
+            canvas.used = canvas.all()
+            if canvas.surface is .Some(s) {
+                if from.surface is .Some(x) {
+                    if to.surface is .Some(y) {
+                        if r.gpu.mix_transition(x, y, mix) is .Some(mixed) {
+                            r.gpu.draw_layer(s, mixed, place, 1.0, blend)
+                            r.gpu.retire(mixed)
+                        }
+                        r.gpu.retire(y)
+                    }
+                    r.gpu.retire(x)
+                }
+            } else {
+                r.finish_background(mut canvas.image)
+                mf.render.draw_layer(mut canvas.image, mf.render.mix_transition(from.image, to.image, mix), place, 1.0, blend)
+            }
+            done.push(a)
+            done.push(b)
+        }
+    }
+}
+
+fn FrameRenderer.finish_background(mut r: FrameRenderer, mut canvas: mf.render.Image) {
+    if r.fill_pending { mf.render.fill(mut canvas, r.background) }
+    r.fill_pending = false
+}
