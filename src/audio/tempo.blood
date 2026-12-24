@@ -1,0 +1,258 @@
+/// Finds the beat of an imported song.
+namespace mf.audio
+
+pub struct Tempo {
+    pub bpm: f64
+    /// Seconds into the file of the first beat that starts a bar.
+    pub offset: f64
+    /// How much of the song keeps to the beat, from 0 to 1.
+    pub strength: f64
+}
+
+/// Values for each second that say how much starts there.
+priv const TICKS: i64 = 200
+priv const SLOWEST: f64 = 60.0
+priv const FASTEST: f64 = 200.0
+priv const TAU: f64 = 6.283185307179586
+/// The most of a song that is listened to, in seconds.
+priv const LISTEN: u64 = 600
+/// Seconds after a beat until its sound has risen, measured on songs whose beats are known.
+priv const LATE: f64 = 0.016
+
+priv struct Onsets {
+    /// For all bands together, and for deep sounds alone.
+    all: Vec<f64>
+    low: Vec<f64>
+    /// The loudness of each band, for where parts of a song change.
+    bands: Vec<[f64; 3]>
+    first: u64
+}
+
+priv fn read_onsets(path: str) -> Onsets needs { mf.native.Av } fails { mf.media.MediaError } {
+    let low = band_filter(200.0, false)
+    let mid = band_filter(200.0, true)
+    let mid2 = band_filter(2000.0, false)
+    let high = band_filter(2000.0, true)
+    let hop = RATE / TICKS
+    let power: Vec<[f64; 3]> = []
+    let sum: [f64; 3] = [0.0; 3]
+    let count: i64 = 0
+    let reader = mf.media.AudioReader.open(path, RATE)?
+    while reader.next() is .Some(samples) {
+        if power.len() >= LISTEN * TICKS.to_u64() { continue }
+        let i: u64 = 0
+        while i + 1 < samples.len() {
+            let l = samples[i].to_f64()
+            let r = samples[i + 1].to_f64()
+            i += 2
+            if !l.is_finite() || !r.is_finite() { continue }
+            let of: [f64; 6] = [low.left(l), low.right(r), mid2.left(mid.left(l)), mid2.right(mid.right(r)), high.left(l), high.right(r)]
+            for b in 0..3u64 { sum[b] += of[b * 2] * of[b * 2] + of[b * 2 + 1] * of[b * 2 + 1] }
+            count += 1
+            if count == hop {
+                power.push(sum)
+                sum = [0.0; 3]
+                count = 0
+            }
+        }
+    }
+    let n = power.len()
+    let out = Onsets { all: Vec.filled(n, 0.0), low: Vec.filled(n, 0.0), bands: Vec.filled(n, [0.0; 3]), first: n }
+    let loudest: f64 = 0.0
+    for p in power { loudest = std.f64.max(loudest, p[0] + p[1] + p[2]) }
+    if !(loudest > 1e-9) { return out }
+    for i in 0..n { if power[i][0] + power[i][1] + power[i][2] > loudest * 1e-4 { out.first = i; break } }
+    for b in 0..3u64 {
+        let mean: f64 = 0.0
+        for p in power { mean += p[b] }
+        mean = std.f64.max(mean / n.to_f64(), 1e-12)
+        // Loudness as it is heard, over 20 ms, and how much it rises in as long.
+        let loud: Vec<f64> = []
+        let four: f64 = 0.0
+        for i in 0..n {
+            four += power[i][b]
+            if i >= 4 { four -= power[i - 4][b] }
+            loud.push((1.0 + 10.0 * std.f64.max(four, 0.0) / 4.0 / mean).ln())
+            out.bands[i][b] = loud[i]
+        }
+        let rise: Vec<f64> = [if i >= 4 { std.f64.max(0.0, loud[i] - loud[i - 4]) } else { loud[i] } for i in 0..n]
+        // Less what is usual around it.
+        let around: f64 = 0.0
+        let reach = (TICKS / 4).to_u64()
+        for i in 0..std.num.min(reach, n) { around += rise[i] }
+        for i in 0..n {
+            if i + reach < n { around += rise[i + reach] }
+            if i > reach { around -= rise[i - reach - 1] }
+            let v = std.f64.max(0.0, rise[i] - around / (2 * reach + 1).to_f64())
+            out.all[i] += v
+            if b == 0 { out.low[i] = v }
+        }
+    }
+    out
+}
+
+/// How well sounds start `period` ticks apart, from the products of the list with itself.
+priv fn at_lag(auto: [f64], lag: f64) -> f64 {
+    let i = lag.floor().to_u64()
+    if i + 1 >= auto.len() { return 0.0 }
+    auto[i] + (auto[i + 1] - auto[i]) * (lag - lag.floor())
+}
+
+/// How far the list swings `freq` times a tick, over its sum.
+priv fn swing(v: [f64], freq: f64) -> f64 {
+    let c = (TAU * freq).cos()
+    let s = (TAU * freq).sin()
+    let x: f64 = 1.0
+    let y: f64 = 0.0
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    for i in 0..v.len() {
+        re += v[i] * x
+        im += v[i] * y
+        let nx = x * c - y * s
+        y = x * s + y * c
+        x = nx
+    }
+    std.f64.hypot(re, im)
+}
+
+/// The tempo of a file. With a `bpm` above 0, only the place of its beats is looked for.
+pub fn read_tempo(path: str, bpm: f64) -> Tempo needs { mf.native.Av } fails { mf.media.MediaError } {
+    let o = read_onsets(path)?
+    let n = o.all.len()
+    let total: f64 = 0.0
+    for v in o.all { total += v }
+    if n < TICKS.to_u64() * 2 || !(total > 0.0) { return Tempo { bpm: if bpm > 0.0 { bpm } else { 120.0 }, offset: 0.0, strength: 0.0 } }
+    let ticks = TICKS.to_f64()
+    let found = bpm
+    if !(bpm > 0.0) {
+        let auto: Vec<f64> = []
+        let most = std.num.min((60.0 / SLOWEST * ticks * 4.0).to_u64() + 2, n)
+        for lag in 0..most {
+            let s: f64 = 0.0
+            for i in lag..n { s += o.all[i] * o.all[i - lag] }
+            auto.push(s / (n - lag).to_f64())
+        }
+        let base: f64 = 0.0
+        for v in auto { base += v }
+        base /= auto.len().to_f64()
+        let best = -std.f64.INFINITY
+        let k = SLOWEST
+        while k <= FASTEST {
+            let lag = 60.0 / k * ticks
+            // A beat comes back after one, two and four; people hear the one nearest to 120.
+            let score = (at_lag(auto, lag) + at_lag(auto, lag * 2.0) + at_lag(auto, lag * 4.0)) / 3.0 - base
+            let far = (k / 120.0).ln() / 2.0f64.ln()
+            score *= std.f64.exp(-0.5 * far * far / 0.8)
+            if score > best {
+                best = score
+                found = k
+            }
+            k += 0.25
+        }
+        // Over the whole song, a small error adds up, so this finds it to a few thousandths.
+        for step in [0.1f64, 0.01f64, 0.002f64] {
+            let middle = found
+            let top = -1.0
+            for i in 0..31i64 {
+                let at = middle + (i - 15).to_f64() * step
+                let f = at / 60.0 / ticks
+                let s = swing(o.all, f) + swing(o.all, f * 2.0) + swing(o.all, f * 4.0) + swing(o.all, f * 8.0)
+                if s > top {
+                    top = s
+                    found = at
+                }
+            }
+        }
+        // Songs made on computers have round tempos.
+        if (found - found.round()).abs() < 0.04 { found = found.round() }
+    }
+    let period = 60.0 / found * ticks
+    // Where in a beat sounds start, deep ones above all.
+    let fold: Vec<f64> = Vec.filled(64, 0.0)
+    for i in 0..n {
+        let x = i.to_f64() / period
+        let at = (x - x.floor()) * 64.0
+        let j = at.floor().to_u64() % 64
+        let k = at - at.floor()
+        let v = o.all[i] + 2.0 * o.low[i]
+        fold[j] += v * (1.0 - k)
+        fold[(j + 1) % 64] += v * k
+    }
+    let top: f64 = -1.0
+    let place: u64 = 0
+    let sum: f64 = 0.0
+    for j in 0..64u64 {
+        sum += fold[j]
+        let v = fold[j] + 0.7 * (fold[(j + 1) % 64] + fold[(j + 63) % 64]) + 0.3 * (fold[(j + 2) % 64] + fold[(j + 62) % 64])
+        if v > top {
+            top = v
+            place = j
+        }
+    }
+    // Between the bins, by the middle of what lies there.
+    let shift: f64 = 0.0
+    let weight: f64 = 0.0
+    for d in 0..7u64 {
+        let v = fold[(place + 61 + d) % 64]
+        shift += v * (d.to_f64() - 3.0)
+        weight += v
+    }
+    let phase = (place.to_f64() + shift / std.f64.max(weight, 1e-12)) / 64.0 * period
+    let strength = mf.core.clamp((weight / std.f64.max(sum, 1e-12) - 7.0 / 64.0) / (1.0 - 7.0 / 64.0), 0.0, 1.0)
+    // Bars start where more starts, and where the song changes.
+    let beats = ((n.to_f64() - phase) / period).floor().to_u64()
+    let loud: Vec<[f64; 3]> = []
+    let starts: Vec<f64> = []
+    for k in 0..beats {
+        let from = (phase + k.to_f64() * period).to_u64()
+        let to = std.num.min((phase + (k + 1).to_f64() * period).to_u64(), n)
+        let m: [f64; 3] = [0.0; 3]
+        for i in from..to { for b in 0..3u64 { m[b] += o.bands[i][b] / period } }
+        loud.push(m)
+        let s: f64 = 0.0
+        for i in (if from > 8 { from - 8 } else { 0 })..std.num.min(from + 9, n) { s += o.all[i] + o.low[i] }
+        starts.push(s)
+    }
+    let first = ((o.first.to_f64() - phase) / period - 0.3).ceil()
+    let bar: [f64; 4] = [0.0; 4]
+    let change: [f64; 4] = [0.0; 4]
+    for k in 0..beats {
+        bar[k % 4] += starts[k]
+        if k >= 4 && k + 4 <= beats {
+            let s: f64 = 0.0
+            for b in 0..3u64 {
+                let d: f64 = 0.0
+                for j in 0..4u64 { d += loud[k + j][b] - loud[k - 1 - j][b] }
+                s += d * d
+            }
+            // Large changes count for much more than the rest.
+            change[k % 4] += s * s
+        }
+    }
+    // One sound alone keeps to any beat, so there must be several.
+    let once: f64 = 0.0
+    let squares: f64 = 0.0
+    for s in starts {
+        once += s
+        squares += s * s
+    }
+    let several = std.f64.min(1.0, once * once / std.f64.max(squares, 1e-12) / 6.0)
+    strength *= several * several
+    let bars = bar[0] + bar[1] + bar[2] + bar[3]
+    let changes = change[0] + change[1] + change[2] + change[3]
+    let start = std.f64.max(first, 0.0).to_u64()
+    let one: u64 = 0
+    let high = -1.0
+    for j in 0..4u64 {
+        // Most files begin with a bar.
+        let s = bar[j] / std.f64.max(bars, 1e-12) + change[j] / std.f64.max(changes, 1e-12) + (if j == start % 4 { 0.25 } else { 0.0 })
+        if s > high {
+            high = s
+            one = j
+        }
+    }
+    let at = start
+    while at % 4 != one { at += 1 }
+    Tempo { bpm: found, offset: std.f64.max(0.0, (phase + at.to_f64() * period) / ticks - LATE), strength }
+}

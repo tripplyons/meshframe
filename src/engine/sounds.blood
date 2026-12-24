@@ -9,7 +9,7 @@ local K = D.K
 local copy, take, fail, known = K.copy, K.take, K.fail, K.known
 local TAU = 2 * pi
 local kept, kept_size = {}, 0
-local settings, sfx, auto_sound
+local settings, sfx, auto_sound, song
 local played = {}
 
 ---------------------------------------------------------------- building blocks
@@ -668,9 +668,37 @@ local LIFT = {intro = 0.3, verse = 0.6, build = 0.6, drop = 1, ['break'] = 0.35,
 --   sections = {{'intro', 4}, {'build', 4}, {'drop', 8}, {'outro', 4}}, gain = 0}
 -- Sections count bars, and the last goes on to the end. rest = 0.5 silences a section's last half beat. Call it before the scenes, since it sets
 -- the tempo that beats and bars count in.
+local SONG = {file = 1, bpm = 1, offset = 1, gain = 1, fade = 1}
+-- Plays a file from its first bar on, and takes the tempo from it.
+function K.play_song(o)
+  for k in pairs(o) do if not SONG[k] then fail("mf.music with a file has no option '" .. tostring(k) .. "'; use bpm, offset, gain, fade") end end
+  local file = type(o.file) == 'table' and (o.file.path or o.file.name) or o.file
+  if type(file) ~= 'string' then fail("mf.music needs file = 'song.mp3'") end
+  for _, k in ipairs{'bpm', 'offset', 'gain', 'fade'} do if o[k] ~= nil and type(o[k]) ~= 'number' then fail(k .. ' of mf.music must be a number') end end
+  if o.bpm and not (o.bpm >= 20 and o.bpm <= 400) then fail('bpm of mf.music must be from 20 to 400') end
+  if o.offset and o.offset < 0 then fail('offset of mf.music is seconds into the file, from 0') end
+  local m = type(o.file) == 'table' and o.file or mf.import(file)
+  local bpm, offset = o.bpm, o.offset
+  if not (bpm and offset) then
+    local b, at, strength = D.tempo(file, bpm)
+    -- A file that is missing is reported as an import.
+    if not b then
+      if not m.pending then fail("mf.music: '" .. m.name .. "': " .. at) end
+      b, at, strength = 120, 0, 1
+    end
+    -- Noise and speech come to 0.04, and sparse songs to 0.1.
+    if strength < 0.06 and not bpm then fail(string.format("mf.music finds no steady beat in '%s'; give its bpm, and offset, the seconds into the file at which a bar starts", m.name)) end
+    bpm, offset = bpm or b, offset or at
+  end
+  if not m.pending and offset >= m.dur then fail("the offset of mf.music is past the end of '" .. m.name .. "'") end
+  K.tempo.bpm, K.tempo.set = bpm, true
+  settings, song = nil, copy(m, {bpm = bpm, offset = offset, gain = o.gain or 0, fade = o.fade or 1.2})
+  return copy(song)
+end
 function mf.music(o)
   if type(o) == 'string' then o = {style = o} end
   o = copy(o or {})
+  if o.file then return K.play_song(o) end
   local style = known(STYLES, o.style or 'hype', 'music style')
   o.style = style
   K.tempo.bpm = o.bpm or style.bpm
@@ -711,7 +739,7 @@ function mf.sfx(name, time, o)
 end
 -- mf.sound(false) stops the sounds that transitions, typing and clicks make by themselves.
 function mf.sound(on) auto_sound = on ~= false end
-function K.reset_sound() settings, sfx, auto_sound, played = nil, {}, true, {} end
+function K.reset_sound() settings, sfx, auto_sound, played, song = nil, {}, true, {}, nil end
 -- The notes a layer of the music plays, in order, as {time, midi, freq, dur, gain}. With sections
 -- they are known from mf.music on. Without, the length of the video decides them, so read them
 -- where things are drawn: in s:draw or in a property function.
@@ -837,6 +865,12 @@ function K.finish_sound(total)
   if total <= 0 then return end
   local o = settings
   local bus, kicks = K.compose(o, total)
+  if song then
+    local long = song.pending and total or min(total, song.dur - song.offset)
+    local gain, out = song.gain, song.fade
+    mf.clip{media = song, track = 'mf music', name = 'music', start = 0, duration = long, ['in'] = song.offset,
+      gain = out > 0 and function() return gain + 20 * log(max(1e-3, min(1, (long - lt) / out))) / log(10) end or gain}
+  end
   for _, s in ipairs(sfx) do add_sfx(bus.sfx, s) end
   if auto_sound then for _, s in ipairs(K.cues()) do add_sfx(bus.sfx, s) end end
   local duck

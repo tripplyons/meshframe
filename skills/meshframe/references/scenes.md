@@ -568,7 +568,22 @@ block` (drums), `bass sub growl pulse upright` (bass), `pad strings chords keys 
 marimba_high reeds tune` (notes), `tremolo` (a roll over a section's last two beats), `stab` (the
 whole band, once, on a section's first beat), `fill` (a quick run up, on its last beat), `riser boom braam` (effects).
 
-To follow the music:
+### A song of your own
+
+```lua
+local song = mf.music{file = 'song.mp3'}         -- finds its tempo and plays it from its first bar
+mf.scene({name = 'intro', bars = 2}, function(s)
+  s:draw(function(g) g:circle(g.cx, g.cy, 200 + 120 * mf.level(song, g.t, 'low') + 40 * mf.pulse(g.t), 'accent') end)
+end)
+```
+
+`beats`, `bars`, `mf.beat`, `mf.bar`, and `mf.pulse` then keep to the song. `song.bpm` and `song.offset`, the seconds
+into the file at which the video starts, tell what was found. Listen to it once. Set `bpm` or
+`offset` by hand when the cuts come twice too fast or slow (half-time drums), when bars start on the wrong beat, to start
+at a later part, or when an error says that there is no steady beat. A song whose tempo changes does not keep
+to one `bpm`. The file also takes `gain` and `fade`. `mf.hit`, `mf.last`, and `mf.notes` know only generated music.
+
+To follow generated music:
 
 - `mf.hit(layer, time, length)`: 1 when the layer plays, falling to 0 within about `length` (0.4) seconds.
 - `mf.last(layer, time)`: seconds since its last note, that note, and its number.
@@ -579,7 +594,7 @@ To follow the music:
 A layer that a section leaves out does not play there, so `mf.hit` stays 0.
 
 To follow a sound or a video you import, `mf.level(media, time, band)` tells how loud it is, from 0 to 1 at
-its loudest. `time` counts from the start of the file; `band` is `'low'`, `'mid'`, or `'high'`, or left out
+its loudest. `time` counts from the start of the file, or with a song from `mf.music` from the start of the video; `band` is `'low'`, `'mid'`, or `'high'`, or left out
 for all of it:
 
 ```lua

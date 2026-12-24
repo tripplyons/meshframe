@@ -69,7 +69,8 @@ Times inside a scene start from the scene, and `x`, `y` from the middle of the f
 - **Show the thing.** Draw what the video is about, with `s:draw`, `s:clip`, paths, or images. A
   scene that is only words and a background is a slide.
 - **Give the shapes the music.** `mf.hit('kick', g.t)` is 1 when the kick plays and falls to 0.
-  `mf.last` and `mf.notes` give the notes themselves; `mf.level(song, g.t)` follows a song you import.
+  `mf.last` and `mf.notes` give the notes themselves; `mf.level(song, g.t)` follows a song of your own, and
+  `mf.music{file = 'song.mp3'}` plays it and takes its tempo.
   Cut on bars and beats.
 - **Change something every bar or two**: a cut, a new color, a new scale. Hold only what must be
   read, and the last card, for 2 to 4 seconds.

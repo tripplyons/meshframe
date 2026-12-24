@@ -53,3 +53,47 @@ test "effects change the level as asked" {
         }
     }
 }
+
+test "the tempo and the first bar of a song are found" {
+    provide { std.sys.Host, mf.native.Av } {
+        std.test.with_temp_dir("mf_tempo") { raw =>
+            // Kicks at 117 a minute from 0.4 s on, louder on the first of each four, with ticks between them.
+            let rate: u64 = 16000
+            let period = 60.0 / 117.0 * rate.to_f64()
+            let text = std.bytes.Bytes.new()
+            text.push_str("RIFF")
+            text.push_u32_le(36 + 640000)
+            text.push_str("WAVEfmt ")
+            text.push_u32_le(16)
+            text.push_u32_le(65537)
+            text.push_u32_le(16000)
+            text.push_u32_le(32000)
+            text.push_u32_le(1048578)
+            text.push_str("data")
+            text.push_u32_le(640000)
+            for i in 0..320000u64 {
+                let v: f64 = 0.0
+                if i >= 6400 {
+                    let at = (i - 6400).to_f64() / period
+                    let beat = at.floor()
+                    let ago = (at - beat) * period / 16000.0
+                    v = (ago * 2.0 * std.f64.PI * 60.0).sin() * std.f64.exp(-20.0 * ago) * (if beat.to_u64() % 4 == 0 { 20000.0 } else { 10000.0 })
+                    let half = (at + 0.5 - (at + 0.5).floor()) * period / 16000.0
+                    v += (half * 2.0 * std.f64.PI * 5000.0).sin() * std.f64.exp(-60.0 * half) * 4000.0
+                }
+                let n = (v + 65536.0).to_u32() & 65535
+                text.push_byte((n & 255).to_u8())
+                text.push_byte((n >> 8).to_u8())
+            }
+            let path = "$raw/a.wav"
+            let fd = std.sys.Fs.open(path, .Truncate)?
+            let wrote = try std.sys.Fs.write_all(fd, text.view_of())
+            std.sys.Fs.close(move fd)?
+            wrote?
+            let t = read_tempo(path, 0.0)?
+            assert t.bpm == 117.0 && (t.offset - 0.4).abs() < 0.02 && t.strength > 0.2
+            let half = read_tempo(path, 58.5)?
+            assert half.bpm == 58.5 && (half.offset - 0.4).abs() < 0.02
+        }?
+    }
+}
