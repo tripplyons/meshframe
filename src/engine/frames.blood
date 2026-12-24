@@ -98,6 +98,15 @@ pub struct PendingFrame {
     h: i64
 }
 
+/// One moment of a clip that leaves a trail.
+@derive(Copy)
+priv struct Moment {
+    clip: u64
+    opacity: f64
+    /// Where the clip's parent is now, so that a camera that moves leaves no trail of its own.
+    around: Spot
+}
+
 pub struct FrameRenderer {
     /// Most recent first.
     layers: Vec<CachedLayer>
@@ -109,12 +118,14 @@ pub struct FrameRenderer {
     space: Option<u64>
     /// The mattes being drawn, innermost last.
     mattes: Vec<u64>
+    /// Those of trails that are being drawn, innermost last.
+    moments: Vec<Moment>
     background: mf.core.Color
     gpu: mf.render.Gpu
 }
 
 pub fn FrameRenderer.new() -> FrameRenderer {
-    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
+    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], moments: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
 }
 
 /// Forgets every kept layer.
@@ -740,7 +751,7 @@ priv fn placed(dst: Canvas, layer: Layer, spot: Spot, unit: f64) -> mf.render.Pl
 priv fn FrameRenderer.subject(e: Evaluator, id: u64) -> Option<Subject> {
     let c = e.project.clips[e.project.clip_index(id)?]
     let effects: Vec<(u64, str)> = []
-    for fx in c.video_effects { if fx.enabled { effects.push((fx.id, fx.kind.clone())) } }
+    for fx in c.video_effects { if fx.enabled && fx.kind != "trail" { effects.push((fx.id, fx.kind.clone())) } }
     .Some(Subject { id, kind: c.kind, start: c.start, source_in: c.source_in, speed: c.speed, media: c.media, effects })
 }
 
@@ -858,8 +869,40 @@ priv fn shown_through(mut e: Evaluator, id: u64, cut: Canvas) -> (mf.render.Boun
     (area, mf.render.merge_named(name, 1.0).mode)
 }
 
-/// Draws a clip, cut by its matte when it has one.
+/// Draws a clip over its trail: the clip as it was at a few earlier times, each fainter. Every moment is
+/// worked out again from its time, so a frame does not depend on those drawn before it.
 priv fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let trail: Option<u64> = .None
+    if e.project.clip_index(id) is .Some(i) { for fx in e.project.clips[i].video_effects { if fx.enabled && fx.kind == "trail" { trail = .Some(fx.id) } } }
+    if trail is .Some(fx) {
+        let p = e.effect_params(fx, "trail", .Video)
+        let count = mf.core.clamp(p.num("count", 8.0).round(), 0.0, 32.0).to_i64()
+        let gap = mf.core.clamp(p.num("gap", 0.04), 0.001, 2.0)
+        let keep = 1.0 - mf.core.clamp(p.num("fade", 0.3), 0.0, 1.0)
+        let around = Spot { center: (0.0, 0.0), scale: 1.0, rotation: 0.0, opacity: 1.0 }
+        if e.parent_of(id) is .Some(parent) {
+            if e.parent_of(id) != r.space {
+                let .Some(s) = r.spot_of(mut e, parent, 0.0, 0.0) else { return }
+                around = s
+            }
+        }
+        for k in 0..count {
+            let back = (count - k).to_f64()
+            let opacity = keep.pow(back)
+            let then = t - back * gap
+            if opacity < 0.002 || !e.clip_visible_at(id, then) { continue }
+            e.set_time(then)
+            r.moments.push(Moment { clip: id, opacity, around })
+            r.draw_once(mut e, mut cache, mut dst, id, then, unit, use_blend)
+            let _ = try r.moments.pop()
+        }
+        e.set_time(t)
+    }
+    r.draw_once(mut e, mut cache, mut dst, id, t, unit, use_blend)
+}
+
+/// Draws a clip at one moment, cut by its matte when it has one.
+priv fn FrameRenderer.draw_once(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
     let adjusts = if e.project.clip_index(id) is .Some(i) { e.project.clips[i].kind is .Adjustment } else { false }
     let found: Option<Canvas> = if adjusts { .None } else { r.draw_matte(mut e, mut cache, id, dst.w, dst.h, dst.surface.is_some(), t, unit) }
     let .Some(cut) = move found else {
@@ -1007,6 +1050,17 @@ priv fn FrameRenderer.spot_of(r: FrameRenderer, mut e: Evaluator, id: u64, x: f6
         s.scale *= pose.scale
         s.rotation += pose.rotation
         if fades { s.opacity *= pose.opacity }
+        for m in r.moments {
+            if m.clip != cur { continue }
+            s.opacity *= m.opacity
+            let cs = m.around.rotation.cos() * m.around.scale
+            let sn = m.around.rotation.sin() * m.around.scale
+            s.center = (m.around.center.0 + s.center.0 * cs - s.center.1 * sn, m.around.center.1 + s.center.0 * sn + s.center.1 * cs)
+            s.scale *= m.around.scale
+            s.rotation += m.around.rotation
+            if fades && !r.mattes.contains(cur) { s.opacity *= m.around.opacity }
+            return .Some(s)
+        }
         // What is above a matte also fades the clip that it cuts.
         if r.mattes.contains(cur) { fades = false }
         at = e.parent_of(cur)
@@ -1178,7 +1232,7 @@ priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut cache: 
     r.lay(mut dst, layer, cut, mf.render.Lay { area: shown.0, x: from.x0, y: from.y0, how: shown.1, join, back })
 }
 
-/// Whether a group's clips go onto a canvas of their own, because of its effects or a matte.
+/// Whether a group's clips go onto a canvas of their own, because of its effects, a trail or a matte.
 priv fn has_canvas(e: Evaluator, id: u64) -> bool {
     let .Some(i) = e.project.clip_index(id) else { return false }
     if !(e.project.clips[i].kind is .Group) { return false }

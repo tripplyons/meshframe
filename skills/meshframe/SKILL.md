@@ -115,6 +115,8 @@ What there is to combine, all in [Effect chains](references/scenes.md#effect-cha
 - **Branches** work on a copy and put it behind, inside, or over the original: echoes, second inks, masks, cut-outs.
 - **Mattes**: `matte = function(m) ... end` shows any element or group only inside type or a moving shape.
 - **Adjustments**: `s:adjust` runs a chain over everything below it, or over a part that moves, such as a lens or a grade.
+- **Opening a scene through a shape**: `transition = {'through', matte = function(m, u) ... end}`, with type, ink, or any drawing that grows.
+- **Maps and trails**: `displace` and `relief` take a `map` drawn with elements, for water, thick glass, or pressed type; `trail` shows where a thing was.
 - **Your own**: `mf.effect` names a chain with options, and `mf.transition` a transition. Make two or three for the
   video and bring them back with other settings. That is what makes it one piece and not a sampler.
 - **Any level**: a shape in a drawing (`g:effects`, `g:blend`), an element, a group, a scene, the whole video.

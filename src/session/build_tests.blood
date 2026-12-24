@@ -420,6 +420,50 @@ test "an effect takes its slopes from the elements of its map" {
     }
 }
 
+priv const TRAILED: str = r#"
+mf.project{width = 1024, height = 576, fps = 10}
+local function scene(o, fn) o.duration, o.color, o.camera = 1, '#000', o.camera or false; mf.scene(o, fn) end
+local function trail(o) o.type = 'trail'; return {o} end
+-- 400 px each second, so that each of the two copies is 80 px behind the last.
+local function go(s) return function() return -200 + 400 * (t - s.start) end end
+local function box(s, o) o.w, o.h, o.fill, o.enter = 40, 40, o.fill or '#fff', 'none'; s:rect(o) end
+scene({}, function(s) box(s, {x = go(s), effects = trail{count = 2, gap = 0.2, fade = 0.5}}) end)
+-- A group with effects, one without, and one that a matte cuts.
+scene({}, function(s) s:group({x = go(s), effects = {{type = 'brightness_contrast'}, trail{count = 2, gap = 0.2, fade = 0.5}}}, function(g) box(g, {}) end) end)
+scene({}, function(s) s:group({x = go(s), effects = trail{count = 2, gap = 0.2, fade = 0.5}}, function(g) box(g, {}) end) end)
+scene({}, function(s) box(s, {x = go(s), effects = trail{count = 2, gap = 0.2, fade = 0.5}, matte = function(m) m:rect{w = 1100, h = 20} end}) end)
+-- The camera moves and the box does not, so nothing shows behind it.
+scene({camera = {from = {x = -300, zoom = 1}, to = {x = 300, zoom = 1}, ease = 'linear'}}, function(s) box(s, {effects = trail{count = 2, gap = 0.2, fade = 0}}) end)
+"#
+
+test "a trail shows where an element was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let r = build_text(mut s, TRAILED)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        for i in 0..4u64 {
+            let t = i.to_f64() + 0.5
+            let img = s.render_frame(t, 1024, 576)
+            let seen = ""
+            for x in [272i64, 352, 432, 512, 592] { seen = "$seen${(img.px[img.at(x, 288)].to_i64() + 8) / 64} " }
+            assert "$i $seen" == "$i 0 1 2 4 0 "
+            assert same_on_gpu(mut s, t, img)
+            // The first moments have nothing before them.
+            let first = s.render_frame(i.to_f64() + 0.1, 1024, 576)
+            let at = columns(first, 288)
+            assert (at.0 - 332).abs() <= 1 && (at.1 - 372).abs() <= 1
+        }
+        let still = columns(s.render_frame(4.6, 1024, 576), 288)
+        assert (still.1 - still.0 - 40).abs() <= 2
+        // Any order of frames gives the same ones.
+        let one = s.render_frame(0.5, 1024, 576)
+        let _ = s.render_frame(0.9, 1024, 576)
+        assert one.px == s.render_frame(0.5, 1024, 576).px
+        assert s.evaluator.errors().is_empty()
+        s.close()
+    }
+}
+
 priv const REGIONS: str = r#"
 mf.project{width = 768, height = 352, fps = 10}
 local function page(s)
@@ -469,7 +513,7 @@ priv fn check_regions(half: u64) needs { mf.native.Machine } {
     // The rest only make sense in chains, or need a file.
     for f in mf.model.effect_specs(.Video) {
         seen += 1
-        if seen % 2 == half && f.kind != "branch" && f.kind != "merge" && f.kind != "lut" { kinds.push(f.kind.clone()) }
+        if seen % 2 == half && f.kind != "branch" && f.kind != "merge" && f.kind != "lut" && f.kind != "trail" { kinds.push(f.kind.clone()) }
     }
     let r = build_text(mut s, REGIONS.replace("KINDS", "'${std.text.join(kinds, "', '")}'"))
     assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -511,6 +555,9 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layers = {{'kick', form = 2}}}}}", "from, at, line")
             ("mf.sfx('knok', 0)", "knock")
             ("mf.look{grian = 0.1}", "use grain")
+            ("mf.scene({duration = 1}, function(s)\ns:hero('a', {effects = {{type = 'trail', blend = 'add'}}}) end)", "a trail takes no mix or blend")
+            ("mf.scene({duration = 1}, function(s)\ns:adjust({{type = 'trail'}}) end)", "a trail works in the effects of an element, a group or a scene")
+            ("mf.scene({duration = 1}, function(s)\ns:draw(function(g) g:effects({'trail'}, function() end) end) end)", "a trail works in the effects of")
             ("mf.scene({duration = 1}, function(s)\ns:hero('a', {effects = {{type = 'relief', map = 'b'}}}) end)", "write {type = 'relief', map = function(m)")
             ("mf.scene({duration = 1}, function(s)\ns:hero('a', {effects = {{type = 'blur', map = function(m) end}}}) end)", "blur takes no map; displace and relief do")
             ("mf.look{effects = {{type = 'relief', map = function(m) end}}}\nmf.scene({duration = 1}, function(s) end)", "a map works in the effects of an element, a group, a scene or s:adjust")

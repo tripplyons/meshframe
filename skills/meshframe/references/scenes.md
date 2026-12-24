@@ -186,7 +186,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | For | Effects |
 | --- | --- |
 | Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief` (from its own shape or light, or a map), `drop_shadow` |
-| Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope) |
+| Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope), `trail` |
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
@@ -221,6 +221,11 @@ s:hero('PRESS', {effects = {{type = 'relief', size = 4, strength = 0.8, map = fu
 
 `size` is how far apart it compares the map's light: small for crisp edges. Maps work in the effects of elements,
 groups, scenes, and `s:adjust`.
+
+**Trails.** `trail` draws the element again as it was `gap` seconds ago, and before that, `count` times, each fainter by
+`fade`: `{type = 'trail', count = 12, gap = 0.03, fade = 0.2}`. The copies follow what moves, turns, or changes in the
+element or group itself, and not the camera. They have its other effects and its `blend`. Each costs as much as
+the element, so give long trails to simple things.
 
 **Ready chains**, by name, each with its options: `sticker` (`width`, `color`, `lift`, `shadow`), `misprint`
 (two inks out of register: `x`, `y`, `color`, `color2`), `block` (`length`, `angle`, `color`, `color2`, `edge`), `stack`
