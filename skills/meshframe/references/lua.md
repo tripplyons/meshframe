@@ -48,6 +48,9 @@ local card = mf.clip{ track = "V2", kind = "group", start = 4, duration = 3, x =
                       rotation = function() return 3 * (1 - progress) end }
 mf.clip{ track = "V2", kind = "solid", color = "#ffffff", start = 4, duration = 3, parent = card, scale = 0.4 }
 mf.clip{ track = "V3", kind = "text", text = "Hello", start = 4, duration = 3, parent = card, y = 60 }
+-- matte = handle cuts a clip by another one, which is then not drawn itself.
+-- matteBlend is "mask", "cut", "mask_light" or "cut_light". On a clip of kind
+-- "adjustment", it says where that changes what is below.
 
 -- media(name) reads an imported file: width, height, duration, fps, kind,
 -- hasVideo, hasAudio (w, h, dur for short), or nil. The script reruns when media

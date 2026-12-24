@@ -12,7 +12,7 @@ Unknown names and options are errors that list the valid ones.
 ## Contents
 
 [Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
-[Mattes](#mattes) · [Effect chains](#effect-chains) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
+[Mattes](#mattes) · [Effect chains](#effect-chains) · [Adjustments](#adjustments) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
@@ -218,6 +218,21 @@ end)
 Things to know: `t` is the project's time, so add `s.start`. On a full frame, `outline`, `extrude`, and whatever goes
 `behind` have nothing to show, since they need clear space around the shape. In a drawing, wrap the shape
 alone. Put shadows last. Edges of a full frame are repeated when it bends.
+
+## Adjustments
+
+`s:adjust` runs a chain over everything drawn before it in the scene. It has the timing, place, entrances, and
+`opacity` of other elements. With a [matte](#mattes), it changes only the part that the matte shows:
+
+```lua
+s:adjust({{type = 'saturation', amount = 0}}, {at = s:beat(4), hold = 0.5})          -- half a second in gray
+local x = function() return lerp(-700, 700, (t - s.start) / s.duration) end          -- a lens that crosses
+s:adjust({{type = 'lens', radius = 260, zoom = 1.7}}, {x = x, matte = function(m) m:circle{r = 260} end})
+s:adjust({{type = 'blur', radius = 14}}, {enter = 'up', matte = function(m) m:rect{w = 900, h = 400, radius = 40} end})   -- frosted glass
+```
+
+The effects measure from its `x`, `y`, and here the matte moves with it. In a group with effects or a matte of
+its own, it changes only what is in that group.
 
 ## Text
 

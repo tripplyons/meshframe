@@ -113,6 +113,8 @@ What there is to combine, all in [Effect chains](references/scenes.md#effect-cha
 
 - **Chains.** Effects run in order, so `lens`, then `ripple`, then `mirror` is a picture that none of them makes alone.
 - **Branches** work on a copy and put it behind, inside, or over the original: echoes, second inks, masks, cut-outs.
+- **Mattes**: `matte = function(m) ... end` shows any element or group only inside type or a moving shape.
+- **Adjustments**: `s:adjust` runs a chain over everything below it, or over a part that moves, such as a lens or a grade.
 - **Your own**: `mf.effect` names a chain with options, and `mf.transition` a transition. Make two or three for the
   video and bring them back with other settings. That is what makes it one piece and not a sampler.
 - **Any level**: a shape in a drawing (`g:effects`, `g:blend`), an element, a group, a scene, the whole video.

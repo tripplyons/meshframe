@@ -369,6 +369,11 @@ local function element(b, spec, o)
   if hold then out = at + hold end
   local enter = read_move(take(o, 'enter'), take(o, 'enterTime'), 'enter')
   local exit = read_move(take(o, 'exit'), take(o, 'exitTime', 0.4), 'exit')
+  -- A group around an adjustment: with effects it would be a canvas of its own, with nothing below.
+  if spec.steady_ then
+    if enter then enter.blur = nil end
+    if exit then exit.blur = nil end
+  end
   local start = b.start + at
   local stop = out and b.start + out or b.stop
   if exit and not stop then stop = b.scene.finish end
@@ -440,7 +445,7 @@ local function element(b, spec, o)
     size:mul(function() return get(fs0) * ratio(pose()) end)
     seen:mul(function() local d = 1000 + z - pose().dolly; return clamp((d - 60) / 120) end)
     local focus = b.scene.focus
-    if focus then
+    if focus and not spec.steady_ then
       fx[#fx + 1] = {type = 'blur', radius = function()
         local at_z = get(focus.z or 0)
         return min(60, abs(z - at_z) / 1000 * (focus.amount or 14)) * unit
@@ -485,6 +490,20 @@ function B.group(b, o, fn)
   local g = element(b, {kind = 'group'}, o)
   g.width_, g.height_ = w, h
   if fn then fn(child(b, g, g.start, g.stop, {w = w, h = h})) end
+  return g
+end
+
+-- Effects over everything drawn before it in the scene, or over the part of it that a matte shows:
+-- s:adjust({{type = 'lens', radius = 200}}, {x = 300, matte = function(m) m:circle{r = 200} end}). They
+-- measure from its x, y, and the matte moves with it.
+function B.adjust(b, effects, o)
+  if type(effects) ~= 'table' or #effects == 0 or o ~= nil and type(o) ~= 'table' then fail("write s:adjust({{type = 'saturation', amount = 0}}, {at = 1, hold = 2})") end
+  o = copy(o)
+  for _, k in ipairs{'effects', 'glow', 'shadow', 'tilt'} do if o[k] ~= nil then fail("s:adjust takes its effects first, so it has no option '" .. k .. "'") end end
+  local inner = {effects = effects, matte = take(o, 'matte'), blend = take(o, 'blend')}
+  local g = element(b, {kind = 'group', steady_ = true}, o)
+  element(child(b, g, g.start, g.stop), {kind = 'adjustment'}, inner)
+  b.scene.adjusted = true
   return g
 end
 
@@ -1337,8 +1356,9 @@ flush = function(s)
     end
   end
   for k, m in pairs(mods) do stage[k] = m:done() end
-  -- A fading scene must fade as one picture, so it needs a canvas even without effects.
-  if #fx == 0 and mods.opacity.n > 0 then fx[1] = {type = 'brightness_contrast'} end
+  -- A fading scene must fade as one picture, so it needs a canvas even without effects. So does one
+  -- whose adjustments must not change the other scene of a transition.
+  if #fx == 0 and (mods.opacity.n > 0 or s.adjusted and #parts > 0) then fx[1] = {type = 'brightness_contrast'} end
   if #fx > 0 then stage.effects = fx end
   for _, item in ipairs(s.items) do
     local start = item.early and from or item.start
