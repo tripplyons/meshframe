@@ -459,9 +459,45 @@ pub fn Gpu.merge(mut g: Gpu, under: Surface, over: Surface, m: Merge) -> Surface
     both
 }
 
+/// Everywhere.
+priv const ALL: Reach = Reach { x0: -1e9, y0: -1e9, x1: 1e9, y1: 1e9 }
+
+/// The pixels that each step must get right so that the last one does in `shown`.
+fn needed(steps: Vec<EffectStep>, shown: Reach) -> Vec<Reach> {
+    let out = Vec.filled(steps.len(), ALL)
+    let now = shown
+    // What the merges after a branch need of what it left.
+    let under: Vec<Reach> = []
+    for k in 0..steps.len() {
+        let i = steps.len() - 1 - k
+        out[i] = now
+        match steps[i] {
+            .Blur(r) => now = blur_needs(now, r)
+            .Bloom(b) => now = now.with(blur_needs(now, b.blur))
+            .Shadow(d) => now = now.with(blur_needs(now, d.blur).moved(0.0 - d.dx.to_f32(), 0.0 - d.dy.to_f32()))
+            .Warp(w) => now = w.needs(now) ?? ALL
+            .Merge(_) => under.push(now)
+            .Branch { start } => {
+                let left = (try under.pop()).ok() ?? shown
+                now = if start { left } else { now.with(left) }
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// What a blur reads, with room for the cells of a smaller image.
+priv fn blur_needs(b: Reach, r: i64) -> Reach {
+    let room = (3 * r + 3 * blur_plan(r).shrink).to_f32()
+    b.grown(room, room)
+}
+
+priv fn Surface.only(s: Surface, need: Reach) -> Surface { s.inked(s.ink.meet(need)) }
+
 /// Runs effects on a surface, which they may change, and returns the result, which may be another.
-/// `maps` have the size of the surface.
-pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: Vec<Surface> = []) -> Surface needs { mf.native.Metal, mf.native.Mem } {
+/// `maps` have the size of the surface. Only the pixels in `shown` need to be right.
+pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: Vec<Surface> = [], shown: Option<Bounds> = .None) -> Surface needs { mf.native.Metal, mf.native.Mem } {
     let at = s
     let first: Option<Surface> = .None
     for step in steps { if step is .Branch { start: true } { if first.is_none() { first = .Some(g.duplicate(s)) } } }
@@ -469,7 +505,9 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: V
     // Color effects next to each other share one pass over the pixels.
     let batch: Vec<u32> = []
     let count: u32 = 0
-    for step in steps {
+    let need = needed(steps, if shown is .Some(b) { b.reach() } else { ALL })
+    for i in 0..steps.len() {
+        let step = steps[i]
         let p: Vec<u32> = match step {
             .Tone(t) => tone_words(t)
             .Cover(c) => cover_words(c)
@@ -479,24 +517,25 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: V
             for v in [word(s.w), word(s.h), p[0], 0] { batch.push(v) }
             for v in p[1..] { batch.push(v) }
             count += 1
+            at = at.only(need[i])
             if count.to_u64() == MAX_BATCH { g.flush(at, mut batch, mut count) }
             continue
         }
         g.flush(at, mut batch, mut count)
         match step {
-            .Blur(r) => { at = g.blur(at, r) }
+            .Blur(r) => { at = g.blur(at, r, need[i]) }
             .Lut(l) => g.lut(at, l)
-            .Shadow(d) => { at = g.shadow(at, d) }
-            .Bloom(b) => { at = g.bloom(at, b) }
+            .Shadow(d) => { at = g.shadow(at, d, need[i]) }
+            .Bloom(b) => { at = g.bloom(at, b, need[i]) }
             .Warp(w) => { 
                 // Without its map, an effect changes nothing.
-                if w.map is .Some(k) { if k < maps.len() { at = g.warp(at, w, maps[k]) } } else { at = g.warp(at, w, at) }
+                if w.map is .Some(k) { if k < maps.len() { at = g.warp(at, w, maps[k], need[i]) } } else { at = g.warp(at, w, at, need[i]) }
             }
             .Branch { start } => {
                 left.push(at)
-                at = g.duplicate(if start { first ?? at } else { at })
+                at = g.duplicate((if start { first ?? at } else { at }).only(need[i]))
             }
-            .Merge(m) => if (try left.pop()).ok() is .Some(under) { at = g.merge(under, at, m) }
+            .Merge(m) => if (try left.pop()).ok() is .Some(under) { at = g.merge(under.only(need[i]), at.only(need[i]), m) }
             _ => {}
         }
     }
@@ -557,19 +596,34 @@ priv fn cover_words(c: Cover) -> Vec<u32> {
 /// How far three box passes spread.
 priv fn blurred(ink: Reach, r: i64) -> Reach { ink.grown((3 * r).to_f32(), (3 * r).to_f32()) }
 
+/// Blurs what is needed. When that is a part of the surface, it is done on one of that size.
+priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64, need: Reach) -> Surface needs { mf.native.Metal } {
+    let ink = blurred(s.ink, r)
+    let n = blur_plan(r).shrink
+    let b = s.inked(ink.meet(blur_needs(need, r))).span()
+    // A smaller image has the same cells as that of the whole surface.
+    b = Bounds { x0: b.x0 / n * n, y0: b.y0 / n * n, x1: b.x1, y1: b.y1 }
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    if w * h * 4 > s.w * s.h * 3 { return g.blur_whole(s, r).inked(ink.meet(need)) }
+    let part = g.blur_whole(g.cut_out(s, b), r)
+    g.run(COPY, [part, s], [[word(s.w), corner(b), word(w), word(h)], [word(0 - b.x0), word(0 - b.y0)]], (w, h), .None)
+    g.retire(part)
+    s.inked(ink.meet(need))
+}
+
 /// The same steps as on the CPU.
-priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Metal } {
+priv fn Gpu.blur_whole(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.native.Metal } {
     let plan = blur_plan(r)
     let n = plan.shrink
-    let ink = blurred(s.ink, r)
-    if n == 1 { return g.blur_passes(s, plan.radii).inked(ink) }
+    if n == 1 { return g.blur_passes(s, plan.radii) }
     let .Some(small) = g.scratch(shrunk_size(s.w, n), shrunk_size(s.h, n)) else { return s }
     let p: Vec<u32> = [word(s.w), word(s.h), word(small.w), word(small.h), word(n), 0, 0, 0]
     g.run(SHRINK, [s, small], [p.clone()], (small.w, small.h), .None)
     small = g.blur_passes(small, plan.radii)
     g.run(GROW, [small, s], [p], (s.w, s.h), .None)
     g.retire(small)
-    s.inked(ink)
+    s
 }
 
 /// Three box passes each way.
@@ -609,29 +663,29 @@ priv fn Gpu.turn(mut g: Gpu, mut from: Surface, mut to: Surface) needs { mf.nati
     from = done
 }
 
-priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow) -> Surface needs { mf.native.Metal } {
+priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow, need: Reach) -> Surface needs { mf.native.Metal } {
     let p: Vec<u32> = [
         word(s.w), word(s.h), 0, 0, word(d.dx), word(d.dy), 0, 0, bits(d.color.r), bits(d.color.g), bits(d.color.b), 0, bits(d.alpha), 0, 0, 0,
     ]
     let .Some(mask) = g.scratch(s.w, s.h) else { return s }
     g.run(SHADOW_MASK, [s, mask], [p.clone()], (s.w, s.h), .None)
-    if d.blur >= 1 { mask = g.blur(mask, d.blur) }
+    if d.blur >= 1 { mask = g.blur(mask.inked(s.ink), d.blur, need.moved(0.0 - d.dx.to_f32(), 0.0 - d.dy.to_f32())) }
     g.run(SHADOW_COMPOSITE, [s, mask, s], [p], (s.w, s.h), .None)
     g.retire(mask)
     s.inked(s.ink.with(blurred(s.ink, d.blur).moved(d.dx.to_f32(), d.dy.to_f32())))
 }
 
-priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom) -> Surface needs { mf.native.Metal } {
+priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface needs { mf.native.Metal } {
     let p: Vec<u32> = [word(s.w), word(s.h), 0, 0, bits(b.threshold), bits(b.gain), 0, 0]
     let .Some(light) = g.scratch(s.w, s.h) else { return s }
     g.run(BLOOM_LIGHT, [s, light], [p.clone()], (s.w, s.h), .None)
-    light = g.blur(light, b.blur)
+    light = g.blur(light.inked(s.ink), b.blur, need)
     g.run(BLOOM_ADD, [s, light], [p], (s.w, s.h), .None)
     g.retire(light)
     s.inked(blurred(s.ink, b.blur))
 }
 
-priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface) -> Surface needs { mf.native.Metal } {
+priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> Surface needs { mf.native.Metal } {
     let .Some(out) = g.scratch(s.w, s.h) else { return s }
     let kind: u32 = match w.kind {
         .Split => 0
@@ -657,7 +711,7 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface) -> Surface needs
         .Mirror => 20
         .Push => 21
     }
-    let ink = w.reach(s.ink) ?? out.ink
+    let ink = (w.reach(s.ink) ?? out.ink).meet(need)
     let b = g.clear_around(out, ink)
     let p: Vec<u32> = [word(s.w), word(s.h), kind, corner(b)]
     for i in 0..12u64 { p.push(bits(w.p[i])) }

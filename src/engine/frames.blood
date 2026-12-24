@@ -28,6 +28,8 @@ priv struct Layer {
     /// Size in output pixels before the clip's scale.
     display_w: f64 = 0.0
     display_h: f64 = 0.0
+    /// The pixels that are right, when some were out of sight.
+    part: Option<mf.render.Bounds> = .None
 }
 
 priv fn Layer.empty() -> Layer { Layer { image: mf.render.Image.new(0, 0) } }
@@ -452,6 +454,11 @@ priv fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: v
     false
 }
 
+priv fn FrameRenderer.has_layer(r: FrameRenderer, clip: u64) -> bool {
+    for l in r.layers { if l.clip == clip && !l.bare { return true } }
+    false
+}
+
 /// Whether two keys start with the same `n` bytes.
 priv fn same_start(a: std.bytes.Bytes, b: std.bytes.Bytes, n: u64) -> bool { a.len() >= n && b.len() >= n && a.view_of()[0..n] == b.view_of()[0..n] }
 
@@ -680,7 +687,7 @@ priv fn find_pictures(mut e: Evaluator, mut cache: mf.media.MediaCache, cmds: Ve
 
 /// Draws a layer's pixels with its effects. Without effects, a solid stays one color, and media
 /// stays in its cache unless the GPU needs it.
-priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move source: Source, mut layer: Layer, plan: EffectPlan, move maps: Vec<Canvas>, unit: f64, on_gpu: bool) -> Source needs { mf.native.Machine } {
+priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move source: Source, mut layer: Layer, plan: EffectPlan, move maps: Vec<Canvas>, unit: f64, on_gpu: bool, part: Option<mf.render.Bounds> = .None) -> Source needs { mf.native.Machine } {
     if source is .Solid(_) && plan.steps.is_empty() { return source }
     let kept = source is .Kept
     let supported = on_gpu && all_supported(plan.steps)
@@ -728,7 +735,8 @@ priv fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut c
                 if !kept { r.gpu.retire(s) }
             }
         }
-        r.run_chain(mut layer.image, mut made, plan.steps, maps)
+        r.run_chain(mut layer.image, mut made, plan.steps, maps, part)
+        layer.part = part
     } else {
         layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
         made = .None
@@ -761,6 +769,13 @@ priv fn placed(dst: Canvas, layer: Layer, spot: Spot, unit: f64) -> mf.render.Pl
         cx: dst.w.to_f64() / 2.0 + spot.center.0 * unit, cy: dst.h.to_f64() / 2.0 + spot.center.1 * unit
         sx: spot.scale * layer.display_w / layer.w.to_f64(), sy: spot.scale * layer.display_h / layer.h.to_f64(), rotation: spot.rotation
     }
+}
+
+/// The pixels of a layer, once it has its margin, that are on the canvas. None when that is most of it.
+priv fn FrameRenderer.shown_part(r: FrameRenderer, mut e: Evaluator, dst: Canvas, id: u64, layer: Layer, margin: i64, unit: f64) -> Option<mf.render.Bounds> needs { mf.native.Machine } {
+    let spot = r.spot_of(mut e, id, layer.offset_x / unit, layer.offset_y / unit)?
+    let b = mf.render.seen(dst.w, dst.h, layer.w + 2 * margin, layer.h + 2 * margin, placed(dst, layer, spot, unit))?
+    if (b.x1 - b.x0) * (b.y1 - b.y0) * 4 > (layer.w + 2 * margin) * (layer.h + 2 * margin) * 3 { .None } else { .Some(b) }
 }
 
 priv fn FrameRenderer.subject(e: Evaluator, id: u64) -> Option<Subject> {
@@ -844,11 +859,11 @@ priv fn FrameRenderer.draw_maps(mut r: FrameRenderer, mut e: Evaluator, mut cach
 }
 
 /// Runs a chain on pixels in either place, and is done with its maps, which are in the same.
-priv fn FrameRenderer.run_chain(mut r: FrameRenderer, mut image: mf.render.Image, mut surface: Option<mf.render.Surface>, steps: Vec<mf.render.EffectStep>, move maps: Vec<Canvas>) needs { mf.native.Machine } {
+priv fn FrameRenderer.run_chain(mut r: FrameRenderer, mut image: mf.render.Image, mut surface: Option<mf.render.Surface>, steps: Vec<mf.render.EffectStep>, move maps: Vec<Canvas>, part: Option<mf.render.Bounds> = .None) needs { mf.native.Machine } {
     if surface is .Some(s) {
         let found: Vec<mf.render.Surface> = []
         for m in maps { if m.surface is .Some(x) { found.push(x) } }
-        surface = .Some(r.gpu.apply_effects(s, steps, found))
+        surface = .Some(r.gpu.apply_effects(s, steps, found, part))
         for x in found { r.gpu.retire(x) }
     } else {
         let found: Vec<mf.render.Image> = []
@@ -967,9 +982,23 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
     }
     let key = layer_key(mut e, c, unit, detail, w, h, t, on_gpu, cmds)
     let kept = false
+    // A layer that changes each time is drawn only where it shows.
+    let whole = false
     if key is .Some(k) {
+        whole = !r.has_layer(id)
         kept = r.recall(id, false, k.0.view_of(), cmds)
-        if kept { source = .Drawn }
+        if kept {
+            source = .Drawn
+            if r.layers[0].layer.part is .Some(part) {
+                // It may show more now. If so it moves over the frame, and is drawn whole for the next time.
+                let from = r.layers[0].layer.shape()
+                let shown = r.shown_part(mut e, dst, id, from, 0, unit) ?? mf.render.Bounds { x1: from.w, y1: from.h }
+                if part.with(shown) != part {
+                    kept = false
+                    whole = true
+                }
+            }
+        }
     }
     if !kept {
         let found = false
@@ -1029,7 +1058,8 @@ priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cac
             let there = on_gpu && all_supported(plan.steps)
             maps = r.draw_maps(mut e, mut cache, c, dst, layer.w + 2 * plan.margin, layer.h + 2 * plan.margin, placed(dst, layer, spot, unit), there, t, unit)
         }
-        source = r.draw_content(mut e, mut cache, source, mut layer, plan, maps, unit, on_gpu)
+        let part: Option<mf.render.Bounds> = if whole || !on_gpu || plan.steps.is_empty() { .None } else { r.shown_part(mut e, dst, id, layer, plan.margin, unit) }
+        source = r.draw_content(mut e, mut cache, source, mut layer, plan, maps, unit, on_gpu, part)
         if source is .Nothing { return }
         if source is .Drawn {
             if move key is .Some(k) {
@@ -1168,13 +1198,14 @@ priv fn FrameRenderer.draw_stage(mut r: FrameRenderer, mut e: Evaluator, mut cac
         let .Some(spot) = r.spot_of(mut e, c.id, 0.0, 0.0) else { return }
         maps = r.draw_maps(mut e, mut cache, c, dst, w + 2 * plan.margin, h + 2 * plan.margin, placed(dst, layer, spot, unit), on_gpu, t, unit)
     }
-    r.run_steps(mut layer, plan, maps)
+    let part: Option<mf.render.Bounds> = if on_gpu { r.shown_part(mut e, dst, c.id, layer, plan.margin, unit) } else { .None }
+    r.run_steps(mut layer, plan, maps, part)
     r.place(mut e, cache, mut dst, c.id, unit, use_blend, .Drawn, .None, layer)
     if layer.surface is .Some(s) { r.gpu.retire(s) }
 }
 
 /// Runs effects on a layer that has its pixels, giving it the room they need.
-priv fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: EffectPlan, move maps: Vec<Canvas>) needs { mf.native.Machine } {
+priv fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: EffectPlan, move maps: Vec<Canvas>, part: Option<mf.render.Bounds>) needs { mf.native.Machine } {
     if layer.surface is .Some(s) {
         if plan.margin > 0 {
             layer.surface = r.gpu.pad(s, plan.margin)
@@ -1183,7 +1214,7 @@ priv fn FrameRenderer.run_steps(mut r: FrameRenderer, mut layer: Layer, plan: Ef
     } else {
         layer.image = pad_image(std.mem.replace(mut layer.image, mf.render.Image.new(0, 0)), plan.margin)
     }
-    r.run_chain(mut layer.image, mut layer.surface, plan.steps, maps)
+    r.run_chain(mut layer.image, mut layer.surface, plan.steps, maps, part)
     layer.w += 2 * plan.margin
     layer.h += 2 * plan.margin
     layer.display_w = layer.w.to_f64()

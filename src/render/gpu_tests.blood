@@ -367,3 +367,34 @@ priv fn solid_image(w: i64, h: i64, p: [u8; 4]) -> Image {
     fill_bytes(mut img, p)
     img
 }
+
+/// A step on a 600 x 400 layer.
+priv fn step_of(kind: str, numbers: Vec<(str, f64)>) -> EffectStep { effect_step(kind, settings_of(kind, numbers, []), 1.0, PixelBox { w: 600.0, h: 400.0 }) }
+
+test "effects on a part give the same pixels there" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem } {
+        let g = Gpu.new()
+        let src = stripes(600, 400)
+        let part = Bounds { x0: 220, y0: 130, x1: 370, y1: 260 }
+        let chains: Vec<Vec<EffectStep>> = [
+            [step_of("blur", [("radius", 14.0)])]
+            [step_of("blur", [("radius", 90.0)])]
+            [step_of("drop_shadow", [("x", 40.0), ("y", 20.0), ("blur", 20.0)]), step_of("invert", [])]
+            [step_of("glow", [("radius", 24.0)]), step_of("extrude", [("length", 50.0)])]
+            [step_of("blur", [("radius", 14.0)]), step_of("tilt", [("x", 30.0)]), step_of("blur", [("radius", 90.0)])]
+            [step_of("extrude", [("length", 50.0)]), step_of("drop_shadow", [("x", 40.0), ("y", 20.0), ("blur", 20.0)]), step_of("blur", [("radius", 14.0)])]
+            // One branch from what there is, one from the start, and one that nothing merges.
+            [step_of("tilt", [("x", 30.0)]), .Branch { start: false }, step_of("blur", [("radius", 14.0)]), .Merge(Merge { mix: 0.6 }), .Branch { start: true }, step_of("blur", [("radius", 90.0)]), .Merge(Merge { mix: 0.5 }), .Branch { start: false }, step_of("extrude", [("length", 50.0)])]
+        ]
+        for k in 0..chains.len() {
+            let seen: Vec<Image> = []
+            for shown in [Option<Bounds>.None, .Some(part)] {
+                if !g.begin() { return }
+                let on = g.upload(src)
+                if on is .Some(s) { on = .Some(g.cut_out(g.apply_effects(s, chains[k], [], shown), part)) }
+                seen.push(read(mut g, on))
+            }
+            assert "$k ${furthest(seen[0], seen[1])}" == "$k 0"
+        }
+    }
+}
