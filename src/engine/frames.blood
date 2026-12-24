@@ -4,8 +4,8 @@ namespace mf.engine
 
 /// Properties that place a finished layer. They never change its pixels, so layers are reused when
 /// only these change.
-priv const PLACEMENT: [str; 12] = [
-    "x", "y", "scale", "rotation", "opacity", "blend", "motionPath", "motionProgress", "motionRotate", "anchorX", "anchorY", "parent",
+priv const PLACEMENT: [str; 14] = [
+    "x", "y", "scale", "rotation", "opacity", "blend", "motionPath", "motionProgress", "motionRotate", "anchorX", "anchorY", "parent", "matte", "matteBlend",
 ]
 
 /// Layers kept between frames, bounded by memory rather than count.
@@ -88,12 +88,16 @@ pub struct FrameRenderer {
     fill_pending: bool
     /// The group whose clips are being drawn onto a canvas of its own.
     stage: Option<u64>
+    /// The group whose space that canvas is in, or the frame's. Only effects need a group's own.
+    space: Option<u64>
+    /// The mattes being drawn, innermost last.
+    mattes: Vec<u64>
     background: mf.core.Color
     gpu: mf.render.Gpu
 }
 
 pub fn FrameRenderer.new() -> FrameRenderer {
-    FrameRenderer { layers: [], fill_pending: false, stage: .None, background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
+    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new() }
 }
 
 /// Forgets every kept layer.
@@ -311,7 +315,7 @@ priv fn FrameRenderer.detail_of(r: FrameRenderer, mut e: Evaluator, c: Subject) 
     while at is .Some(cur) {
         scale *= e.num(cur, "scale", 1.0).abs()
         at = e.parent_of(cur)
-        if at == r.stage { at = .None }
+        if at == r.space { at = .None }
     }
     // A generator draws a whole frame, so it gets more pixels only when it would look soft.
     if scripted { return if scale <= 1.25 { 1.0 } else if scale <= 1.55 { 1.5 } else { 2.0 } }
@@ -627,13 +631,57 @@ priv fn FrameRenderer.subject(e: Evaluator, id: u64) -> Option<Subject> {
     .Some(Subject { id, kind: c.kind, start: c.start, source_in: c.source_in, speed: c.speed, media: c.media, effects })
 }
 
+/// Draws a clip, cut by its matte when it has one.
+priv fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
+    let .Some(matte) = e.matte_of(id) else {
+        r.draw_whole(mut e, mut cache, mut dst, id, t, unit, use_blend, 0, 0)
+        return
+    }
+    let key = "clip:$id:matte"
+    if r.mattes.contains(matte) || matte == id {
+        e.report_runtime_error(key, "the matte holds the clip that it cuts")
+        return
+    }
+    e.clear_runtime_error(key)
+    let on_gpu = dst.surface.is_some()
+    let waiting = r.fill_pending
+    r.fill_pending = false
+    let layer = r.canvas(dst.w, dst.h, on_gpu)
+    r.draw_whole(mut e, mut cache, mut layer, id, t, unit, false, 0, 0)
+    let cut = r.canvas(dst.w, dst.h, on_gpu)
+    r.mattes.push(matte)
+    if e.clip_visible_at(matte, t) { r.draw_clip(mut e, mut cache, mut cut, matte, t, unit, false) }
+    let _ = try r.mattes.pop()
+    r.fill_pending = waiting
+    if use_blend { r.finish_background(mut dst.image) }
+    let how = mf.render.merge_named(if e.text(id, "matteBlend") is "" { "mask" } else { e.text(id, "matteBlend") }, 1.0)
+    let blend: mf.render.Blend = if use_blend { mf.render.parse_blend(e.text(id, "blend")) } else { .Normal }
+    let place = mf.render.Placement { cx: dst.w.to_f64() / 2.0, cy: dst.h.to_f64() / 2.0 }
+    if dst.surface is .Some(on) {
+        let .Some(under) = layer.surface else { return }
+        let .Some(over) = cut.surface else { return }
+        let made = r.gpu.merge(under, over, how)
+        r.gpu.draw_layer(on, made, place, 1.0, blend)
+        r.gpu.retire(made)
+        return
+    }
+    mf.render.merge_images(mut layer.image, cut.image, how)
+    mf.render.draw_layer(mut dst.image, layer.image, place, 1.0, blend)
+}
+
 /// Draws a clip with its effects and placement. The frame is `dst` less the padding on each side.
-priv fn FrameRenderer.draw_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool, pad_x: i64, pad_y: i64) needs { mf.native.Machine } {
+priv fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool, pad_x: i64, pad_y: i64) needs { mf.native.Machine } {
     let .Some(c) = FrameRenderer.subject(e, id) else { return }
     let w = dst.w - 2 * pad_x
     let h = dst.h - 2 * pad_y
     if c.kind is .Group {
-        if !c.effects.is_empty() { r.draw_stage(mut e, mut cache, mut dst, c, w, h, t, unit, use_blend) }
+        if !c.effects.is_empty() {
+            r.draw_stage(mut e, mut cache, mut dst, c, w, h, t, unit, use_blend)
+        } else if has_canvas(e, id) {
+            let outer = std.mem.replace(mut r.stage, .Some(id))
+            r.draw_tracks(mut e, mut cache, mut dst, t, unit)
+            r.stage = outer
+        }
         return
     }
     if c.kind is .Adjustment {
@@ -696,15 +744,18 @@ priv fn FrameRenderer.place(mut r: FrameRenderer, mut e: Evaluator, cache: mf.me
     let scale = 1.0
     let rotation = 0.0
     let opacity = 1.0
+    let fades = true
     let at: Option<u64> = .Some(id)
     while at is .Some(cur) {
         let .Some(pose) = pose_of(mut e, cur) else { return }
         center = pose.map(center.0, center.1)
         scale *= pose.scale
         rotation += pose.rotation
-        opacity *= pose.opacity
+        if fades { opacity *= pose.opacity }
+        // What is above a matte also fades the clip that it cuts.
+        if r.mattes.contains(cur) { fades = false }
         at = e.parent_of(cur)
-        if at == r.stage { at = .None }
+        if at == r.space { at = .None }
     }
     let blend: mf.render.Blend = if use_blend { mf.render.parse_blend(e.text(id, "blend")) } else { .Normal }
     let place = mf.render.Placement {
@@ -760,12 +811,15 @@ priv fn FrameRenderer.place(mut r: FrameRenderer, mut e: Evaluator, cache: mf.me
 priv fn FrameRenderer.draw_stage(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, c: Subject, w: i64, h: i64, t: f64, unit: f64, use_blend: bool) needs { mf.native.Machine } {
     let on_gpu = dst.surface.is_some()
     let outer = r.stage
+    let space = r.space
     let waiting = r.fill_pending
     r.stage = .Some(c.id)
+    r.space = .Some(c.id)
     r.fill_pending = false
     let canvas = r.canvas(w, h, on_gpu)
     r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
     r.stage = outer
+    r.space = space
     r.fill_pending = waiting
     let layer = Layer { w, h, image: canvas.image, surface: canvas.surface, display_w: w.to_f64(), display_h: h.to_f64() }
     let planned = try plan_effects(mut e, c, layer, unit)
@@ -799,7 +853,7 @@ priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut dst: Ca
     while at is .Some(cur) {
         opacity *= mf.core.clamp(e.num(cur, "opacity", 1.0), 0.0, 1.0)
         at = e.parent_of(cur)
-        if at == r.stage { at = .None }
+        if at == r.space { at = .None }
     }
     if opacity <= 0.0 { return }
     r.finish_background(mut dst.image)
@@ -826,13 +880,19 @@ priv fn FrameRenderer.adjust(mut r: FrameRenderer, mut e: Evaluator, mut dst: Ca
     mf.render.draw_layer(mut dst.image, copy, place, opacity.to_f32(), blend)
 }
 
-/// The nearest group above a clip that has effects, and so a canvas of its own.
+/// Whether a group's clips go onto a canvas of their own, because of its effects or a matte.
+priv fn has_canvas(e: Evaluator, id: u64) -> bool {
+    let .Some(i) = e.project.clip_index(id) else { return false }
+    if !(e.project.clips[i].kind is .Group) { return false }
+    for fx in e.project.clips[i].video_effects { if fx.enabled { return true } }
+    e.is_matte(id) || e.matte_of(id).is_some()
+}
+
+/// The nearest group above a clip that has a canvas of its own.
 priv fn stage_of(e: Evaluator, clip: u64) -> Option<u64> {
     let at = e.parent_of(clip)
     while at is .Some(id) {
-        if e.project.clip_index(id) is .Some(i) {
-            for fx in e.project.clips[i].video_effects { if fx.enabled && e.project.clips[i].kind is .Group { return at } }
-        }
+        if has_canvas(e, id) { return at }
         at = e.parent_of(id)
     }
     .None
@@ -853,7 +913,7 @@ priv fn FrameRenderer.canvas(mut r: FrameRenderer, w: i64, h: i64, on_gpu: bool)
     Canvas { w, h, image: mf.render.Image.new(w, h), surface: .None }
 }
 
-/// Renders one video clip alone over transparency at project size times `scale`, with padding on
+/// Renders one video clip alone and without its matte over transparency at project size times `scale`, with padding on
 /// each side so content beyond the frame shows.
 pub fn FrameRenderer.render_clip(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, clip: u64, t: f64, scale: f64, pad_x: i64, pad_y: i64) -> mf.render.Image needs { mf.native.Machine } {
     e.set_time(t)
@@ -862,7 +922,7 @@ pub fn FrameRenderer.render_clip(mut r: FrameRenderer, mut e: Evaluator, mut cac
     let w = std.num.max(2, (width * scale).round().to_i64())
     let h = std.num.max(2, (e.project.settings.height.to_f64() * scale).round().to_i64())
     let out = r.canvas(w + 2 * pad_x, h + 2 * pad_y, false)
-    r.draw_clip(mut e, mut cache, mut out, clip, t, w.to_f64() / width, false, pad_x, pad_y)
+    r.draw_whole(mut e, mut cache, mut out, clip, t, w.to_f64() / width, false, pad_x, pad_y)
     e.refresh_outputs()
     out.image
 }
@@ -927,6 +987,7 @@ priv fn FrameRenderer.compose(mut r: FrameRenderer, mut e: Evaluator, mut cache:
     r.fill_pending = !on_gpu
     if canvas.surface is .Some(s) { r.gpu.fill(s, mf.render.color_bytes(r.background)) }
     r.stage = .None
+    r.space = .None
     r.draw_tracks(mut e, mut cache, mut canvas, t, unit)
     r.finish_background(mut canvas.image)
     e.refresh_outputs()
@@ -942,11 +1003,11 @@ priv fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut ca
         if !(e.project.tracks[k].kind is .Video) || e.project.tracks[k].hidden { continue }
         let done: Vec<u64> = []
         for id in visible_clips(e, e.project.tracks[k].id, t) {
-            if done.contains(id) || stage_of(e, id) != r.stage { continue }
+            if done.contains(id) || stage_of(e, id) != r.stage || e.is_matte(id) { continue }
             let active: Option<u64> = .None
             for win in e.windows_of(id) { if t >= win.start && t < win.end { active = e.project.transition_index(win.transition) } }
             let .Some(i) = active else {
-                r.draw_clip(mut e, mut cache, mut canvas, id, t, unit, true, 0, 0)
+                r.draw_clip(mut e, mut cache, mut canvas, id, t, unit, true)
                 continue
             }
             let tid = e.project.transitions[i].id
@@ -955,8 +1016,8 @@ priv fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut ca
             let b = e.project.transitions[i].clip_b
             let from = r.canvas(w, h, on_gpu)
             let to = r.canvas(w, h, on_gpu)
-            r.draw_clip(mut e, mut cache, mut from, a, t, unit, false, 0, 0)
-            r.draw_clip(mut e, mut cache, mut to, b, t, unit, false, 0, 0)
+            r.draw_clip(mut e, mut cache, mut from, a, t, unit, false)
+            r.draw_clip(mut e, mut cache, mut to, b, t, unit, false)
             let mix = mf.render.transition_step(kind, e.transition_mix(tid), e.effect_params(tid, kind, .Transition), w, h)
             let blend = mf.render.parse_blend(e.text(b, "blend"))
             let place = mf.render.Placement { cx: w.to_f64() / 2.0, cy: h.to_f64() / 2.0 }

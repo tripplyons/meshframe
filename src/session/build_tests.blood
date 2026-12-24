@@ -257,6 +257,56 @@ priv fn rows(img: mf.render.Image, x0: i64, x1: i64) -> (i64, i64) {
     out
 }
 
+priv const MATTES: str = r#"
+mf.project{width = 1024, height = 576, fps = 10}
+local function box(b, x, w, o) o = o or {}; o.x, o.w, o.h, o.fill = x, w, 200, o.fill or '#fff'; return b:rect(o) end
+local function scene(fn) mf.scene({duration = 1, color = '#000', camera = false}, fn) end
+-- A bar that shows in the middle of its matte, wherever it moves itself.
+scene(function(s) box(s, 100, 600, {fill = '#f00', matte = function(m) box(m, 0, 200) end}) end)
+scene(function(s) box(s, 0, 600, {fill = '#f00', matte = {function(m) box(m, 0, 200) end, blend = 'cut'}}) end)
+scene(function(s) box(s, 0, 600, {fill = '#f00', matte = {function(m) box(m, -200, 200) box(m, 200, 200, {fill = '#000'}) end, blend = 'mask_light'}}) end)
+-- A group that fades and moves, cut by one with an effect. The fade counts once.
+scene(function(s)
+  s:group({x = 100, opacity = 0.5}, function(g)
+    g:group({matte = function(m) m:group({effects = {{type = 'transform', x = 100}}}, function(n) box(n, 0, 200) end) end}, function(h) box(h, 0, 600, {fill = '#f00'}) end)
+  end)
+end)
+-- A matte in a matte, on a group with effects, and a blend over what is below.
+scene(function(s)
+  box(s, 0, 900, {fill = '#00f'})
+  s:group({blend = 'add', effects = {{type = 'transform', x = 50}}, matte = function(m) box(m, 0, 400, {matte = function(n) box(n, 100, 400) end}) end}, function(g) box(g, 0, 800, {fill = '#f00'}) end)
+end)
+"#
+
+test "mattes cut elements and groups, the same on the GPU and the CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let r = build_text(mut s, MATTES)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        // The columns with red, and how much of it there is in the middle of them.
+        let want: Vec<(i64, i64, u8)> = [(412, 611, 255), (212, 811, 0), (212, 411, 255), (612, 811, 128), (412, 711, 255)]
+        for i in 0..want.len() {
+            let t = i.to_f64() + 0.5
+            let img = s.render_frame(t, 1024, 576)
+            let seen: (i64, i64) = (1024, -1)
+            for x in 0..1024i64 { if img.px[img.at(x, 288)] > 20 { seen = (std.num.min(seen.0, x), x) } }
+            assert "$i ${seen.0} ${seen.1} ${img.px[img.at((seen.0 + seen.1) / 2, 288)]}" == "$i ${want[i].0} ${want[i].1} ${want[i].2}"
+            assert same_on_gpu(mut s, t, img)
+        }
+        assert s.evaluator.errors().is_empty()
+        s.close()
+    }
+}
+
+/// Whether the GPU, if there is one, draws a frame like the CPU did.
+priv fn same_on_gpu(mut s: Session, t: f64, cpu: mf.render.Image) -> bool needs { mf.native.Machine } {
+    let frame = s.frames.begin(mut s.evaluator, mut s.cache, t, cpu.w, cpu.h)
+    let gpu = s.frames.finish(mut s.evaluator, mut s.cache, frame)
+    let far: i64 = 0
+    for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 3 { far += 1 } }
+    far * 1000 <= cpu.px.len().to_i64()
+}
+
 test "build names the line of a mistake and what would have been right" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
         let s = Session.new()
@@ -283,6 +333,10 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:blend('burn', function() end) end) end)", "script:2: blend: 'burn' is not a blend mode")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'sticker', wide = 3}}}) end)", "effects[1]: 'sticker' has no option 'wide'; it takes color, lift, shadow, width")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {effects = {{type = 'branch', effects = {{type = 'fill'}}, into = 3}}}) end)", "a branch has no option 'into'; use effects, from, blend, mix")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = 'x'} end)", "line 2: write matte = function(m)")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = {function(m) end, mode = 'cut'}} end)", "line 2: a matte has no option 'mode'; use blend")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:rect{w = 9, matte = {function(m) end, blend = 'out'}} end)", "matteBlend: out; use mask, cut, mask_light, cut_light")
+            ("local a = mf.clip{kind = 'group', duration = 1} mf.clip{kind = 'solid', duration = 1, matte = a} mf.clip{kind = 'solid', duration = 1, parent = a, matte = a}", "the matte holds the clip that it cuts")
             ("mf.effect('blur', {}, function() return {} end)", "effect 'blur' is built in")
             ("mf.transition('push', {}, function() end)", "transition 'push' is built in")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:circle(0, 0, lerp(1, nil, 0)) end) end)", "script:2: lerp needs")

@@ -12,7 +12,7 @@ Unknown names and options are errors that list the valid ones.
 ## Contents
 
 [Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
-[Effect chains](#effect-chains) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
+[Mattes](#mattes) · [Effect chains](#effect-chains) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) ·
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
@@ -133,6 +133,7 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
 | `effects` | A list such as `{{type = 'blur', radius = 8}}`; see [Effect chains](#effect-chains) |
 | `blend` | `normal`, `add`, `multiply`, `screen`, `darken`, `lighten`, `difference`, `overlay`, `color_dodge`, `color_burn`, `soft_light`, `hard_light`, `exclusion`, `subtract` (from what is below), `color` (its hue over the light and dark below), `luminosity` (the reverse) |
+| `matte` | What cuts it, drawn by a function; see [Mattes](#mattes) |
 | `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
 
 Later elements draw over earlier ones.
@@ -140,6 +141,24 @@ Later elements draw over earlier ones.
 ```lua
 s:group({x = 300, at = 1, enter = 'up'}, function(g) g:rect{w = 400, h = 200} g:heading('Moves as one') end)
 ```
+
+## Mattes
+
+A matte is drawn with any elements, and only says where another one shows. A drawing or footage inside
+type, a picture seen through a moving shape, and a hole in a card are all this:
+
+```lua
+s:video('sea.mp4', {matte = function(m) m:hero('TIDE', {size = 600}) end})
+s:rect{w = 1500, h = 600, fill = 'panel', matte = {function(m) m:hero('OPEN', {size = 420}) end, blend = 'cut'}}
+s:group({effects = {'sticker'}}, function(g)          -- effects of a group go around what is left
+  g:draw(waves, {matte = function(m) m:shape('star', {w = 900, h = 900, spin = 20}) end})
+end)
+```
+
+`blend` is `mask` (default), `cut` (hides what the matte covers), `mask_light`, or `cut_light` (by how light the
+matte is and not how opaque). Times in it start from the element's. The matte does not follow the element when
+that moves, so footage can drift inside still letters. To move both, put the element in a group and move the
+group. To reveal a new picture over an old one, give a group with a full-frame `rect` in it a matte that grows.
 
 ## Effect chains
 
@@ -172,7 +191,7 @@ effects = {
 ```
 
 `blend` is one of the blend modes above, or `behind`, `inside` (only where the picture is), `mask` (keeps the
-picture where the branch is), `cut` (removes it there), or `replace`. `mix` is how much, 0 to 1. Branches nest. Any
+picture where the branch is), `cut` (removes it there), `mask_light` and `cut_light` (the same by how light the branch is), or `replace`. `mix` is how much, 0 to 1. Branches nest. Any
 single effect takes `mix` and `blend` too: `{type = 'glass', size = 90, mix = 0.4}`.
 
 **Ready chains**, by name, each with its options: `sticker` (`width`, `color`, `lift`, `shadow`), `misprint`

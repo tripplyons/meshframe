@@ -60,7 +60,15 @@ priv struct ClipTime {
     end: f64
     windows: Vec<ClipWindow>
     parent: Option<u64>
+    /// The clip that cuts this one.
+    matte: Option<u64>
+    /// Cuts another clip, and so is not drawn itself.
+    is_matte: bool
 }
+
+/// Properties that name another clip. mf.clip returns a handle, its 1-based index, and scripts give
+/// that.
+priv const LINKS: [str; 2] = ["parent", "matte"]
 
 pub struct Evaluator {
     pub project: mf.model.Project
@@ -388,8 +396,8 @@ priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails
     fail ClipProblem { message: "no matching track; name one with track = \"V1\"" }
 }
 
-/// Builds a script clip. Also returns the handle its parent was given as, or 0.
-priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, i64) fails { ClipProblem } {
+/// Builds a script clip. Also returns the handles that its links were given as, or 0.
+priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, [i64; 2]) fails { ClipProblem } {
     let track = script_track(p, s)?
     let c = mf.model.Clip {
         kind: s.kind, track: track.id, name: if s.name.is_empty() { "script $number" } else { s.name.clone() }
@@ -401,19 +409,16 @@ priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) 
             .None => fail ClipProblem { message: "no media named '${s.media}'" }
         }
     }
-    // mf.clip returns a handle, its 1-based index; parent = handle names that clip.
-    let handle: i64 = 0
+    let handles: [i64; 2] = [0, 0]
     let props = s.props.clone()
     if track.kind is .Video {
-        if props.get("parent") is .Some(v) {
-            if v is .Constant(k) {
-                if k is .Number(d) {
-                    handle = d.to_i64()
-                    if handle < 1 || handle > count { fail ClipProblem { message: "parent $handle is not a clip handle from mf.clip" } }
-                }
+        for k in 0..LINKS.len() {
+            if props.get(LINKS[k]) is .Some(.Constant(.Number(d))) {
+                handles[k] = d.to_i64()
+                if handles[k] < 1 || handles[k] > count { fail ClipProblem { message: "${LINKS[k]} ${handles[k]} is not a clip handle from mf.clip" } }
             }
+            if handles[k] != 0 { let _ = props.remove(LINKS[k]) }
         }
-        if handle != 0 { let _ = props.remove("parent") }
     }
     c.props = coerce_props(props, mf.model.clip_prop_specs(s.kind, track.kind), "", "${mf.model.clip_kind_name(s.kind)} clips have no property")?
     let audio = track.kind is .Audio
@@ -431,7 +436,7 @@ priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) 
         chain.push(out)
     }
     if audio { c.audio_effects = chain } else { c.video_effects = chain }
-    (c, handle)
+    (c, handles)
 }
 
 /// The name of the track for one of the script's layers.
@@ -464,13 +469,13 @@ priv fn Evaluator.add_script_clips(mut e: Evaluator) {
     let count = e.script.clips.len()
     next = e.add_script_tracks(next)
     let ids: Vec<u64> = Vec.filled(count, 0)
-    let children: Vec<(u64, i64)> = []
+    let links: Vec<(u64, str, i64)> = []
     for i in 0..count {
         let built = try build_clip(e.project, e.script.clips[i], i + 1, count.to_i64())
         match move built {
             .Err(why) => e.fail_clip(i, why.message)
             .Ok(made) => {
-                let handle = made.1
+                let handles = made.1
                 let added = try e.project.add_clip(made.0)
                 match added {
                     .Err(why) => e.fail_clip(i, why.message)
@@ -479,7 +484,7 @@ priv fn Evaluator.add_script_clips(mut e: Evaluator) {
                         // Script ids keep edit commands away from script-owned clips and effects.
                         e.project.clips[at].id = next
                         ids[i] = next
-                        if handle != 0 { children.push((next, handle)) }
+                        for k in 0..LINKS.len() { if handles[k] != 0 { links.push((next, LINKS[k].clone(), handles[k])) } }
                         next += 1
                         for k in 0..e.project.clips[at].video_effects.len() {
                             e.project.clips[at].video_effects[k].id = next
@@ -494,15 +499,15 @@ priv fn Evaluator.add_script_clips(mut e: Evaluator) {
             }
         }
     }
-    for c in children {
+    for c in links {
         let .Some(at) = e.project.clip_index(c.0) else { continue }
-        let parent = ids[(c.1 - 1).to_u64()]
-        if parent == 0 {
-            // The parent's own error says what is wrong.
-            if e.script_errors.is_empty() { e.script_errors.push(ScriptError { message: "clip '${e.project.clips[at].name}': its parent, mf.clip #${c.1}, was not created" }) }
+        let other = ids[(c.2 - 1).to_u64()]
+        if other == 0 {
+            // The other's own error says what is wrong.
+            if e.script_errors.is_empty() { e.script_errors.push(ScriptError { message: "clip '${e.project.clips[at].name}': its ${c.1}, mf.clip #${c.2}, was not created" }) }
             continue
         }
-        e.project.clips[at].props.set("parent", .Constant(.Text("#$parent")))
+        e.project.clips[at].props.set(c.1, .Constant(.Text("#$other")))
     }
 }
 
@@ -512,7 +517,7 @@ priv fn Evaluator.index_clips(mut e: Evaluator) {
     e.clip_names.clear()
     for i in 0..e.project.clips.len() {
         let c = e.project.clips[i]
-        e.clip_times.push(ClipTime { start: c.start, end: c.end(), windows: [], parent: .None })
+        e.clip_times.push(ClipTime { start: c.start, end: c.end(), windows: [], parent: .None, matte: .None, is_matte: false })
         e.clip_at.insert(c.id, i)
         if !e.clip_names.contains_str(c.name) { e.clip_names.insert(c.name.clone(), c.id) }
     }
@@ -524,13 +529,13 @@ priv fn Evaluator.index_clips(mut e: Evaluator) {
     }
 }
 
-priv fn Evaluator.find_parent(e: Evaluator, i: u64) -> Option<u64> fails { ClipProblem } {
+priv fn Evaluator.find_link(e: Evaluator, i: u64, link: str) -> Option<u64> fails { ClipProblem } {
     let c = e.project.clips[i]
-    let .Some(v) = c.props.get("parent") else { return .None }
+    let .Some(v) = c.props.get(link) else { return .None }
     let who = "clip '${c.name}'"
     let name: str = match v {
         .Constant(k) => if k is .None { "" } else { mf.core.as_text(k) }
-        _ => fail ClipProblem { message: "$who: parent must be a constant clip name or #id" }
+        _ => fail ClipProblem { message: "$who: $link must be a constant clip name or #id" }
     }
     if name.is_empty() { return .None }
     let found: Option<u64> = .None
@@ -543,14 +548,14 @@ priv fn Evaluator.find_parent(e: Evaluator, i: u64) -> Option<u64> fails { ClipP
             count += 1
             if count == 1 { found = .Some(k) }
         }
-        if count > 1 { fail ClipProblem { message: "$who: $count clips are named '$name'; give the parent as #id" } }
+        if count > 1 { fail ClipProblem { message: "$who: $count clips are named '$name'; give the $link as #id" } }
     }
-    let .Some(at) = found else { fail ClipProblem { message: "$who: no parent clip '$name'" } }
+    let .Some(at) = found else { fail ClipProblem { message: "$who: no $link clip '$name'" } }
     let video = match e.project.track_index(e.project.clips[at].track) {
         .Some(t) => e.project.tracks[t].kind is .Video
         .None => false
     }
-    if !video { fail ClipProblem { message: "$who: parent '$name' is not a video clip" } }
+    if !video { fail ClipProblem { message: "$who: $link '$name' is not a video clip" } }
     .Some(at)
 }
 
@@ -558,9 +563,17 @@ priv fn Evaluator.resolve_parents(mut e: Evaluator) {
     e.parent_errors.clear()
     let n = e.project.clips.len()
     for i in 0..n {
-        let found = try e.find_parent(i)
+        let found = try e.find_link(i, "parent")
         match found {
             .Ok(p) => { e.clip_times[i].parent = p }
+            .Err(why) => e.parent_errors.push(why.message.clone())
+        }
+        let matte = try e.find_link(i, "matte")
+        match matte {
+            .Ok(m) => {
+                e.clip_times[i].matte = m
+                if m is .Some(at) { e.clip_times[at].is_matte = true }
+            }
             .Err(why) => e.parent_errors.push(why.message.clone())
         }
     }
@@ -1184,6 +1197,16 @@ pub fn Evaluator.parent_of(e: Evaluator, clip: u64) -> Option<u64> {
     let p = e.clip_times[i].parent?
     .Some(e.project.clips[p].id)
 }
+
+/// The clip that a clip's `matte` property names.
+pub fn Evaluator.matte_of(e: Evaluator, clip: u64) -> Option<u64> {
+    let i = e.clip_at.lookup(clip)?
+    let m = e.clip_times[i].matte?
+    .Some(e.project.clips[m].id)
+}
+
+/// Whether a clip cuts another one, and so is not drawn itself.
+pub fn Evaluator.is_matte(e: Evaluator, clip: u64) -> bool { if e.clip_at.lookup(clip) is .Some(i) { e.clip_times[i].is_matte } else { false } }
 
 /// Pulls the output nodes so the graph shows the current state.
 pub fn Evaluator.refresh_outputs(mut e: Evaluator) needs { mf.native.Machine } {
