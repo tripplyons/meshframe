@@ -421,8 +421,10 @@ mf.scene({name = 'mesh in full', bars = 4, color = INK, camera = false}, functio
     {type = 'tilt', x = function() return 46 * lean() end, y = 0, depth = 1.1}, {type = 'tiltshift', radius = function() return 13 * lean() end, at = 0.55, band = 0.34}}, rotation = function() return -10 * lean() end})
   -- A glass rolls over it, under which every ink is printed in another.
   local function roll() return smoothstep(0, 1, (beat() - 8.6) / 3.8) end
-  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 390, zoom = 1.8}}, {at = s:beat(8.6), hold = s:beat(3.8), enter = 'none',
-    x = function() return lerp(-1400, 1400, roll()) end, y = function() return lerp(120, -80, roll()) end, matte = function(m) m:circle{r = 380, fill = WHITE} end})
+  local glass = {at = s:beat(8.6), hold = s:beat(3.8), enter = 'none', x = function() return lerp(-1400, 1400, roll()) end, y = function() return lerp(120, -80, roll()) end}
+  local function on_glass(o) for k, v in pairs(glass) do o[k] = v end return o end
+  s:adjust({{type = 'lut', file = 'swapped-inks.cube'}, {type = 'lens', radius = 390, zoom = 1.8}}, on_glass{matte = function(m) m:circle{r = 380, fill = WHITE} end})
+  s:circle(on_glass{r = 380, fill = '#00000000', stroke = WHITE, strokeWidth = 16, shadow = LIFT})
   for i = 1, 9 do letter_frame(s, i, s:beat(13.25 + (i - 1) * 0.25)) end
 end)
 
@@ -430,7 +432,7 @@ end)
 local metronome = mf.import('metronome.svg')
 mf.scene({name = 'metronome', bars = 2, color = GREEN, camera = false, transition = {'liquid', duration = 0.5, angle = 90, color = ORANGE, sound = false}}, function(s)
   -- The field and the inks for its body, face, weight, and front, a beat each.
-  local prints = {{BLUSH, ORANGE, WHITE, GREEN, INK, ORANGE}, {SKY, GREEN, BLUSH, ORANGE, INK, BLUSH}, {ORANGE, INK, SKY, WHITE, GREEN, SKY}, {INK, SKY, WHITE, ORANGE, BLUSH, GREEN}}
+  local prints = {{BLUSH, ORANGE, WHITE, GREEN, INK, ORANGE}, {SKY, WHITE, BLUSH, ORANGE, INK, BLUSH}, {ORANGE, GREEN, SKY, WHITE, INK, SKY}, {INK, SKY, WHITE, ORANGE, BLUSH, GREEN}}
   local inked = s:beat(4)
   local function now() return prints[clamp(floor((t - s.start) / mf.beat(1) + 0.001) - 3, 1, 4)] end
   -- It leans from side to side, and is as far as it goes on each beat.
