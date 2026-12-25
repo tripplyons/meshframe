@@ -553,6 +553,8 @@ for i, row in ipairs(sales) do values[i], labels[i] = row.users, row.month end
 s:bars(values, {labels = labels, w = 900, h = 420})
 ```
 
+For a value that differs from video to video, use `mf.param`; see [batch.md](batch.md).
+
 ## Ready-made elements
 
 Useful, and easy to overuse. Each takes the options above too.

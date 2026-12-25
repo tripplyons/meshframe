@@ -151,6 +151,7 @@ half a second, and small text gets none.
 | Color, type, layout, and motion that do not look generic | [references/art-direction.md](references/art-direction.md) |
 | Cutting recordings, transcripts, captions, cleaning up speech | [references/footage.md](references/footage.md) |
 | Editing clip by clip, sessions, undo, all commands | [references/commands.md](references/commands.md) |
+| One script, many videos: `mf.param`, a table of names or formats, batch export | [references/batch.md](references/batch.md) |
 | SVG import, stroke reveals, morphs, motion paths | [references/paths.md](references/paths.md) |
 | Expressions, signals, generators, synths, `mf.clip` | [references/lua.md](references/lua.md) |
 

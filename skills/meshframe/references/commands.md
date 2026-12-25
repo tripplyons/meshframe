@@ -231,10 +231,10 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Effects | `effect.add TARGET TYPE [INDEX]`, `effect.enable EFFECT [ENABLED]`, `effect.move EFFECT DELTA`, `effect.remove EFFECT` |
 | Transitions | `transition.add A B [TYPE] [DURATION]`, `transition.set TR [TYPE] [DURATION]`, `transition.curve TR CURVE`, `transition.remove TR` |
 | Markers | `marker.add [NAME] [TIME] [title]`, `marker.move MARKER TIME`, `marker.rename MARKER NAME`, `marker.title MARKER TITLE`, `marker.remove MARKER`, `show markers`, `chapters [PATH]` |
-| Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors` |
+| Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak] [motionBlur] [shutter]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -269,6 +269,9 @@ Notes:
   moments within half of each frame, as a camera would, and takes a few times
   as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes,
   but 8 is enough for a draft and takes about 40% less time.
+- `params` sets values that the script asks for with `mf.param`, and
+  `rows=FILE` goes through a table of them: a video, a line of a sheet, or a check
+  for each row. See [batch.md](batch.md).
 - `chapters [PATH]` lists the chapters as `M:SS Title` lines for a YouTube
   description, writes them to PATH when given, and reports `problems` that
   keep YouTube from showing them: the first must start at 0:00, there must
