@@ -1,0 +1,130 @@
+/// Reads .lottie files: zip archives with animations, a manifest and pictures.
+namespace mf.render
+
+/// The most files in an archive, and the most bytes that one of them, and what is read of all, may unpack to.
+priv const ZIP_FILES: u64 = 4096
+priv const ZIP_FILE: u64 = 32 << 20
+priv const ZIP_ALL: u64 = 128 << 20
+
+@derive(Copy)
+priv struct ZipPlace { at: u64, packed: u64, size: u64, method: u64 }
+
+/// An archive whose files are unpacked when they are asked for.
+struct ZipFile {
+    bytes: Vec<u8>
+    names: Vec<str>
+    places: Vec<ZipPlace>
+    unpacked: u64 = 0
+}
+
+/// A number of `n` bytes, the lowest first. What lies past the end counts as zeros.
+priv fn little(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { if at + i < b.len() { v |= b[at + i].to_u64() << (i * 8) } }
+    v
+}
+
+fn is_zip(b: [u8]) -> bool { little(b, 0, 4) == 0x04034b50 }
+
+fn ZipFile.open(move bytes: Vec<u8>) -> ZipFile fails { PathError } {
+    let names: Vec<str> = []
+    let places: Vec<ZipPlace> = []
+    let n = bytes.len()
+    if n < 22 { fail lottie_error("the archive is cut off") }
+    // The list of files stands at the end, before a comment of up to 64 KiB.
+    let end = n - 22
+    let lowest = if end > 65535 { end - 65535 } else { 0 }
+    while little(bytes, end, 4) != 0x06054b50 {
+        if end == lowest { fail lottie_error("the archive is cut off, or no zip") }
+        end -= 1
+    }
+    let count = little(bytes, end + 10, 2)
+    let at = little(bytes, end + 16, 4)
+    if count > ZIP_FILES { fail lottie_error("the archive has more than $ZIP_FILES files") }
+    for _ in 0..count {
+        if at + 46 > n || little(bytes, at, 4) != 0x02014b50 { fail lottie_error("the archive's list of files is broken") }
+        let long = little(bytes, at + 28, 2)
+        if at + 46 + long > n { fail lottie_error("the archive's list of files is broken") }
+        let name = std.text.from_utf8_lossy(bytes[at + 46..at + 46 + long])
+        if little(bytes, at + 8, 2) & 1 != 0 { fail lottie_error("the archive is locked with a password") }
+        let head = little(bytes, at + 42, 4)
+        let packed = little(bytes, at + 20, 4)
+        let data = head + 30 + little(bytes, head + 26, 2) + little(bytes, head + 28, 2)
+        if little(bytes, head, 4) != 0x04034b50 || data + packed > n { fail lottie_error("the archive is cut off at $name") }
+        names.push(name)
+        places.push(ZipPlace { at: data, packed, size: little(bytes, at + 24, 4), method: little(bytes, at + 10, 2) })
+        at += 46 + long + little(bytes, at + 30, 2) + little(bytes, at + 32, 2)
+    }
+    ZipFile { bytes, names, places }
+}
+
+fn ZipFile.has(z: ZipFile, name: str) -> bool { z.names.contains(name) }
+
+/// Unpacks a file of the archive.
+fn ZipFile.read(mut z: ZipFile, name: str) -> Vec<u8> fails { PathError } {
+    let .Some(i) = z.names.find_index { n => n == name } else { fail lottie_error("the archive has no $name") }
+    let p = z.places[i]
+    if p.size > ZIP_FILE { fail lottie_error("$name in the archive exceeds ${ZIP_FILE >> 20} MiB") }
+    let from: [u8] = z.bytes[p.at..p.at + p.packed]
+    let out: Vec<u8> = []
+    if p.method == 0 {
+        out = from.to_vec()
+    } else if p.method == 8 {
+        // Whatever size the archive claims, no more than this comes out.
+        out = try { std.compress.deflate.inflate_raw(from, p.size)? } catch { _ => fail lottie_error("$name in the archive is broken") }
+    } else {
+        fail lottie_error("$name in the archive is packed in a way that is not supported; pack it with deflate")
+    }
+    if out.len() != p.size { fail lottie_error("$name in the archive is broken") }
+    z.unpacked += p.size
+    if z.unpacked > ZIP_ALL { fail lottie_error("the archive unpacks to more than ${ZIP_ALL >> 20} MiB") }
+    out
+}
+
+/// The names of an archive's animations, the one that is shown first in front.
+fn ZipFile.animations(mut z: ZipFile) -> Vec<str> fails { PathError } {
+    let out: Vec<str> = []
+    if z.has("manifest.json") {
+        let text = std.text.from_utf8_lossy(z.read("manifest.json")?)
+        let j = try { mf.core.Json.parse(text)? } catch { mf.core.BadJson { .. } => fail lottie_error("the archive's manifest.json is broken") }
+        let first = j.text_or("activeAnimationId", "")
+        if j.get("initial") is .Some(i) { first = i.text_or("animation", first) }
+        if j.get("animations") is .Some(list) {
+            for i in 0..list.len() {
+                let .Some(a) = list.at(i) else { continue }
+                let id = a.text_or("id", "")
+                if id.is_empty() || z.animation_file(id).is_none() || out.contains(id) { continue }
+                out.push(id.clone())
+                if id == first {
+                    let k = out.len() - 1
+                    while k > 0 {
+                        out.swap(k, k - 1)
+                        k -= 1
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        // Without a manifest, the files say what there is.
+        for n in z.names {
+            for folder in ["animations/", "a/"] {
+                if n.starts_with(folder) && n.ends_with(".json") { out.push(n[folder.len()..n.len() - 5].clone()) }
+            }
+        }
+    }
+    out
+}
+
+/// The file that holds an animation, in the first or the second version of the format.
+fn ZipFile.animation_file(z: ZipFile, id: str) -> Option<str> {
+    for name in ["animations/$id.json", "a/$id.json"] { if z.has(name) { return .Some(name.clone()) } }
+    .None
+}
+
+/// The file that holds a picture of an animation, which names it with or without its folder.
+fn ZipFile.picture_file(z: ZipFile, folder: str, name: str) -> Option<str> {
+    let bare = if folder.starts_with("/") { folder[1..].clone() } else { folder.clone() }
+    for full in ["$bare$name", "images/$name", "i/$name", name.clone()] { if z.has(full) { return .Some(full.clone()) } }
+    .None
+}

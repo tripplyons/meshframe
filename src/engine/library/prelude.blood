@@ -178,13 +178,24 @@ function D.cells(text) return (yield(8, text)) end
 local media = {}
 -- The groups of each SVG, by its name.
 local svg_groups = {}
-function D.clear_media() media, svg_groups = {}, {} end
-function D.add_media(name, path, kind, w, h, dur, fps, rate, channels, video, audio)
+-- What each Lottie has to recolor, by its name.
+local lottie_layers = {}
+function D.clear_media() media, svg_groups, lottie_layers = {}, {}, {} end
+function D.add_media(name, path, kind, w, h, dur, fps, rate, channels, video, audio, animation)
   if media[name] then return end
   media[name] = {name = name, path = path, kind = kind, width = w, height = h, duration = dur, w = w, h = h, dur = dur,
-                 fps = fps, sampleRate = rate, channels = channels, hasVideo = video, hasAudio = audio}
+                 fps = fps, sampleRate = rate, channels = channels, hasVideo = video, hasAudio = audio, animation = animation}
   if path:lower():sub(-4) == '.svg' then media[name].parts, svg_groups[name] = {}, {} end
+  if D.is_lottie(path) then media[name].layers, media[name].markers, lottie_layers[name] = {}, {}, {} end
 end
+function D.is_lottie(path) path = path:lower(); return path:sub(-5) == '.json' or path:sub(-7) == '.lottie' end
+-- inks is 1 for a layer or a shape with fills, 2 for one with strokes, and 3 for both.
+function D.add_lottie_layer(name, id, inks)
+  local list, names = lottie_layers[name], media[name].layers
+  list[#list + 1] = {id = id, fill = inks % 2 == 1, stroke = inks >= 2}
+  names[#names + 1] = id
+end
+function D.add_lottie_marker(name, id, time, long) local list = media[name].markers; list[#list + 1] = {name = id, time = time, duration = long} end
 function D.add_svg_group(name, id) local list = svg_groups[name]; list[#list + 1] = {id = id} end
 -- A shape, with the box around it and the groups it is in, from the outermost.
 function D.add_svg_shape(name, id, around, x0, y0, x1, y1, r, g, b, a, r2, g2, b2, a2, width)
@@ -1207,8 +1218,118 @@ local function part_looks(m, parts, u, out, only)
   end
   return floor(x0), floor(y0), math.ceil(x1), math.ceil(y1)
 end
+-- The same for a Lottie, where a part is all that has one name.
+local LOTTIE_PART = {fill = 'c', stroke = 'c', strokeWidth = 'n', opacity = 'n', fillOpacity = 'n'}
+local function bad_part(p, o)
+  if type(o) ~= 'table' then return "parts needs a table like {fill = 'accent'} for '" .. p.id .. "'" end
+  for k in pairs(o) do if not LOTTIE_PART[k] then return "a part of a Lottie has no option '" .. tostring(k) .. "'; use " .. names_of(LOTTIE_PART) end end
+  if o.fill and not p.fill then return "'" .. p.id .. "' has no fill to color" .. (p.stroke and '; it has a stroke' or '') end
+  if (o.stroke or o.strokeWidth) and not p.stroke then return "'" .. p.id .. "' has no stroke to change" .. (p.fill and '; it has a fill' or '') end
+end
+-- What is wrong with the parts of a Lottie, or nil.
+function D.bad_lottie_parts(m, parts)
+  if type(parts) == 'function' or parts == nil or #lottie_layers[m.name] == 0 then return end
+  if type(parts) ~= 'table' then return "parts needs {name = {fill = 'accent'}} or a function" end
+  local ids = {}
+  for _, p in ipairs(lottie_layers[m.name]) do
+    ids[p.id] = 1
+    local why = parts[p.id] ~= nil and bad_part(p, parts[p.id])
+    if why then return why end
+  end
+  for id in pairs(parts) do if not ids[id] then return format("'%s' has no layer or shape '%s'; it has %s", m.name, tostring(id), names_of(ids)) end end
+end
+local function lottie_looks(m, parts, u, out)
+  local list, why = lottie_layers[m.name], D.bad_lottie_parts(m, parts)
+  if why then error('image: ' .. why, 3) end
+  local function add(i, o)
+    why = bad_part(list[i], o)
+    if why then error('image: ' .. why, 4) end
+    o = part_change(o, "'" .. list[i].id .. "'")
+    local f, s = o.fill or {0, 0, 0, 0}, o.stroke or {0, 0, 0, 0}
+    for _, v in ipairs{i, 1, 0, 0, 1, 0, 0, o.opacity or 1, o.fillOpacity or 1, 0, 1, (o.fill and 1 or 0) + (o.stroke and 2 or 0) + (o.strokeWidth and 4 or 0),
+      f[1], f[2], f[3], f[4], s[1], s[2], s[3], s[4], o.strokeWidth or 0, 0, 0, 0} do out[#out + 1] = v end
+  end
+  if type(parts) == 'function' then
+    for i, p in ipairs(list) do
+      local o = parts(p, u)
+      if o then add(i, o) end
+    end
+  else
+    -- In the order of the file, so that the same changes are the same list.
+    for i, p in ipairs(list) do if parts[p.id] ~= nil then add(i, parts[p.id]) end end
+  end
+end
+-- A time in a Lottie, and the end of the marker when it is one that lasts. Or nil and why not.
+local function lottie_moment(m, v, what)
+  local at, stop
+  if type(v) == 'number' then at = v
+  elseif type(v) == 'string' then
+    for _, k in ipairs(m.markers) do
+      if k.name == v then return k.time, k.duration > 0 and k.time + k.duration or nil end
+    end
+    at = tonumber(v:match('^(%d+%.?%d*)f$'))
+    if at then at = at / m.fps
+    else
+      local ids = {}
+      for _, k in ipairs(m.markers) do ids[k.name] = 1 end
+      return nil, format("%s: '%s' has no marker '%s'; %s", what, m.name, v, next(ids) and 'it has ' .. names_of(ids) or "give seconds, or a frame like '24f'")
+    end
+  else return nil, what .. " needs seconds, a frame like '24f', or the name of a marker" end
+  if not (at >= 0 and at <= m.dur + 1e-6) then return nil, format('%s = %s is outside %s, which is %.2f s long', what, tostring(v), m.name, m.dur) end
+  return at, stop
+end
+-- The time in a Lottie that shows u seconds after it starts, by the options time, speed, from, to and loop.
+-- Or nil and why not. Its last picture stays when it ends.
+function D.lottie_time(m, o, u)
+  local a, b, time, stop = 0, m.dur, o.time, nil
+  local frame = 1 / (m.fps > 0 and m.fps or 30)
+  if time ~= nil then
+    for _, k in ipairs{'speed', 'from', 'to'} do if o[k] ~= nil then return nil, 'time says what shows, so ' .. k .. ' has no use with it' end end
+    if type(time) == 'function' then time = time(u) end
+    time = tonumber(time)
+    if not time or time ~= time then return nil, 'time needs a number of seconds or a function that returns one' end
+  else
+    if o.from ~= nil then
+      a, stop = lottie_moment(m, o.from, 'from')
+      if not a then return nil, stop end
+      b = stop or b
+    end
+    if o.to ~= nil then
+      b, stop = lottie_moment(m, o.to, 'to')
+      if not b then return nil, stop end
+    end
+    if b <= a then return nil, format('from is at %.2f s, and it ends at %.2f s; from must be before to', a, b) end
+    local speed = 1
+    if o.speed ~= nil then speed = tonumber(o.speed) end
+    if not speed or speed ~= speed then return nil, 'speed needs a number; for one that changes, use time = function(u) ... end' end
+    time = (speed < 0 and b or a) + u * speed
+  end
+  local l0, l1, loop = a, b, o.loop
+  if loop and loop ~= true then
+    if o.to ~= nil then return nil, 'loop ends where its range does, so to has no use with it' end
+    if type(loop) == 'table' then
+      l0, stop = lottie_moment(m, loop[1], 'loop')
+      if not l0 then return nil, stop end
+      l1, stop = lottie_moment(m, loop[2], 'loop')
+      if not l1 then return nil, stop end
+    else
+      if type(loop) ~= 'string' then return nil, "loop needs true, a range {from, to}, or the name of a marker that lasts" end
+      l0, l1 = lottie_moment(m, loop, 'loop')
+      if not l0 then return nil, l1 end
+      if not l1 then return nil, "loop: '" .. loop .. "' is a moment; give a range {from, to}" end
+    end
+    if l1 <= l0 then return nil, 'loop needs a range that ends after it starts' end
+  end
+  if loop then
+    if time >= l1 or time < l0 and (loop == true or time < a) then time = l0 + (time - l0) % (l1 - l0) end
+    return max(0, min(time, m.dur))
+  end
+  return max(a, min(time, max(a, b - frame)))
+end
 -- only_ is a run of shapes: the rest is not drawn.
 local IMAGE = {loop = 1, crop = 1, fit = 1, radius = 1, opacity = 1, time = 1, parts = 1, only_ = 1}
+-- What only a Lottie takes.
+local PLAY = {speed = 1, from = 1, to = 1}
 local FITS = {cover = 1, contain = 1, stretch = 1}
 -- An image or a video frame with its top left corner at (x, y). Without w or h it keeps its shape.
 -- crop = {x, y, w, h} shows that part, in the image's own pixels.
@@ -1216,11 +1337,12 @@ function canvas.image(g, name, x, y, w, h, o)
   if type(w) == 'table' and h == nil then w, o = nil, w end
   if o == nil then o = {} end
   if type(o) ~= 'table' then bad(6, 'image', 'table like {radius = 20} expected, got ' .. type(o)) end
-  for k in pairs(o) do if not IMAGE[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time, loop, parts", 2) end end
+  for k in pairs(o) do if not IMAGE[k] and not PLAY[k] then error("image has no option '" .. tostring(k) .. "'; use crop, fit, radius, opacity, time, loop, parts, and for a Lottie speed, from, to", 2) end end
   if type(name) == 'table' then name = name.name end
   name = str(name, 1, 'image', x ~= nil)
   local m = media[name]
   if not m then error("no media named '" .. name .. "'; add it with mf.import(path)", 2) end
+  if not m.layers then for k in pairs(PLAY) do if o[k] ~= nil then error('image: ' .. k .. " is for a Lottie, and '" .. name .. "' is none; use time", 2) end end end
   x, y = num(x or 0, 2, 'image'), num(y or 0, 3, 'image')
   local function n(key, d) local v = o[key]; if v == nil then return d end; v = tonumber(v); if not v then error('image needs a number for ' .. key, 3) end return v end
   local fit = o.fit or 'cover'
@@ -1254,10 +1376,11 @@ function canvas.image(g, name, x, y, w, h, o)
   end
   local t, k, box = g.__m, 1, g.__clip
   local look
-  if o.parts ~= nil and not m.parts then error("image: '" .. name .. "' is not an SVG, so it has no parts", 2) end
-  if m.parts then
+  if o.parts ~= nil and not m.parts and not m.layers then error("image: '" .. name .. "' is no SVG or Lottie, so it has no parts", 2) end
+  if m.parts or m.layers then
     look = {0, 0, 0, 0}
-    if o.parts ~= nil then
+    if o.parts ~= nil and m.layers then lottie_looks(m, o.parts, g.since or g.lt, look)
+    elseif o.parts ~= nil then
       local x0, y0, x1, y1 = part_looks(m, o.parts, g.since or g.lt, look, o.only_)
       -- Parts that leave the picture still show, as far as the frame goes.
       if cw >= m.w - 0.01 and ch >= m.h - 0.01 and n('radius', 0) <= 0 then
@@ -1285,8 +1408,15 @@ function canvas.image(g, name, x, y, w, h, o)
   end
   if t then mx, my = map(t, mx, my); k = t[5] end
   local texts = D.texts
-  local time = n('time', g.since or g.lt)
-  if o.loop and m.dur > 0 then time = time % m.dur end
+  local time
+  if m.layers then
+    local why
+    time, why = D.lottie_time(m, o, g.since or g.lt)
+    if not time then error('image: ' .. why, 2) end
+  else
+    time = n('time', g.since or g.lt)
+    if o.loop and m.dur > 0 then time = time % m.dur end
+  end
   put(g, 15, #texts + 1, max(0, time), mx, my, w * k, h * k, t and t[6] * math.pi / 180 or 0)
   put(g, cx / m.w, cy / m.h, (cx + cw) / m.w, (cy + ch) / m.h, n('radius', 0) * k, min(1, seen))
   put(g, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0)
@@ -1617,22 +1747,29 @@ function mf.import(path, o)
   path = str(path, 1, 'import')
   local kind = path:lower():match('%.(%w+)$')
   if kind == 'otf' or kind == 'ttf' or kind == 'ttc' or kind == 'cube' then return path end
-  if kind == 'csv' or kind == 'tsv' or kind == 'json' then error("read data with mf.data('" .. path .. "')", 2) end
-  local fps = 0
-  if o ~= nil then
+  if kind == 'csv' or kind == 'tsv' then error("read data with mf.data('" .. path .. "')", 2) end
+  local fps, animation = 0, ''
+  if o ~= nil and kind == 'lottie' then
+    if type(o) ~= 'table' then error("write mf.import('pack.lottie', {animation = 'wave'})", 2) end
+    for k in pairs(o) do if k ~= 'animation' then error("import has no option '" .. tostring(k) .. "' for a .lottie file; use animation", 2) end end
+    animation = str(o.animation or '', 2, 'import')
+  elseif o ~= nil then
     if type(o) ~= 'table' then error("write mf.import('frames/%04d.png', {fps = 24})", 2) end
+    if o.animation ~= nil then error('animation chooses one from a .lottie archive', 2) end
     for k in pairs(o) do if k ~= 'fps' then error("import has no option '" .. tostring(k) .. "'; use fps", 2) end end
     fps = tonumber(o.fps) or 0
     if not (fps > 0 and fps <= 1000) then error('import needs an fps above 0', 2) end
   end
   out.imports[#out.imports + 1] = path
   out.rates[#out.rates + 1] = tostring(fps)
+  out.animations[#out.animations + 1] = animation
   local name = path:match('[^/]+$') or path
-  if o and not name:find('%%%d*d') then error('fps is only for numbered images, such as frames/%04d.png', 2) end
+  if o and kind ~= 'lottie' and not name:find('%%%d*d') then error('fps is only for numbered images, such as frames/%04d.png', 2) end
   -- Files in different folders may have one name.
   local full = full_path(path)
-  for n, m in pairs(media) do if m.path == full then name = n end end
-  return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, parts = {}, pending = true}
+  if animation ~= '' then name = name .. '#' .. animation end
+  for n, m in pairs(media) do if m.path == full and m.animation == animation then name = n end end
+  return base.media(name) or {name = name, path = path, kind = 'image', width = 16, height = 9, w = 16, h = 9, duration = 1, dur = 1, fps = 30, parts = {}, layers = {}, markers = {}, pending = true}
 end
 
 -- The rows of a CSV file, or what a JSON file holds, by a path from the script's folder.
@@ -1695,7 +1832,7 @@ function D.begin_script()
   fns, compiled = {}, {}
   D.fns = fns
   declared = {signals = {}, generators = {}, synths = {}}
-  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}, voices = {}}
+  pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}, animations = {}, voices = {}}
   D.see_through = false
   D.shaders, D.shader_list = {}, {}
   if D.reset_scenes then D.reset_scenes() end
@@ -1728,7 +1865,7 @@ function D.end_script()
       .. ',"body":' .. quote(s.body) .. ',"file":' .. quote(s.file) .. ',"line":' .. s.line .. '}'
   end
   return '{"signals":' .. names(out.signals) .. ',"generators":' .. names(out.generators) .. ',"synths":' .. names(out.synths)
-    .. ',"imports":' .. names(out.imports) .. ',"rates":' .. names(out.rates) .. ',"settings":' .. settings(out.settings)
+    .. ',"imports":' .. names(out.imports) .. ',"rates":' .. names(out.rates) .. ',"animations":' .. names(out.animations) .. ',"settings":' .. settings(out.settings)
     .. ',"shaders":[' .. concat(shaders, ',') .. '],"scenes":[' .. concat(scenes, ',') .. '],"clips":[' .. concat(out.clips, ',') .. ']}'
 end
 -- Each loader returns a function number, or nil and the reason.

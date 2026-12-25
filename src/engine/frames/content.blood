@@ -150,7 +150,7 @@ priv fn fit_size(fit: str, m: mf.model.MediaSource, w: i64, h: i64, unit: f64) -
 fn FrameRenderer.detail_of(r: FrameRenderer, mut e: Evaluator, c: Subject) -> f64 needs { mf.native.Machine } {
     let scripted = c.kind is .Generator
     let drawing = false
-    if c.kind is .Media { if e.project.media_index(c.media) is .Some(i) { drawing = mf.render.is_svg(e.project.media[i].path) } }
+    if c.kind is .Media { if e.project.media_index(c.media) is .Some(i) { drawing = mf.render.is_svg(e.project.media[i].path) || mf.render.is_lottie(e.project.media[i].path) } }
     if !(c.kind is .Text) && !(c.kind is .Path) && !scripted && !drawing { return 1.0 }
     let scale: f64 = 1.0
     let at: Option<u64> = .Some(c.id)
@@ -170,6 +170,37 @@ priv fn fit_detail(detail: f64, size: f64) -> f64 {
     if size * detail <= 6000.0 { detail } else { std.f64.max(std.f64.min(detail, 1.0), (6000.0 / std.f64.max(1.0, size) * 4.0).floor() / 4.0) }
 }
 
+/// The time in its file that a media clip shows.
+fn media_time(mut cache: mf.media.MediaCache, m: mf.model.MediaSource, c: Subject, t: f64) -> f64 needs { mf.native.Machine } {
+    let at = mf.model.source_time(c.source_in + (t - c.start) * c.speed, c.loops, m.duration)
+    let lottie = mf.render.is_lottie(m.path)
+    let last = m.duration - 1.0 / (if m.fps > 0.0 { m.fps } else { 30.0 })
+    // A Lottie moves on through its last frame before it starts again.
+    if !(lottie && c.loops) { at = mf.core.clamp(at, 0.0, std.f64.max(0.0, last)) }
+    if lottie { cache.moment(m, at) } else { at }
+}
+
+/// Gives the Lotties in a draw list the same time while nothing in them moves, so that the list stays the same.
+priv fn settle_pictures(media: Vec<mf.model.MediaSource>, mut cache: mf.media.MediaCache, move cmds: Vec<mf.render.DrawCmd>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
+    let out: Vec<mf.render.DrawCmd> = []
+    for cmd in move cmds {
+        match move cmd {
+            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: settle_pictures(media, mut cache, inner), opacity, clip })
+            .Treated(t) => {
+                let inner = std.mem.replace(mut t.cmds, [])
+                t.cmds = settle_pictures(media, mut cache, inner)
+                out.push(.Treated(t))
+            }
+            .Picture(p) => {
+                if mf.render.is_lottie(media[p.media].path) { p.time = cache.moment(media[p.media], p.time) }
+                out.push(.Picture(p))
+            }
+            other => out.push(other)
+        }
+    }
+    out
+}
+
 /// A clip's own pixels, or what they will be drawn from. The layer always has its size.
 priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t: f64, unit: f64, detail: f64, w: i64, h: i64) -> (Source, Layer) needs { mf.native.Machine } {
     let layer = Layer.empty()
@@ -179,8 +210,7 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
             let fit = e.text(c.id, "fit")
             let m = e.project.media[i]
             if !m.has_video || m.width <= 0 { return (.Nothing, layer) }
-            let last = m.duration - 1.0 / (if m.fps > 0.0 { m.fps } else { 30.0 })
-            let at = mf.core.clamp(mf.model.source_time(c.source_in + (t - c.start) * c.speed, c.loops, m.duration), 0.0, std.f64.max(0.0, last))
+            let at = media_time(mut cache, m, c, t)
             let size = fit_size(fit, m, w, h, unit)
             layer.display_w = size.0
             layer.display_h = size.1
@@ -217,6 +247,10 @@ priv fn content(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, t:
             match move drawn {
                 .Ok(list) => {
                     e.clear_runtime_error(key)
+                    for m in e.project.media { if mf.render.is_lottie(m.path) {
+                        list = settle_pictures(e.project.media, mut cache, list)
+                        break
+                    } }
                     let sharp = fit_detail(detail, std.num.max(w, h).to_f64())
                     let lw = (w.to_f64() * sharp).round().to_i64()
                     let lh = (h.to_f64() * sharp).round().to_i64()
@@ -279,7 +313,8 @@ priv fn find_pictures(mut e: Evaluator, mut cache: mf.media.MediaCache, cmds: Ve
         if !m.has_video || m.width <= 0 || m.height <= 0 { continue }
         if pic.look is .Some(k) {
             let size = pic.drawn_size(zoom)
-            if cache.drawing(m, e.looks[k], size.0, size.1, e.project.media) is .Some(f) {
+            let drawn = if mf.render.is_lottie(m.path) { cache.animation(m, e.looks[k], pic.time, size.0, size.1) } else { cache.drawing(m, e.looks[k], size.0, size.1, e.project.media) }
+            if drawn is .Some(f) {
                 out.images.push(cache.image(f).to_owned())
                 known.push((std.u64.MAX, 0, 0, 0.0))
                 out.of[pic.order] = .Some(known.len() - 1)

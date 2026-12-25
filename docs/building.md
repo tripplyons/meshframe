@@ -114,6 +114,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/render/gpu` | The Metal backend and its shaders |
 | `src/render/path` | Paths: reading, morphing, drawing |
 | `src/render/svg` | SVG files: reading and drawing |
+| `src/render/lottie` | Lottie files: reading and drawing |
 | `src/audio` | Audio effects, loudness and silence analysis |
 | `src/media` | Decoding, caches, scene cuts, transcription |
 | `src/engine` | Lua, the reactive graph, mixing, export |

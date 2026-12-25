@@ -1,0 +1,511 @@
+/// Outlines of Lottie shapes, and what changes them: trims, repeaters, rounded corners and the like.
+namespace mf.render
+
+/// A point of an outline, with the control points of the curves that come to it and leave it.
+@derive(Copy)
+struct Bend { at: PathPoint, come: PathPoint, leave: PathPoint }
+
+struct BendPath { points: Vec<Bend>, closed: bool }
+
+priv fn sharp_bend(at: PathPoint) -> Bend { Bend { at, come: at, leave: at } }
+
+fn Bend.mapped(b: Bend, m: Affine) -> Bend { Bend { at: m.map(b.at), come: m.map(b.come), leave: m.map(b.leave) } }
+
+/// Whether both curves at a point start straight on it, so that it is a corner.
+priv fn Bend.is_corner(b: Bend) -> bool { dist(b.at, b.come) < 1e-6 && dist(b.at, b.leave) < 1e-6 }
+
+/// How far control points stand off in a quarter of a circle.
+priv const ROUND: f64 = 0.5519
+
+/// The outline as straight pieces, smooth when it is drawn `detail` times larger.
+fn BendPath.flat(p: BendPath, detail: f64) -> Contour {
+    let points: Vec<PathPoint> = []
+    let n = p.points.len()
+    for i in 0..n {
+        let a = p.points[i]
+        points.push(a.at)
+        if i + 1 == n && !p.closed { break }
+        let b = p.points[(i + 1) % n]
+        if dist(a.at, a.leave) < 1e-9 && dist(b.at, b.come) < 1e-9 { continue }
+        let l = dist(a.at, a.leave) + dist(a.leave, b.come) + dist(b.come, b.at)
+        let steps = mf.core.clamp(((l * detail).sqrt() * 2.0).ceil(), 4.0, 256.0).to_u64()
+        for k in 1..steps { points.push(cubic_point(a.at, a.leave, b.come, b.at, k.to_f64() / steps.to_f64())) }
+    }
+    // Points on top of each other have no direction.
+    let out: Vec<PathPoint> = Vec.with_capacity(points.len())
+    for q in points { if out.is_empty() || dist(out[out.len() - 1], q) > 0.0 { out.push(q) } }
+    while p.closed && out.len() > 1 && dist(out[0], out[out.len() - 1]) == 0.0 { out.truncate(out.len() - 1) }
+    Contour { points: out, closed: p.closed }
+}
+
+priv fn bends(c: Contour) -> BendPath { BendPath { points: [sharp_bend(q) for q in c.points], closed: c.closed } }
+
+/// A path from the 6 numbers that `LottieReader.outline_numbers` reads for each point.
+fn bend_path(v: Vec<f64>, closed: bool) -> BendPath {
+    let out = BendPath { points: Vec.with_capacity(v.len() / 6), closed }
+    for i in 0..v.len() / 6 {
+        let at = PathPoint { x: v[i * 6], y: v[i * 6 + 1] }
+        out.points.push(Bend { at, come: PathPoint { x: at.x + v[i * 6 + 2], y: at.y + v[i * 6 + 3] }, leave: PathPoint { x: at.x + v[i * 6 + 4], y: at.y + v[i * 6 + 5] } })
+    }
+    out
+}
+
+/// The same outline run through the other way.
+fn BendPath.reversed(p: BendPath) -> BendPath {
+    let out = BendPath { points: [], closed: p.closed }
+    let n = p.points.len()
+    for i in 0..n {
+        // A closed one keeps its first point.
+        let b = p.points[if p.closed { (n - i) % n } else { n - 1 - i }]
+        out.points.push(Bend { at: b.at, come: b.leave, leave: b.come })
+    }
+    out
+}
+
+/// A rectangle around `at`, from the right end of its top right corner on clockwise.
+fn bend_rect(at: PathPoint, w: f64, h: f64, radius: f64) -> BendPath {
+    let x = w.abs() / 2.0
+    let y = h.abs() / 2.0
+    let r = mf.core.clamp(radius, 0.0, std.f64.min(x, y))
+    let corners: [PathPoint; 4] = [PathPoint { x, y: 0.0 - y }, PathPoint { x, y }, PathPoint { x: 0.0 - x, y }, PathPoint { x: 0.0 - x, y: 0.0 - y }]
+    let out = BendPath { points: [], closed: true }
+    for i in 0..4u64 {
+        let c = PathPoint { x: at.x + corners[i].x, y: at.y + corners[i].y }
+        if r <= 0.0 {
+            out.points.push(sharp_bend(c))
+            continue
+        }
+        // The way that the edge before the corner runs, and the one after it.
+        let into: [f64; 2] = [[1.0f64, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][i]
+        let on: [f64; 2] = [[0.0f64, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]][i]
+        let a = PathPoint { x: c.x - into[0] * r, y: c.y - into[1] * r }
+        let b = PathPoint { x: c.x + on[0] * r, y: c.y + on[1] * r }
+        out.points.push(Bend { at: a, come: a, leave: mix_points(a, c, ROUND) })
+        out.points.push(Bend { at: b, come: mix_points(b, c, ROUND), leave: b })
+    }
+    if r > 0.0 {
+        // The path starts below the first corner.
+        let first = out.points[0]
+        let _ = try out.points.remove(0)
+        out.points.push(first)
+    }
+    out
+}
+
+/// An ellipse around `at`, from its top on clockwise.
+fn bend_ellipse(at: PathPoint, w: f64, h: f64) -> BendPath {
+    let x = w / 2.0
+    let y = h / 2.0
+    let out = BendPath { points: [], closed: true }
+    for i in 0..4u64 {
+        let d: [f64; 2] = [[0.0f64, -1.0], [1.0, 0.0], [0.0, 1.0], [-1.0, 0.0]][i]
+        let on: [f64; 2] = [[1.0f64, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]][i]
+        let q = PathPoint { x: at.x + d[0] * x, y: at.y + d[1] * y }
+        out.points.push(Bend { at: q, come: PathPoint { x: q.x - on[0] * x * ROUND, y: q.y - on[1] * y * ROUND }, leave: PathPoint { x: q.x + on[0] * x * ROUND, y: q.y + on[1] * y * ROUND } })
+    }
+    out
+}
+
+/// A star, or a polygon when `inner` is none, from its tip on clockwise. Each radius comes with how round its
+/// points are.
+fn bend_star(at: PathPoint, tips: f64, turn: f64, outer: (f64, f64), inner: Option<(f64, f64)>) -> BendPath {
+    let n = mf.core.clamp(tips.floor(), 0.0, 1000.0).to_u64()
+    let count = if inner.is_some() { n * 2 } else { n }
+    let out = BendPath { points: [], closed: true }
+    for i in 0..count {
+        let ring = if inner is .Some(q) && i % 2 == 1 { q } else { outer }
+        let a = (turn - 90.0) * std.f64.PI / 180.0 + 2.0 * std.f64.PI * i.to_f64() / count.to_f64()
+        let q = PathPoint { x: at.x + ring.0 * a.cos(), y: at.y + ring.0 * a.sin() }
+        let far = 2.0 * std.f64.PI * ring.0 / (count.to_f64() * (if inner.is_some() { 2.0 } else { 4.0 })) * ring.1
+        let on = PathPoint { x: 0.0 - a.sin() * far, y: a.cos() * far }
+        out.points.push(Bend { at: q, come: PathPoint { x: q.x - on.x, y: q.y - on.y }, leave: PathPoint { x: q.x + on.x, y: q.y + on.y } })
+    }
+    out
+}
+
+/// Rounds the corners between straight pieces.
+fn BendPath.rounded(p: BendPath, radius: f64) -> BendPath {
+    let out = BendPath { points: [], closed: p.closed }
+    let n = p.points.len()
+    for i in 0..n {
+        let b = p.points[i]
+        if !b.is_corner() || (!p.closed && (i == 0 || i + 1 == n)) || n < 3 {
+            out.points.push(b)
+            continue
+        }
+        let before = p.points[(i + n - 1) % n].at
+        let after = p.points[(i + 1) % n].at
+        let d0 = dist(b.at, before)
+        let d1 = dist(b.at, after)
+        let a = mix_points(b.at, before, if d0 > 0.0 { std.f64.min(d0 / 2.0, radius) / d0 } else { 0.0 })
+        let c = mix_points(b.at, after, if d1 > 0.0 { std.f64.min(d1 / 2.0, radius) / d1 } else { 0.0 })
+        out.points.push(Bend { at: a, come: a, leave: mix_points(a, b.at, ROUND) })
+        out.points.push(Bend { at: c, come: mix_points(c, b.at, ROUND), leave: c })
+    }
+    out
+}
+
+/// Draws points towards the middle and their curves away from it, or the other way round.
+fn BendPath.puckered(p: BendPath, amount: f64) -> BendPath {
+    let n = p.points.len().to_f64()
+    let mid = PathPoint { x: 0.0, y: 0.0 }
+    for b in p.points { mid = PathPoint { x: mid.x + b.at.x / n, y: mid.y + b.at.y / n } }
+    BendPath { points: [Bend { at: mix_points(b.at, mid, amount), come: mix_points(b.come, mid, 0.0 - amount), leave: mix_points(b.leave, mid, 0.0 - amount) } for b in p.points], closed: p.closed }
+}
+
+/// Twice the area inside, above 0 when it runs clockwise on the screen.
+priv fn turned_area(c: Contour) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..c.points.len() {
+        let a = c.points[i]
+        let b = c.points[(i + 1) % c.points.len()]
+        sum += a.x * b.y - b.x * a.y
+    }
+    sum
+}
+
+/// The points around a corner, from one side of it to the other.
+priv fn arc_between(mid: PathPoint, a: PathPoint, b: PathPoint, detail: f64, mut out: Vec<PathPoint>) {
+    let r = dist(mid, a)
+    let from = std.f64.atan2(a.y - mid.y, a.x - mid.x)
+    let by = std.f64.atan2(b.y - mid.y, b.x - mid.x) - from
+    if by > std.f64.PI { by -= 2.0 * std.f64.PI }
+    if by < -std.f64.PI { by += 2.0 * std.f64.PI }
+    let steps = mf.core.clamp((by.abs() * (r * detail).sqrt() * 1.5).ceil(), 1.0, 64.0).to_u64()
+    for i in 1..steps { out.push(PathPoint { x: mid.x + r * (from + by * i.to_f64() / steps.to_f64()).cos(), y: mid.y + r * (from + by * i.to_f64() / steps.to_f64()).sin() }) }
+}
+
+/// Moves an outline outwards by `amount`, or to its left when it is open.
+priv fn pushed_out(c: Contour, amount: f64, join: i64, limit: f64, detail: f64) -> Contour {
+    let n = c.points.len()
+    if n < 2 || amount == 0.0 { return c.clone() }
+    let by = if c.closed && turned_area(c) < 0.0 { 0.0 - amount } else { amount }
+    let out: Vec<PathPoint> = []
+    // An edge moved sideways.
+    let edges = edge_count(c)
+    let side: Vec<PathPoint> = []
+    for i in 0..edges {
+        let b = edge_end(c, i)
+        let l = std.f64.max(dist(c.points[i], b), 1e-12)
+        side.push(PathPoint { x: (b.y - c.points[i].y) / l * by, y: (c.points[i].x - b.x) / l * by })
+    }
+    for i in 0..n {
+        let p = c.points[i]
+        if !c.closed && (i == 0 || i + 1 == n) {
+            let s = side[if i == 0 { 0 } else { edges - 1 }]
+            out.push(PathPoint { x: p.x + s.x, y: p.y + s.y })
+            continue
+        }
+        let s = side[(i + edges - 1) % edges]
+        let e = side[i]
+        let a = PathPoint { x: p.x + s.x, y: p.y + s.y }
+        let b = PathPoint { x: p.x + e.x, y: p.y + e.y }
+        let dot = (s.x * e.x + s.y * e.y) / (by * by)
+        let opens = (s.x * e.y - s.y * e.x) > 0.0
+        if by < 0.0 { opens = !opens }
+        // Where both moved edges meet.
+        let k = 1.0 / std.f64.max(1e-9, 1.0 + dot)
+        let tip = PathPoint { x: p.x + (s.x + e.x) * k, y: p.y + (s.y + e.y) * k }
+        if dot > 0.999 {
+            out.push(tip)
+        } else if !opens {
+            // Inside a bend the edges meet earlier, unless one is too short for that.
+            let room = std.f64.min(dist(p, c.points[(i + n - 1) % n]), dist(p, c.points[(i + 1) % n]))
+            if dist(a, tip) <= room { out.push(tip) } else {
+                out.push(a)
+                out.push(p)
+                out.push(b)
+            }
+        } else {
+            out.push(a)
+            if join == 1 && dist(tip, p) <= by.abs() * std.f64.max(1.0, limit) { out.push(tip) }
+            if join == 2 { arc_between(p, a, b, detail, mut out) }
+            out.push(b)
+        }
+    }
+    Contour { points: out, closed: c.closed }
+}
+
+/// The outline between two lengths along it, both within it.
+priv fn cut_contour(c: Contour, from: f64, to: f64) -> Contour {
+    let out: Vec<PathPoint> = []
+    let walked: f64 = 0.0
+    for i in 0..edge_count(c) {
+        let a = c.points[i]
+        let b = edge_end(c, i)
+        let l = dist(a, b)
+        if l > 0.0 && walked + l >= from {
+            if out.is_empty() { out.push(mix_points(a, b, mf.core.clamp((from - walked) / l, 0.0, 1.0))) }
+            if walked + l >= to {
+                out.push(mix_points(a, b, mf.core.clamp((to - walked) / l, 0.0, 1.0)))
+                break
+            }
+            out.push(b)
+        }
+        walked += l
+    }
+    Contour { points: out, closed: false }
+}
+
+/// The parts of a path from `from` to `to`, in lengths from its start.
+priv fn cut_path(p: Vec<Contour>, from: f64, to: f64, mut out: Vec<Contour>) {
+    let before: f64 = 0.0
+    for c in p {
+        let long = contour_length(c)
+        let a = std.f64.max(0.0, from - before)
+        let b = std.f64.min(long, to - before)
+        before += long
+        if long <= 0.0 || b <= a { continue }
+        if a <= 0.0 && b >= long { out.push(c.clone()) } else { out.push(cut_contour(c, a, b)) }
+    }
+}
+
+/// What is left of a path between two shares of `total`, of which `before` lies on other paths. `from` is
+/// 0 to 1, and `to` may pass 1 to go on from the start.
+priv fn trimmed(p: Vec<Contour>, from: f64, to: f64, before: f64, total: f64) -> Vec<Contour> {
+    let late: Vec<Contour> = []
+    let early: Vec<Contour> = []
+    cut_path(p, from * total - before, std.f64.min(to, 1.0) * total - before, mut late)
+    if to > 1.0 { cut_path(p, 0.0 - before, (to - 1.0) * total - before, mut early) }
+    // Around the start of one closed outline it stays in one piece.
+    if p.len() == 1 && p[0].closed && late.len() == 1 && early.len() == 1 && !late[0].closed && !early[0].closed {
+        let whole = late[0].clone()
+        for i in 1..early[0].points.len() { whole.points.push(early[0].points[i]) }
+        return [whole]
+    }
+    for c in move early { late.push(c) }
+    late
+}
+
+/// How paths join: what is in either, in the first but not the second, in both, or in only one.
+@derive(Copy, Eq)
+priv enum Joining { Either, First, Both, One }
+
+/// Whether a point is inside a path.
+priv fn inside(p: Vec<Contour>, q: PathPoint) -> bool {
+    let winding: i64 = 0
+    for c in p {
+        for i in 0..c.points.len() {
+            let a = c.points[i]
+            let b = c.points[(i + 1) % c.points.len()]
+            if (a.y > q.y) != (b.y > q.y) && a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y) > q.x { winding += if b.y > a.y { 1 } else { -1 } }
+        }
+    }
+    winding != 0
+}
+
+@derive(Copy)
+priv struct Edge { a: PathPoint, b: PathPoint }
+
+/// A place on an edge where another one crosses it.
+@derive(Copy)
+priv struct Crossing { edge: u64, at: f64, point: PathPoint }
+
+priv fn edges_of(p: Vec<Contour>) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for c in p { for i in 0..c.points.len() { if c.points.len() > 2 { out.push(Edge { a: c.points[i], b: c.points[(i + 1) % c.points.len()] }) } } }
+    out
+}
+
+/// Pieces of `edges` cut at the crossings, those that lie inside `other` or those that do not.
+priv fn pieces(edges: Vec<Edge>, mut cuts: Vec<Crossing>, other: Vec<Contour>, within: bool, turned: bool, mut out: Vec<Edge>) {
+    cuts.sort_by { a, b => if a.edge < b.edge || (a.edge == b.edge && a.at < b.at) { .Less } else if a.edge > b.edge || a.at > b.at { .Greater } else { .Equal } }
+    let k: u64 = 0
+    for i in 0..edges.len() {
+        let from = edges[i].a
+        loop {
+            let more = k < cuts.len() && cuts[k].edge == i
+            let to = if more { cuts[k].point } else { edges[i].b }
+            if dist(from, to) > 0.0 && inside(other, mix_points(from, to, 0.5)) == within { out.push(if turned { Edge { a: to, b: from } } else { Edge { a: from, b: to } }) }
+            from = to
+            if !more { break }
+            k += 1
+        }
+    }
+}
+
+/// Runs an outline clockwise, with its holes the other way.
+priv fn set_clockwise(mut p: Vec<Contour>) {
+    let sum: f64 = 0.0
+    for c in p { sum += turned_area(c) }
+    if sum < 0.0 { for i in 0..p.len() { p[i].points.reverse() } }
+}
+
+priv fn point_key(q: PathPoint) -> u64 { (std.f64.to_bits(q.x + 0.0) ^ (std.f64.to_bits(q.y + 0.0) >> 7)) ^ (std.f64.to_bits(q.y + 0.0) << 32) }
+
+/// Takes away where a closed outline runs out and back on itself, as it does along edges that both had.
+priv fn without_spikes(points: Vec<PathPoint>, slack: f64) -> Vec<PathPoint> {
+    let out: Vec<PathPoint> = []
+    for q in points {
+        out.push(q)
+        while out.len() > 2 && doubles_back(out[out.len() - 3], out[out.len() - 2], out[out.len() - 1], slack) {
+            let last = out[out.len() - 1]
+            out.truncate(out.len() - 2)
+            out.push(last)
+        }
+        if out.len() > 1 && dist(out[out.len() - 2], out[out.len() - 1]) <= slack { out.truncate(out.len() - 1) }
+    }
+    // Then around the place where it closes.
+    let n = out.len() + 1
+    while out.len() > 2 && out.len() < n {
+        n = out.len()
+        if dist(out[0], out[n - 1]) <= slack || doubles_back(out[n - 2], out[n - 1], out[0], slack) { out.truncate(n - 1) } else if doubles_back(out[n - 1], out[0], out[1], slack) { let _ = try out.remove(0) }
+    }
+    out
+}
+
+/// Whether a line from a through b to c turns around at b and runs back over itself.
+priv fn doubles_back(a: PathPoint, b: PathPoint, c: PathPoint, slack: f64) -> bool {
+    let l = dist(a, b)
+    let m = dist(b, c)
+    if l <= 0.0 || m <= 0.0 || (b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y) >= 0.0 { return false }
+    ((b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)).abs() / std.f64.max(l, m) <= slack
+}
+
+/// Joins two filled outlines into one.
+priv fn joined(first: Vec<Contour>, second: Vec<Contour>, how: Joining) -> Vec<Contour> {
+    let a = [c.clone() for c in first if c.points.len() > 2]
+    let b = [c.clone() for c in second if c.points.len() > 2]
+    if a.is_empty() { return if how is .Either | .One { b } else { [] } }
+    if b.is_empty() { return if how is .Both { [] } else { a } }
+    set_clockwise(mut a)
+    set_clockwise(mut b)
+    // Edges that lie on each other have no inside. A shift too small to see takes care that none do.
+    let box = path_bounds(VectorPath { contours: a.clone() })
+    let shift = std.f64.max(1e-9, std.f64.max(box.2 - box.0, box.3 - box.1) * 1e-7)
+    for i in 0..b.len() { for j in 0..b[i].points.len() { b[i].points[j] = PathPoint { x: b[i].points[j].x + shift * 0.618, y: b[i].points[j].y + shift * 0.382 } } }
+    let ea = edges_of(a)
+    let eb = edges_of(b)
+    let ca: Vec<Crossing> = []
+    let cb: Vec<Crossing> = []
+    for i in 0..ea.len() {
+        let e = ea[i]
+        let x0 = std.f64.min(e.a.x, e.b.x)
+        let x1 = std.f64.max(e.a.x, e.b.x)
+        let y0 = std.f64.min(e.a.y, e.b.y)
+        let y1 = std.f64.max(e.a.y, e.b.y)
+        for j in 0..eb.len() {
+            let f = eb[j]
+            if (f.a.x < x0 && f.b.x < x0) || (f.a.x > x1 && f.b.x > x1) || (f.a.y < y0 && f.b.y < y0) || (f.a.y > y1 && f.b.y > y1) { continue }
+            let dx = e.b.x - e.a.x
+            let dy = e.b.y - e.a.y
+            let ex = f.b.x - f.a.x
+            let ey = f.b.y - f.a.y
+            let cross = dx * ey - dy * ex
+            if cross == 0.0 { continue }
+            let u = ((f.a.x - e.a.x) * ey - (f.a.y - e.a.y) * ex) / cross
+            let v = ((f.a.x - e.a.x) * dy - (f.a.y - e.a.y) * dx) / cross
+            if u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 { continue }
+            let point = PathPoint { x: e.a.x + dx * u, y: e.a.y + dy * u }
+            ca.push(Crossing { edge: i, at: u, point })
+            cb.push(Crossing { edge: j, at: v, point })
+        }
+    }
+    let kept: Vec<Edge> = []
+    match how {
+        .Either => {
+            pieces(ea, mut ca, b, false, false, mut kept)
+            pieces(eb, mut cb, a, false, false, mut kept)
+        }
+        .First => {
+            pieces(ea, mut ca, b, false, false, mut kept)
+            pieces(eb, mut cb, a, true, true, mut kept)
+        }
+        .Both => {
+            pieces(ea, mut ca, b, true, false, mut kept)
+            pieces(eb, mut cb, a, true, false, mut kept)
+        }
+        .One => {
+            pieces(ea, mut ca, b, false, false, mut kept)
+            pieces(eb, mut cb, a, true, true, mut kept)
+            pieces(eb, mut cb, a, false, false, mut kept)
+            pieces(ea, mut ca, b, true, true, mut kept)
+        }
+    }
+    // Pieces that meet become one outline again.
+    let starts: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..kept.len() {
+        let key = point_key(kept[i].a)
+        let here = starts.get_cloned(key) ?? []
+        here.push(i)
+        starts.insert(key, here)
+    }
+    let used: Vec<bool> = Vec.filled(kept.len(), false)
+    let out: Vec<Contour> = []
+    for i in 0..kept.len() {
+        if used[i] { continue }
+        let points: Vec<PathPoint> = []
+        let at: Option<u64> = .Some(i)
+        while at is .Some(k) {
+            used[k] = true
+            points.push(kept[k].a)
+            at = .None
+            if starts.get_view(point_key(kept[k].b)) is .Some(list) {
+                for i in 0..list.len() { if at.is_none() && !used[list[i]] && dist(kept[list[i]].a, kept[k].b) == 0.0 { at = .Some(list[i]) } }
+            }
+        }
+        points = without_spikes(points, shift * 4.0)
+        if points.len() > 2 { out.push(Contour { points, closed: true }) }
+    }
+    out
+}
+
+/// A stroke as shapes to fill, all running the same way, for strokes that a layer squeezes.
+fn stroke_shapes(p: VectorPath, width: f64, cap: str, join: str, limit: f64, detail: f64) -> VectorPath {
+    let out = VectorPath { contours: [] }
+    let r = width / 2.0
+    for c in p.contours {
+        let edges = edge_count(c)
+        for i in 0..edges {
+            let a = c.points[i]
+            let b = edge_end(c, i)
+            let l = dist(a, b)
+            if l <= 0.0 { continue }
+            let ux = (b.x - a.x) / l * r
+            let uy = (b.y - a.y) / l * r
+            let first = !c.closed && i == 0
+            let last = !c.closed && i + 1 == edges
+            let s = if first && cap == "square" { PathPoint { x: a.x - ux, y: a.y - uy } } else { a }
+            let e = if last && cap == "square" { PathPoint { x: b.x + ux, y: b.y + uy } } else { b }
+            let points: Vec<PathPoint> = [PathPoint { x: s.x + uy, y: s.y - ux }, PathPoint { x: e.x + uy, y: e.y - ux }]
+            // A cap goes half way round, in two quarters so that it is clear which way.
+            if last && cap == "round" { round_cap(b, (ux, uy), detail, mut points) }
+            points.push(PathPoint { x: e.x - uy, y: e.y + ux })
+            points.push(PathPoint { x: s.x - uy, y: s.y + ux })
+            if first && cap == "round" { round_cap(a, (0.0 - ux, 0.0 - uy), detail, mut points) }
+            out.contours.push(Contour { points, closed: true })
+            if last { continue }
+            let n = edge_end(c, (i + 1) % edges)
+            let m = dist(b, n)
+            if m <= 0.0 { continue }
+            let vx = (n.x - b.x) / m * r
+            let vy = (n.y - b.y) / m * r
+            let cross = ux * vy - uy * vx
+            if cross.abs() <= 1e-10 * r * r { continue }
+            // The outer side of the corner.
+            let k: f64 = if cross > 0.0 { 1.0 } else { -1.0 }
+            let from = PathPoint { x: b.x + uy * k, y: b.y - ux * k }
+            let to = PathPoint { x: b.x + vy * k, y: b.y - vx * k }
+            let wedge: Vec<PathPoint> = [b, from]
+            if join == "round" { arc_between(b, from, to, detail, mut wedge) }
+            if join == "miter" {
+                let grow = 1.0 / std.f64.max(1e-9, 1.0 + (ux * vx + uy * vy) / (r * r))
+                let tip = PathPoint { x: b.x + (from.x + to.x - 2.0 * b.x) * grow, y: b.y + (from.y + to.y - 2.0 * b.y) * grow }
+                if dist(tip, b) <= r * limit { wedge.push(tip) }
+            }
+            wedge.push(to)
+            if k < 0.0 { wedge.reverse() }
+            out.contours.push(Contour { points: wedge, closed: true })
+        }
+    }
+    out
+}
+
+/// Half a circle around `mid` that bulges towards `u`, without its ends.
+priv fn round_cap(mid: PathPoint, u: (f64, f64), detail: f64, mut out: Vec<PathPoint>) {
+    let from = PathPoint { x: mid.x + u.1, y: mid.y - u.0 }
+    let tip = PathPoint { x: mid.x + u.0, y: mid.y + u.1 }
+    arc_between(mid, from, tip, detail, mut out)
+    out.push(tip)
+    arc_between(mid, tip, PathPoint { x: mid.x - u.1, y: mid.y + u.0 }, detail, mut out)
+}

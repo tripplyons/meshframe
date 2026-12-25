@@ -70,7 +70,7 @@ fn analysis_json(a: mf.audio.Analysis) -> mf.core.Json {
 fn Session.media_inspect(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     let m = s.project.media[s.media_arg(a)?].clone()
     let j = mf.model.media_to_json(m)
-    if m.has_video && !(m.kind is .Image) {
+    if mf.render.is_lottie(m.path) { s.describe_lottie(m, mut j)? } else if m.has_video && !(m.kind is .Image) {
         let cuts = try { mf.media.detect_cuts(m.path, m.duration, a.num_or("threshold", 0.15), m.fps)? } catch {
             mf.media.MediaError { message } => fail bad("cannot read ${m.name}: $message")
         }
@@ -94,24 +94,51 @@ fn Session.media_inspect(mut s: Session, a: mf.core.Json) -> mf.core.Json needs 
     j
 }
 
+/// What a script can name in a Lottie, and what of it is not drawn.
+priv fn Session.describe_lottie(mut s: Session, m: mf.model.MediaSource, mut j: mf.core.Json) needs { mf.native.Machine } fails { mf.model.EditError } {
+    let p = try { mf.render.load_lottie(m.path, m.animation, mut s.evaluator.fonts, false)? } catch { mf.render.PathError { message } => fail bad("cannot read ${m.name}: $message") }
+    j.set("layers", texts(p.names[1..].to_vec()))
+    j.set("markers", .List([obj([("name", text(k.name)), ("time", micros(k.time)), ("duration", micros(k.duration))]) for k in p.markers]))
+    j.set("notDrawn", texts(p.notes))
+}
+
+/// The frames of a file at some times, up to the first that cannot be decoded.
+priv fn Session.sheet_frames(mut s: Session, m: mf.model.MediaSource, times: Vec<f64>) -> Vec<mf.render.Image> needs { mf.native.Machine } fails { mf.model.EditError } {
+    let out: Vec<mf.render.Image> = []
+    if mf.render.is_lottie(m.path) {
+        let k = 320.0 / std.num.max(m.width, m.height).to_f64()
+        for t in times {
+            let .Some(i) = s.cache.animation(m, [], t, (m.width.to_f64() * k).ceil().to_i64(), (m.height.to_f64() * k).ceil().to_i64()) else { break }
+            out.push(s.cache.image(i).to_owned())
+        }
+        return out
+    }
+    let d = try { mf.media.VideoDecoder.open(m.path, 320, 320, m.fps)? } catch {
+        mf.media.MediaError { message } => fail bad("cannot read ${m.name}: $message")
+    }
+    for t in times {
+        let .Some(frame) = d.frame_at(t) else { break }
+        out.push(frame)
+    }
+    d.close()
+    out
+}
+
 /// Writes evenly spaced frames of a file as a contact sheet.
 priv fn Session.media_sheet(mut s: Session, m: mf.model.MediaSource, a: mf.core.Json) needs { mf.native.Machine } fails { mf.model.EditError } {
     if !m.has_video { fail bad("${m.name} has no video") }
     let count = a.int_or("count", 12)
     if count < 1 || count > 400 { fail bad("count must be 1 to 400") }
-    let d = try { mf.media.VideoDecoder.open(m.path, 320, 320, m.fps)? } catch {
-        mf.media.MediaError { message } => fail bad("cannot read ${m.name}: $message")
-    }
     let fps = if m.fps > 0.0 { m.fps } else { 30.0 }
     let last = std.f64.max(0.0, m.duration - 1.0 / fps)
+    let times: Vec<f64> = []
+    for i in 0..count { times.push(if count == 1 { 0.0 } else { last * i.to_f64() / (count - 1).to_f64() }) }
     let cells: Vec<mf.render.SheetCell> = []
-    for i in 0..count {
-        let t = if count == 1 { 0.0 } else { last * i.to_f64() / (count - 1).to_f64() }
-        let .Some(frame) = d.frame_at(t) else { break }
+    for frame in move s.sheet_frames(m, times)? {
         if !cells.is_empty() && (frame.w != cells[0].frame.w || frame.h != cells[0].frame.h) { break }
+        let t = times[cells.len()]
         cells.push(mf.render.SheetCell { frame, label: mf.core.format_timecode(t, fps) })
     }
-    d.close()
     if cells.is_empty() { fail bad("cannot decode frames of ${m.name}") }
     let columns = mf.render.square_columns(cells.len().to_i64(), cells[0].frame.w, cells[0].frame.h)
     let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)

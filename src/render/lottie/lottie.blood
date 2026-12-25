@@ -1,0 +1,117 @@
+/// Lottie files as media: finding, loading and asking them.
+namespace mf.render
+
+/// The most bytes of a file.
+priv const LOTTIE_FILE: u64 = 64 << 20
+
+fn lottie_error(message: str) -> PathError { PathError { message: message.clone() } }
+
+priv fn ends_in(path: str, end: str) -> bool { path.len() > end.len() && std.text.lower(path[path.floor_char_boundary(path.len() - end.len())..]) == end }
+
+/// Whether a file may be a Lottie animation, by its name.
+pub fn is_lottie(path: str) -> bool { ends_in(path, ".json") || ends_in(path, ".lottie") }
+
+/// Loads an animation from a .json or a .lottie file. An archive may hold several, of which `which` names one.
+/// Without `whole` its pictures are left out.
+pub fn load_lottie(path: str, which: str, mut fonts: Fonts, whole: bool = true) -> LottiePicture needs { FontFiles } fails { PathError } {
+    let long = if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { fail lottie_error("cannot open $path") }
+    if long > LOTTIE_FILE { fail lottie_error("file exceeds ${LOTTIE_FILE >> 20} MiB") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail lottie_error("cannot open $path") }
+    let files = LottieFiles { zip: .None, folder: std.path.parent(path) ?? "" }
+    if is_zip(bytes) {
+        let zip = ZipFile.open(move bytes)?
+        let names = zip.animations()?
+        if names.is_empty() { fail lottie_error("the archive has no animation") }
+        let id = if which.is_empty() { names[0].clone() } else { which.clone() }
+        let .Some(file) = zip.animation_file(id) else { fail lottie_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
+        if !names.contains(id) { fail lottie_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
+        bytes = zip.read(file)?
+        files.zip = .Some(zip)
+    } else if !which.is_empty() {
+        fail lottie_error("only a .lottie archive has several animations to choose from")
+    }
+    let j = try { mf.core.Json.parse(std.text.from_utf8_lossy(bytes))? } catch { mf.core.BadJson { message } => fail lottie_error("this is no JSON: $message") }
+    bytes = []
+    read_lottie(j, mut fonts, mut files, whole)?
+}
+
+/// The frame shown a time in seconds after the start. Its end belongs to the last one.
+fn LottiePicture.frame(p: LottiePicture, time: f64) -> f64 { mf.core.clamp(p.from + time * p.fps, p.from, p.to - 1e-4) }
+
+/// Compositions looked at to find when a picture changes. A file with more is drawn anew each time.
+priv const STILL_LOOKS: u64 = 10000
+
+priv fn LottiePicture.still_in(p: LottiePicture, k: u64, t: f64, mut left: u64) -> (f64, f64) {
+    if left == 0 { return (t, t) }
+    left -= 1
+    let out = p.comps[k].times.still(t)
+    for l in p.comps[k].layers {
+        if out.0 == t && out.1 == t { return out }
+        if !(l.kind is .Comp) || l.hidden || t < l.from || t >= l.to { continue }
+        // Where a layer's time stands still, so does what is in it, and its keys are known already.
+        if l.remap.is_some() { continue }
+        let inner = (t - l.start) / l.stretch
+        let span = p.still_in(l.shows, inner, mut left)
+        if span.0 == inner && span.1 == inner { return (t, t) }
+        let a = span.0 * l.stretch + l.start
+        let b = span.1 * l.stretch + l.start
+        out.0 = std.f64.max(out.0, std.f64.min(a, b))
+        out.1 = std.f64.min(out.1, std.f64.max(a, b))
+    }
+    out
+}
+
+/// The time in seconds that stands for all those around it at which the picture is the same.
+pub fn LottiePicture.moment(p: LottiePicture, time: f64) -> f64 {
+    let t = p.frame(time)
+    let left = STILL_LOOKS
+    let span = p.still_in(0, t, mut left)
+    // From the middle, which no rounding takes out of the span.
+    if !(span.0 == t && span.1 == t) { t = (std.f64.max(span.0, p.from) + std.f64.min(span.1, p.to)) / 2.0 }
+    (t - p.from) / p.fps
+}
+
+/// What a script can recolor in the parts with each name: 1 for fills, 2 for strokes and 3 for both.
+pub fn LottiePicture.inks(p: LottiePicture) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(p.names.len(), 0)
+    let known: Vec<Option<u8>> = Vec.filled(p.comps.len(), .None)
+    for k in 0..p.comps.len() { let _ = p.comp_inks(k, mut known, mut out) }
+    out
+}
+
+priv fn LottiePicture.comp_inks(p: LottiePicture, k: u64, mut known: Vec<Option<u8>>, mut out: Vec<u8>) -> u8 {
+    if known[k] is .Some(v) { return v }
+    let all: u8 = 0
+    for l in p.comps[k].layers {
+        let own: u8 = match l.kind {
+            .Comp => p.comp_inks(l.shows, mut known, mut out)
+            .Solid => 1
+            .Shape => item_inks(l.items, mut out)
+            .Text => {
+                let v: u8 = 0
+                if l.text is .Some(text) { for d in text.docs { v |= (if d.fill.is_some() { 1u8 } else { 0 }) | (if d.stroke.is_some() { 2u8 } else { 0 }) } }
+                v
+            }
+            _ => 0
+        }
+        out[l.part] |= own
+        all |= own
+    }
+    known[k] = .Some(all)
+    all
+}
+
+priv fn item_inks(items: Vec<LottieItem>, mut out: Vec<u8>) -> u8 {
+    let all: u8 = 0
+    for o in items {
+        let own: u8 = match o.kind {
+            .Group => item_inks(o.items, mut out)
+            .Fill => 1
+            .Stroke => 2
+            _ => 0
+        }
+        out[o.part] |= own
+        all |= own
+    }
+    all
+}
