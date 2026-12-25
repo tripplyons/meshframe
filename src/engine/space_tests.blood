@@ -1,0 +1,78 @@
+/// Spaces from scripts: the same on the CPU and the GPU, in any order of frames, and drawn anew only when they change.
+namespace mf.engine
+
+priv const SPACES: str = r#"
+mf.scene({name = 'moves', duration = 2, color = '#f3efe6'}, function(s)
+  s:space({camera = {distance = 7, orbit = {function(u) return 30 * u end, 15}}, floor = 0.5, lights = {{at = {-2, 2, 3}, color = 'accent', strength = 3}}}, function(v)
+    v:box{at = {-1.6, 0, 0}, radius = 0.1, turn = {0, function() return 90 * t end, 0}, screen = function(g, u)
+      g:rect(0, 0, g.w, g.h, 'accent2')
+      g:circle(g.cx, g.cy, 100 + 200 * u, '#fff')
+      g:text('Hi', g.cx, g.cy, 200, 'ink')
+    end}
+    v:sphere{material = 'chrome', at = {0, 0, 0}}
+    v:group({at = {1.5, 0, 0}, scale = 0.8}, function() v:cone{material = 'glass'} v:text('Tide', {at = {0, 1, 0}, size = 0.6}) end)
+  end)
+end)
+mf.scene({name = 'mixed', duration = 1, color = '#000'}, function(s)
+  s:draw(function(g)
+    g:rect(0, 0, 40, 40, '#fff')
+    g:clip(100, 60, 400, 200)
+    g:at(320, 180, {turn = 20, scale = 0.7}, function()
+      g:space({x = -320, y = -180, w = 640, h = 360, opacity = 0.8}, function(v) v:torus{color = '#4af'} end)
+    end)
+  end, {effects = {{type = 'blur', radius = 3}}})
+end)
+"#
+
+test "spaces look the same on the CPU and the GPU, and in any order of frames" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 640
+        p.settings.height = 360
+        p.script = "$SPACES"
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        assert e.script.error.is_none()
+        let gpu = FrameRenderer.new()
+        let kept = FrameRenderer.new()
+        for t in [1.5f64, 0.5, 2.5, 0.5] {
+            let whole = kept.render(mut e, mut cache, t, 640, 360)
+            let fresh = FrameRenderer.new()
+            assert fresh.render(mut e, mut cache, t, 640, 360) == whole
+            let frame = gpu.begin(mut e, mut cache, [t], 640, 360)
+            let drawn = gpu.finish(mut e, mut cache, frame)
+            // How much differs from the ground in the corner at the bottom right, which nothing covers.
+            let ground = whole.px.len() - 4
+            let seen: i64 = 0
+            for i in 0..whole.px.len() {
+                assert (whole.px[i].to_i64() - drawn.px[i].to_i64()).abs() <= 2
+                if (whole.px[i].to_i64() - whole.px[ground + i % 4].to_i64()).abs() > 40 { seen += 1 }
+            }
+            assert seen > 10000
+        }
+        assert e.runtime_messages.is_empty()
+        cache.clear()
+        e.close()
+    }
+}
+
+test "a space that does not change is drawn once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 160
+        p.settings.height = 90
+        p.script = "mf.scene({duration = 2}, function(s) s:space({x = function() return 9 * t end}, function(v) v:box{} end) end)"
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        let r = FrameRenderer.new()
+        let first = r.render(mut e, mut cache, 0.2, 160, 90)
+        let drawn = cache.space.clock
+        // Its element moves, and what it shows stays.
+        assert r.render(mut e, mut cache, 1.2, 160, 90) != first
+        assert drawn > 0 && cache.space.clock == drawn
+        cache.clear()
+        e.close()
+    }
+}
