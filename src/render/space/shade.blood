@@ -16,6 +16,7 @@ struct Scene {
     rows: Vec<EyeRows>
     screens: Vec<Texture>
     floor: Option<Floor>
+    view: View
     ball: Ball
     curves: Curves
     shade_map: FloorMap
@@ -181,6 +182,8 @@ fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, 
         known = Reached { at: p.at, normal: flat, open: s.around.open(s.rows, p.at, flat), lights: [-1.0; 9] }
     }
     let open = known.open * hollow
+    // Where things meet, light changes from one pixel to the next.
+    if known.open < 0.7 { known.normal = v3(0.0, 0.0, 0.0) }
     // Light from all around.
     let share = sky_share(rough, nv)
     let kept = v3(f0.x * share.0 + share.1, f0.y * share.0 + share.1, f0.z * share.0 + share.1)
@@ -223,8 +226,8 @@ fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, 
         let reach = known.lights[i]
         if reach < 0.0 {
             reach = s.shadows[i].reach(p.at, flat)
-            // A sharp edge is found anew for each pixel.
-            if s.shadows[i].spread > 0.0 { known.lights[i] = reach }
+            // The edge of a shadow is found anew for each pixel.
+            if s.shadows[i].spread > 0.0 && (reach < 0.02 || reach > 0.98) { known.lights[i] = reach }
         }
         c = c.mul(nl * reach)
         if c.top() <= 1e-6 { continue }
@@ -262,6 +265,12 @@ priv fn Scene.shade_floor(s: Scene, at: V3) -> Shaded {
     let dark: f32 = 0.0
     if inside > 0.0 { dark += inside * read_floor(s.shade_map.near, NEAR_SIDE, NEAR_REACH, x, z) }
     if inside < 1.0 { dark += (1.0 - inside) * read_floor(s.shade_map.far, FAR_SIDE, FLOOR_REACH, x, z) }
+    if f.fades {
+        let p = s.view.place(at)
+        let edge = std.f64.min(std.f64.min(p.x, 2.0 * s.view.cx - p.x), std.f64.min(p.y, 2.0 * s.view.cy - p.y))
+        let q = clampf((edge / (0.3 * std.f64.min(s.view.cx, s.view.cy))).to_f32(), 0.0, 1.0)
+        k *= q * q * (3.0 - 2.0 * q)
+    }
     Shaded { color: v3(linear(f.color.r), linear(f.color.g), linear(f.color.b)), alpha: clampf(dark * k * f.strength * f.color.a, 0.0, 1.0) }
 }
 
@@ -301,15 +310,16 @@ priv fn Scene.floor_part(s: Scene, y: f32, side: i64, reach: f32) -> Vec<f32> ne
 /// The share of light that does not get to a place on the floor.
 priv fn Scene.missing(s: Scene, at: V3) -> f32 {
     let n = v3(0.0, 1.0, 0.0)
+    // It throws no shadow, so shadows need not keep the distance from it that keeps other things from shading themselves.
     let all: f32 = 1e-6
     let got: f32 = 0.0
     if s.sky_kept {
         let k = brightness(s.sky.falling(n))
         all += k
-        got += k * s.around.open(s.rows, at, n)
+        got += k * s.around.open(s.rows, at.sub(n.mul(s.around.step * 0.8)), n)
         let q = brightness(s.sky.sun) * std.f32.max(n.dot(s.sky.sun_to), 0.0)
         all += q
-        got += q * s.shadows[s.lights.len()].reach(at, n)
+        got += q * s.shadows[s.lights.len()].reach(at.sub(n.mul(s.shadows[s.lights.len()].step * 0.8)), n)
     }
     for i in 0..s.lights.len() {
         let l = s.lights[i]
@@ -319,7 +329,7 @@ priv fn Scene.missing(s: Scene, at: V3) -> f32 {
         if l.kind is .Spot { if clampf(d.unit().dot(l.at.sub(l.to).unit()), -1.0, 1.0).acos() > l.angle { continue } }
         if !(k > 0.0) { continue }
         all += k
-        got += k * s.shadows[i].reach(at, n)
+        got += k * s.shadows[i].reach(at.sub(n.mul(s.shadows[i].step * 0.8)), n)
     }
     1.0 - got / all
 }
