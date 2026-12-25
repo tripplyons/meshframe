@@ -1,0 +1,44 @@
+/// The part of `check` that tells of letters that no font can draw.
+namespace mf.session
+
+priv fn single_spaced(s: str) -> str { std.text.join([w.clone() for w in s.split_whitespace()], " ") }
+
+/// Makes every text draw again, as one that is kept as a picture tells of nothing.
+fn Session.forget_missing_glyphs(mut s: Session) needs { mf.native.Machine } {
+    s.frames.clear()
+    let _ = s.evaluator.fonts.take_lost()
+}
+
+/// Adds the letters that the frame drawn last at time `t` shows as boxes. `sample` is the frame's place
+/// among those that are looked at.
+fn Session.find_missing_glyphs(mut s: Session, p: mf.model.Project, t: f64, sample: u64, mut found: Vec<Finding>) needs { mf.native.Machine } {
+    // A text that was drawn once stays wrong for as long as it is seen.
+    for i in 0..found.len() {
+        if found[i].issue.kind == "missing-glyph" && found[i].issue.clip != 0 && s.evaluator.clip_visible_at(found[i].issue.clip, t) && !found[i].samples.contains(sample) { found[i].samples.push(sample) }
+    }
+    for lost in s.evaluator.fonts.take_lost() {
+        let clip: u64 = 0
+        for c in p.clips {
+            if clip != 0 || c.kind != .Text || !s.evaluator.clip_visible_at(c.id, t) { continue }
+            // The lines of a text have single spaces, and none of the stars around highlights.
+            let said = single_spaced(s.evaluator.text(c.id, "text").replace("*", ""))
+            if said.contains(single_spaced(lost.text)) { clip = c.id }
+        }
+        let whose = if clip != 0 { " (${clip_label(p, clip)})" } else { "" }
+        let key = "missing-glyph:$clip:${lost.text}"
+        let known = false
+        for f in found { known = known || (f.key == key && f.samples.contains(sample)) }
+        if known { continue }
+        hit(mut found, key, sample, Issue { severity: "warning", kind: "missing-glyph", clip, message: "text \"${quote_text(lost.text)}\"$whose: ${s.evaluator.fonts.lost_message(lost)}" })
+    }
+}
+
+/// The same for the texts in the SVG files that were drawn.
+fn Session.find_missing_in_media(mut s: Session, p: mf.model.Project, mut issues: Vec<Issue>) needs { mf.native.Machine } {
+    for m in p.media {
+        for lost in s.cache.lost_letters(m.path) {
+            let message = "${m.name}, text \"${quote_text(lost.text)}\": ${s.evaluator.fonts.lost_message(lost)}"
+            issues.push(Issue { severity: "warning", kind: "missing-glyph", message, media: m.name.clone(), media_path: m.path.clone() })
+        }
+    }
+}
