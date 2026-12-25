@@ -26,6 +26,13 @@ pub fn Session.render_frame(mut s: Session, t: f64, w: i64, h: i64) -> mf.render
     s.frames.render(mut s.evaluator, mut s.cache, t, w, h)
 }
 
+/// A frame to look at, with a checkerboard where a project without a background is clear.
+fn Session.shown_frame(mut s: Session, t: f64, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    let img = s.render_frame(t, w, h)
+    if s.evaluator.project.settings.background.a < 1.0 { mf.render.over_checkerboard(mut img) }
+    img
+}
+
 fn Session.frame(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     let st = s.project.settings
     let w = a.int_or("width", 0)
@@ -103,7 +110,7 @@ fn Session.sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
             break
         }
         info.push(cell)
-        cells.push(mf.render.SheetCell { frame: s.render_frame(t, w, h), label })
+        cells.push(mf.render.SheetCell { frame: s.shown_frame(t, w, h), label })
         if s.errors_at(t) is .List(found) {
             for e in found {
                 let j = e.clone()
@@ -191,6 +198,9 @@ fn Session.export_status(s: Session) -> mf.core.Json {
         ("finished", .Bool(x.finished)),
         ("path", text(x.options.path)),
     ])
+    if !x.codec.is_empty() { j.put_text("codec", x.codec) }
+    if x.options.alpha { j.put_bool("alpha", true) }
+    if !x.notes.is_empty() { j.set("notes", texts(x.notes)) }
     if x.finished && !x.error.is_empty() { j.put_text("error", x.error) }
     let problems = mf.core.Json.list()
     for p in x.problems {
@@ -217,11 +227,14 @@ fn Session.start_export(mut s: Session, a: mf.core.Json) -> Outcome needs { mf.n
     if h > 0 && w <= 0 { w = scaled(h, st.width, st.height) }
     let o = mf.engine.ExportOptions {
         path: arg_text(a, "path"), width: w, height: h, start: a.num_or("start", 0.0),
-        end: a.num_or("end", -1.0), crf: a.int_or("crf", 18), lufs: if a.has("lufs") { .Some(arg_num(a, "lufs")) } else { .None },
+        end: a.num_or("end", -1.0), fps: a.num_or("fps", 0.0), alpha: a.bool_or("alpha", false), codec: a.text_or("codec", "").clone(),
+        overwrite: a.bool_or("overwrite", false), crf: a.int_or("crf", -1), lufs: if a.has("lufs") { .Some(arg_num(a, "lufs")) } else { .None },
         peak: a.num_or("peak", -1.0), motion_blur: a.int_or("motionBlur", 1), shutter: a.num_or("shutter", 0.5)
     }
     if o.motion_blur < 1 || o.motion_blur > 64 { fail bad("motionBlur must be from 1 to 64") }
     if !(o.shutter > 0.0 && o.shutter <= 1.0) { fail bad("shutter must be above 0 and at most 1") }
+    if a.has("fps") && !(o.fps > 0.0 && o.fps <= 240.0) { fail bad("fps must be above 0 and at most 240") }
+    if a.has("crf") && o.crf < 0 { fail bad("crf must be 0 or more; lower is better") }
     if o.peak > 0.0 { fail bad("peak must be 0 dBFS or lower") }
     try { s.export.start(s.project, o)? } catch { mf.engine.ExportError { message } => fail bad(message) }
     s.note(.Info, "export started: ${arg_text(a, "path")}")

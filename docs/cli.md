@@ -56,6 +56,23 @@ them as one undo step that has no effect if any command fails.
 [`examples/demo.sh`](../examples/demo.sh) builds, renders, and exports a demo
 project this way.
 
+## Formats and transparency
+
+The end of the path chooses what `export` writes:
+
+```sh
+meshframe-cli export out.mp4 wait=true                       # H.264; codec=hevc for HEVC
+meshframe-cli export out.mov wait=true                       # ProRes 422 HQ
+meshframe-cli export out.gif width=480 fps=12 wait=true      # loops, for chats and issues
+meshframe-cli export lower.mov alpha=true wait=true          # ProRes 4444, clear where nothing is
+meshframe-cli export lower.webm alpha=true wait=true         # VP9 with alpha, for browsers
+meshframe-cli export 'frames/%04d.png' alpha=true wait=true  # numbered images
+```
+
+`alpha=true` needs a project without a background: `mf.project{background = 'none'}` in its script, or
+`meshframe-cli settings background=none`. The skill's
+[command reference](../skills/meshframe/references/commands.md#what-export-writes) has the details.
+
 ## Talking-head and screen recordings
 
 ```sh

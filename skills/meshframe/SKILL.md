@@ -38,6 +38,7 @@ mkdir -p bin && blood build --release -o bin/meshframe-cli && export PATH="$PWD/
    seconds in a second or two. A whole video at `motionBlur=16` can take a minute of all the GPU, so do that once, at the end.
 8. **`meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14`** Add
    `motionBlur=16` when shapes move fast. Its reply lists `problems` met while rendering; fix them and export again.
+   The name chooses the format: `.mov`, `.webm`, `.gif`, `frames/%04d.png`. Overlays: `mf.project{background = 'none'}` and `alpha=true`.
 
 ```lua
 mf.project{width = 1920, height = 1080, fps = 30}

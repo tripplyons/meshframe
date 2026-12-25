@@ -48,6 +48,11 @@ FFmpeg has only these parts, which the lists in the script name one by one:
 | Sound | AAC, MP3, Opus, Vorbis, FLAC, ALAC, PCM, AC-3, E-AC-3, DTS, TrueHD, WMA, WavPack, APE, TTA, AMR, GSM, Speex, ADPCM |
 | Files | MP4, MOV, MKV, WebM, AVI, MXF, MPEG-TS and PS, ASF, FLV, WAV, AIFF, CAF, MP3, OGG, FLAC, numbered images |
 
+It writes H.264 (VideoToolbox, or x264), HEVC and HEVC with alpha (VideoToolbox), MPEG-4 Part 2,
+ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with and without alpha (libvpx),
+AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. PNG and GIF are written by meshframe itself.
+Both variants have all of these, but for x264.
+
 Files of other kinds, mostly from old games and devices, need the ordinary
 program. So do AVS, VVC, and RealVideo.
 
@@ -64,7 +69,7 @@ most virtual machines, or an encoder that is busy.
 - `scripts/build-standalone.sh --lgpl` leaves x264 out and writes to
   `bin/standalone-lgpl`. When VideoToolbox refuses, the export is MPEG-4 Part 2,
   which is larger or looks worse, and which many players and browsers do not
-  play.
+  play. The other formats are the same in both.
 
 [Third-party material](third-party.md) says what each asks of you when you give
 the program to others.

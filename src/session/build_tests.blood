@@ -683,3 +683,38 @@ test "the schema is short text for people and the same names as JSON" {
         s.close()
     }
 }
+
+priv const CLEAR: str = r#"
+mf.project{width = 320, height = 180, fps = 30, background = 'none'}
+mf.sound(false)
+local function scene(i, cut)
+  mf.scene({name = 's' .. i, duration = 1, transition = cut, camera = false}, function(s)
+    s:rect{w = 160, h = 90, x = i % 2 == 0 and -40 or 40, y = 0, fill = i % 2 == 0 and '#ff8000' or '#0080ff'}
+    if i == 1 then s:flash(0.4) end
+  end)
+end
+scene(0)
+for i, cut in ipairs(CUTS) do scene(i, cut) end
+"#
+
+@tag("slow")
+test "scenes without a background stay clear, change places as others do, and draw the same on the GPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let cuts: Vec<str> = ["'fade'", "'iris'", "'blinds'", "'flash'", "'dip'", "'liquid'", "{'liquid', color = '#ffee00'}", "'glass'", "'twist'", "'dissolve'"]
+        let s = Session.new()
+        let r = build_text(mut s, CLEAR.replace("CUTS", "{${std.text.join(cuts, ", ")}}"))
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        for i in 0..cuts.len() {
+            let at = i.to_f64() + 1.0
+            // In the middle of a scene there is its box and nothing else.
+            let still = s.render_frame(at + 0.5, 320, 180)
+            let x: i64 = if i % 2 == 0 { 200 } else { 120 }
+            assert "${cuts[i]} ${still.px[still.at(x, 90) + 3]} ${still.px[still.at(4, 4) + 3]} ${still.px[still.at(x - 76, 49) + 3]}" == "${cuts[i]} 255 0 255"
+            for t in [at - 0.1, at + 0.1] { assert "${cuts[i]} ${same_on_gpu(mut s, t, s.render_frame(t, 320, 180))}" == "${cuts[i]} true" }
+        }
+        // A flash colors the box alone.
+        let lit = s.render_frame(1.42, 320, 180)
+        assert lit.px[lit.at(200, 90)] > 100 && lit.px[lit.at(4, 4) + 3] == 0
+        s.close()
+    }
+}

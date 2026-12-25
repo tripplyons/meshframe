@@ -73,7 +73,7 @@ mf.scene({name = 'intro', bars = 2, color = 'accent', transition = 'push', camer
 | `duration`, `beats`, `bars` | One of them is required |
 | `name` | For the list, the sheet, and `build scene=NAME` |
 | `color` | Fills the frame and picks text colors that read on it |
-| `background` | See [Backgrounds](#backgrounds); a flat field unless given |
+| `background` | See [Backgrounds](#backgrounds); a flat field unless given, or `'none'` |
 | `transition` | How it takes over from the scene before. A cut unless given |
 | `camera` | `false` for still. By default it moves in by 4%. `{push = 0.1}`, `{from = {zoom = 1.3, x = 200}, to = {zoom = 1}}`, or keys `{{0, zoom = 1.2}, {0.5, zoom = 1, ease = 'ease-out-expo'}}`. Fields: `x`, `y`, `zoom`, `rotation`, `dolly` |
 | `focus` | `{z = 0, amount = 14}` blurs what is at other depths |
@@ -616,6 +616,27 @@ Icons: `check` `x` `plus` `minus` `play` `pause` `right` `left` `up` `down` `sta
 speed = 0.5, strength = 0.8})`. Flat and graphic: `solid` (default), `halftone`, `stripes`, `dots`, `grid`,
 `waves`. Atmospheric, and quick to look generic: `gradient`, `aurora`, `spotlight`, `horizon`,
 `stars`, `rays`, `particles`, `tunnel`.
+
+### No background
+
+```lua
+mf.project{width = 1920, height = 1080, fps = 30, background = 'none'}   -- a lower third, a title, an overlay
+```
+
+Then scenes are clear unless they name a `background` or `color`, and `export lower.mov alpha=true` keeps them
+clear (see `commands.md`, What export writes). Sheets show a checkerboard there, and `frame` writes a clear PNG.
+In a project with a background, `background = 'none'` lets that show through one scene. A backdrop such as
+`'dots'` with `color = 'none'` draws only its dots.
+
+- **Transitions** between clear scenes move, fade and cut both of them, so the old one never stands behind the
+  new one. `flash` and `dip`, and `s:flash`, color what is there and leave the rest clear. A transition of your
+  own that needs a full picture to cut from should use `z.matte`.
+- **Glow, shadows and blur** keep their soft edges. A glow is as opaque as it is bright, since there is nothing
+  yet to add its light to.
+- **Blend modes** work between the elements. Over nothing, an element shows as it is: `multiply` cannot darken
+  a video that is not there yet, nor `add` light it up.
+- **`s:adjust` and `mf.look`** change what is drawn. A vignette or grain does not appear on clear parts.
+- Give text that will lie on any video a panel, a shadow or an outline, so that it can be read.
 
 ## Music
 

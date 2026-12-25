@@ -1,0 +1,171 @@
+/// Exports of each kind, read back and compared with what was drawn.
+namespace mf.engine
+
+/// Left to right: full orange, half orange, and nothing. A block moves along the bottom.
+priv const PICTURE: str = r#"
+mf.generator('bars', function(g)
+  g:rect(0, 0, 32, 48, '#ff8000')
+  g:rect(32, 0, 32, 48, '#ff800080')
+  g:rect(floor(t * 10 + 0.01) * 8, 48, 8, 16, '#0000ff')
+end)
+mf.synth('beep', function(time) return time >= 0.5 and 0.5 * sin(time * 6283) or 0 end)
+mf.clip{generator = 'bars', duration = 1}
+mf.clip{synth = 'beep', duration = 1}
+"#
+
+priv fn see_through() -> mf.model.Project {
+    let p = mf.model.Project.make_default()
+    p.settings.width = 128
+    p.settings.height = 64
+    p.settings.fps = 10.0
+    p.settings.background = mf.core.Color { a: 0.0 }
+    p.script = PICTURE
+    p
+}
+
+priv fn exported(p: mf.model.Project, move o: ExportOptions) -> ExportJob needs { mf.native.Machine } {
+    let job = ExportJob.new()
+    let _ = try job.start(p, o)
+    while job.step() {}
+    job
+}
+
+priv fn near(img: mf.render.Image, x: i64, y: i64, want: [i64; 4], far: i64) -> bool {
+    let i = img.at(x, y)
+    for c in 0..4u64 { if (img.px[i + c].to_i64() - want[c]).abs() > far { return false } }
+    true
+}
+
+/// Reads frame 6 of a file, and says what differs from the picture. Pixels are premultiplied.
+priv fn differs(path: str, clear: bool, far: i64) -> str needs { mf.native.Machine } {
+    let d = try { mf.media.VideoDecoder.open(path, 128, 64, 10.0)? } catch { e => return "cannot open: ${e.message}" }
+    let got = d.frame_at(0.65)
+    d.close()
+    let .Some(img) = got else { return "no frame" }
+    if img.w != 128 || img.h != 64 { return "${img.w}x${img.h}" }
+    let none = if clear { 0 } else { 255 }
+    if !near(img, 12, 20, [255, 128, 0, 255], far) { return "full: ${img.px[img.at(12, 20)]} ${img.px[img.at(12, 20) + 1]} ${img.px[img.at(12, 20) + 2]} ${img.px[img.at(12, 20) + 3]}" }
+    if !near(img, 48, 20, [128, 64, 0, if clear { 128 } else { 255 }], far) { return "half: ${img.px[img.at(48, 20)]} ${img.px[img.at(48, 20) + 1]} ${img.px[img.at(48, 20) + 2]} ${img.px[img.at(48, 20) + 3]}" }
+    if !near(img, 112, 20, [0, 0, 0, none], far) { return "clear: ${img.px[img.at(112, 20)]} ${img.px[img.at(112, 20) + 3]}" }
+    if !near(img, 52, 57, [0, 0, 255, 255], far + 6) { return "the wrong frame" }
+    ""
+}
+
+@tag("slow")
+test "each kind of movie keeps its colors, its alpha, its length and its sound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_movies") { dir =>
+            let p = see_through()
+            for (name, codec, alpha) in [("a.mov", "", true), ("b.webm", "", true), ("c.mov", "", false), ("d.mov", "prores4444", false), ("e.webm", "", false), ("f.mp4", "", false), ("g.mp4", "hevc", false), ("h.mov", "h264", false)] {
+                let path = "$dir/$name"
+                let job = exported(p, ExportOptions { path: path.clone(), codec: codec.clone(), alpha, crf: if name.ends_with("webm") { 10 } else { -1 } })
+                assert "$name ${job.error}" == "$name "
+                assert "$name ${differs(path, alpha, 8)}" == "$name "
+                let m = mf.media.probe_media(path)?
+                assert m.has_audio && (m.duration - 1.0).abs() < 0.05
+                assert job.notes.len() == if alpha { 0 } else { 1 }
+                // The sound starts in the middle.
+                let sound = mf.media.decode_audio(path, 48000)?
+                let first: u64 = 0
+                while first < sound.samples.len() && sound.samples[first].abs() < 0.2 { first += 1 }
+                assert "$name ${(first.to_i64() / 2 - 24000).abs() < 100}" == "$name true"
+            }
+        }?
+    }
+}
+
+test "numbered images hold straight alpha, and are not written over unasked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_images") { dir =>
+            let p = see_through()
+            let path = "$dir/new/folder/%03d.png"
+            let job = exported(p, ExportOptions { path: path.clone(), alpha: true })
+            assert job.error == "" && job.notes.len() == 1 && job.notes[0].contains("no sound")
+            assert mf.media.numbers_at(path).len() == 10 && differs(path, true, 1) == ""
+            assert exported(p, ExportOptions { path: path.clone(), alpha: true }).error == "$dir/new/folder/001.png and 9 more images are there; give another name, or overwrite=true to write over them"
+            let again = exported(p, ExportOptions { path: path.clone(), alpha: true, overwrite: true, end: 0.4 })
+            assert again.error == "" && again.notes[1].contains("other numbers than 1 to 4")
+            // What a canceled export wrote goes.
+            let other = "$dir/other/%d.png"
+            let stopped = ExportJob.new()
+            stopped.start(p, ExportOptions { path: other.clone(), alpha: true })?
+            for _ in 0..8 { let _ = stopped.step() }
+            stopped.cancel()
+            assert stopped.error == "export canceled" && mf.media.numbers_at(other).is_empty()
+        }?
+    }
+}
+
+test "a GIF has the colors and moments of the video, and clear parts when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_gif") { dir =>
+            let p = see_through()
+            let job = exported(p, ExportOptions { path: "$dir/a.gif" })
+            assert job.error == "" && job.notes.len() == 2
+            assert differs("$dir/a.gif", false, 6) == ""
+            let clear = exported(p, ExportOptions { path: "$dir/b.gif", alpha: true })
+            assert clear.error == ""
+            let d = mf.media.VideoDecoder.open("$dir/b.gif", 128, 64)?
+            let got = d.frame_at(0.65)
+            d.close()
+            let .Some(img) = got else { assert false; return }
+            // A pixel is there or not. What the moving block left is clear again.
+            assert near(img, 12, 20, [255, 128, 0, 255], 4) && near(img, 48, 20, [255, 128, 0, 255], 4)
+            assert near(img, 112, 20, [0, 0, 0, 0], 0) && near(img, 20, 57, [0, 0, 0, 0], 0) && near(img, 52, 57, [0, 0, 255, 255], 4)
+            let bytes = std.sys.Fs.read("$dir/b.gif")?
+            assert std.text.from_utf8_lossy(bytes.view_of()).contains("NETSCAPE2.0")
+            // Large projects come out small, and slower.
+            p.settings.width = 1920
+            p.settings.height = 1080
+            p.settings.fps = 60.0
+            assert exported(p, ExportOptions { path: "$dir/c.gif", end: 0.2 }).error == ""
+            let small = mf.media.probe_media("$dir/c.gif")?
+            assert small.width == 640 && small.height == 360
+        }?
+    }
+}
+
+test "an export says which options do not go with its kind of file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_wrong") { dir =>
+            let p = see_through()
+            let wrong = [
+                (ExportOptions { path: "$dir/a.avi" }, ".mp4, .mov, .webm, .gif, .wav, or .png"),
+                (ExportOptions { path: "$dir/a.png" }, "frames/%04d.png"),
+                (ExportOptions { path: "$dir/a.mp4", alpha: true }, "holds no transparency; for transparency write .mov (ProRes 4444), .webm"),
+                (ExportOptions { path: "$dir/a.mov", alpha: true, codec: "prores" }, "prores4444, hevc"),
+                (ExportOptions { path: "$dir/a.mov", codec: "vp9" }, "use one of prores, prores4444, hevc, h264"),
+                (ExportOptions { path: "$dir/a.mov", crf: 20 }, "ProRes has one quality"),
+                (ExportOptions { path: "$dir/a.webm", crf: 64 }, "63 for vp9"),
+                (ExportOptions { path: "$dir/a.mp4", crf: 52 }, "51"),
+                (ExportOptions { path: "$dir/a.gif", crf: 20 }, "leave out crf"),
+                (ExportOptions { path: "$dir/a.gif", fps: 60.0 }, "at most 50 frames"),
+                (ExportOptions { path: "$dir/a.gif", lufs: .Some(-14.0) }, "holds no sound"),
+                (ExportOptions { path: "$dir/a.wav", alpha: true }, "leave out alpha"),
+                (ExportOptions { path: "$dir/a.wav", width: 640 }, "leave out width"),
+            ]
+            for (o, words) in wrong {
+                let path = o.path.clone()
+                let job = exported(p, o.clone())
+                assert "$path: ${job.error.contains(words)}: ${job.error}" == "$path: true: ${job.error}"
+                assert (try std.sys.Fs.stat(path)).err() is .Some(_)
+            }
+            p.settings.background = mf.core.Color { r: 1.0 }
+            let job = exported(p, ExportOptions { path: "$dir/a.mov", alpha: true })
+            assert job.error.contains("background is #ff0000") && job.error.contains("background = 'none'")
+        }?
+    }
+}
+
+test "a checkerboard shows through what is clear and leaves the rest" {
+    let img = mf.render.Image.new(16, 8)
+    for x in 0i64..16 {
+        let i = img.at(x, 0)
+        if x < 4 { for c in 0..4u64 { img.px[i + c] = 255 } }
+        // Half of white, premultiplied.
+        if x >= 8 && x < 12 { for c in 0..4u64 { img.px[i + c] = 128 } }
+    }
+    mf.render.over_checkerboard(mut img)
+    assert near(img, 1, 0, [255, 255, 255, 255], 0) && near(img, 5, 0, [204, 204, 204, 255], 0)
+    assert near(img, 9, 0, [204, 204, 204, 255], 1) && near(img, 13, 0, [153, 153, 153, 255], 0)
+}

@@ -50,6 +50,8 @@ dav1d_url=https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.t
 dav1d_sum=afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9
 libvpx_url=https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
 libvpx_sum=1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a
+libopus_url=https://downloads.xiph.org/releases/opus/opus-1.6.1.tar.gz
+libopus_sum=6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 luajit_url=https://github.com/LuaJIT/LuaJIT/archive/b82d612fe6d4d9901e63cb9fb9d7ddd201b03180.tar.gz
 luajit_sum=f3d3ac2702e8fac5e7db30d8ac8092e5180113f769d6f5ae0ac88d1f79c2ae9e
 freetype_url=https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz
@@ -113,19 +115,25 @@ build_dav1d() {
   ninja -C out -j "$jobs" install
 }
 
-# Only for VP8 and VP9 with alpha; FFmpeg decodes the others itself.
+# Decodes VP8 and VP9 with alpha, the others being FFmpeg's own, and writes the VP9 of .webm exports.
 build_libvpx() {
   mkdir out
   cd out
   ../configure --prefix=/usr/local --target=arm64-darwin22-gcc --enable-pic --enable-vp9-highbitdepth \
-    --enable-runtime-cpu-detect --disable-vp8-encoder --disable-vp9-encoder --disable-examples --disable-tools \
+    --enable-runtime-cpu-detect --disable-vp8-encoder --disable-examples --disable-tools \
     --disable-docs --disable-unit-tests
   make -j"$jobs" install DESTDIR="$PWD/installed"
   cp -R installed/usr/local/ "$prefix/"
   sed -i '' "s|^prefix=.*|prefix=$prefix|" "$prefix/lib/pkgconfig/vpx.pc"
 }
 
-# Exports are 8-bit 4:2:0.
+# Writes the sound of .webm exports; FFmpeg decodes Opus itself.
+build_libopus() {
+  ./configure --prefix="$prefix" --disable-shared --enable-static --with-pic --disable-doc --disable-extra-programs
+  make -j"$jobs" install
+}
+
+# Its exports are 8-bit 4:2:0.
 build_x264() {
   ./configure --prefix="$prefix" --enable-static --enable-pic --disable-cli --bit-depth=8 --chroma-format=420
   make -j"$jobs" install-lib-static
@@ -158,21 +166,34 @@ ffmpeg_demuxers=(
   image_png_pipe image_ppm_pipe image_psd_pipe image_qoi_pipe image_sgi_pipe image_tiff_pipe image_webp_pipe
 )
 
+# What exports are written with. meshframe writes PNG and GIF itself.
+ffmpeg_encoders=(
+  h264_videotoolbox hevc_videotoolbox mpeg4 prores_videotoolbox prores_ks libvpx_vp9
+  aac aac_at libopus pcm_s24le
+)
+ffmpeg_muxers=(mp4 mov webm)
+
 build_ffmpeg() {
-  local decoders demuxers known name extra=()
+  local decoders demuxers encoders muxers known name extra=()
   # configure only warns about a name it does not know.
   known=" $(./configure --list-decoders | tr -s '[:space:]' ' ') $(./configure --list-demuxers | tr -s '[:space:]' ' ') "
   for name in "${ffmpeg_decoders[@]}" "${ffmpeg_demuxers[@]}"; do
     [[ "$known" == *" $name "* ]] || { echo "FFmpeg has no $name"; return 1; }
   done
+  known=" $(./configure --list-encoders | tr -s '[:space:]' ' ') $(./configure --list-muxers | tr -s '[:space:]' ' ') "
+  for name in "${ffmpeg_encoders[@]}" "${ffmpeg_muxers[@]}"; do
+    [[ "$known" == *" $name "* ]] || { echo "FFmpeg does not write $name"; return 1; }
+  done
   decoders="$(IFS=,; echo "${ffmpeg_decoders[*]}")"
   demuxers="$(IFS=,; echo "${ffmpeg_demuxers[*]}")"
+  encoders="$(IFS=,; echo "${ffmpeg_encoders[*]}")"
+  muxers="$(IFS=,; echo "${ffmpeg_muxers[*]}")"
   if (( gpl )); then extra=(--enable-gpl --enable-libx264 --enable-encoder=libx264); fi
   ./configure --prefix="$prefix" --cc="$CC" --pkg-config-flags=--static --enable-static --disable-shared --enable-pic \
     --disable-autodetect --disable-programs --disable-doc --disable-avdevice --disable-network --disable-debug \
-    --enable-zlib --enable-videotoolbox --enable-audiotoolbox --enable-libdav1d --enable-libvpx \
+    --enable-zlib --enable-videotoolbox --enable-audiotoolbox --enable-libdav1d --enable-libvpx --enable-libopus \
     --disable-everything --enable-protocol=file --enable-decoder="$decoders" --enable-demuxer="$demuxers" \
-    --enable-parsers --enable-muxer=mp4 --enable-encoder=h264_videotoolbox,mpeg4,aac,aac_at \
+    --enable-parsers --enable-muxer="$muxers" --enable-encoder="$encoders" \
     --enable-filter=abuffer,abuffersink,aresample,aformat,arnndn ${extra[@]+"${extra[@]}"}
   make -j"$jobs" install
 }
@@ -189,7 +210,7 @@ plan() {
   key="$(
     { echo "$work ${!sum} $MACOSX_DEPLOYMENT_TARGET $compiler ${uses[*]-}"
       declare -f "build_$name"
-      if [[ "$name" == ffmpeg ]]; then echo "$gpl ${ffmpeg_decoders[*]} ${ffmpeg_demuxers[*]}"; fi
+      if [[ "$name" == ffmpeg ]]; then echo "$gpl ${ffmpeg_decoders[*]} ${ffmpeg_demuxers[*]} ${ffmpeg_encoders[*]} ${ffmpeg_muxers[*]}"; fi
     } | shasum -a 256 | cut -c1-12
   )"
   eval "dir_$name=\$work/deps/$name-$key"
@@ -228,11 +249,12 @@ plan libpng
 plan freetype libpng brotli
 plan dav1d
 plan libvpx
+plan libopus
 if (( gpl )); then
   plan x264
-  plan ffmpeg dav1d libvpx x264
+  plan ffmpeg dav1d libvpx libopus x264
 else
-  plan ffmpeg dav1d libvpx
+  plan ffmpeg dav1d libvpx libopus
 fi
 
 # The system's zlib, which comes without a file for pkg-config.
@@ -242,7 +264,7 @@ printf '%s\n' "Name: zlib" "Description: zlib" "Version: 1.2.12" "Libs: -lz" > "
 all=$jobs
 jobs=$(( all > 3 ? all / 3 : 1 ))
 ( build luajit; build brotli; build libpng; build freetype ) & first=$!
-( build libvpx ) & second=$!
+( build libvpx; build libopus ) & second=$!
 ( build dav1d; if (( gpl )); then build x264; fi ) & third=$!
 failed=0
 for job in $first $second $third; do wait "$job" || failed=1; done
@@ -265,7 +287,7 @@ for name in "${libraries[@]}"; do
   cp "${!dir}"/lib/*.a "$package/deps/lib/"
 done
 
-libs='"dav1d", "vpx", "png16", "brotlidec", "z", "hvf"'
+libs='"dav1d", "vpx", "opus", "png16", "brotlidec", "z", "hvf"'
 if (( gpl )); then libs="\"x264\", $libs"; fi
 frameworks='"AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"'
 awk -v libs="$libs" -v frameworks="$frameworks" '
@@ -325,6 +347,7 @@ license() {
   license brotli LICENSE
   license dav1d COPYING
   license libvpx LICENSE PATENTS
+  license libopus COPYING
   printf '\n%s\n\nblood\nhttps://github.com/anomalyco/blood\n' "$(printf '=%.0s' {1..80})"
   for file in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do printf '\n'; cat "$toolchain/$file"; done
 } > "$out/licenses.txt"
