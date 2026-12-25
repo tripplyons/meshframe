@@ -1,0 +1,160 @@
+/// mf.shader in scripts: every place where a shader works, the same picture on both paths, and errors.
+namespace mf.session
+
+priv const SHADED: str = r##"
+mf.project{width = 320, height = 180, fps = 10}
+mf.theme('mono', {accent = '#f40'})
+mf.shader('shift', {by = {0, 0}, tint = 'accent', amount = 0, margin = function(o) return math.abs(o.by[1]) + math.abs(o.by[2]) end}, [[
+  float4 pixel(float2 p) { float4 c = src(p - by); return mix(c, tint * c.a, amount); }
+]])
+mf.shader('checks', {gap = 10, a = '#0a0', b = '#00f'}, [[
+  vec4 pixel(vec2 p) { return mod(floor(p.x / gap) + floor(p.y / gap), 2.0) < 1.0 ? a : b; }
+]])
+mf.shader('bend', {far = 0, margin = 10}, "float4 pixel(float2 p) { return src(p + float2(map(p).r * far, 0)); }")
+mf.shader('slide', {duration = 1, ease = 'linear', edge = '#fff'}, [[
+  float4 pixel(float2 p) { return p.x < size.x * u ? to(p) : from(p); }
+]])
+mf.shader('clock', {}, "float4 pixel(float2 p) { return float4(fract(time), since, 0, 1); }")
+mf.effect('twice', {by = 0}, function(o) return {{type = 'shift', by = {o.by, 0}}, {type = 'shift', by = {o.by, 0}}} end)
+local function scene(o, fn) o.duration, o.color, o.camera = 1, '#000', false; mf.scene(o, fn) end
+local function box(s, o) o.w, o.h, o.fill = 20, 20, '#fff'; return s:rect(o) end
+-- 0: elements, groups, chains, branches and mix.
+scene({}, function(s)
+  box(s, {x = -100, y = -50, effects = {{type = 'shift', by = {30, 0}, amount = 1}}})
+  box(s, {x = 0, y = -50, effects = {{type = 'shift', by = function() return {0, t * 40} end}}})
+  s:group({x = -100, y = 50, effects = {{type = 'shift', by = {40, 0}, tint = '#0f0', amount = function() return 1 end}}}, function(g) box(g, {}) end)
+  box(s, {x = 0, y = 50, effects = {{type = 'twice', by = 15}}})
+  box(s, {x = 100, y = -50, effects = {{type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'shift', by = {0, 30}}}}}})
+  box(s, {x = 100, y = 50, effects = {{type = 'shift', amount = 1, tint = '#000', mix = 0.5}}})
+end)
+-- 1: drawings, pictures and an adjustment.
+scene({background = {'checks', gap = 40}}, function(s)
+  s:shader('checks', {x = -100, y = -40, w = 40, h = 40, a = '#fff', b = '#fff'})
+  s:draw(function(g)
+    g:shader('checks', 200, 20, 60, 30, {gap = 100, a = '#f00'})
+    g:at(200, 100, {scale = 2}, function() g:shader('checks', 0, 0, 20, 20, {a = '#fff', b = '#f00'}) end)
+    g:effects({{type = 'shift', by = {0, 30}}}, function() g:rect(20, 100, 20, 20, '#ff0') end)
+  end)
+end)
+scene({}, function(s)
+  box(s, {})
+  s:adjust({{type = 'shift', by = {50, 0}}})
+end)
+-- 3: a map, then a transition over the scene before.
+scene({}, function(s)
+  box(s, {effects = {{type = 'blur', radius = 0}, {type = 'bend', far = 10, map = function(m) m:draw(function(g) g:clear('#fff') end) end}}})
+end)
+scene({color = '#fff', transition = 'slide'}, function(s) s:rect{w = 400, h = 200, fill = '#08f'} end)
+-- 5: a whole scene, and the time.
+scene({effects = {{type = 'shift', by = {60, 0}}}}, function(s)
+  box(s, {})
+  s:shader('clock', {x = 20, w = 20, h = 20, at = 0.2})
+end)
+"##
+
+priv fn near(img: mf.render.Image, x: i64, y: i64, color: [u8; 3]) -> bool {
+    let i = img.at(x, y)
+    for c in 0..3u64 { if (img.px[i + c].to_i64() - color[c].to_i64()).abs() > 3 { return false } }
+    true
+}
+
+test "shaders work wherever effects, transitions and pictures do, and the same on both paths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let r = build_text(mut s, SHADED)
+        assert r.text_or("error", "") == ""
+        // Without Metal there is one error, and pictures stay as they are.
+        if !s.evaluator.programs.ready() {
+            assert own(own(r.get("result")).get("errors")).dump().contains("need a GPU with Metal")
+            s.close()
+            return
+        }
+        assert own(own(r.get("result")).get("errors")).dump() == "[]"
+        let white: [u8; 3] = [255, 255, 255]
+        let black: [u8; 3] = [0, 0, 0]
+        let accent: [u8; 3] = [255, 68, 0]
+        let a = s.render_frame(0.5, 320, 180)
+        assert near(a, 90, 40, accent) && near(a, 60, 40, black)
+        assert near(a, 160, 60, white) && near(a, 160, 32, black)
+        assert near(a, 100, 140, [0, 255, 0]) && near(a, 60, 140, black)
+        assert near(a, 190, 140, white) && near(a, 160, 140, black)
+        assert near(a, 260, 40, white) && near(a, 260, 70, white)
+        assert near(a, 260, 140, [127, 127, 127])
+        assert same_on_gpu(mut s, 0.5, a)
+        let b = s.render_frame(1.5, 320, 180)
+        assert near(b, 60, 50, white) && near(b, 230, 35, [255, 0, 0])
+        assert near(b, 205, 105, white) && near(b, 225, 105, [255, 0, 0]) && near(b, 30, 140, [255, 255, 0]) && !near(b, 30, 110, [255, 255, 0])
+        assert same_on_gpu(mut s, 1.5, b)
+        let c = s.render_frame(2.3, 320, 180)
+        assert near(c, 210, 90, white) && near(c, 160, 90, black)
+        assert same_on_gpu(mut s, 2.3, c)
+        let d = s.render_frame(3.3, 320, 180)
+        assert near(d, 145, 90, white) && near(d, 165, 90, black)
+        // Halfway, and at half the size too.
+        let e = s.render_frame(4.0, 320, 180)
+        assert near(e, 156, 20, [0, 136, 255]) && near(e, 164, 20, black)
+        assert same_on_gpu(mut s, 4.0, e)
+        let half = s.render_frame(4.0, 160, 90)
+        assert near(half, 77, 10, [0, 136, 255]) && near(half, 83, 10, black)
+        let f = s.render_frame(5.7, 320, 180)
+        assert near(f, 220, 90, white) && near(f, 160, 90, black)
+        // The project's seconds, and those since the element came.
+        assert near(f, 240, 90, [178, 127, 0])
+        assert same_on_gpu(mut s, 5.7, f)
+        s.close()
+    }
+}
+
+test "a script hears what is wrong with its shaders" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let head = "mf.shader('ink', {amount = 1, tint = 'accent', at = {0, 0}}, 'float4 pixel(float2 p) { return src(p + at) * amount * tint; }')\nmf.shader('spots', {gap = 9}, 'float4 pixel(float2 p) { return float4(fract(p / gap), 0, 1); }')\nmf.shader('cross', {edge = 1}, 'float4 pixel(float2 p) { return mix(from(p), to(p), u); }')\n"
+        let scene = "mf.scene({duration = 1}, function(s) BODY end)"
+        let metal = s.evaluator.programs.ready()
+        for x in [
+            ("s:rect{w = 9, effects = {{type = 'ink', amont = 1}}}", "line 4: effects[1] 'ink' has no setting 'amont'; use amount, at, tint, margin"),
+            ("s:rect{w = 9, effects = {{type = 'ink', amount = 'x'}}}", "'ink' needs a number for amount, not 'x'"),
+            ("s:rect{w = 9, effects = {{type = 'ink', at = 4}}}", "'ink' needs a point {x, y} for at, not 4"),
+            ("s:rect{w = 9, effects = {{type = 'ink', tint = function() return 'acent' end}}}", "'ink' needs a color for tint, not 'acent'"),
+            ("s:rect{w = 9, effects = {'cross'}}", "use it as transition = {'cross'}"),
+            ("s:rect{w = 9, effects = {{type = 'ink', map = function() end}}}", "takes no map"),
+            ("s:shader('ink')", "'ink' changes a picture"),
+            ("s:shader('dot')", "no shader 'dot'; there is spots"),
+            ("s:shader('spots', {gab = 1})", "has no setting 'gab'; use gap, margin"),
+            ("s:background{'spots', gab = 1}", "has no setting 'gab'; use gap, margin, strength"),
+            ("s:draw(function(g) g:shader('spots', 0, 0) end)", "write g:shader('spots', x, y, w, h, {...})"),
+            ("s:draw(function(g) g:at(0, 0, {turn = 5}, function() g:shader('spots', 0, 0, 9, 9) end) end)", "cannot be turned"),
+        ] {
+            let r = build_text(mut s, "$head${scene.replace("BODY", x.0)}")
+            let errors = own(own(r.get("result")).get("errors")).dump()
+            assert "${x.0} ${errors.contains(x.1)} $errors" == "${x.0} true $errors"
+        }
+        for x in [
+            ("mf.shader('blur', {}, 'x')", "'blur' is an effect already"),
+            ("mf.shader('push', {}, 'float4 pixel(float2 p) { return from(p); }')", "'push' is a transition already"),
+            ("mf.shader('stars', {}, 'x')", "'stars' is a background already"),
+            ("mf.shader('ink', {}, 'x')", "'ink' is a shader already"),
+            ("mf.effect('ink', {}, function() return {} end)", "effect 'ink' is a shader already"),
+            ("mf.shader('a', {b = 'nope'}, 'x')", "'nope' is not a color"),
+            ("mf.shader('a', {}, 'float4 pixel(float2 p) { return from(p) + src(p); }')", "cannot also read src(p)"),
+            ("mf.scene({duration = 1}, function() end)\nmf.scene({duration = 1, transition = {'cross', egde = 2}}, function() end)", "'cross' has no option 'egde'; use duration, ease, sound, gain, edge"),
+        ] {
+            let r = build_text(mut s, "$head${x.0}")
+            let errors = own(own(r.get("result")).get("errors")).dump()
+            assert "${x.0} ${errors.contains(x.1)} $errors" == "${x.0} true $errors"
+        }
+        if !metal {
+            s.close()
+            return
+        }
+        // Nothing uses these, and they are still checked, with the line of the script.
+        let r = build_text(mut s, "$head\nmf.shader('bad', {}, [[\n  float4 pixel(float2 p) {\n    return src(q);\n  }\n]])\nmf.scene({duration = 1}, function(s) s:rect{w = 9} end)")
+        assert own(own(r.get("result")).get("errors")).dump().contains("line 7: shader 'bad': use of undeclared identifier 'q'")
+        // One that never ends leaves its picture and does not take the machine with it.
+        let stuck = build_text(mut s, "mf.shader('stuck', {}, 'float4 pixel(float2 p) { while (true) { p += 1; } return src(p); }')\nmf.scene({duration = 1, color = '#000'}, function(s) s:rect{w = 90, h = 90, fill = '#fff', effects = {'stuck'}} end)")
+        assert own(own(stuck.get("result")).get("errors")).dump().contains("line 1: shader 'stuck': a loop goes on without an end")
+        let img = s.render_frame(0.5, 192, 108)
+        assert near(img, 96, 54, [255, 255, 255])
+        s.close()
+    }
+}

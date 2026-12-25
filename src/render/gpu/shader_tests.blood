@@ -1,0 +1,165 @@
+namespace mf.render
+
+priv fn numbers(names: [str]) -> Vec<(str, ShaderKind)> { [(n.clone(), ShaderKind.Number) for n in names] }
+
+/// What a shader gets besides the image.
+priv struct Given {
+    settings: Vec<(str, ShaderKind)> = []
+    values: Vec<f32> = []
+    transition: bool = false
+    maps: Vec<Image> = []
+    unit: f64 = 1.0
+}
+
+/// What a shader makes of an image.
+priv fn shaded(mut g: Programs, body: str, img: Image, o: Given = Given {}) -> Image needs { mf.native.Shaders } fails { ShaderProblem } {
+    let p = g.compile(write_shader(ShaderSource { settings: o.settings.clone(), body: body.clone(), transition: o.transition })?)?
+    let out = img.clone()
+    let step = ShaderStep {
+        program: p, box: PixelBox { w: img.w.to_f64(), h: img.h.to_f64() }, unit: o.unit, time: 3.0, since: 1.5, u: 0.25, fps: 30.0, values: o.values.clone(), map: if o.maps.is_empty() { .None } else { .Some(0) }
+    }
+    run_shader(mut out, step, o.maps)
+    out
+}
+
+/// The line and the text of what is wrong with a shader.
+priv fn problem(mut g: Programs, body: str, settings: Vec<(str, ShaderKind)> = [], transition: bool = false) -> (i64, str) needs { mf.native.Metal, mf.native.Mem } {
+    let made = try { g.compile(write_shader(ShaderSource { settings: settings.clone(), body: body.clone(), transition })?)? } catch { ShaderProblem { line, message } => return (line, message) }
+    let _ = made
+    (0, "nothing")
+}
+
+priv fn spot(img: Image, x: i64, y: i64) -> [u8; 4] {
+    let i = img.at(x, y)
+    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+}
+
+/// Red grows to the right and green downwards.
+priv fn ramp(w: i64, h: i64) -> Image {
+    let img = Image.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = img.at(x, y)
+            img.px[i] = (x * 10).to_u8()
+            img.px[i + 1] = (y * 10).to_u8()
+            img.px[i + 3] = 255
+        }
+    }
+    img
+}
+
+test "a shader reads the picture, the time and its settings" {
+    provide { std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let g = Programs.new()
+        if !g.ready() { return }
+        let img = ramp(16, 8)
+        // Its own pixel is what it was, to the last bit.
+        assert shaded(mut g, "float4 pixel(float2 p) { return src(p); }", img)? == img
+        let left = shaded(mut g, "float4 pixel(float2 p) { return src(p + float2(2, 0)); }", img)?
+        assert spot(left, 3, 4) == [50, 40, 0, 255] && spot(left, 15, 4) == [0, 0, 0, 0]
+        let edge = shaded(mut g, "float4 pixel(float2 p) { return srcEdge(p + float2(2, 0)); }", img)?
+        assert spot(edge, 15, 4) == [150, 40, 0, 255]
+        let half = shaded(mut g, "float4 pixel(float2 p) { return src(p + float2(0.5, 0)); }", img)?
+        assert spot(half, 3, 4) == [35, 40, 0, 255]
+        // Twice the pixels for each of the project's: the same place holds the same.
+        let large = shaded(mut g, "float4 pixel(float2 p) { return float4(p.x / 100, size.x / 100, time / 10, 1); }", ramp(16, 8), Given { unit: 2.0 })?
+        assert spot(large, 9, 0) == [12, 20, 77, 255]
+        let all = shaded(mut g, "float4 pixel(float2 p) { return float4(amount, at.y / 10, since / 10, 1) * tint.a; }", img, Given { settings: [("amount", ShaderKind.Number), ("tint", ShaderKind.Color), ("at", ShaderKind.Point)], values: [0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 5.0, 0.0, 0.0] })?
+        assert spot(all, 2, 2) == [128, 128, 38, 255]
+        // What is no number is clear, and no color is brighter than its alpha.
+        let odd = shaded(mut g, "float4 pixel(float2 p) { return p.x < 8 ? float4(0.0 / (p.y * 0.0)) : float4(9, 0, 0, 0.5); }", img)?
+        assert spot(odd, 2, 2) == [0, 0, 0, 0] && spot(odd, 12, 2) == [128, 0, 0, 128]
+        // The other picture.
+        let mix = shaded(mut g, "float4 pixel(float2 p) { return mix(from(p), to(p), u); }", Image { w: 2, h: 1, px: [0, 200, 0, 255, 0, 200, 0, 255] }, Given { transition: true, maps: [Image { w: 2, h: 1, px: [200, 0, 0, 255, 200, 0, 0, 255] }] })?
+        assert spot(mix, 1, 0) == [150, 50, 0, 255]
+        let none = shaded(mut g, "float4 pixel(float2 p) { return map(p); }", img)?
+        assert spot(none, 1, 0) == [0, 0, 0, 0]
+        g.close()
+    }
+}
+
+test "shaders in GLSL's words give what they say" {
+    provide { std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let g = Programs.new()
+        if !g.ready() { return }
+        let img = ramp(16, 8)
+        // Shadertoy counts from the bottom, so the top row has the highest y.
+        let toy = shaded(mut g, "precision highp float;\nvoid mainImage( out vec4 fragColor, in vec2 fragCoord )\n{\n    vec2 uv = fragCoord.xy / iResolution.xy;\n    fragColor = vec4(uv, iTime / 10., 1.0);\n}", img)?
+        assert spot(toy, 0, 0) == [8, 239, 38, 255] && spot(toy, 0, 7) == [8, 16, 38, 255]
+        assert shaded(mut g, "void mainImage(out vec4 c, in vec2 at) { c = texture(iChannel0, at / iResolution.xy); }", img)? == img
+        let fade = shaded(mut g, "vec4 transition(vec2 uv) { return mix(getFromColor(uv), getToColor(uv), progress); }", Image { w: 1, h: 1, px: [0, 200, 0, 255] }, Given { transition: true, maps: [Image { w: 1, h: 1, px: [200, 0, 0, 255] }] })?
+        assert spot(fade, 0, 0) == [150, 50, 0, 255]
+        // Each of these is white where it is right.
+        let right: Vec<str> = [
+            "vec4 pixel(vec2 p) { vec3 v = vec3(1.0, 2.0, 3.0); v.xy *= mat2(0.0, 1.0, 1.0, 0.0); return vec4(all(equal(v, vec3(2.0, 1.0, 3.0)))); }",
+            "vec4 pixel(vec2 p) { return vec4(mod(-1.0, 3.0) == 2.0 && fract(1.25) == 0.25 && atan(1.0, 0.0) > 1.5); }",
+            "vec4 pixel(vec2 p) { vec4 v = vec4(1., 2., 3., 4.); return vec4(all(equal(v.st, vec2(1., 2.))) && v.stpq.w == 4.); }",
+            "struct Hit { float t; vec3 n; };\nHit cast(vec3 o) { return Hit(2.0, o); }\nvec4 pixel(vec2 p) { Hit h = cast(vec3(1.0)); return vec4(h.t * h.n.x == 2.0); }",
+            "const vec3 inks[] = vec3[](vec3(0.0), vec3(1.0), vec3(2.0));\nconst int N = 3;\nvec4 pixel(vec2 p) { float a[N]; for (int i = 0; i < N; i++) a[i] = inks[i].x; return vec4(a[0] + a[1] + a[2] == 3.0); }",
+            "void turn(inout vec2 q, float a) { q = q.yx * a; }\nvoid two(out float a[2]) { a[0] = 1.0; a[1] = 2.0; }\nvec4 pixel(vec2 p) { vec2 q = vec2(1.0, 2.0); turn(q, 2.0); float a[2]; two(a); return vec4(all(equal(q, vec2(4.0, 2.0))) && a[1] == 2.0); }",
+            "float glow = 0.0;\nfloat step2(float x) { glow += 1.0; return x; }\nvec4 pixel(vec2 p) { for (int i = 0; i < 4; i++) step2(1.0); return vec4(glow == 4.0); }",
+            "#define T(x) (x * 2.0)\n#define p2 \\\n  3.0\nvec4 pixel(vec2 p) { return vec4(T(p2) == 6.0); }",
+            // The functions of the body come before the helpers, and may differ only in what they take.
+            "float noise(vec3 q) { return q.x; }\nfloat noise(vec2 q) { return noise(vec3(q, 0.0)); }\nvec4 pixel(vec2 p) { return vec4(noise(vec2(1.0)) == 1.0); }",
+            "float map(vec3 q) { return length(q) - 1.0; }\nvec4 pixel(vec2 p) { return vec4(map(vec3(0.0)) == -1.0); }",
+            "vec4 pixel(vec2 p) { int n = 0; while (true) { n++; if (n > 5) break; } do { n--; } while (n > 3); for (;;) { if (n++ > 8) break; } return vec4(n == 10); }",
+            "/* two\n lines */ vec4 pixel(vec2 p) { // one\n return vec4(1.0); }",
+        ]
+        for body in right {
+            let found = problem(mut g, body)
+            assert found.1 == "nothing"
+            let out = shaded(mut g, body, Image.new(1, 1))?
+            assert body != "" && spot(out, 0, 0) == [255, 255, 255, 255]
+        }
+        g.close()
+    }
+}
+
+test "what is wrong with a shader names its line" {
+    provide { std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let g = Programs.new()
+        if !g.ready() { return }
+        let cases: Vec<(str, i64, str)> = [
+            ("float4 pixel(float2 p) {\n  float a = 1;\n  return fbn(p);\n}", 3, "use of undeclared identifier 'fbn'"),
+            ("/* a\n b */\nfloat4 pixel(float2 p) {\n  for (int i = 0; i < 3; i++) { }\n  return float4(1) }", 5, "expected ';' after return statement"),
+            ("float4 other(float2 p) { return 0; }", 0, "a shader needs float4 pixel(float2 p) { ... }, which returns the color at p"),
+            ("float4 pixel(float2 p) {\n return 1;\n", 1, "this { is never closed"),
+            ("float4 pixel(float2 p) {\n return fwidth(p.x); }", 2, "fwidth needs neighboring pixels"),
+            ("uniform float speed;\nfloat4 pixel(float2 p) { return 1; }", 1, "uniforms are settings here"),
+            ("float4 pixel(float2 p) {\n return texture(tex, p); }", 2, "texture reads iChannel0"),
+            ("float f(float x) {\n return f(x - 1); }\nfloat4 pixel(float2 p) { return f(1); }", 1, "'f' calls itself, which a shader cannot do; use a loop"),
+            ("float f(float x) { return g(x); }\nfloat g(float x) { return f(x); }\nfloat4 pixel(float2 p) { return f(1); }", 1, "'f' calls itself"),
+            ("#define again(x) f(x)\nfloat f(float x) { return again(x); }\nfloat4 pixel(float2 p) { return f(1); }", 0, "'again' calls itself"),
+            ("#include <x>\nfloat4 pixel(float2 p) { return 1; }", 1, "a shader cannot have #include"),
+            ("void f(inout vec2 q) { q *= 2.; }\nvec4 pixel(vec2 p) { vec3 v = vec3(1.);\n f(v.xz); return vec4(v, 1.); }", 3, "an out or inout parameter cannot take a part of a vector"),
+        ]
+        for c in cases {
+            let found = problem(mut g, c.0)
+            assert found.1.starts_with(c.2) && found.0 == c.1
+        }
+        let settings = problem(mut g, "float4 pixel(float2 p) { return length(p); }", numbers(["length"]))
+        assert settings.1 == "the setting 'length' hides the function length(); choose another name for the setting"
+        assert problem(mut g, "float4 pixel(float2 p) { return 1; }", numbers(["time"])).1.starts_with("the name 'time' means something in shaders already")
+        assert problem(mut g, "float4 other(float2 p) { return 1; }", [], true).1.contains("from(p) and to(p) are the scenes")
+        g.close()
+    }
+}
+
+test "a shader without an end stops, and leaves the picture" {
+    provide { std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let g = Programs.new()
+        if !g.ready() { return }
+        let img = ramp(16, 8)
+        let endless: Vec<(str, u32)> = [
+            ("float4 pixel(float2 p) { float v = 0; while (true) v += sin(v + p.x); return v; }", 1),
+            ("float4 pixel(float2 p) { float v = 0; for (int i = 0; i < 9; i--) { for (;;) v += cos(v); } return v; }", 1),
+            ("float f(float2 q) { return f(float3(q, 1)); }\nfloat f(float3 q) { return f(q.xy); }\nfloat4 pixel(float2 p) { return f(p); }", 3),
+        ]
+        for c in endless {
+            assert shaded(mut g, c.0, img)? == img
+            let p = g.compile(write_shader(ShaderSource { settings: [], body: c.0.clone() })?)?
+            assert fault_of(p) == c.1
+        }
+        g.close()
+    }
+}

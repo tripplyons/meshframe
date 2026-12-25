@@ -28,12 +28,15 @@ fn FrameRenderer.draw_matte(mut r: FrameRenderer, mut e: Evaluator, mut cache: m
 
 /// Draws the maps of a clip's effects for a w x h layer that sits at `at` on a canvas like `dst`. A map
 /// is in the space of what is around the clip, as a matte is.
-fn FrameRenderer.draw_maps(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, dst: Canvas, w: i64, h: i64, at: mf.render.Placement, on_gpu: bool, t: f64, unit: f64) -> Vec<Canvas> needs { mf.native.Machine } {
+fn FrameRenderer.draw_maps(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, mut dst: Canvas, w: i64, h: i64, at: mf.render.Placement, on_gpu: bool, t: f64, unit: f64) -> Vec<Canvas> needs { mf.native.Machine } {
     let maps: Vec<Canvas> = []
     for fx in c.effects {
         if !has_map(mut e, fx) { continue }
         let out = r.canvas(w, h, on_gpu)
-        if e.map_of(fx.0) is .Some(id) {
+        if e.text(fx.0, "map") == BELOW {
+            r.finish_background(mut dst.image)
+            r.lay_map(mut out, dst, at)
+        } else if e.map_of(fx.0) is .Some(id) {
             let key = "clip:${c.id}:map"
             if r.mattes.contains(id) || id == c.id {
                 e.report_runtime_error(key, "the map of its ${fx.1} holds the clip itself")
@@ -45,40 +48,48 @@ fn FrameRenderer.draw_maps(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf
                 r.draw_clip(mut e, mut cache, mut drawn, id, t, unit, false)
                 let _ = try r.mattes.pop()
                 r.fill_pending = waiting
-                // The canvas as it lies from the layer.
-                let cs = at.rotation.cos()
-                let sn = at.rotation.sin()
-                let dx = dst.w.to_f64() / 2.0 - at.cx
-                let dy = dst.h.to_f64() / 2.0 - at.cy
-                let left = at.cx - w.to_f64() / 2.0
-                let top = at.cy - h.to_f64() / 2.0
-                let part = mf.render.Bounds { x0: left.to_i64(), y0: top.to_i64(), x1: left.to_i64() + w, y1: top.to_i64() + h }
-                let back = mf.render.Placement {
-                    cx: w.to_f64() / 2.0 + (dx * cs + dy * sn) / at.sx, cy: h.to_f64() / 2.0 + (dy * cs - dx * sn) / at.sy
-                    sx: 1.0 / at.sx, sy: 1.0 / at.sy, rotation: 0.0 - at.rotation
-                }
-                let exact = at.rotation == 0.0 && at.sx == 1.0 && at.sy == 1.0 && left == left.floor() && top == top.floor()
-                if out.surface is .Some(on) {
-                    if drawn.surface is .Some(s) {
-                        if exact {
-                            r.gpu.retire(on)
-                            out.surface = .Some(r.gpu.cut_out(s, part))
-                        } else {
-                            r.gpu.draw_layer(on, s, back, 1.0, .Normal)
-                        }
-                        r.gpu.retire(s)
-                    }
-                } else if exact {
-                    // This also has no edge where the frame ends.
-                    out.image = mf.render.cut_out(drawn.image, part)
-                } else {
-                    mf.render.draw_layer(mut out.image, drawn.image, back, 1.0, .Normal)
-                }
+                r.lay_map(mut out, drawn, at)
+                if drawn.surface is .Some(s) { r.gpu.retire(s) }
             }
         }
         maps.push(out)
     }
     maps
+}
+
+/// Puts a canvas on a map of a layer that sits at `at` on that canvas.
+priv fn FrameRenderer.lay_map(mut r: FrameRenderer, mut out: Canvas, from: Canvas, at: mf.render.Placement) needs { mf.native.Machine } {
+    if at.sx == 0.0 || at.sy == 0.0 { return }
+    let w = out.w
+    let h = out.h
+    // The canvas as it lies from the layer.
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    let dx = from.w.to_f64() / 2.0 - at.cx
+    let dy = from.h.to_f64() / 2.0 - at.cy
+    let left = at.cx - w.to_f64() / 2.0
+    let top = at.cy - h.to_f64() / 2.0
+    let part = mf.render.Bounds { x0: left.to_i64(), y0: top.to_i64(), x1: left.to_i64() + w, y1: top.to_i64() + h }
+    let back = mf.render.Placement {
+        cx: w.to_f64() / 2.0 + (dx * cs + dy * sn) / at.sx, cy: h.to_f64() / 2.0 + (dy * cs - dx * sn) / at.sy
+        sx: 1.0 / at.sx, sy: 1.0 / at.sy, rotation: 0.0 - at.rotation
+    }
+    let exact = at.rotation == 0.0 && at.sx == 1.0 && at.sy == 1.0 && left == left.floor() && top == top.floor()
+    if out.surface is .Some(on) {
+        if from.surface is .Some(s) {
+            if exact {
+                r.gpu.retire(on)
+                out.surface = .Some(r.gpu.cut_out(s, part))
+            } else {
+                r.gpu.draw_layer(on, s, back, 1.0, .Normal)
+            }
+        }
+    } else if exact {
+        // This also has no edge where the frame ends.
+        out.image = mf.render.cut_out(from.image, part)
+    } else {
+        mf.render.draw_layer(mut out.image, from.image, back, 1.0, .Normal)
+    }
 }
 
 /// Puts `over` on a canvas, through a matte of the canvas's size if there is one, and is done with
@@ -265,7 +276,7 @@ fn FrameRenderer.draw_whole(mut r: FrameRenderer, mut e: Evaluator, mut cache: m
         if maps_in(mut e, c) {
             let .Some(spot) = r.spot_of(mut e, id, layer.offset_x / unit, layer.offset_y / unit) else { return }
             let there = on_gpu && all_supported(plan.steps)
-            maps = r.draw_maps(mut e, mut cache, c, dst, layer.w + 2 * plan.margin, layer.h + 2 * plan.margin, placed(dst, layer, spot, unit), there, t, unit)
+            maps = r.draw_maps(mut e, mut cache, c, mut dst, layer.w + 2 * plan.margin, layer.h + 2 * plan.margin, placed(dst, layer, spot, unit), there, t, unit)
         }
         let part: Option<mf.render.Bounds> = if whole || !on_gpu || plan.steps.is_empty() { .None } else { r.shown_part(mut e, dst, id, layer, plan.margin, unit) }
         source = r.draw_content(mut e, mut cache, source, mut layer, plan, maps, unit, on_gpu, part)
@@ -305,7 +316,7 @@ priv fn FrameRenderer.draw_stage(mut r: FrameRenderer, mut e: Evaluator, mut cac
     let maps: Vec<Canvas> = []
     if maps_in(mut e, c) {
         let .Some(spot) = r.spot_of(mut e, c.id, 0.0, 0.0) else { return }
-        maps = r.draw_maps(mut e, mut cache, c, dst, w + 2 * plan.margin, h + 2 * plan.margin, placed(dst, layer, spot, unit), on_gpu, t, unit)
+        maps = r.draw_maps(mut e, mut cache, c, mut dst, w + 2 * plan.margin, h + 2 * plan.margin, placed(dst, layer, spot, unit), on_gpu, t, unit)
     }
     let part: Option<mf.render.Bounds> = if on_gpu { r.shown_part(mut e, dst, c.id, layer, plan.margin, unit) } else { .None }
     r.run_steps(mut layer, plan, maps, part)

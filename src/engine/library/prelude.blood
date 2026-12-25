@@ -282,12 +282,28 @@ function D.add_effect(kind, props)
   end
   specs[kind] = s
 end
+-- What mf.shader declared, by name and in order. Each has the index, props and names of a spec, after
+-- those of the schema.
+D.shaders, D.shader_list = {}, {}
+function D.add_shader(s)
+  s.spec = {index = spec_count + #D.shader_list, props = {}, names = {}}
+  local function add(name, kind) s.spec.props[name] = {index = #s.spec.names, kind = kind}; s.spec.names[#s.spec.names + 1] = name end
+  for _, name in ipairs(s.names) do
+    if s.kinds[name] == 'p' then add(name .. '.x', 'n'); add(name .. '.y', 'n') else add(name, s.kinds[name]) end
+  end
+  add('margin', 'n')
+  if s.transition then add('u', 'n') end
+  if s.map or s.transition then add('map', 't') end
+  D.shader_list[#D.shader_list + 1], D.shaders[s.name] = s, s
+end
 -- Chains with a name, from mf.effect.
 local recipes = {}
+function D.has_effect(name) return specs[name] or recipes[name] end
 function D.clear_effects() recipes = {} end
 function D.effect(name, defaults, fn)
   if type(name) ~= 'string' or name == '' then error("write mf.effect('name', {size = 8}, function(o) return {{type = 'blur', radius = o.size}} end)", 3) end
   if specs[name] then error("effect '" .. name .. "' is built in; choose another name", 3) end
+  if D.shaders[name] then error("effect '" .. name .. "' is a shader already; choose another name", 3) end
   if type(defaults) == 'function' then defaults, fn = {}, defaults end
   if type(defaults) ~= 'table' then error("write mf.effect('name', {size = 8}, function(o) return {{type = 'blur', radius = o.size}} end)", 3) end
   if fn == nil then local list = defaults; defaults, fn = {}, function() return list end end
@@ -378,7 +394,8 @@ local function one_effect(fx, out, depth)
     return
   end
   -- Any effect takes mix and blend, for how its result goes over what came in.
-  local own = recipe and recipe.defaults or spec and spec.props or fx
+  local shader = D.shaders[kind]
+  local own = recipe and recipe.defaults or shader and {} or spec and spec.props or fx
   local wet_mix, wet_blend = fx.mix ~= nil and own.mix == nil, fx.blend ~= nil and own.blend == nil
   local wet = wet_mix or wet_blend
   -- It draws the whole element again, so it is not a step that a branch could hold.
@@ -387,6 +404,15 @@ local function one_effect(fx, out, depth)
   if recipe then
     local why = run_recipe(kind, recipe, fx, out, depth)
     if why then return ': ' .. why end
+  elseif shader then
+    local given = fx
+    if wet then
+      given = {}
+      for k, v in pairs(fx) do if k ~= 'mix' and k ~= 'blend' then given[k] = v end end
+    end
+    local step, why = D.shader_step(shader, given)
+    if not step then return " '" .. kind .. "'" .. why end
+    out[#out + 1] = step
   else
     local step = {type = kind}
     for k, v in pairs(fx) do
@@ -505,7 +531,7 @@ local function open_treated(g, level, what, x, y, scale, seen, blend, list)
   local function add(v) n = n + 1; ops[n] = v end
   for i = 1, #steps do
     local fx = steps[i]
-    local spec = specs[fx.type]
+    local spec = specs[fx.type] or D.shaders[fx.type] and D.shaders[fx.type].spec
     if not spec then error(what .. ": unknown effect '" .. fx.type .. "'; see meshframe-cli schema videoEffects", level) end
     if fx.type == 'trail' then error(what .. ': a trail works in the effects of an element, a group or a scene', level) end
     if fx.enabled ~= false then
@@ -553,6 +579,14 @@ local function treated(g, what, o, list, fn)
   g.__clip, g.__outer = nil, nil
   fn(g)
   g.__m, g.__mid, g.__clip, g.__outer = m, mid, box, outer
+  put(g, 14)
+end
+-- Draws effects that make a picture out of nothing, with a box as their frame.
+function D.draw_framed(g, what, x, y, w, h, seen, list)
+  local m, box, outer = g.__m, g.__clip, g.__outer
+  if m then x, y = map(m, x, y); w, h = w * m[5], h * m[5] end
+  put(g, 17, x, y, x + w, y + h)
+  open_treated(g, 4, what, x + w / 2, y + h / 2, m and m[5] or 1, seen, nil, list)
   put(g, 14)
 end
 function canvas.effects(g, list, o, fn)
@@ -1426,7 +1460,7 @@ local function call_site(level)
   while true do
     local ar = getinfo(level, 'Sl')
     if not ar then break end
-    if ar.currentline > 0 and byte(ar.source) == 61 then
+    if ar.currentline > 0 and byte(ar.source) == 61 and ar.source ~= '=prelude' then
       outer_file, outer_line = ar.source:sub(2), ar.currentline
       if file == '' then file, line = outer_file, outer_line end
     end
@@ -1523,8 +1557,8 @@ function mf.clip(spec)
   return #clips
 end
 
--- Adds effects to a clip that is declared already.
-function D.add_effects(handle, list)
+-- Adds effects to a clip that is declared already, before its effect of the type `before` if there is one.
+function D.add_effects(handle, list, before)
   local clips, parts = pending_or().clips, {}
   local steps, why = D.flat_effects(list)
   if why then error(why, 2) end
@@ -1537,6 +1571,11 @@ function D.add_effects(handle, list)
   local s = clips[handle]
   local at = s:find('],"file":', 1, true)
   local more = concat(parts, ',')
+  local first = before and more ~= '' and s:find('{"type":' .. quote(before) .. ',', 1, true)
+  if first then
+    clips[handle] = s:sub(1, first - 1) .. more .. ',' .. s:sub(first)
+    return
+  end
   if more ~= '' and s:sub(at - 1, at - 1) ~= '[' then more = ',' .. more end
   clips[handle] = s:sub(1, at - 1) .. more .. s:sub(at)
 end
@@ -1658,10 +1697,11 @@ function D.begin_script()
   declared = {signals = {}, generators = {}, synths = {}}
   pending = {signals = {}, generators = {}, synths = {}, clips = {}, settings = {}, imports = {}, rates = {}, voices = {}}
   D.see_through = false
+  D.shaders, D.shader_list = {}, {}
   if D.reset_scenes then D.reset_scenes() end
 end
 -- The rest of mf is Lua written with the functions above, plus D for what scripts do not see.
-D.rgba, D.xpcall = rgba, xpcall
+D.rgba, D.xpcall, D.canvas = rgba, xpcall, canvas
 function D.load_library(text) setfenv(assert(loadstring(text, '@mf')), base)(D) end
 function D.end_script()
   local out = pending
@@ -1680,9 +1720,16 @@ function D.end_script()
   for i, s in ipairs(mf.scenes and mf.scenes() or {}) do
     scenes[i] = '{"name":' .. quote(tostring(s.name)) .. ',"start":' .. format('%.6f', s.start) .. ',"duration":' .. format('%.6f', s.duration) .. ',"line":' .. s.line .. '}'
   end
+  local shaders = {}
+  for i, s in ipairs(D.shader_list) do
+    local kinds = {}
+    for k, n in ipairs(s.names) do kinds[k] = s.kinds[n] end
+    shaders[i] = '{"name":' .. quote(s.name) .. ',"names":' .. names(s.names) .. ',"kinds":' .. names(kinds) .. ',"map":' .. tostring(s.map) .. ',"transition":' .. tostring(s.transition)
+      .. ',"body":' .. quote(s.body) .. ',"file":' .. quote(s.file) .. ',"line":' .. s.line .. '}'
+  end
   return '{"signals":' .. names(out.signals) .. ',"generators":' .. names(out.generators) .. ',"synths":' .. names(out.synths)
     .. ',"imports":' .. names(out.imports) .. ',"rates":' .. names(out.rates) .. ',"settings":' .. settings(out.settings)
-    .. ',"scenes":[' .. concat(scenes, ',') .. '],"clips":[' .. concat(out.clips, ',') .. ']}'
+    .. ',"shaders":[' .. concat(shaders, ',') .. '],"scenes":[' .. concat(scenes, ',') .. '],"clips":[' .. concat(out.clips, ',') .. ']}'
 end
 -- Each loader returns a function number, or nil and the reason.
 function D.load_chunk(text, name)

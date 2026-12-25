@@ -151,7 +151,8 @@ on Linux those scripts only get simple breaks.
 An export draws its frames with Metal on macOS, whatever their size: even a
 short export at 160x90 takes no longer that way, and longer or larger ones use
 much less of the CPU. `frame` and `sheet` use the CPU, on all cores, as does any
-frame the GPU could not finish. Both give the same pixels within rounding,
+frame the GPU could not finish. Scripts' own shaders (`mf.shader`) run on Metal
+in both cases: the CPU hands over that one layer and reads it back. Both give the same pixels within rounding,
 usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion
@@ -164,5 +165,8 @@ while the GPU draws the next and the CPU prepares the one after.
 
 ## Limits of scripts
 
+- A shader stops after 200000 rounds of loops for one pixel, or when the GPU works
+  on it for 15 seconds. Functions that call themselves are refused, since Metal
+  has no limit for those and the GPU would hang.
 - Expressions and signals stop after 0.5 seconds. Generators run compiled and
   have no time limit, so a loop that never ends in one hangs the program.

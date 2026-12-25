@@ -169,7 +169,7 @@ priv fn mix4(src: [u8], i: u64, j: u64, right: u64, c: u64, fu: f32, fv: f32) ->
 }
 
 /// Draws commands on a clear image of their own, then puts that over `dst`.
-fn draw_group(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, opacity: f32, clip: Option<Box4>, s: f32) needs { std.tasks.Tasks, mf.native.Ft } {
+fn draw_group(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, opacity: f32, clip: Option<Box4>, s: f32) needs { std.tasks.Tasks, mf.native.Ft, mf.native.Shaders } {
     if dst.is_empty() || !(opacity > 0.0) { return }
     let .Some(b) = reach_of(mut fonts, cmds, dst.w, dst.h, s).within(clip, s).pixels(dst.w, dst.h) else { return }
     let layer = Image.new(dst.w, dst.h)
@@ -224,6 +224,8 @@ pub struct Treatment {
     pub x: f32 = 0.0
     pub y: f32 = 0.0
     pub scale: f32 = 1.0
+    /// What the effects take as the frame, for a picture with a size of its own.
+    pub frame: Option<Box4> = .None
 }
 
 /// The part of a frame a treatment is drawn on, with its commands moved there and its effects read.
@@ -259,6 +261,8 @@ fn Treatment.stage(t: Treatment, mut fonts: Fonts, w: i64, h: i64, s: f32) -> Op
     let more = room.to_f32()
     let wide = shifted(t.cmds, more / s, more / s)
     let r = reach_of(mut fonts, wide, w + 2 * room, h + 2 * room, s)
+    // The effects fill their own frame.
+    if t.frame is .Some(f) { r = Reach { x0: std.f32.max(0.0, f.x0 * s + more), y0: std.f32.max(0.0, f.y0 * s + more), x1: std.f32.min(w.to_f32() + 2.0 * more, f.x1 * s + more), y1: std.f32.min(h.to_f32() + 2.0 * more, f.y1 * s + more) } }
     if !(r.x0 < r.x1) || !(r.y0 < r.y1) { return .None }
     let fw = w.to_f32()
     let fh = h.to_f32()
@@ -269,12 +273,13 @@ fn Treatment.stage(t: Treatment, mut fonts: Fonts, w: i64, h: i64, s: f32) -> Op
     let y1 = h - stage_side(clamp32(fh - r.y1 + more, 0.0 - far, fh + far), room)
     if x0 >= x1 || y0 >= y1 || x0 >= w || y0 >= h || x1 <= 0 || y1 <= 0 { return .None }
     let box = PixelBox { x: (t.x * s).to_f64() - x0.to_f64() - w.to_f64() / 2.0, y: (t.y * s).to_f64() - y0.to_f64() - h.to_f64() / 2.0, w: w.to_f64(), h: h.to_f64() }
+    if t.frame is .Some(f) { box = PixelBox { x: (f.x0 * s).to_f64() - x0.to_f64(), y: (f.y0 * s).to_f64() - y0.to_f64(), w: ((f.x1 - f.x0) * s).to_f64(), h: ((f.y1 - f.y0) * s).to_f64() } }
     let steps: Vec<EffectStep> = []
     for fx in t.effects { steps.push(effect_step(fx.kind, fx.params, unit, box)) }
     .Some(TreatedStage { x: x0, y: y0, w: x1 - x0, h: y1 - y0, cmds: shifted(t.cmds, 0.0 - x0.to_f32() / s, 0.0 - y0.to_f32() / s), steps })
 }
 
-priv fn draw_treated(mut dst: Image, mut fonts: Fonts, t: Treatment, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft } {
+priv fn draw_treated(mut dst: Image, mut fonts: Fonts, t: Treatment, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft, mf.native.Shaders } {
     if dst.is_empty() || !(t.opacity > 0.0) { return }
     let .Some(r) = t.stage(mut fonts, dst.w, dst.h, s) else { return }
     let layer = Image.new(r.w, r.h)
@@ -376,6 +381,7 @@ fn shifted(cmds: Vec<DrawCmd>, dx: f32, dy: f32) -> Vec<DrawCmd> {
                 r.x += dx
                 r.y += dy
                 if t.clip is .Some(c) { r.clip = .Some(c.shifted(dx, dy)) }
+                if t.frame is .Some(f) { r.frame = .Some(f.shifted(dx, dy)) }
                 .Treated(r)
             }
         })
