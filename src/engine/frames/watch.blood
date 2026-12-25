@@ -1,0 +1,757 @@
+/// What a frame shows of its texts: where each is, how it stands out from what lies around its letters, and
+/// whether something drawn later covers it. `check` asks for this while it draws, so the layers are the
+/// ones that the frame needs anyway.
+namespace mf.engine
+
+/// A text in a frame. Places are in project pixels from the frame's top-left corner.
+pub struct SeenText {
+    pub clip: u64
+    /// Drawn with g:text, and not a text clip.
+    pub drawn: bool
+    pub text: str
+    /// Size of the letters.
+    pub px: f64
+    /// The box around the letters, without shadows and other effects.
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    /// The part of the letters inside the frame.
+    pub in_frame: f64
+    /// Degrees.
+    pub turn: f64
+    pub opacity: f64
+    pub color: mf.core.Color
+    /// An effect of its own moves or hides its pixels, so its place is only about right.
+    pub bent: bool
+    /// Its place in the order that the frame is drawn in, which it shares with `SeenShape`.
+    pub order: u64
+    /// Parts of the text, from left to right and row by row.
+    pub cells: Vec<TextCell>
+    /// The clip that covered it, when the watch looked for that.
+    pub cover: u64
+    priv points: Vec<TextPoint>
+}
+
+/// How a part of a text shows.
+@derive(Copy)
+pub struct TextCell {
+    /// How much of the letters it holds. 0 for none.
+    pub weight: f64 = 0.0
+    /// Something drawn later covers it.
+    pub hidden: bool = false
+    /// It was cut away, or cannot be told.
+    pub gone: bool = false
+    /// Whether `ink` and `back` are known.
+    pub known: bool = false
+    /// The letters' color as it shows, and that around them, 0 to 255.
+    pub ink: [f64; 3] = [0.0; 3]
+    pub back: [f64; 3] = [0.0; 3]
+}
+
+/// A box or an ellipse that a text may sit on.
+@derive(Copy)
+pub struct SeenShape {
+    pub clip: u64
+    pub order: u64
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub ellipse: bool
+}
+
+/// A pixel in a letter, with some just outside it.
+@derive(Copy)
+priv struct TextPoint {
+    x: f64
+    y: f64
+    cell: u64
+    /// How much of the pixel the letter covers.
+    cover: f64
+    near: [(f64, f64); 8]
+    count: u64
+    /// How it differed from those around it when it was drawn, in RGBA.
+    first: [f64; 4]
+}
+
+pub struct TextWatch {
+    /// Whether to look at all.
+    priv on: bool = false
+    pub texts: Vec<SeenText> = []
+    pub shapes: Vec<SeenShape> = []
+    /// Finds out which clip covers a text, too. This looks again after every clip.
+    pub name_covers: bool = false
+    priv order: u64 = 0
+    /// Texts whose canvas is still being drawn on, by index.
+    priv open: Vec<u64> = []
+    /// What the last generator drew.
+    priv cmds: Vec<mf.render.DrawCmd> = []
+}
+
+priv const CELL_COLUMNS: u64 = 8
+priv const CELL_ROWS: u64 = 8
+priv const MOST_POINTS: u64 = 240
+/// Texts of one drawing that are looked at.
+priv const MOST_RUNS: u64 = 80
+/// Two colors this close, in 0 to 255 over all channels, cannot tell whether one is covered.
+priv const FAINT: f64 = 18.0
+
+/// What a chain of effects does to the place of what it changes.
+@derive(Copy, Eq)
+priv enum Moves { Stays, Cuts, Bends }
+
+/// Effects that hide a part of what they change, and those that move its pixels.
+priv const CUTTING: str = "mask matte crop fade"
+priv const BENDING: str = "motion_blur zoom_blur glitch pixelate wave tilt transform repeat displace glass lens ripple twist mirror halftone"
+
+priv fn listed(names: str, kind: str) -> bool {
+    for name in names.split(" ") { if name == kind { return true } }
+    false
+}
+
+/// Effects by kind, with the blend of each merge. What happens on a branch behind the picture does not move it.
+priv fn moves_of(effects: Vec<(str, str)>) -> Moves {
+    let out: Moves = .Stays
+    let depth: i64 = 0
+    for fx in effects {
+        let kind = fx.0
+        if kind == "branch" {
+            depth += 1
+            continue
+        }
+        if kind == "merge" {
+            depth -= 1
+            if fx.1 == "behind" { continue }
+            if fx.1 == "mask" || fx.1 == "cut" || fx.1 == "mask_light" || fx.1 == "cut_light" {
+                if out is .Stays { out = .Cuts }
+            } else {
+                return .Bends
+            }
+            continue
+        }
+        if depth > 0 { continue }
+        if listed(CUTTING, kind) {
+            if out is .Stays { out = .Cuts }
+        } else if listed(BENDING, kind) {
+            return .Bends
+        }
+    }
+    out
+}
+
+priv fn Evaluator.clip_moves(mut e: Evaluator, clip: u64) -> Moves needs { mf.native.Machine } {
+    let .Some(i) = e.project.clip_index(clip) else { return .Stays }
+    let kinds: Vec<(u64, str)> = [(fx.id, fx.kind.clone()) for fx in e.project.clips[i].video_effects if fx.enabled]
+    let list: Vec<(str, str)> = []
+    for fx in kinds {
+        // Letters that are out of focus are on their way.
+        if fx.1 == "blur" && e.effect_params(fx.0, "blur", .Video).num("radius", 4.0) > 3.0 { return .Bends }
+        list.push((fx.1.clone(), if fx.1 == "merge" { e.text(fx.0, "blend") } else { "" }))
+    }
+    moves_of(list)
+}
+
+/// Draws a frame on the CPU as `render` does, and tells what it shows of its texts.
+pub fn FrameRenderer.render_watched(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, t: f64, w: i64, h: i64, name_covers: bool = false) -> (mf.render.Image, TextWatch) needs { mf.native.Machine } {
+    r.watch = TextWatch { on: true, name_covers }
+    let img = r.render(mut e, mut cache, t, w, h)
+    (img, std.mem.replace(mut r.watch, TextWatch {}))
+}
+
+/// Where the texts of one clip are at a time, without drawing the frame.
+pub fn FrameRenderer.texts_of(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, clip: u64, t: f64, w: i64, h: i64) -> Vec<SeenText> needs { mf.native.Machine } {
+    if !e.clip_visible_at(clip, t) { return [] }
+    e.set_time(t)
+    r.stage = .None
+    r.space = .None
+    let watch = TextWatch {}
+    let .Some(c) = FrameRenderer.subject(e, clip) else { return [] }
+    if c.kind is .Generator {
+        let drawn = try e.draw_generator(clip)
+        if move drawn is .Ok(list) { watch.cmds = list }
+    }
+    let none = Canvas { w, h, image: mf.render.Image.new(0, 0), surface: .None, used: mf.render.Bounds {} }
+    r.note(mut e, mut cache, mut watch, none, c, t, w.to_f64() / e.project.settings.width.to_f64())
+    watch.texts
+}
+
+/// Mattes and trails are drawn like clips, and their texts are not there to be read.
+priv fn FrameRenderer.watching(r: FrameRenderer) -> bool { r.watch.on && r.mattes.is_empty() && r.moments.is_empty() }
+
+/// What a drawing says at a time, in the order it is drawn. Leaves out what is faint, bent by an effect, or
+/// repeated as a pattern.
+pub fn drawn_words(mut e: Evaluator, clip: u64, t: f64) -> Vec<str> needs { mf.native.Machine } {
+    e.set_time(t)
+    let out: Vec<str> = []
+    if (try e.draw_generator(clip)).ok() is .Some(cmds) { list_words(cmds, 1.0, mut out) }
+    [w.clone() for w in out if times_in(out, w) < REPEATED]
+}
+
+priv fn times_in(list: Vec<str>, text: str) -> u64 {
+    let n: u64 = 0
+    for x in list { if x == text { n += 1 } }
+    n
+}
+
+/// The effects on a part of a drawing, as `moves_of` takes them.
+priv fn kinds_on(t: mf.render.Treatment) -> Vec<(str, str)> { [(fx.kind.clone(), fx.params.text("blend")) for fx in t.effects] }
+
+priv fn list_words(cmds: Vec<mf.render.DrawCmd>, opacity: f64, mut out: Vec<str>) {
+    for cmd in cmds {
+        match cmd {
+            .Text(t) => if opacity * t.color.a.to_f64() >= 0.3 { out.push(t.text.clone()) }
+            .Group { cmds: inner, opacity: o, .. } => list_words(inner, opacity * o.to_f64(), mut out)
+            .Treated(t) => if !(moves_of(kinds_on(t)) is .Bends) { list_words(t.cmds, opacity * t.opacity.to_f64(), mut out) }
+            _ => ()
+        }
+    }
+}
+
+/// Keeps what a generator drew, for `note`.
+fn FrameRenderer.watch_commands(mut r: FrameRenderer, cmds: Vec<mf.render.DrawCmd>) {
+    if r.watching() { r.watch.cmds = cmds.clone() }
+}
+
+/// How many texts are open, before a clip is drawn.
+fn FrameRenderer.watch_mark(r: FrameRenderer) -> u64 { r.watch.open.len() }
+
+/// Before an adjustment that moves pixels: what is known of the texts so far is all there will be.
+fn FrameRenderer.watch_before(mut r: FrameRenderer, mut e: Evaluator, dst: Canvas, id: u64, first: u64) needs { mf.native.Machine } {
+    if !r.watching() { return }
+    let .Some(i) = e.project.clip_index(id) else { return }
+    if !(e.project.clips[i].kind is .Adjustment) || !(e.clip_moves(id) is .Bends) { return }
+    r.watch_end(dst, first)
+    r.watch.open.truncate(first)
+}
+
+/// After a clip was drawn on `dst`: notes its texts and shapes, and looks at those of a group again, which
+/// are now on this canvas. `first` is where this canvas's texts start, and `mark` this clip's.
+fn FrameRenderer.watch_after(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, dst: Canvas, id: u64, t: f64, unit: f64, first: u64, mark: u64) needs { mf.native.Machine } {
+    if !r.watching() { return }
+    let watch = std.mem.replace(mut r.watch, TextWatch {})
+    if FrameRenderer.subject(e, id) is .Some(c) {
+        if c.kind is .Adjustment {
+            for k in first..watch.open.len() { observe(mut watch.texts[watch.open[k]], dst.image, .Colored) }
+        } else if c.kind is .Group {
+            for k in mark..watch.open.len() { observe(mut watch.texts[watch.open[k]], dst.image, .Laid) }
+        } else {
+            r.note(mut e, mut cache, mut watch, dst, c, t, unit)
+        }
+    }
+    watch.cmds.clear()
+    if watch.name_covers {
+        for k in first..mark {
+            let at = watch.open[k]
+            if watch.texts[at].cover != 0 { continue }
+            judge(mut watch.texts[at], dst.image)
+            if watch.texts[at].hidden_part() >= 0.5 { watch.texts[at].cover = id }
+        }
+    }
+    r.watch = watch
+}
+
+/// Forgets the texts that were drawn on canvases for a transition, which mixes them.
+fn FrameRenderer.watch_forget(mut r: FrameRenderer, mark: u64) { r.watch.open.truncate(mark) }
+
+/// When a canvas is finished: how its texts came out.
+fn FrameRenderer.watch_end(mut r: FrameRenderer, dst: Canvas, first: u64) {
+    if !r.watching() { return }
+    for k in first..r.watch.open.len() {
+        let i = r.watch.open[k]
+        judge(mut r.watch.texts[i], dst.image)
+    }
+}
+
+/// Before a group's canvas goes onto the one around it as a layer: moves the points of its texts there. When
+/// its effects bend the picture, what is known of them stays as it is.
+fn FrameRenderer.watch_lift(mut r: FrameRenderer, mut e: Evaluator, id: u64, w: i64, h: i64, first: u64, at: mf.render.Placement) needs { mf.native.Machine } {
+    if !r.watching() { return }
+    let bends = e.clip_moves(id) is .Bends
+    if bends {
+        r.watch.open.truncate(first)
+        return
+    }
+    let mid = (w.to_f64() / 2.0, h.to_f64() / 2.0)
+    for k in first..r.watch.open.len() {
+        let i = r.watch.open[k]
+        for n in 0..r.watch.texts[i].points.len() {
+            let p = r.watch.texts[i].points[n]
+            let to = onto(at, p.x - mid.0, p.y - mid.1)
+            p.x = to.0
+            p.y = to.1
+            for j in 0..p.count { p.near[j] = onto(at, p.near[j].0 - mid.0, p.near[j].1 - mid.1) }
+            r.watch.texts[i].points[n] = p
+        }
+    }
+}
+
+/// Where a point goes that is (x, y) from a layer's middle.
+priv fn onto(at: mf.render.Placement, x: f64, y: f64) -> (f64, f64) {
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    (at.cx + x * at.sx * cs - y * at.sy * sn, at.cy + x * at.sx * sn + y * at.sy * cs)
+}
+
+/// The letters of a text as pixels, and what is known of it without looking at the frame.
+priv struct Letters {
+    image: mf.render.Image
+    /// The image's middle from the layer's, in pixels of the image.
+    x: f64
+    y: f64
+    text: str
+    size: f64
+    color: mf.core.Color
+    opacity: f64
+    /// Radians, less that of the clip.
+    turn: f64
+    bent: bool
+    /// Whether nothing but the color and opacity decides how it looks.
+    plain: bool
+}
+
+/// Notes the texts and shapes of a clip that was just drawn on `dst`. Without pixels in `dst`, only places.
+priv fn FrameRenderer.note(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut watch: TextWatch, dst: Canvas, c: Subject, t: f64, unit: f64) needs { mf.native.Machine } {
+    if !(c.kind is .Text) && !(c.kind is .Generator) && !(c.kind is .Path) { return }
+    let own = e.clip_moves(c.id)
+    let bent = !(own is .Stays) || e.matte_of(c.id).is_some()
+    if c.kind is .Path {
+        r.note_shape(mut e, mut watch, c.id)
+        return
+    }
+    let detail = r.detail_of(mut e, c)
+    if c.kind is .Text {
+        let made = content(mut e, mut cache, c, t, unit, detail, dst.w, dst.h)
+        if !(made.0 is .Drawn) { return }
+        let layer = made.1
+        let color = e.color(c.id, "color", mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+        let text = e.text(c.id, "text")
+        let size = e.num(c.id, "size", 96.0)
+        let from = layer.shape()
+        let letters = Letters { image: layer.image, x: 0.0, y: 0.0, text, size, color, opacity: color.a.to_f64(), turn: 0.0, bent, plain: false }
+        r.note_letters(mut e, mut watch, dst, c.id, false, letters, from, unit)
+        return
+    }
+    if watch.cmds.is_empty() { return }
+    let sharp = fit_detail(detail, std.num.max(dst.w, dst.h).to_f64())
+    let layer = Layer {
+        w: (dst.w.to_f64() * sharp).round().to_i64(), h: (dst.h.to_f64() * sharp).round().to_i64()
+        image: mf.render.Image.new(0, 0), display_w: dst.w.to_f64(), display_h: dst.h.to_f64()
+    }
+    let cmds = std.mem.replace(mut watch.cmds, [])
+    let runs: Vec<str> = []
+    list_runs(cmds, mut runs)
+    let around = Surround { opacity: 1.0, clip: .None, bent, plain: !bent && mf.render.parse_blend(e.text(c.id, "blend")) is .Normal }
+    let count: u64 = 0
+    r.note_commands(mut e, mut watch, dst, c.id, cmds, runs, around, layer, unit, mut count)
+}
+
+priv fn list_runs(cmds: Vec<mf.render.DrawCmd>, mut out: Vec<str>) {
+    for cmd in cmds {
+        match cmd {
+            .Text(t) => out.push(t.text.clone())
+            .Group { cmds: inner, .. } => list_runs(inner, mut out)
+            .Treated(t) => list_runs(t.cmds, mut out)
+            _ => ()
+        }
+    }
+}
+
+/// What the groups around a command do to it.
+@derive(Copy)
+priv struct Surround {
+    opacity: f64
+    clip: Option<mf.render.Box4>
+    bent: bool
+    plain: bool
+}
+
+priv fn both(a: Option<mf.render.Box4>, b: Option<mf.render.Box4>) -> Option<mf.render.Box4> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(mf.render.Box4 { x0: std.f32.max(x.x0, y.x0), y0: std.f32.max(x.y0, y.y0), x1: std.f32.min(x.x1, y.x1), y1: std.f32.min(x.y1, y.y1) })
+}
+
+/// A text that a drawing repeats is a pattern, and not there to be read.
+priv const REPEATED: u64 = 3
+
+priv fn FrameRenderer.note_commands(mut r: FrameRenderer, mut e: Evaluator, mut watch: TextWatch, dst: Canvas, clip: u64, cmds: Vec<mf.render.DrawCmd>, runs: Vec<str>, around: Surround, layer: Layer, unit: f64, mut count: u64) needs { mf.native.Machine } {
+    let zoom = unit * layer.w.to_f64() / layer.display_w
+    for cmd in cmds {
+        match cmd {
+            .Group { cmds: inner, opacity, clip: box } => {
+                let next = around
+                next.opacity *= opacity.to_f64()
+                next.clip = both(around.clip, box)
+                r.note_commands(mut e, mut watch, dst, clip, inner, runs, next, layer, unit, mut count)
+            }
+            .Treated(t) => {
+                let next = around
+                next.opacity *= t.opacity.to_f64()
+                next.clip = both(around.clip, t.clip)
+                if !(moves_of(kinds_on(t)) is .Stays) { next.bent = true }
+                if !t.effects.is_empty() || !(t.blend is .Normal) { next.plain = false }
+                r.note_commands(mut e, mut watch, dst, clip, t.cmds, runs, next, layer, unit, mut count)
+            }
+            .Text(run) => {
+                if run.text.trim().is_empty() || !(run.size > 0.0) || count >= MOST_RUNS { continue }
+                if times_in(runs, run.text) >= REPEATED { continue }
+                count += 1
+                let s = zoom.to_f32()
+                let reach = mf.render.reach_of(mut e.fonts, [.Text(run.clone())], layer.w, layer.h, s)
+                // Far enough out to tell how much is outside.
+                let x0 = mf.core.clamp(reach.x0.floor().to_f64(), 0.0 - layer.w.to_f64(), 2.0 * layer.w.to_f64()).to_i64() - 2
+                let y0 = mf.core.clamp(reach.y0.floor().to_f64(), 0.0 - layer.h.to_f64(), 2.0 * layer.h.to_f64()).to_i64() - 2
+                let x1 = mf.core.clamp(reach.x1.ceil().to_f64(), 0.0 - layer.w.to_f64(), 2.0 * layer.w.to_f64()).to_i64() + 2
+                let y1 = mf.core.clamp(reach.y1.ceil().to_f64(), 0.0 - layer.h.to_f64(), 2.0 * layer.h.to_f64()).to_i64() + 2
+                if x1 - x0 < 5 || y1 - y0 < 5 { continue }
+                // At whole pixels of the layer, so that the letters fall on its pixels as they did.
+                let image = mf.render.Image.new(x1 - x0, y1 - y0)
+                let solid = run.clone()
+                solid.color.a = 1.0
+                mf.render.draw_list(mut image, mut e.fonts, mf.render.shifted([.Text(solid)], (0 - x0).to_f32() / s, (0 - y0).to_f32() / s), mf.render.Pictures.new(), s)
+                if around.clip is .Some(box) { cut_to(mut image, box.scaled(s), x0, y0) }
+                let letters = Letters {
+                    image, x: (x0 + x1).to_f64() / 2.0 - layer.w.to_f64() / 2.0, y: (y0 + y1).to_f64() / 2.0 - layer.h.to_f64() / 2.0
+                    text: run.text.clone(), size: run.size.to_f64(), color: run.color, opacity: around.opacity * run.color.a.to_f64()
+                    turn: if run.turn is .Some(a) { a.to_f64() } else { 0.0 }, bent: around.bent, plain: around.plain
+                }
+                r.note_letters(mut e, mut watch, dst, clip, true, letters, layer, unit)
+            }
+            .Rect { x, y, w, h, color } => r.note_box(mut e, mut watch, clip, x, y, x + w, y + h, color.a, around)
+            .Round { x, y, w, h, color, .. } => r.note_box(mut e, mut watch, clip, x, y, x + w, y + h, color.a, around)
+            .Circle { x, y, r: radius, color } => r.note_box(mut e, mut watch, clip, x - radius, y - radius, x + radius, y + radius, color.a, around, true)
+            .Figure(f) => if f.p[7] != 0.0 && f.p[5].abs() < 0.01 && f.p[30] <= 2.0 { r.note_box(mut e, mut watch, clip, f.p[0] - f.p[2], f.p[1] - f.p[3], f.p[0] + f.p[2], f.p[1] + f.p[3], std.f32.max(f.p[15], f.p[19]), around) }
+            _ => ()
+        }
+    }
+}
+
+/// Clears what lies outside a box, for an image whose corner is at (x, y).
+priv fn cut_to(mut img: mf.render.Image, box: mf.render.Box4, x: i64, y: i64) {
+    let i: u64 = 0
+    for row in 0..img.h {
+        for col in 0..img.w {
+            let cx = (x + col).to_f32() + 0.5
+            let cy = (y + row).to_f32() + 0.5
+            if cx < box.x0 || cx > box.x1 || cy < box.y0 || cy > box.y1 { for c in 0..4u64 { img.px[i + c] = 0 } }
+            i += 4
+        }
+    }
+}
+
+/// A clip's place in the frame, through all of its parents.
+priv fn FrameRenderer.whole_spot(mut r: FrameRenderer, mut e: Evaluator, id: u64, x: f64, y: f64) -> Option<Spot> needs { mf.native.Machine } {
+    let space = std.mem.replace(mut r.space, .None)
+    let found = r.spot_of(mut e, id, x, y)
+    r.space = space
+    found
+}
+
+/// Whether a turn in radians is about none.
+priv fn upright(turn: f64) -> bool { turn.sin().abs() < 0.035 && turn.cos() > 0.0 }
+
+/// A box of a drawing, in project pixels from the corner of the drawing.
+priv fn FrameRenderer.note_box(mut r: FrameRenderer, mut e: Evaluator, mut watch: TextWatch, clip: u64, x0: f32, y0: f32, x1: f32, y1: f32, alpha: f32, around: Surround, ellipse: bool = false) needs { mf.native.Machine } {
+    if watch.shapes.len() >= 4000 || around.bent || alpha.to_f64() * around.opacity < 0.3 || x1 - x0 < 8.0 || y1 - y0 < 8.0 { return }
+    let b = mf.render.Box4 { x0, y0, x1, y1 }
+    if around.clip is .Some(_) { b = both(around.clip, .Some(b)) ?? b }
+    if b.x1 - b.x0 < 8.0 || b.y1 - b.y0 < 8.0 { return }
+    let st = e.project.settings
+    let half = (st.width.to_f64() / 2.0, st.height.to_f64() / 2.0)
+    let .Some(spot) = r.whole_spot(mut e, clip, (b.x0 + b.x1).to_f64() / 2.0 - half.0, (b.y0 + b.y1).to_f64() / 2.0 - half.1) else { return }
+    push_shape(mut watch, clip, spot, half, (b.x1 - b.x0).to_f64(), (b.y1 - b.y0).to_f64(), ellipse)
+}
+
+priv fn push_shape(mut watch: TextWatch, clip: u64, spot: Spot, half: (f64, f64), w: f64, h: f64, ellipse: bool = false) {
+    if !upright(spot.rotation) || spot.opacity < 0.3 { return }
+    let rx = w * spot.scale.abs() / 2.0
+    let ry = h * spot.scale.abs() / 2.0
+    watch.order += 1
+    watch.shapes.push(SeenShape { clip, order: watch.order, left: half.0 + spot.center.0 - rx, top: half.1 + spot.center.1 - ry, right: half.0 + spot.center.0 + rx, bottom: half.1 + spot.center.1 + ry, ellipse })
+}
+
+/// A path clip that is a box or an ellipse and can be seen.
+priv fn FrameRenderer.note_shape(mut r: FrameRenderer, mut e: Evaluator, mut watch: TextWatch, clip: u64) needs { mf.native.Machine } {
+    let shape = e.text(clip, "shape")
+    if shape != "rectangle" && shape != "ellipse" || !e.text(clip, "path").is_empty() { return }
+    let line = e.color(clip, "stroke", mf.core.Color.gray(1.0)).a
+    let filled = e.color(clip, "fill", mf.core.Color.gray(1.0)).a >= 0.3 || line >= 0.3 && e.num(clip, "strokeWidth", 0.0) > 0.0
+    if !filled || e.clip_moves(clip) is .Bends { return }
+    let .Some(spot) = r.whole_spot(mut e, clip, 0.0, 0.0) else { return }
+    let st = e.project.settings
+    push_shape(mut watch, clip, spot, (st.width.to_f64() / 2.0, st.height.to_f64() / 2.0), e.num(clip, "width", 240.0), e.num(clip, "height", 160.0), shape == "ellipse")
+}
+
+/// Measures letters, and picks the pixels to look at. `layer` is the clip's, without its pixels.
+priv fn FrameRenderer.note_letters(mut r: FrameRenderer, mut e: Evaluator, mut watch: TextWatch, dst: Canvas, clip: u64, drawn: bool, move l: Letters, layer: Layer, unit: f64) needs { mf.native.Machine } {
+    let offset = (layer.offset_x / unit, layer.offset_y / unit)
+    let .Some(whole) = r.whole_spot(mut e, clip, offset.0, offset.1) else { return }
+    if whole.opacity * l.opacity <= 0.02 || whole.scale == 0.0 { return }
+    let st = e.project.settings
+    let full = Canvas { w: dst.w, h: dst.h, image: mf.render.Image.new(0, 0), surface: .None, used: mf.render.Bounds {} }
+    let at = placed(full, layer, whole, unit)
+    let box = letter_box(l.image, at, (l.x, l.y), dst.w.to_f64(), dst.h.to_f64())
+    let .Some(b) = box else { return }
+    watch.order += 1
+    let seen = SeenText {
+        clip, drawn, text: l.text, px: l.size * whole.scale.abs(), left: b.0 / unit, top: b.1 / unit, right: b.2 / unit, bottom: b.3 / unit, in_frame: b.4
+        turn: (whole.rotation + l.turn) * 180.0 / std.f64.PI, opacity: whole.opacity * l.opacity, color: l.color, bent: l.bent, order: watch.order
+        cells: Vec.filled(CELL_COLUMNS * CELL_ROWS, TextCell {}), cover: 0, points: []
+    }
+    if !dst.image.is_empty() && !l.bent && b.4 > 0.0 {
+        if r.spot_of(mut e, clip, offset.0, offset.1) is .Some(near) {
+            let here = placed(dst, layer, near, unit)
+            pick_points(mut seen, dst, l.image, here, (l.x, l.y), seen.px * unit)
+            if l.plain { expect(mut seen, dst.image, l.color, near.opacity * l.opacity) }
+            observe(mut seen, dst.image, if l.plain { .Expected } else { .Colored })
+        }
+        watch.open.push(watch.texts.len())
+    }
+    watch.texts.push(seen)
+}
+
+/// The box around the letters on a canvas, and the part of them that is on it. `from` is the middle of the
+/// image from that of its layer.
+priv fn letter_box(img: mf.render.Image, at: mf.render.Placement, from: (f64, f64), w: f64, h: f64) -> Option<(f64, f64, f64, f64, f64)> {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = 0.0 - std.f64.INFINITY
+    let y1 = 0.0 - std.f64.INFINITY
+    let all: f64 = 0.0
+    let inside: f64 = 0.0
+    let cs = at.rotation.cos()
+    let sn = at.rotation.sin()
+    let rx = ((cs * at.sx).abs() + (sn * at.sy).abs()) / 2.0
+    let ry = ((sn * at.sx).abs() + (cs * at.sy).abs()) / 2.0
+    let i: u64 = 3
+    for row in 0..img.h {
+        let v = (row.to_f64() + 0.5 - img.h.to_f64() / 2.0 + from.1) * at.sy
+        for col in 0..img.w {
+            // A soft edge of less than a third of a pixel is no letter yet.
+            if img.px[i] >= 80 {
+                let u = (col.to_f64() + 0.5 - img.w.to_f64() / 2.0 + from.0) * at.sx
+                let x = at.cx + u * cs - v * sn
+                let y = at.cy + u * sn + v * cs
+                x0 = std.f64.min(x0, x - rx)
+                x1 = std.f64.max(x1, x + rx)
+                y0 = std.f64.min(y0, y - ry)
+                y1 = std.f64.max(y1, y + ry)
+                all += 1.0
+                if x >= 0.0 && x < w && y >= 0.0 && y < h { inside += 1.0 }
+            }
+            i += 4
+        }
+    }
+    if all == 0.0 { .None } else { .Some((x0, y0, x1, y1, inside / all)) }
+}
+
+/// Finds pixels in the letters, spread over all of them, with the nearest clear ones around each.
+priv fn pick_points(mut seen: SeenText, dst: Canvas, image: mf.render.Image, layer_at: mf.render.Placement, from: (f64, f64), px: f64) needs { mf.native.Machine } {
+    let mid = onto(layer_at, from.0, from.1)
+    let at = layer_at
+    at.cx = mid.0
+    at.cy = mid.1
+    let area = mf.render.layer_bounds(dst.w, dst.h, image.w, image.h, at)
+    if area.is_empty() { return }
+    // The letters again, on the pixels of the canvas.
+    let x0 = std.num.max(0, area.x0 - 6)
+    let y0 = std.num.max(0, area.y0 - 6)
+    let w = std.num.min(dst.w, area.x1 + 6) - x0
+    let h = std.num.min(dst.h, area.y1 + 6) - y0
+    at.cx -= x0.to_f64()
+    at.cy -= y0.to_f64()
+    let mask = mf.render.Image.new(w, h)
+    mf.render.draw_layer(mut mask, image, at, 1.0, .Normal)
+    let top: u8 = 0
+    let i: u64 = 3
+    while i < mask.px.len() {
+        top = std.num.max(top, mask.px[i])
+        i += 4
+    }
+    if top < 40 { return }
+    let least = (top.to_i64() * 45 / 100).to_u8()
+    let total: u64 = 0
+    i = 3
+    while i < mask.px.len() {
+        if mask.px[i] >= least { total += 1 }
+        i += 4
+    }
+    let step = total / MOST_POINTS + 1
+    let far = std.num.max(4, (px * 0.45).ceil().to_i64())
+    let column = std.f64.max(1.0, (area.x1 - area.x0).to_f64() / CELL_COLUMNS.to_f64())
+    let line = std.f64.max(std.f64.max(1.0, px * 1.2), (area.y1 - area.y0).to_f64() / CELL_ROWS.to_f64())
+    let ways: [(i64, i64); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)]
+    let count: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let a = mask.px[mask.at(x, y) + 3]
+            if a < least { continue }
+            count += 1
+            if count % step != 0 { continue }
+            let p = TextPoint { x: (x0 + x).to_f64() + 0.5, y: (y0 + y).to_f64() + 0.5, cell: 0, cover: a.to_f64() / 255.0, near: [(0.0, 0.0); 8], count: 0, first: [0.0; 4] }
+            for way in ways {
+                for k in 1..far + 1 {
+                    let nx = x + way.0 * k
+                    let ny = y + way.1 * k
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h { break }
+                    if mask.px[mask.at(nx, ny) + 3] > 5 { continue }
+                    p.near[p.count] = ((x0 + nx).to_f64() + 0.5, (y0 + ny).to_f64() + 0.5)
+                    p.count += 1
+                    break
+                }
+            }
+            if p.count < 2 { continue }
+            let col = std.num.min(CELL_COLUMNS - 1, (std.f64.max(0.0, p.x - area.x0.to_f64()) / column).to_u64())
+            let row = std.num.min(CELL_ROWS - 1, (std.f64.max(0.0, p.y - area.y0.to_f64()) / line).to_u64())
+            p.cell = row * CELL_COLUMNS + col
+            seen.cells[p.cell].weight += p.cover
+            seen.points.push(p)
+        }
+    }
+}
+
+/// The RGBA of the pixel at a point.
+priv fn pixel_at(img: mf.render.Image, x: f64, y: f64) -> Option<[f64; 4]> {
+    if !(x >= 0.0) || !(y >= 0.0) || x >= img.w.to_f64() || y >= img.h.to_f64() { return .None }
+    let i = img.at(x.to_i64(), y.to_i64())
+    .Some([img.px[i].to_f64(), img.px[i + 1].to_f64(), img.px[i + 2].to_f64(), img.px[i + 3].to_f64()])
+}
+
+/// What is around a point: the middle value of each channel, so that a letter next to it does not count. None off the canvas.
+priv fn around_point(img: mf.render.Image, p: TextPoint) -> Option<[f64; 4]> {
+    let seen: [[f64; 4]; 8] = [[0.0; 4]; 8]
+    let n: u64 = 0
+    for k in 0..p.count {
+        let .Some(v) = pixel_at(img, p.near[k].0, p.near[k].1) else { continue }
+        // Each channel in order.
+        for c in 0..4u64 {
+            let at = n
+            while at > 0 && seen[at - 1][c] > v[c] {
+                seen[at][c] = seen[at - 1][c]
+                at -= 1
+            }
+            seen[at][c] = v[c]
+        }
+        n += 1
+    }
+    if n == 0 { return .None }
+    let out: [f64; 4] = [0.0; 4]
+    for c in 0..4u64 { out[c] = (seen[(n - 1) / 2][c] + seen[n / 2][c]) / 2.0 }
+    .Some(out)
+}
+
+/// Says how letters of one color should differ from what is around them, for the first look.
+priv fn expect(mut seen: SeenText, img: mf.render.Image, color: mf.core.Color, opacity: f64) {
+    let want: [f64; 4] = [color.r.to_f64() * 255.0, color.g.to_f64() * 255.0, color.b.to_f64() * 255.0, 255.0]
+    for i in 0..seen.points.len() {
+        let p = seen.points[i]
+        let .Some(back) = around_point(img, p) else { continue }
+        for c in 0..4u64 { p.first[c] = p.cover * opacity * (want[c] - back[c]) }
+        seen.points[i] = p
+    }
+}
+
+/// What the pixels of a cell say.
+@derive(Copy)
+priv struct CellSum {
+    weight: f64 = 0.0
+    count: f64 = 0.0
+    now: [f64; 4] = [0.0; 4]
+    back: [f64; 4] = [0.0; 4]
+    /// The first difference with itself, and with the one now.
+    first: f64 = 0.0
+    kept: f64 = 0.0
+}
+
+/// How the letters differ from what is around them now.
+priv fn sums_of(seen: SeenText, img: mf.render.Image) -> Vec<CellSum> {
+    let out: Vec<CellSum> = Vec.filled(seen.cells.len(), CellSum {})
+    for p in seen.points {
+        let .Some(v) = pixel_at(img, p.x, p.y) else { continue }
+        let .Some(back) = around_point(img, p) else { continue }
+        let s = out[p.cell]
+        s.weight += p.cover * p.cover
+        s.count += 1.0
+        for c in 0..4u64 {
+            s.now[c] += p.cover * (v[c] - back[c])
+            s.back[c] += back[c]
+            s.first += p.first[c] * p.first[c]
+            s.kept += p.first[c] * (v[c] - back[c])
+        }
+        out[p.cell] = s
+    }
+    out
+}
+
+/// Whether letters that stood out no longer do. None when they never did.
+priv fn CellSum.lost(s: CellSum) -> Option<bool> {
+    if s.weight <= 0.0 || (s.first / s.weight).sqrt() < FAINT { return .None }
+    let rest: f64 = 0.0
+    for c in 0..4u64 { rest += (s.now[c] / s.weight).abs() }
+    // Letters in other colors than before still differ all in the same way.
+    .Some((s.kept / s.first).abs() < 0.2 && rest < 24.0)
+}
+
+/// What happened to letters since the last look.
+@derive(Copy, Eq)
+priv enum Since {
+    /// They were drawn, and should look as `expect` said. Where they do not, their own drawing covers them.
+    Expected
+    /// Their colors may have changed.
+    Colored
+    /// The canvas they are on was laid on this one. Letters that do not show were cut away.
+    Laid
+}
+
+/// Remembers how the letters look now.
+priv fn observe(mut seen: SeenText, img: mf.render.Image, since: Since) {
+    if seen.points.is_empty() { return }
+    if !(since is .Colored) {
+        let sums = sums_of(seen, img)
+        for i in 0..sums.len() {
+            if seen.cells[i].hidden || !(sums[i].lost() ?? false) { continue }
+            if since is .Expected { seen.cells[i].hidden = true } else { seen.cells[i].gone = true }
+        }
+    }
+    for i in 0..seen.points.len() {
+        let p = seen.points[i]
+        let .Some(v) = pixel_at(img, p.x, p.y) else { continue }
+        let .Some(back) = around_point(img, p) else { continue }
+        for c in 0..4u64 { p.first[c] = v[c] - back[c] }
+        seen.points[i] = p
+    }
+}
+
+/// Says of each part whether it is covered now, and what its colors are.
+priv fn judge(mut seen: SeenText, img: mf.render.Image) {
+    let sums = sums_of(seen, img)
+    for i in 0..sums.len() {
+        let s = sums[i]
+        let cell = seen.cells[i]
+        if s.weight < 1.0 || cell.hidden || cell.gone { continue }
+        if s.lost() ?? false {
+            cell.hidden = true
+            cell.known = false
+        } else if s.back[3] / s.count > 235.0 {
+            cell.known = true
+            for c in 0..3u64 {
+                cell.back[c] = s.back[c] / s.count
+                cell.ink[c] = mf.core.clamp(cell.back[c] + s.now[c] / s.weight, 0.0, 255.0)
+            }
+        }
+        seen.cells[i] = cell
+    }
+}
+
+/// The part of the letters in the frame that something covers.
+pub fn SeenText.hidden_part(s: SeenText) -> f64 {
+    let all: f64 = 0.0
+    let hidden: f64 = 0.0
+    for c in s.cells {
+        if c.gone { continue }
+        all += c.weight
+        if c.hidden { hidden += c.weight }
+    }
+    if all <= 0.0 { 0.0 } else { hidden / all }
+}

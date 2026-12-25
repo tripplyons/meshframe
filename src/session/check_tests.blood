@@ -1,0 +1,125 @@
+/// What `check` finds in scripts, and what it leaves alone.
+namespace mf.session
+
+/// The issues of a script, each as "kind: message".
+priv fn issues_of(mut s: Session, script: str) -> str needs { mf.native.Machine } {
+    let r = build_text(mut s, "mf.project{width = 960, height = 540, fps = 10} mf.sound(false) mf.theme('studio', {bg = '#ffffff', accent = '#ff4b1f'})\n$script")
+    let error = r.text_or("error", "")
+    if !error.is_empty() { return error }
+    let out = own(r.get("result"))
+    let said = own(out.get("errors"))
+    let text: str = if said.len() > 0 { said.dump() } else { "" }
+    let list = own(own(out.get("check")).get("issues"))
+    for i in 0..list.len() {
+        if list.at(i) is .Some(x) && x.text_or("kind", "") != "silent" { text.push("${x.text_or("severity", "")} ${x.text_or("kind", "")}: ${x.text_or("message", "")}\n") }
+    }
+    text
+}
+
+/// Each script, a piece of what is said about it, and a piece of what is not. Returns those that differ.
+priv fn judge(cases: Vec<(str, str, str)>) -> str needs { mf.native.Machine } {
+    let s = Session.new()
+    let wrong: str = ""
+    for c in cases {
+        let said = issues_of(mut s, "mf.scene({name = 'a', duration = 3, camera = false}, function(s)\n${c.0}\nend)")
+        if !said.contains(c.1) || !c.2.is_empty() && said.contains(c.2) { wrong.push("${c.0}\n-> $said") }
+    }
+    s.close()
+    wrong
+}
+
+test "check measures text against the pixels behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        assert judge([
+            ("s:text('Pale', {size = 60, color = '#e2e2e2'})", "error contrast: text \"Pale\" (scene 'a', line 3) has a contrast of 1.3:1 with what is behind it (#e2e2e2 on #ffffff) and needs 3.0:1; the nearest color that has it is #9", "")
+            ("s:text('Dark', {size = 60, color = '#222222'}) s:text('Small', {size = 20, y = 100, color = '#333'})", "", "contrast")
+            ("s:rect{w = 960, h = 540, fill = '#222222'} s:text('Light', {size = 60, color = '#ffffff'})", "", "contrast")
+            ("s:rect{w = 960, h = 540, fill = '#222222'} s:text('Dim', {size = 60, color = '#555555'})", "warning contrast: text \"Dim\"", "error contrast")
+            ("s:text('Outlined', {size = 60, color = '#ffffff', outline = 4, outlineColor = '#000000'})", "", "contrast")
+            ("s:draw(function(g) g:gradient('#000000', '#ffffff', 0) end) s:text('White from black to white', {size = 60, color = '#ffffff'})", "put something plain behind it", "")
+            ("s:draw(function(g) g:text('Drawn pale', 300, 200, 60, '#eeeeee') end)", "contrast: drawn text \"Drawn pale\"", "")
+        ]) == ""
+    }
+}
+
+test "check looks at drawn text like at other text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        assert judge([
+            ("s:draw(function(g) g:text('Off the edge', 860, 200, 60, 'ink') end)", "off-frame: drawn text \"Off the edge\" (scene 'a', line 3) is ", "")
+            ("s:draw(function(g) g:at(800, 200, {scale = 2}, function() g:text('Moved', 40, 0, 30, 'ink') end) end)", "off-frame: drawn text \"Moved\"", "")
+            ("s:draw(function(g) g:clip(100, 100, 400, 200) g:text('Cut in its box here', 120, 120, 60, 'ink') g:unclip() end)", "", "off-frame")
+            ("s:draw(function(g) g:text('HUGE', -200, 0, 400, 'ink') end)", "", "off-frame")
+            ("s:draw(function(g) g:text('tiny words', 300, 200, 6, 'ink') g:text('also tiny', 300, 300, 6, 'ink') end)", "and 1 more in this drawing", "")
+            ("s:draw(function(g) g:text('One line', 300, 200, 50, 'ink') g:text('Two line', 310, 215, 50, 'accent') end)", "text-overlap: drawn text \"One line\" (scene 'a', line 3) overlaps \"Two line\"", "")
+            ("s:draw(function(g) g:text('Echo', 300, 200, 50, 'accent') g:text('Echo', 304, 204, 50, 'ink') end)", "", "text-overlap")
+            ("s:draw(function(g, u) if u > 1 and u < 1.5 then g:text('four words flash by', 200, 200, 50, 'ink') end end)", "brief-text: drawn text \"four words flash by\" (scene 'a', line 3) is on screen for 0.5 s; 4 words need about 1.1 s", "")
+            ("s:draw(function(g, u) g:text(('these words are typed out'):sub(1, math.floor(u * 10)), 200, 200, 50, 'ink') end)", "", "brief-text")
+        ]) == ""
+    }
+}
+
+test "check finds text that is covered or too large for its box" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        assert judge([
+            ("s:text('Hidden', {size = 60})\ns:rect{w = 500, h = 200}", "error covered-text: text \"Hidden\" (scene 'a', line 3) is covered by the rectangle (scene 'a', line 4)", "contrast")
+            ("s:text('Hidden', {size = 60}) s:rect{w = 500, h = 200, opacity = 0.2}", "", "covered-text")
+            ("s:text('Hidden', {size = 60}) s:rect{w = 500, h = 200, fill = '#fff', blend = 'multiply'}", "", "covered-text")
+            ("s:group({effects = {{type = 'glow', intensity = 0.1}}}, function(c) c:text('Hidden', {size = 60}) c:rect{w = 500, h = 200} end)", "covered-text: text \"Hidden\"", "")
+            ("s:draw(function(g) g:text('Hidden', 300, 200, 60, 'ink') g:rect(200, 150, 400, 200, 'accent') end)", "is covered by something that the same drawing draws later", "")
+            ("s:rect{w = 200, h = 80}\ns:text('Wider than its card', {size = 40, fit = false})", "text-overflow: text \"Wider than its card\" (scene 'a', line 4) is wider than the rectangle (scene 'a', line 3) that it sits on", "")
+            ("s:rect{w = 600, h = 120} s:text('In its card', {size = 40, fit = false})", "", "text-overflow")
+            ("s:rect{w = 600, h = 6, y = 40} s:text('Underlined', {size = 40, fit = false})", "", "text-overflow")
+        ]) == ""
+    }
+}
+
+test "check finds elements that pop up, and an empty first frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        assert judge([
+            ("s:rect{w = 300, h = 200, at = 1.3, enter = 'none'}", "pop: the rectangle (scene 'a', line 3) appears at once", "")
+            ("s:rect{w = 300, h = 200, out = 1.3}", "pop: the rectangle (scene 'a', line 3) vanishes at once", "")
+            ("s:rect{w = 300, h = 200, at = 1.3, enter = 'fade'}", "", "pop:")
+            ("s:rect{w = 300, h = 200, out = 1.3} s:circle{r = 100, at = 1.3}", "", "pop:")
+            ("for i = 1, 4 do s:rect{w = 100, h = 200, x = i * 120 - 300, at = 0.4 + i * 0.3} end", "", "pop:")
+            ("s:text('Late', {at = 1})", "empty-start: the first frame", "")
+            ("s:text('Here', {enter = 'none', size = 80})", "", "empty-start")
+        ]) == ""
+    }
+}
+
+test "check on an element, a group and a scene says what is meant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let pale = "s:text('Pale', {size = 60, color = '#e2e2e2'"
+        assert judge([
+            ("$pale, check = {'contrast'}})", "", "contrast")
+            ("$pale, check = false})", "", "contrast")
+            ("$pale, check = {'pop'}})", "contrast", "")
+            ("s:group({check = {'contrast'}}, function(s) $pale}) end)\ns:text('Also pale', {y = 150, size = 60, color = '#e2e2e2'})", "\"Also pale\"", "\"Pale\"")
+            ("s:text('x', {check = {'contrst'}})", "line 3: check has no kind 'contrst'; use false, or a list of black, brief-text, contrast,", "")
+            ("s:text('x', {check = {'still'}})", "'still' is about a whole scene; write mf.scene({check = {'still'}}, ...)", "")
+            ("s:text('x', {check = 3})", "check is false when all is meant as it is, or a list", "")
+            ("mf.clip{kind = 'text', text = 'x', duration = 1, check = {'nothing'}}", "check has no kind 'nothing'", "")
+        ]) == ""
+        let s = Session.new()
+        let scene = "duration = 4, camera = false"
+        let body = "function(s) s:text('Still', {size = 60, enter = 'none', color = '#e2e2e2'}) end)"
+        assert issues_of(mut s, "mf.scene({$scene}, $body").contains("still:")
+        let quiet = issues_of(mut s, "mf.scene({$scene, check = {'still'}}, $body")
+        assert !quiet.contains("still:") && quiet.contains("contrast:")
+        assert issues_of(mut s, "mf.scene({$scene, check = false}, $body") == ""
+        assert ask(mut s, "check ignore=contrst").text_or("error", "").contains("check has no kind 'contrst' to ignore; use one of script,")
+        s.close()
+    }
+}
+
+test "looking at texts does not change the frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = Session.new()
+        let _ = issues_of(mut s, "mf.scene({duration = 2}, function(s) s:group({effects = {{type = 'glow'}}}, function(c) c:title('Words') end) s:draw(function(g) g:text('drawn', 40, 40, 40, 'ink') end) end)")
+        let plain = s.render_frame(1.0, 320, 180)
+        let seen = s.frames.render_watched(mut s.evaluator, mut s.cache, 1.0, 320, 180)
+        assert plain.px == seen.0.px && seen.1.texts.len() == 2
+        assert s.render_frame(1.0, 320, 180).px == plain.px
+        s.close()
+    }
+}

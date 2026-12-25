@@ -1,0 +1,73 @@
+/// `check = false` and `check = {'contrast'}` on elements and scenes: what `check` would report there is
+/// meant. It loads after everything else that adds elements.
+namespace mf.engine
+
+/// The names of the kinds for a scope, for the script.
+priv fn kind_names(scope: mf.model.CheckScope) -> str { std.text.join([k.name.clone() for k in mf.model.check_kinds() if k.scope == scope], " ") }
+
+fn checks_library() -> str {
+    "local ELEMENT, SCENE = '${kind_names(.Element)}', '${kind_names(.Scene)}'\n$CHECKS"
+}
+
+priv const CHECKS: str = r#"
+local D = ...
+local K = D.K
+local B, copy = K.B, K.copy
+local element, scene, all = {}, {}, {}
+for name in ELEMENT:gmatch('%S+') do element[name] = true; all[#all + 1] = name end
+for name in SCENE:gmatch('%S+') do scene[name] = true; all[#all + 1] = name end
+table.sort(all)
+local usage = "check is false when all is meant as it is, or a list of what is meant: check = {'contrast', 'pop'}"
+
+-- The kinds that a check option names, and what is wrong with it. '*' is all of them.
+function D.read_check(v, whole)
+  if v == nil or v == true then return nil end
+  if v == false then return {'*'} end
+  if type(v) == 'string' then v = {v} end
+  if type(v) ~= 'table' then return nil, usage end
+  local out = {}
+  for k, name in pairs(v) do
+    if type(k) ~= 'number' then return nil, usage end
+    if name == '*' then return {'*'} end
+    if not element[name] and not scene[name] then
+      return nil, "check has no kind '" .. tostring(name) .. "'; use false, or a list of " .. table.concat(all, ', ')
+    end
+    if scene[name] and not whole then return nil, "'" .. name .. "' is about a whole scene; write mf.scene({check = {'" .. name .. "'}}, ...)" end
+    out[#out + 1] = name
+  end
+  return #out > 0 and out or nil
+end
+
+-- K.meant holds for all elements that are made while a call with the option runs, so also for those
+-- in a group.
+local function with_check(fn, whole)
+  return function(...)
+    local n, at = select('#', ...), nil
+    for i = 1, n do
+      local v = select(i, ...)
+      if type(v) == 'table' and rawget(v, 'check') ~= nil and getmetatable(v) == nil then at = i end
+    end
+    if not at then return fn(...) end
+    local args = {...}
+    local kinds, why = D.read_check(args[at].check, whole)
+    if why then K.fail(why) end
+    args[at] = copy(args[at])
+    args[at].check = nil
+    local before = K.meant
+    if kinds then
+      kinds = copy(kinds)
+      for _, name in ipairs(before or {}) do kinds[#kinds + 1] = name end
+      K.meant = kinds
+    end
+    local ok, made = pcall(fn, unpack(args, 1, n))
+    K.meant = before
+    if not ok then error(made, 0) end
+    if whole then made.check = kinds end
+    return made
+  end
+end
+local methods = {}
+for name, fn in pairs(B) do methods[name] = fn end
+for name, fn in pairs(methods) do B[name] = with_check(fn) end
+mf.scene = with_check(mf.scene, true)
+"#

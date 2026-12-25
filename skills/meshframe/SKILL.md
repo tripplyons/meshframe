@@ -137,9 +137,9 @@ half a second, and small text gets none.
 ## When something is wrong
 
 - `build` names the line. Unknown options and names are errors that list the valid ones.
-- `to look at` lists possible problems: text off the frame or too brief to read, overlaps, still
-  stretches, silence, loudness. `meshframe-cli --project video.mfproj check` lists all of them.
-  Judge each; a letter cropped on purpose is fine.
+- `to look at` lists possible problems: text that is faint, covered, off the frame or too brief to read,
+  overlaps, elements that pop up, still stretches, loudness. `meshframe-cli --project video.mfproj check` lists all of them.
+  Judge each, and say what is meant: `check = {'off-frame'}` on the element or scene.
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.
 - Noise behind recorded speech (fans, hiss, a room) goes with one word: `s:video('talk.mp4', {denoise = true})`,
   or `denoise = true` on `mf.clip`. It needs no setup.

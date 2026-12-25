@@ -1,0 +1,172 @@
+/// The part of `check` that looks at how things come and go: elements that pop up, and a video that opens
+/// on nothing.
+namespace mf.session
+
+/// An element that comes or goes in the middle of a scene.
+@derive(Copy)
+priv struct Turn {
+    /// What comes or goes: a group when all of it does.
+    clip: u64
+    at: f64
+    leaves: bool
+    scene: u64
+}
+
+/// Seconds after a scene's start, and before its end, that belong to its cut.
+priv const NEAR_CUT: f64 = 0.25
+/// The share of a small frame that has to change at once to be noticed, and that which is a cut.
+priv const LEAST_JUMP: f64 = 0.006
+priv const CUT_JUMP: f64 = 0.6
+/// Frames are drawn to confirm this many.
+priv const MOST_TURNS: u64 = 40
+
+/// A frame at 160 px wide.
+priv fn Session.small_frame(mut s: Session, t: f64) -> mf.render.Image needs { mf.native.Machine } {
+    let st = s.evaluator.project.settings
+    s.render_frame(t, 160, scaled(160, st.height, st.width))
+}
+
+/// How opaque a clip and its parents are.
+priv fn Session.opacity_at(mut s: Session, clip: u64, t: f64) -> f64 needs { mf.native.Machine } {
+    s.evaluator.set_time(t)
+    let out: f64 = 1.0
+    let at: Option<u64> = .Some(clip)
+    while at is .Some(id) {
+        out *= mf.core.clamp(s.evaluator.num(id, "opacity", 1.0), 0.0, 1.0)
+        at = s.evaluator.parent_of(id)
+    }
+    out
+}
+
+/// Elements that come or go in the middle of a scene while they can be seen.
+priv fn Session.find_turns(mut s: Session) -> Vec<Turn> needs { mf.native.Machine } {
+    let p = s.evaluator.project.clone()
+    let scenes = s.evaluator.script.scenes.clone()
+    let half = 0.5 / p.settings.fps
+    let out: Vec<Turn> = []
+    for c in p.clips {
+        if s.evaluator.script_clip(c.id).is_none() || s.evaluator.parent_of(c.id).is_none() || !on_visible_video_track(p, c) { continue }
+        if c.kind != .Text && c.kind != .Path && c.kind != .Media && c.kind != .Generator { continue }
+        // What is blended with the picture is light or a flash, and does not pop.
+        if c.props.get("blend") is .Some(b) && b != .Constant(.Text("normal")) { continue }
+        for leaves in [false, true] {
+            let at = if leaves { c.end() } else { c.start }
+            for k in 0..scenes.len() {
+                let x = scenes[k]
+                if at < x.start + NEAR_CUT || at > x.start + x.duration - NEAR_CUT { continue }
+                let top = c.id
+                while s.evaluator.parent_of(top) is .Some(up) {
+                    let .Some(i) = p.clip_index(up) else { break }
+                    let when = if leaves { p.clips[i].end() } else { p.clips[i].start }
+                    if (when - at).abs() > 1e-6 { break }
+                    top = up
+                }
+                // A scene that a transition shows early.
+                if s.evaluator.parent_of(top).is_none() { continue }
+                let known = false
+                for o in out { if o.clip == top && o.leaves == leaves { known = true } }
+                if known || s.evaluator.is_unseen(c.id) { continue }
+                if s.opacity_at(c.id, if leaves { at - half } else { at + half }) < 0.5 { continue }
+                out.push(Turn { clip: top, at, leaves, scene: k })
+            }
+        }
+    }
+    out
+}
+
+/// Whether something takes the place of what goes, or the other way round: a cut from one to the next.
+priv fn swaps(p: mf.model.Project, x: Turn) -> bool {
+    let frame = 1.5 / p.settings.fps
+    for c in p.clips {
+        if c.id == x.clip || c.kind is .Group || c.kind is .Synth || !on_visible_video_track(p, c) { continue }
+        if ((if x.leaves { c.start } else { c.end() }) - x.at).abs() < frame { return true }
+    }
+    false
+}
+
+/// Whether a turn is one of a rhythm: at least three at the same moment, or as far from each other.
+priv fn in_rhythm(turns: Vec<Turn>, x: Turn) -> bool {
+    let together: u64 = 0
+    let near: f64 = 0.004
+    for a in turns {
+        if a.leaves != x.leaves || a.scene != x.scene { continue }
+        let gap = a.at - x.at
+        if gap.abs() < near { together += 1 } else if gap.abs() < 1.5 {
+            for b in turns {
+                if b.leaves != x.leaves || b.scene != x.scene { continue }
+                if (b.at - a.at - gap).abs() < near || (b.at - x.at + gap).abs() < near { return true }
+            }
+        }
+    }
+    together >= 3
+}
+
+/// Elements that appear or vanish at once in the middle of a scene.
+fn Session.find_pops(mut s: Session, mut issues: Vec<Issue>) needs { mf.native.Machine } {
+    let turns = s.find_turns()
+    let p = s.evaluator.project.clone()
+    let fps = p.settings.fps
+    let half_beat = s.evaluator.script.beat / 2.0
+    let found: Vec<Turn> = []
+    let looked: u64 = 0
+    for x in turns {
+        if s.evaluator.is_meant(x.clip, "pop") || looked >= MOST_TURNS { continue }
+        // A cut on the beat is a choice.
+        if half_beat > 0.0 && ((x.at / half_beat).round() * half_beat - x.at).abs() < 0.005 { continue }
+        if swaps(p, x) || in_rhythm(turns, x) { continue }
+        looked += 1
+        let first = (x.at * fps - 1e-6).ceil() / fps
+        let before = s.small_frame(std.f64.max(0.0, first - 2.0 / fps))
+        let last = s.small_frame(std.f64.max(0.0, first - 1.0 / fps))
+        let now = s.small_frame(first)
+        let after = s.small_frame(first + 1.0 / fps)
+        // Less what moves anyway.
+        let jump = moved(last, now) - std.f64.max(moved(before, last), moved(now, after))
+        if jump >= LEAST_JUMP && jump < CUT_JUMP { found.push(x) }
+    }
+    for k in 0..s.evaluator.script.scenes.len() {
+        let here = [x for x in found if x.scene == k]
+        if here.is_empty() { continue }
+        let x = here[0]
+        let what = s.thing(x.clip)
+        let more = if here.len() > 1 { "; ${here.len() - 1} more in this scene do too" } else { "" }
+        let message = if x.leaves {
+            "$what vanishes at once in the middle of its scene; give it an exit, such as exit = 'fade', or check = {'pop'} if that is meant$more"
+        } else {
+            "$what appears at once in the middle of its scene; give it an entrance, such as enter = 'fade', or check = {'pop'} if that is meant$more"
+        }
+        let issue = warning("pop", x.clip, message)
+        issue.start = x.at
+        issue.end = here[here.len() - 1].at + 1.0 / fps
+        issues.push(issue)
+    }
+}
+
+/// Whether nearly all of a frame has one color.
+priv fn is_flat(img: mf.render.Image) -> bool {
+    // The mean, less what differs from it: a color with faint grain is as flat as one without.
+    let sum: [f64; 3] = [0.0; 3]
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        for c in 0..3u64 { sum[c] += img.px[i + c].to_f64() }
+        i += 4
+    }
+    let count = img.px.len().to_f64() / 4.0
+    let off: f64 = 0.0
+    i = 0
+    while i + 3 < img.px.len() {
+        let d: f64 = 0.0
+        for c in 0..3u64 { d += (img.px[i + c].to_f64() - sum[c] / count).abs() }
+        if d > 36.0 { off += 1.0 }
+        i += 4
+    }
+    off < count * 0.001
+}
+
+/// A video whose first frame shows only its background.
+fn Session.find_empty_start(s: Session, first: mf.render.Image, mut issues: Vec<Issue>) {
+    if brightest(first) < 8 || !is_flat(first) || s.evaluator.project.duration() < 1.0 { return }
+    let issue = warning("empty-start", 0, "the first frame shows only a plain background, and many sites use it as the picture of the video; have something in view at 0 s, such as a title with enter = 'none'")
+    issue.end = 1.0 / s.evaluator.project.settings.fps
+    issues.push(issue)
+}

@@ -76,6 +76,7 @@ mf.scene({name = 'intro', bars = 2, color = 'accent', transition = 'push', camer
 | `background` | See [Backgrounds](#backgrounds); a flat field unless given, or `'none'` |
 | `transition` | How it takes over from the scene before. A cut unless given |
 | `camera` | `false` for still. By default it moves in by 4%. `{push = 0.1}`, `{from = {zoom = 1.3, x = 200}, to = {zoom = 1}}`, or keys `{{0, zoom = 1.2}, {0.5, zoom = 1, ease = 'ease-out-expo'}}`. Fields: `x`, `y`, `zoom`, `rotation`, `dolly` |
+| `check` | `false`, or a list such as `{'still'}`: what [`check`](commands.md#what-check-finds) would report in the scene is meant |
 | `focus` | `{z = 0, amount = 14}` blurs what is at other depths |
 | `textures`, `look` | Settings for this scene over the video's; see [Overrides](#overrides) |
 | `effects` | A chain over the whole scene; see [Effect chains](#effect-chains) |
@@ -151,6 +152,7 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | `fill`, `stroke`, `color` | A theme color by name, `'#rgb'` to `'#rrggbbaa'`, or `'none'` |
 | `matte` | What cuts it, drawn by a function; see [Mattes](#mattes) |
 | `motionPath`, `motionProgress`, `motionRotate` | An SVG path to follow, 0 to 1 along it |
+| `check` | `false`, or a list such as `{'contrast', 'pop'}`: what [`check`](commands.md#what-check-finds) would report there is meant |
 
 Later elements draw over earlier ones.
 
@@ -491,8 +493,8 @@ end, {at = 0})
 | `g:blend('multiply', function() ... end)` | Prints what the function draws over what is there, as one ink over another |
 | `g:clip(x, y, w, h)`, `g:unclip()` | Cuts everything drawn between them to a box. Text that slides in from outside the box is a masked reveal |
 
-Colors here can be theme names as well. `build` does not look for overlaps inside `s:draw`, so check
-those on the sheet.
+Colors here can be theme names as well. `build` checks drawn text as it does other text. A string that a
+drawing repeats three times or more counts as a pattern, and is not checked.
 
 `g:at` draws a thing around its own middle and puts it anywhere. Calls nest. With `from`, the point of
 the drawing that lands at `x, y`, it is a camera over a drawing larger than the frame. Do that instead

@@ -130,14 +130,11 @@ argument with its type and description. Add `--json` for the same as JSON.
 4. Run `check` before you hand the work back or export. It lists issues,
    each with `severity` (`error` or `warning`), `kind`, `start` and `end`,
    the clip it concerns, and a message: script errors and errors at any
-   sampled time (`script`, `expression`), gaps with no video, clips past the
-   end of their media, missing and unused media, clips hidden under an opaque
-   full-frame clip, black frames (empty ones without a background), text off the
-   frame or close to its edge, overlapping text, letters that no installed font
-   has (`missing-glyph`), clipping, and loudness or true peak off target
-   (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
-   and at clip edges. Fix errors; judge warnings against what the user asked
-   for (a fade to black is intentional).
+   sampled time, gaps, problems with media and sound (`lufs=-14`,
+   `truePeak=-1`), and text that cannot be read. [What check
+   finds](#what-check-finds) has every kind. It samples every `step` seconds
+   (default 0.5) and at clip edges. Fix errors; judge warnings against what
+   the user asked for (a fade to black is intentional).
 5. Run `export out.mp4 wait=true` if the user wants a video, and fix the
    `problems` it lists. Changes are already saved.
 
@@ -290,7 +287,8 @@ Notes:
   breaks off later, `check` and an export's `problems` tell from when.
 - `check ignore=unused-media:whoosh*.wav,gap` leaves out issues by kind, or
   by kind and a glob on the clip name, media name, or media path
-  (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`.
+  (`unused-media:*/assets/sfx/*`). The reply counts them in `ignored`. A script
+  says it for one element or scene with [`check`](#what-check-finds).
 - Each change raises the `revision` in `status`. `diff SINCE` lists the
   objects added, removed, and changed since that revision, with the old and
   new value of each changed field, and the label and source of each revision
@@ -300,6 +298,39 @@ Notes:
   it replies with `timedOut: true`. Use it to see what another
   client changes: read `revision` from `status`, then call `wait` in a loop with the
   last reply's `revision`.
+
+## What check finds
+
+`check`, and `build` under `to look at`, report these. Text means text clips and also what `g:text` draws in
+`s:draw` and generators, with its transforms, clips and opacity.
+
+| Kind | What is wrong | `check =` on |
+| --- | --- | --- |
+| `script`, `expression` | An error in the script, or in a property at a sampled time | |
+| `missing-media`, `past-media`, `unused-media` | A file that is gone or cannot be read, that ends before its clip, or that nothing shows | |
+| `gap` | No video for a while | |
+| `silent`, `sound`, `clipping`, `loudness`, `true-peak` | No sound, errors in it, or a mix that is off target | |
+| `black`, `empty`, `still` | A black frame, or nothing at all in a project without a background; nothing moves for 2.5 s | scene |
+| `empty-start` | The first frame is a plain color. Many sites show that frame for the video | scene |
+| `contrast` | Text at rest stands out too little from the pixels around its letters: less than 4.5:1, 3:1 for letters of 4.5% of the frame's shorter side (3.5% in bold), 2:1 for those of 20%. It names the nearest color that would do. An error below 1.5:1 | element, scene |
+| `covered-text` | Something drawn later covers a text for most of its time. An error when it is for all of it | element, scene |
+| `text-overflow` | A text is wider or taller than the box it sits on | element, scene |
+| `text-overlap` | Two texts lie over each other | element, scene |
+| `off-frame`, `title-safe` | A text is partly outside the frame, or less than 2.5% from its edge. Drawn letters 30% of the frame high or more may be cropped | element, scene |
+| `small-text` | Letters below 1.8% of the frame's shorter side | element, scene |
+| `brief-text` | Three words or more that are gone before they can be read | element, scene |
+| `missing-glyph` | No installed font has a character, or the font that a text names lacks it. It says which font has it | element, scene |
+| `pop` | An element appears or vanishes at once in the middle of a scene. Cuts from one thing to another, elements in an even rhythm or three at once, and those on the beat of `mf.music` are fine | element, scene |
+| `hidden` | An opaque full-frame clip covers another for its whole length | element, scene |
+
+When something is meant, say so in the script: `check = {'contrast', 'pop'}` on an element, a group or a scene
+leaves out those kinds, there and in all that is inside, and `check = false` leaves out all of them. It works
+on `mf.clip` too. The reply counts them in `ignored`.
+
+```lua
+s:text('barely there', {color = '#eee', check = {'contrast'}})
+mf.scene({name = 'hold', duration = 5, check = {'still'}}, function(s) ... end)
+```
 
 ## What export writes
 
