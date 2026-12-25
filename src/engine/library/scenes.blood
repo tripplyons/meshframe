@@ -174,7 +174,7 @@ function mf.theme(name, changes)
   theme.light = luma(theme.bg) > 0.5
   theme.line = theme.line or alpha(theme.ink, theme.light and 0.12 or 0.16)
   D.theme = theme
-  mf.project{background = theme.bg}
+  if not D.see_through then mf.project{background = theme.bg} end
   return theme
 end
 -- A color by theme name, such as 'accent', or any color.
@@ -978,6 +978,8 @@ function BACKDROPS.gradient(g, u, o)
   g:gradient(paint(o.from, 'bg'), paint(o.to, 'bg2'), o.angle or 70 + 12 * sin(u * 0.3))
 end
 function BACKDROPS.solid(g, u, o) g:clear(paint(o.color, 'bg')) end
+-- Nothing, so that what is under the scene shows, or the frame is clear there.
+function BACKDROPS.none() end
 -- Dots of one ink that grow across the frame, as in print.
 function BACKDROPS.halftone(g, u, o, c, k)
   local gap, color = (o.gap or 34) * unit, paint(o.ink, 'accent')
@@ -1123,15 +1125,16 @@ function B.background(b, names, o)
   for k, v in pairs(names) do if type(k) == 'string' then shared[k] = v end end
   local layers = {}
   for i, name in ipairs(names) do layers[i] = known(BACKDROPS, name, 'background') end
+  if #names == 1 and names[1] == 'none' then return end
   local options = copy(shared, o)
   local colors, k = palette(options), options.strength or 1
   local start = b.scene.start
   local full = names[1] == 'solid' or names[1] == 'gradient'
-  local mine = theme
+  local mine, ground = theme, b.scene.ground
   local name = generator(function(g)
     theme = mine
     g.cx, g.cy = g.w / 2, g.h / 2
-    if not full then g:clear(paint(options.color, 'bg')) end
+    if not full then g:clear(paint(options.color, ground)) end
     local u = g.t - start + 10
     for i = 1, #layers do layers[i](g, u, options, colors, k) end
   end)
@@ -1281,6 +1284,22 @@ function CUTS.liquid(a, z, o)
   if o.color then
     z.effects[2] = {type = 'branch', from = 'start', blend = 'behind', effects = {{type = 'fill', color = paint(o.color)}, edge(0)}}
   end
+  -- A clear scene has no full picture to take the edge from, so a field larger than the frame draws it.
+  o.over_clear = function()
+    local more = 4 * reach
+    local all = long + more * (c + s)
+    local function field(late)
+      return function(m, u)
+        local e = edge(late).effects
+        local function place(f) return function() return (f(u()) * long + (all - long) / 2) / all end end
+        local wave = e[2]
+        m:rect{w = mf.width + more, h = mf.height + more, effects = {{type = 'fade', angle = angle, start = place(e[1].start), stop = place(e[1].stop)},
+          {type = wave.type, amount = wave.amount, size = wave.size, detail = wave.detail, seed = wave.seed, phase = function() return wave.phase(u()) end}}}
+      end
+    end
+    z.effects, z.matte = nil, field(o.color and 0.22 or 0.11)
+    if o.color then o.ahead = {color = paint(o.color), matte = field(0)} end
+  end
 end
 
 local SOUNDS = {through = 'whoosh', ripple = 'whoosh', glass = 'swish', twist = 'whoosh', liquid = 'whoosh', blinds = 'swish', dots = 'swish', tiles = 'swish', clock = 'swish', torn = 'swish', whip = 'whoosh', push = 'swish', zoom = 'whoosh', glitch = 'glitch', flash = 'impact', wipe = 'swish', iris = 'whoosh', pixel = 'glitch'}
@@ -1413,6 +1432,18 @@ local function camera_of(s, c)
 end
 
 local flush, read_look
+-- Whether a scene's background leaves parts of the frame clear.
+local function lets_through(back, ground)
+  if type(back) ~= 'table' then return not back or back == 'none' or ground == 'none' and back ~= 'solid' and back ~= 'gradient' end
+  if type(back[1]) == 'table' then
+    for _, x in ipairs(back) do if not lets_through(x, ground) then return false end end
+    return true
+  end
+  for _, name in ipairs(back) do if name == 'solid' or name == 'gradient' then return false end end
+  if back.color == nil then return lets_through(back[1], ground) end
+  local _, _, _, a = D.rgba(paint(back.color))
+  return a ~= nil and a < 1
+end
 local SCENE = {duration = 1, beats = 1, bars = 1, name = 1, color = 1, background = 1, transition = 1, camera = 1, focus = 1, look = 1, textures = 1, effects = 1}
 -- mf.scene({duration = 4, transition = 'zoom', background = 'aurora', camera = {...}}, function(s) ... end)
 -- Scenes play back to back. duration is in seconds; beats or bars count in the music's tempo.
@@ -1437,12 +1468,26 @@ function mf.scene(o, fn)
   local file, line = D.call_site(2)
   s.site = {file, line, file, line}
   cursor = s.finish
+  local back, color = o.background, o.color
+  if color == 'none' then color = nil end
+  if back == nil then back = o.color == 'none' and 'none' or mf.default_background end
+  if back == nil then back = D.see_through and not color and 'none' or 'solid' end
+  s.ground = (o.color == 'none' or D.see_through and not color) and 'none' or 'bg'
+  s.clear = (D.see_through or back == 'none' or o.color == 'none') and lets_through(back, s.ground)
   local before = scenes[#scenes]
   if before then
     s.enter = read_cut(o.transition)
     if s.enter then
       s.enter.duration = min(s.enter.duration, before.duration, s.duration)
       before.leave = s.enter
+      s.enter.clear = s.clear
+      if s.clear and s.enter.over_clear then s.enter.over_clear() end
+      local cover = s.enter.cover
+      if cover and (s.clear or before.clear) then
+        -- Over a clear frame a flash would be a full rectangle, so it colors only what there is.
+        for _, part in ipairs{s.enter.a, s.enter.z} do part.fx = {{'fill', 'amount', cover.opacity, {color = cover.color}}} end
+        s.enter.cover = nil
+      end
       if s.enter.sound ~= false then
         local sound = s.enter.sound or SOUNDS[s.enter.kind]
         if sound then K.cue(sound, s.start, {gain = (s.enter.gain or 0) - 3}) end
@@ -1453,6 +1498,7 @@ function mf.scene(o, fn)
     -- The first scene has nothing before it, so its transition starts from the background.
     s.enter = read_cut(o.transition)
     s.enter.first = true
+    if s.clear and s.enter.over_clear then s.enter.over_clear() end
   end
   scenes[#scenes + 1] = s
   current = s
@@ -1460,6 +1506,7 @@ function mf.scene(o, fn)
   s.pose = pose
   -- The stage takes the transition's effects, and the camera's group holds the elements.
   local b = setmetatable({scene = s, start = s.start, w = mf.width, h = mf.height, early = true, camera_pose = pose, duration = length, unit = unit, theme = theme}, builder_meta)
+  s.builder = b
   s.stage = {kind = 'group', start = s.start, early = true, name = s.name, __site = s.site}
   local function zoom(c)
     local k = c.zoom * 1000 / (1000 - c.dolly)
@@ -1480,21 +1527,25 @@ function mf.scene(o, fn)
     if after then fail("a transition's matte takes no effects; give them to z.effects") end
     local T = s.enter.duration
     local at, stop = max(0, s.start - T / 2), s.start + T / 2
-    s.stage.matte, s.stage.matteBlend = aside(b, nil, at, stop, false, draw, function() return clamp((t - s.start) / T + 0.5) end), blend
+    local function u() return clamp((t - s.start) / T + 0.5) end
+    s.stage.matte, s.stage.matteBlend = aside(b, nil, at, stop, false, draw, u), blend
+    local ahead = s.enter.ahead
+    if ahead then
+      -- Paint that runs ahead of a clear scene ends where that scene begins.
+      local left = push(b, {kind = 'group', name = 'paint of ' .. s.name, start = at, stop = stop, matte = aside(b, nil, at, stop, false, draw, u), matteBlend = 'cut'})
+      push(b, {kind = 'solid', color = ahead.color, parent = left, start = at, stop = stop, matte = aside(b, nil, at, stop, false, (read_matte(ahead.matte)), u)})
+    end
   end
   if s.effects then draw_maps(b, s.effects, nil, s.start, nil, true) end
   push(b, s.stage)
   push(b, s.camera)
   s.stage.__site, s.camera.__site = s.site, s.site
   b.holder = s.camera
-  local back = o.background
   -- color = 'accent2' floods the scene, and the ink changes to one that reads on it.
   local base = theme
   local fine, textures = pcall(D.textures, o.textures)
   if not fine then fail((tostring(textures):gsub('^[^:]*:%d+: ', ''))) end
-  if o.color then theme = on_field(o.color); b.theme = theme end
-  if back == nil and mf.default_background ~= nil then back = mf.default_background end
-  if back == nil then back = 'solid' end
+  if color then theme = on_field(color); b.theme = theme end
   if back then
     if type(back) == 'table' and type(back[1]) == 'table' then for _, x in ipairs(back) do B.background(b, x) end
     else B.background(b, back) end
@@ -1522,6 +1573,9 @@ function B.shake(b, at, amount, length)
 end
 function B.flash(b, at, color, length)
   local start, T = b.start + (at or 0), length or 0.45
+  if b.scene.clear then
+    return b:adjust({{type = 'fill', color = paint(color, '#ffffff'), amount = function() return 0.85 * (1 - clamp((t - start) / T)) ^ 2 end}}, {at = at or 0, hold = T})
+  end
   return push(b, {kind = 'solid', color = paint(color, '#ffffff'), parent = b.scene.stage, start = start, stop = start + T, opacity = function() return 0.85 * (1 - clamp((t - start) / T)) ^ 2 end, blend = 'screen'})
 end
 function B.sfx(b, name, at, o) mf.sfx(name, b.start + (at or 0), o) end
@@ -1532,30 +1586,17 @@ local function side(cut, part, start)
   local function u() return clamp((t - (start - T / 2)) / T) end
   return part, u
 end
-flush = function(s)
-  if s.flushed then return end
-  s.flushed = true
-  local head = s.enter and not s.enter.first and s.enter.duration / 2 or 0
-  local tail = s.leave and s.leave.duration / 2 or 0
-  local from, to = max(0, s.start - head), s.finish + tail
-  local stage = s.stage
-  local parts = {}
-  if s.enter then
-    if s.enter.first then
-      local T = s.enter.duration
-      parts[#parts + 1] = {s.enter.z, function() return clamp(0.5 + (t - s.start) / T * 0.5) end}
-    else parts[#parts + 1] = {side(s.enter, s.enter.z, s.start)} end
-  end
-  if s.leave then parts[#parts + 1] = {side(s.leave, s.leave.a, s.finish)} end
+-- What the sides of transitions do to a scene: modifiers of its place, and effects after `first`.
+local function moves(parts, first, zooms)
   local mods = {x = modifier(0), y = modifier(0), scale = modifier(1), opacity = modifier(1)}
   local fx = {}
-  if s.effects then fx[1] = s.effects end
+  if first then fx[1] = first end
   for _, p in ipairs(parts) do
     local part, u = p[1], p[2]
     if part.x then mods.x:add(function() return part.x(u()) end) end
     if part.y then mods.y:add(function() return part.y(u()) end) end
     if part.scale then mods.scale:mul(function() return part.scale(u()) end) end
-    if part.zoom then s.zooms[#s.zooms + 1] = function() return part.zoom(u()) end end
+    if part.zoom and zooms then zooms[#zooms + 1] = function() return part.zoom(u()) end end
     if part.opacity then mods.opacity:mul(function() return part.opacity(u()) end) end
     for _, f in ipairs(part.fx or {}) do
       local e = {type = f[1], [f[2]] = function() return f[3](u()) end}
@@ -1574,11 +1615,51 @@ flush = function(s)
       fx[#fx + 1] = timed(part.effects)
     end
   end
+  return mods, fx
+end
+-- A scene with a background covers the one before it. One without covers only what it draws, so a full
+-- frame that moves as the new scene does cuts the old one, and the old one leaves all the same.
+local function cut_away(s, from, to)
+  local cut, b, items = s.leave, s.builder, s.items
+  local T = cut.duration
+  local at, stop = max(0, s.finish - T / 2), s.finish + T / 2
+  local mods, fx = moves({{side(cut, cut.z, s.finish)}})
+  s.items = {}
+  local cover = {kind = 'group', name = 'cover of ' .. s.name, start = at, stop = stop}
+  if cut.z.matte then
+    local draw, blend = read_matte(cut.z.matte)
+    cover.matte, cover.matteBlend = aside(b, nil, at, stop, false, draw, function() return clamp((t - at) / T) end), blend
+  end
+  for k, m in pairs(mods) do cover[k] = m:done() end
+  if #fx > 0 then cover.effects = fx end
+  push(b, cover)
+  push(b, {kind = 'solid', color = '#ffffff', parent = cover, start = at, stop = stop})
+  s.stage.parent = push(b, {kind = 'group', name = s.name .. ' cut', start = from, stop = to, matte = cover, matteBlend = 'cut'})
+  for _, item in ipairs(s.items) do item.__site = s.site end
+  for _, item in ipairs(items) do s.items[#s.items + 1] = item end
+end
+flush = function(s)
+  if s.flushed then return end
+  s.flushed = true
+  local head = s.enter and not s.enter.first and s.enter.duration / 2 or 0
+  local tail = s.leave and s.leave.duration / 2 or 0
+  local from, to = max(0, s.start - head), s.finish + tail
+  local stage = s.stage
+  local parts = {}
+  if s.enter then
+    if s.enter.first then
+      local T = s.enter.duration
+      parts[#parts + 1] = {s.enter.z, function() return clamp(0.5 + (t - s.start) / T * 0.5) end}
+    else parts[#parts + 1] = {side(s.enter, s.enter.z, s.start)} end
+  end
+  if s.leave then parts[#parts + 1] = {side(s.leave, s.leave.a, s.finish)} end
+  local mods, fx = moves(parts, s.effects, s.zooms)
   for k, m in pairs(mods) do stage[k] = m:done() end
   -- A fading scene must fade as one picture, so it needs a canvas even without effects. So does one
   -- whose adjustments must not change the other scene of a transition.
   if #fx == 0 and (mods.opacity.n > 0 or s.adjusted and #parts > 0) then fx[1] = {type = 'brightness_contrast'} end
   if #fx > 0 then stage.effects = fx end
+  if s.leave and s.leave.clear then cut_away(s, from, to) end
   for _, item in ipairs(s.items) do
     local start = item.early and from or item.start
     local stop = item.stop or to
