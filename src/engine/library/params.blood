@@ -1,0 +1,170 @@
+/// `mf.param`: values that a build, an export or a row of a table can set.
+namespace mf.engine
+
+priv const PARAMS: str = r#"
+local D = ...
+local floor = math.floor
+-- Values by name, as text, numbers, booleans and lists. Text from a file in another folder comes as
+-- {value =, path =}: what it says, and the path it makes from the script's folder.
+local given = {}
+function D.set_params(values) given = values end
+local list, by_name, wrong = {}, {}, {}
+function D.reset_params() list, by_name, wrong = {}, {}, {} end
+
+local KINDS = {text = 1, number = 1, bool = 1, color = 1, choice = 1, file = 1, list = 1}
+local OPTIONS = {kind = 1, about = 1, min = 1, max = 1, whole = 1, choices = 1}
+local WORDS = {['true'] = true, yes = true, on = true, ['1'] = true, ['false'] = false, no = false, off = false, ['0'] = false}
+
+local function plain(x) return ('%.14g'):format(x) end
+local function shown(v)
+  if type(v) == 'table' then return 'a list' end
+  if type(v) ~= 'string' then return type(v) == 'number' and plain(v) or tostring(v) end
+  v = v:gsub('%c', ' ')
+  if #v > 60 then v = v:sub(1, 57):gsub('[\194-\244][\128-\191]*$', '') .. '...' end
+  return "'" .. v .. "'"
+end
+local function wants(p)
+  if p.kind == 'number' then
+    local what = p.whole and 'a whole number' or 'a number'
+    if p.min and p.max then return what .. ' from ' .. plain(p.min) .. ' to ' .. plain(p.max) end
+    if p.min then return what .. ', at least ' .. plain(p.min) end
+    if p.max then return what .. ', at most ' .. plain(p.max) end
+    return what
+  end
+  if p.kind == 'choice' then
+    local names = {}
+    for i, c in ipairs(p.choices) do names[i] = tostring(c) end
+    return 'one of ' .. table.concat(names, ', ')
+  end
+  if p.kind == 'list' then return p.numbers and 'a list of numbers' or 'a list of texts' end
+  return ({text = 'text', bool = 'true or false', color = "a color such as '#ff4b1f'", file = 'the path of a file'})[p.kind]
+end
+local function to_number(v)
+  if type(v) == 'string' then v = v:find('^%s*[-+]?%.?%d[%d.]*[eE]?[-+]?%d*%s*$') and tonumber(v) end
+  if type(v) == 'number' and v == v and v < 1 / 0 and v > -1 / 0 then return v end
+end
+-- Each gives the value as the script gets it, or nil when it is of another kind.
+local READ = {}
+function READ.text(v)
+  if type(v) == 'number' then return plain(v) end
+  if type(v) == 'string' then return v end
+end
+function READ.number(v, p)
+  v = to_number(v)
+  if v and not (p.whole and v ~= floor(v)) and not (p.min and v < p.min) and not (p.max and v > p.max) then return v end
+end
+function READ.bool(v)
+  if type(v) == 'boolean' then return v end
+  if type(v) == 'number' then v = plain(v) end
+  if type(v) == 'string' then return WORDS[v:lower():match('^%s*(.-)%s*$')] end
+end
+function READ.color(v)
+  local h = type(v) == 'string' and v:match('^%s*#?(%x+)%s*$')
+  if h and (#h == 3 or #h == 4 or #h == 6 or #h == 8) then return '#' .. h end
+end
+function READ.choice(v, p)
+  if type(v) ~= 'string' and type(v) ~= 'number' then return nil end
+  v = tostring(v):match('^%s*(.-)%s*$')
+  for _, c in ipairs(p.choices) do if tostring(c) == v or type(c) == 'number' and to_number(v) == c then return c end end
+end
+function READ.file(v) if type(v) == 'string' then return v end end
+function READ.list(v, p)
+  if type(v) == 'string' then
+    -- A cell of a table: a;b;c
+    local parts = {}
+    for part in (v .. ';'):gmatch('([^;]*);') do parts[#parts + 1] = part:match('^%s*(.-)%s*$') end
+    v = parts
+  end
+  if type(v) ~= 'table' then return nil end
+  local out = {}
+  for i = 1, #v do
+    local x
+    if p.numbers then x = to_number(v[i]) else x = READ.text(v[i]) end
+    if x == nil then return nil end
+    out[i] = x
+  end
+  return out
+end
+
+local function json(v)
+  if type(v) == 'number' then return ('%.17g'):format(v) end
+  if type(v) == 'string' then return D.quote(v) end
+  if type(v) ~= 'table' then return tostring(v) end
+  local parts = {}
+  for i, x in ipairs(v) do parts[i] = json(x) end
+  return '[' .. table.concat(parts, ',') .. ']'
+end
+local function result(p)
+  if type(p.value) ~= 'table' then return p.value end
+  local out = {}
+  for i, x in ipairs(p.value) do out[i] = x end
+  return out
+end
+
+function mf.param(name, default, o)
+  D.pending()
+  if type(name) ~= 'string' or not name:find('^[%a_][%w_%-]*$') then error("param needs a name of letters, digits, _ and -, as in mf.param('name', 'Ada')", 2) end
+  local function stop(what) error("param '" .. name .. "' " .. what, 3) end
+  if name == 'index' then stop('needs another name; {index} is the number of a row') end
+  if default == nil then stop('needs a default, the value when none is given') end
+  if o == nil then o = {} end
+  if type(o) ~= 'table' then stop("takes its options as a table, such as {about = 'Shown in the middle'}") end
+  for k in pairs(o) do if not OPTIONS[k] then stop("has no option '" .. tostring(k) .. "'; use " .. D.names_of(OPTIONS)) end end
+  local p = {name = name, kind = o.kind, about = o.about, min = o.min, max = o.max, whole = o.whole or nil, choices = o.choices}
+  if p.kind ~= nil and not KINDS[p.kind] then stop("has no kind '" .. tostring(p.kind) .. "'; use " .. D.names_of(KINDS)) end
+  if p.about ~= nil and type(p.about) ~= 'string' then stop('needs a text for about') end
+  if p.kind == nil then
+    local k = type(default)
+    if p.choices ~= nil then p.kind = 'choice'
+    elseif k == 'string' then p.kind = (default:find('^#%x%x%x%x%x%x$') or default:find('^#%x%x%x%x%x%x%x%x$')) and 'color' or 'text'
+    else p.kind = ({number = 'number', boolean = 'bool', table = 'list'})[k] end
+    if not p.kind then stop('cannot have a ' .. k .. ' as its default') end
+  end
+  if (p.kind == 'choice') ~= (p.choices ~= nil) then stop(p.choices and 'has choices, so its kind is choice' or 'needs choices = {...}') end
+  if p.choices ~= nil then
+    if type(p.choices) ~= 'table' or #p.choices == 0 then stop('needs choices as a list') end
+    for _, c in ipairs(p.choices) do if type(c) ~= 'string' and type(c) ~= 'number' then stop('needs choices that are texts or numbers') end end
+  end
+  for _, k in ipairs{'min', 'max'} do if p[k] ~= nil and type(p[k]) ~= 'number' then stop('needs a number for ' .. k) end end
+  if p.kind ~= 'number' and (p.min or p.max or p.whole) then stop('is of kind ' .. p.kind .. '; min, max and whole are for numbers') end
+  if p.min and p.max and p.min > p.max then stop('has a min above its max') end
+  if p.kind == 'list' then p.numbers = type(default) == 'table' and #default > 0 and type(default[1]) == 'number' end
+  p.default = READ[p.kind](default, p)
+  if p.default == nil then stop('needs ' .. wants(p) .. ' as its default, not ' .. shown(default)) end
+
+  local parts = {'"name":' .. json(name), '"kind":' .. json(p.kind), '"default":' .. json(p.default)}
+  for _, k in ipairs{'about', 'min', 'max', 'whole', 'choices'} do if p[k] ~= nil then parts[#parts + 1] = '"' .. k .. '":' .. json(p[k]) end end
+  p.record = table.concat(parts, ',')
+  local before = by_name[name]
+  if before then
+    if before.record ~= p.record then stop('is declared twice with different settings' .. (before.line > 0 and '; the first is on line ' .. before.line or '')) end
+    return result(before)
+  end
+  local file, line = D.call_site(3)
+  p.file, p.line = file, line
+
+  local v, path = given[name], nil
+  if type(v) == 'table' and v.path then v, path = v.value, v.path end
+  -- An empty cell in quotes is a text, and no value for the other kinds.
+  if v == '' and p.kind ~= 'text' then v = nil end
+  p.value, p.given = p.default, false
+  if v ~= nil then
+    local x = READ[p.kind](p.kind == 'file' and path or v, p)
+    if x == nil then wrong[#wrong + 1] = name .. ' needs ' .. wants(p) .. ', not ' .. shown(v)
+    elseif p.kind == 'file' and not D.ask(70, D.full_path(x)) then wrong[#wrong + 1] = name .. ': no file at ' .. D.full_path(x)
+    else p.value, p.given = x, true end
+  end
+  list[#list + 1], by_name[name] = p, p
+  return result(p)
+end
+
+function D.params_json()
+  local out, said = {}, {}
+  for i, p in ipairs(list) do
+    out[i] = '{' .. p.record .. ',"value":' .. json(p.value) .. ',"given":' .. tostring(p.given) .. ',"line":' .. p.line
+      .. (p.file ~= 'script' and ',"file":' .. json(p.file) or '') .. '}'
+  end
+  for i, w in ipairs(wrong) do said[i] = json(w) end
+  return '{"list":[' .. table.concat(out, ',') .. '],"wrong":[' .. table.concat(said, ',') .. ']}'
+end
+"#

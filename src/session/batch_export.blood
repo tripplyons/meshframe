@@ -1,0 +1,378 @@
+/// `export` with `rows`: a video for each row of a table, one after another, and a manifest of them all.
+namespace mf.session
+
+/// What marks a manifest as ours, so that no other manifest.json is written over.
+priv const MANIFEST_FORMAT: str = "meshframe-batch"
+/// Bytes that one value may take in a file name.
+priv const NAME_BYTES: u64 = 120
+
+priv struct BatchRow {
+    number: u64
+    name: str
+    cells: mf.core.Json
+    values: mf.core.Json
+    project: mf.model.Project
+    /// With the path that the finished video gets.
+    options: mf.engine.ExportOptions
+    /// Whether a file was there before the batch.
+    existed: bool
+    /// waiting, exporting, done, skipped, failed or canceled.
+    status: str
+    seconds: f64
+    error: str
+    /// From the export: problems, and loudness when it was set.
+    more: mf.core.Json
+}
+
+pub struct BatchExport {
+    /// The table, the path with its {names}, and where the manifest goes.
+    table: str
+    template: str
+    manifest: str
+    rows: Vec<BatchRow>
+    /// Entries of the last manifest for rows that this batch leaves alone.
+    others: Vec<mf.core.Json>
+    /// The row that is exporting, or the next one.
+    at: u64
+    skip_existing: bool
+    /// When the row at `at` began, by the clock.
+    began: u64
+    canceled: bool
+    /// Why the manifest could not be written, or empty.
+    trouble: str
+}
+
+/// A value as a part of a file name: without slashes, control characters, and what other systems
+/// refuse, and without dots and spaces at its ends.
+fn safe_name(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let next = at + 1
+        while next < s.len() && !s.is_char_boundary(next) { next += 1 }
+        let c = s.byte(at)
+        let refused = c < 32 || c == 127 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        // The control characters above ASCII, U+0080 to U+009F.
+        if refused || c == 0xc2 && next == at + 2 && s.byte(at + 1) < 0xa0 { out.push("-") } else { out.push(s[at..next].clone()) }
+        at = next
+    }
+    if out.len() > NAME_BYTES { out = out[0..out.floor_char_boundary(NAME_BYTES)].clone() }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
+    while to > from && (out.byte(to - 1) == '.' || out.byte(to - 1) == ' ') { to -= 1 }
+    out[from..to].clone()
+}
+
+/// Puts values in the place of {NAME} in a path, and the row's number in that of {index}. No value can
+/// lead to another folder. `number` is 0 without a table.
+fn fill_name(template: str, values: mf.core.Json, number: u64) -> str fails { mf.model.EditError } {
+    let parts: Vec<str> = []
+    for part in template.split("/") {
+        let out = ""
+        let at: u64 = 0
+        while at < part.len() {
+            let open = (try part[at..].find("{")).ok()
+            let .Some(from) = open else { break }
+            let rest = part[at + from + 1..].clone()
+            let .Some(len) = (try rest.find("}")).ok() else { break }
+            let name = rest[0..len].clone()
+            out.push(part[at..at + from].clone())
+            if name == "index" && number > 0 { out.push("$number") }
+            else if values.get(name) is .Some(v) { out.push(safe_name(value_words(v))) }
+            else {
+                let names: Vec<str> = if values is .Object(o) { o.keys.clone() } else { [] }
+                if number > 0 { names.push("index") }
+                fail bad("the path has {$name}; use ${if names.is_empty() { "a path without {}, as the script has no params" } else { std.text.join(["{$n}" for n in names], ", ") }}")
+            }
+            at += from + len + 2
+        }
+        out.push(part[at..].clone())
+        if out != part && (out.trim().is_empty() || out.starts_with(".") && !part.starts_with(".") || out == "." || out == "..") { fail bad("the value for '$part' in the path is empty, so it cannot name a file; add {index}") }
+        if out.len() > 230 { fail bad("the file name '${quote_text(out)}' is too long") }
+        parts.push(out)
+    }
+    std.text.join(parts, "/")
+}
+
+/// Whether two paths are one file on a disk that does not tell capitals apart.
+priv fn same_place(a: str, b: str) -> bool { a == b || std.text.lower(a) == std.text.lower(b) }
+
+/// Where an export is written until it is done, so that a file under its own name is always whole.
+fn partial_path(path: str) -> str {
+    let end = extension(path)
+    let name = file_name(path)
+    "${path[0..path.len() - name.len()]}.${name[0..name.len() - end.len()]}.partial$end"
+}
+
+/// The folder of a path up to its first {name}.
+priv fn shared_folder(template: str) -> str {
+    let end = (try template.find("{")).ok() ?? template.len()
+    match (try std.text.rfind(template[0..end], "/")).ok() {
+        .Some(i) if i > 0 => template[0..i].clone()
+        _ => "/"
+    }
+}
+
+/// Reads the last manifest at a path. Fails when another kind of file is there.
+priv fn old_manifest(path: str) -> mf.core.Json needs { std.sys.Fs } fails { mf.model.EditError } {
+    if !exists(path) { return .Null }
+    let j = (try mf.core.Json.parse(read_source(path)?)).ok() ?? .Null
+    if j.text_or("format", "") != MANIFEST_FORMAT { fail bad("$path is there and is not from a batch export; name another file with manifest=PATH") }
+    j
+}
+
+/// Whether an entry of an older manifest still tells of this row: each cell has the value it had.
+priv fn still_holds(entry: mf.core.Json, cells: mf.core.Json) -> bool {
+    let .Some(values) = entry.get("values") else { return false }
+    let .Object(o) = cells else { return true }
+    for i in 0..o.keys.len() {
+        let .Some(v) = values.get(o.keys[i]) else { continue }
+        let same = value_words(v) == value_words(o.values[i])
+        if !same && v.as_num() is .Some(n) { same = mf.core.parse_number(value_words(o.values[i])) == .Some(n) }
+        if !same && (v is .Bool(_) || v is .List(_)) { same = true }
+        if !same { return false }
+    }
+    true
+}
+
+/// Checks the whole table, then starts with its first row.
+fn Session.start_rows(mut s: Session, spec: CommandSpec, request: mf.core.Json, a: mf.core.Json, cwd: str) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    if s.export.running { fail bad("an export is already running") }
+    let template = absolute_path(arg_text(a, "path"))
+    let all = s.variants(a, cwd)?
+    let rows: Vec<BatchRow> = []
+    let wrong: Vec<str> = []
+    let last = ""
+    for v in all {
+        let title = row_title(v.number, v.name)
+        let words = v.cells.clone()
+        if v.values is .Object(o) { for i in 0..o.keys.len() { words.set(o.keys[i], o.values[i].clone()) } }
+        // Times such as 90f follow the row's own frame rate.
+        let made = try {
+            let own_args = read_args(spec, request, cwd, v.project)?
+            let options = export_options(own_args, v.project.settings)?
+            options.path = fill_name(template, words, v.number)?
+            let refused = mf.engine.options_problem(options)
+            if !refused.is_empty() { fail bad(refused) }
+            options
+        }
+        let options = match made {
+            .Ok(o) => o
+            .Err(why) => {
+                // What is wrong with the path is so in every row.
+                if why.message != last { wrong.push("$title: ${why.message}") }
+                last = why.message.clone()
+                continue
+            }
+        }
+        for r in rows {
+            if same_place(r.options.path, options.path) {
+                wrong.push("$title and ${row_title(r.number, r.name)} would both be ${options.path}; add {index} or another column to the path")
+                break
+            }
+        }
+        let existed = exists(options.path)
+        if existed && mf.media.is_sequence(options.path) && !options.overwrite && !a.bool_or("skipExisting", false) {
+            wrong.push("$title: images are at ${options.path} already; give another name, overwrite=true to write over them, or skipExisting=true to leave them")
+        }
+        rows.push(BatchRow {
+            number: v.number, name: v.name.clone(), cells: v.cells.clone(), values: v.values.clone(), project: v.project.clone(), options, existed,
+            status: "waiting", seconds: 0.0, error: v.failure.clone(), more: mf.core.Json.object(),
+        })
+    }
+    if !wrong.is_empty() { fail bad(problem_list(wrong)) }
+    let manifest = if a.has("manifest") { absolute_path(arg_text(a, "manifest")) } else { std.path.join(shared_folder(template), "manifest.json") }
+    let table = absolute_path(arg_text(a, "rows"))
+    if same_place(manifest, table) { fail bad("$manifest is the table; name another file with manifest=PATH") }
+    let old = old_manifest(manifest)?
+    let others: Vec<mf.core.Json> = []
+    if old.text_or("table", "") == table && old.get("rows") is .Some(.List(entries)) {
+        let now = read_table(table)?.rows
+        for e in entries {
+            let n = e.int_or("row", 0)
+            if n < 1 || n > now.len().to_i64() || rows.any({ r => r.number.to_i64() == n }) { continue }
+            if still_holds(e, now[(n - 1).to_u64()]) { others.push(e.clone()) }
+        }
+    }
+    let places = [r.options.path.clone() for r in rows]
+    places.push(manifest.clone())
+    for path in places {
+        let folder = std.path.parent(path) ?? "/"
+        let made = try std.sys.Fs.make_dir_all(folder)
+        if made is .Err(_) { fail bad("cannot make the folder $folder") }
+    }
+    let count = rows.len()
+    s.export.keeps = true
+    s.series = .Some(BatchExport {
+        table, template: template.clone(), manifest, rows, others, at: 0, skip_existing: a.bool_or("skipExisting", false), began: 0, canceled: false, trouble: "",
+    })
+    s.note(.Info, "export of $count rows started: $template")
+    s.next_row()
+    if s.series is .Some(b) && !b.trouble.is_empty() {
+        let why = b.trouble.clone()
+        s.cancel_export()
+        fail bad(why)
+    }
+    if a.bool_or("wait", false) { .Later(.Export) } else { .Done(s.export_status()) }
+}
+
+fn BatchExport.finished(b: BatchExport) -> bool { b.at >= b.rows.len() }
+
+/// Goes on with the next row when the export of one has ended.
+fn Session.step_rows(mut s: Session) needs { mf.native.Machine } {
+    if s.export.running { return }
+    let .Some(b) = std.mem.replace(mut s.series, .None) else { return }
+    if b.finished() {
+        s.series = .Some(b)
+        return
+    }
+    b.close_row(s.export)
+    s.series = .Some(b)
+    s.next_row()
+}
+
+/// Gives a finished file, or each of its numbered images, its own name. The images there from before go.
+priv fn put_in_place(part: str, target: str) -> bool needs { std.sys.Fs } {
+    if !mf.media.is_sequence(target) { return (try std.sys.Fs.rename(part, target)).is_ok() }
+    remove_output(target)
+    for n in mf.media.numbers_at(part) {
+        if (try std.sys.Fs.rename(mf.media.numbered_path(part, n), mf.media.numbered_path(target, n))) is .Err(_) { return false }
+    }
+    true
+}
+
+/// Removes a file, or all the numbered images of a path.
+priv fn remove_output(path: str) needs { std.sys.Fs } {
+    if !mf.media.is_sequence(path) {
+        let _ = try std.sys.Fs.remove(path)
+        return
+    }
+    for n in mf.media.numbers_at(path) { let _ = try std.sys.Fs.remove(mf.media.numbered_path(path, n)) }
+}
+
+/// Notes how the export of the row at `at` ended, and gives its file its name.
+priv fn BatchExport.close_row(mut b: BatchExport, x: mf.engine.ExportJob) needs { std.sys.Fs, std.sys.Clock } {
+    let i = b.at
+    let part = x.options.path
+    let target = b.rows[i].options.path.clone()
+    let error = x.error.clone()
+    if error.is_empty() {
+        // Names can differ in ways that the disk does not see, such as in how an accent is spelled.
+        if exists(target) && !b.rows[i].existed { error = "$target was made by another row or program meanwhile" }
+        else if !put_in_place(part, target) { error = "cannot write $target" }
+        if !error.is_empty() { remove_output(part) }
+    }
+    let found = export_report(x)
+    for key in ["notes", "problems", "moreProblems", "measuredLufs", "gain"] { if found.get(key) is .Some(v) { b.rows[i].more.set(key, v.to_owned()) } }
+    b.rows[i].seconds = round_to((std.sys.Clock.now() - b.began).to_f64() / 1e9, 100.0)
+    b.rows[i].status = if error.is_empty() { "done" } else { "failed" }
+    b.rows[i].error = error
+    b.rows[i].project = mf.model.Project {}
+    b.at += 1
+}
+
+/// Starts the first row from `at` on that has something to export.
+priv fn Session.next_row(mut s: Session) needs { mf.native.Machine } {
+    let .Some(b) = std.mem.replace(mut s.series, .None) else { return }
+    while !b.finished() {
+        let i = b.at
+        let path = b.rows[i].options.path.clone()
+        if b.skip_existing && exists(path) {
+            b.rows[i].status = "skipped"
+            b.rows[i].error = ""
+        } else if !b.rows[i].error.is_empty() {
+            b.rows[i].status = "failed"
+        } else {
+            b.rows[i].status = "exporting"
+            b.began = std.sys.Clock.now()
+            let o = b.rows[i].options.clone()
+            o.path = partial_path(path)
+            if mf.media.is_sequence(path) {
+                // What a run that was cut short left behind is not part of this one.
+                remove_output(o.path)
+                o.overwrite = true
+            }
+            let begun = try s.export.start(b.rows[i].project, o)
+            if begun is .Err(why) {
+                b.rows[i].status = "failed"
+                b.rows[i].error = why.message.clone()
+            } else if s.export.running { break } else {
+                b.close_row(s.export)
+                continue
+            }
+        }
+        b.at += 1
+    }
+    if b.finished() { s.export.rest() }
+    b.save_manifest()
+    if b.finished() { s.note(.Info, "export of rows ended: ${b.count("done")} done, ${b.count("failed")} failed, ${b.count("skipped")} skipped") }
+    s.series = .Some(b)
+}
+
+/// Stops the running export. In a batch, no more rows follow, and those that are done stay.
+fn Session.cancel_export(mut s: Session) needs { mf.native.Machine } {
+    s.export.cancel()
+    let .Some(b) = std.mem.replace(mut s.series, .None) else { return }
+    if !b.finished() {
+        for i in b.at..b.rows.len() {
+            b.rows[i].status = "canceled"
+            b.rows[i].error = ""
+        }
+        b.at = b.rows.len()
+        b.canceled = true
+        s.export.rest()
+        b.save_manifest()
+    }
+    s.series = .Some(b)
+}
+
+priv fn BatchExport.count(b: BatchExport, status: str) -> i64 {
+    let n: i64 = 0
+    for r in b.rows { if r.status == status { n += 1 } }
+    n
+}
+
+priv fn BatchRow.entry(r: BatchRow, output: str) -> mf.core.Json {
+    let j = obj([
+        ("row", mf.core.Json.count(r.number)), ("name", text(r.name)), ("output", text(output)), ("status", text(r.status)),
+        ("seconds", .Num(r.seconds)), ("values", r.values.clone()),
+    ])
+    if !r.error.is_empty() && r.status == "failed" { j.put_text("error", r.error) }
+    if r.more is .Object(o) { for i in 0..o.keys.len() { j.set(o.keys[i], o.values[i].clone()) } }
+    j
+}
+
+/// Writes how all rows stand. It is written after each, so that a batch that is stopped leaves one.
+priv fn BatchExport.save_manifest(mut b: BatchExport) needs { std.sys.Fs } {
+    let base = std.path.parent(b.manifest) ?? "/"
+    let entries = b.others.clone()
+    for r in b.rows { entries.push(r.entry(std.path.relative(base, r.options.path))) }
+    entries.sort_by { x, y => x.int_or("row", 0).cmp(y.int_or("row", 0)) }
+    let j = obj([
+        ("format", text(MANIFEST_FORMAT)), ("table", text(b.table)), ("path", text(b.template)), ("canceled", .Bool(b.canceled)), ("rows", .List(entries)),
+    ])
+    // In one step, so that a reader never finds half of it.
+    let next = "${b.manifest}.tmp"
+    let wrote = try write_bytes(next, std.bytes.of_str("${j.pretty(2)}\n"))
+    let moved = if wrote is .Ok(_) { (try std.sys.Fs.rename(next, b.manifest)) is .Ok(_) } else { false }
+    if !moved { b.trouble = "cannot write ${b.manifest}" }
+}
+
+/// How the batch stands. Once it has ended, with every row.
+fn BatchExport.status(b: BatchExport, x: mf.engine.ExportJob) -> mf.core.Json {
+    let total = b.rows.len()
+    let finished = b.finished()
+    let part = if x.running { x.fraction } else { 0.0 }
+    let j = obj([
+        ("running", .Bool(!finished)), ("finished", .Bool(finished)), ("canceled", .Bool(b.canceled)),
+        ("progress", .Num(if finished { 1.0 } else { (b.at.to_f64() + part) / total.to_f64() })),
+        ("total", mf.core.Json.count(total)), ("done", .Int(b.count("done"))), ("failed", .Int(b.count("failed"))), ("skipped", .Int(b.count("skipped"))),
+        ("manifest", text(b.manifest)),
+    ])
+    if !b.trouble.is_empty() { j.put_text("error", b.trouble) }
+    let entries = mf.core.Json.list()
+    for r in b.rows { if finished || r.status == "exporting" || r.status == "failed" { entries.push(r.entry(r.options.path)) } }
+    j.set("rows", entries)
+    j
+}

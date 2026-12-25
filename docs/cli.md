@@ -35,6 +35,24 @@ across a cut. `shutter` is that part of the frame, 0.5 unless given.
 music. [The scene reference](../skills/meshframe/references/scenes.md) lists the
 elements, transitions, and sounds that scripts have.
 
+## Many videos from one script
+
+A script that asks for its values with `mf.param('name', 'Ada')` makes a video
+for each row of a table:
+
+```sh
+meshframe-cli params card.lua                        # what the script asks for
+meshframe-cli build card.lua params='{"name":"Grace"}'
+meshframe-cli --project card.mfproj sheet variants.png rows=people.csv
+meshframe-cli --project card.mfproj check rows=people.csv
+meshframe-cli --project card.mfproj export 'out/{name}.mp4' rows=people.csv wait=true
+```
+
+A `manifest.json` beside the videos lists how each row went.
+`skipExisting=true` goes on with a batch that was stopped. See
+[the batch reference](../skills/meshframe/references/batch.md) and
+[`examples/cards.lua`](../examples/cards.lua).
+
 ## Sessions
 
 `meshframe-cli serve FILE.mfproj` keeps a session open in the background, so

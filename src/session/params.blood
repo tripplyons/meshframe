@@ -1,0 +1,296 @@
+/// Values for the params that a script declares with mf.param: how commands give them, and how the
+/// session tries them on without changing its project.
+namespace mf.session
+
+priv const PARAMS_FORM: str = "params needs a JSON object, NAME=VALUE pairs with commas between, or @FILE.json"
+
+/// The end of a param's name that starts at `from`, which is `from` when there is none.
+priv fn name_end(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+        if !letter && !(i > from && (mf.core.is_digit(c) || c == '-')) { break }
+        i += 1
+    }
+    i
+}
+
+/// Reads `name=Ada, size=3`. A comma belongs to the value unless a name and `=` follow it.
+fn read_pairs(s: str) -> mf.core.Json fails { mf.model.EditError } {
+    let out = mf.core.Json.object()
+    let at: u64 = 0
+    while at < s.len() && s.byte(at) == ' ' { at += 1 }
+    loop {
+        let end = name_end(s, at)
+        if end == at || end >= s.len() || s.byte(end) != '=' { fail bad("$PARAMS_FORM, not '$s'") }
+        let name = s[at..end].clone()
+        let stop = end + 1
+        let next = s.len()
+        while stop < s.len() {
+            if s.byte(stop) == ',' {
+                let k = stop + 1
+                while k < s.len() && s.byte(k) == ' ' { k += 1 }
+                let e = name_end(s, k)
+                if e > k && e < s.len() && s.byte(e) == '=' {
+                    next = k
+                    break
+                }
+            }
+            stop += 1
+        }
+        if out.has(name) { fail bad("params gives $name twice") }
+        out.set(name, .Text(s[end + 1..stop].clone()))
+        if next == s.len() { return out }
+        at = next
+    }
+}
+
+/// A value that a param can take, or what is wrong with it. An empty text means there is nothing wrong.
+fn odd_value(v: mf.core.Json) -> str {
+    match v {
+        .Object(_) => "holds an object; a value is a text, a number, true or false, or a list"
+        .List(items) => {
+            for i in items { if i.is_object() || i.is_list() || i.is_null() { return "holds a list of more than texts and numbers" } }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// A text from a file in the folder `from`, with the path it makes from the script's folder in case
+/// its param is a file. mf.param reads both.
+fn placed(v: mf.core.Json, from: str, folder: str) -> mf.core.Json {
+    let .Text(s) = v else { return v.clone() }
+    if s.is_empty() || s.starts_with("/") || from == folder { return v.clone() }
+    let full = tidy_path(std.path.join(from, s))
+    obj([("value", v.clone()), ("path", .Text(if folder.is_empty() { full } else { std.path.relative(folder, full) }))])
+}
+
+/// The values of a command's `params`, by name. Paths in a file start from its folder, and others from
+/// `folder`, that of the script.
+fn Session.given_values(s: Session, a: mf.core.Json, cwd: str, folder: str) -> mf.core.Json needs { std.sys.Fs } fails { mf.model.EditError } {
+    let raw = mf.core.Json.object()
+    let from = folder.clone()
+    match own(a.get("params")) {
+        .Null => return raw
+        .Object(o) => raw = .Object(o)
+        .Text(t) => {
+            if t.starts_with("@") {
+                let path = absolute_path(tidy_path(std.path.join(if cwd.is_empty() { working_dir() } else { cwd.clone() }, t[1..].clone())))
+                from = std.path.parent(path) ?? ""
+                let source = read_source(path)?
+                raw = try { mf.core.Json.parse(source)? } catch { mf.core.BadJson { message } => fail bad("$path: $message") }
+                if !raw.is_object() { fail bad("$path: needs an object with the params' names as keys") }
+            } else if t.starts_with("{") {
+                raw = try { mf.core.Json.parse(t)? } catch { mf.core.BadJson { message } => fail bad("params: $message") }
+            } else if !t.trim().is_empty() {
+                raw = read_pairs(t)?
+            }
+        }
+        _ => fail bad(PARAMS_FORM)
+    }
+    let out = mf.core.Json.object()
+    if raw is .Object(o) {
+        for i in 0..o.keys.len() {
+            if o.values[i].is_null() { continue }
+            let odd = odd_value(o.values[i])
+            if !odd.is_empty() { fail bad("params: ${o.keys[i]} $odd") }
+            out.set(o.keys[i], placed(o.values[i], from, folder))
+        }
+    }
+    out
+}
+
+/// The full paths of the media that the script imports.
+fn Session.script_files(s: Session) -> Vec<str> {
+    let folder = s.project.folder
+    [tidy_path(if p.starts_with("/") { p.clone() } else { std.path.join(folder, p) }) for p in s.evaluator.script.imports]
+}
+
+/// Leaves out media in `brought` that the script does not import now and no clip plays, and writes values
+/// from files in other folders as the script got them. Returns whether that changed the project.
+fn Session.settle(mut s: Session, brought: Vec<str>) -> bool {
+    let changed = false
+    let wanted = s.script_files()
+    let used: Vec<u64> = [c.media for c in s.project.clips]
+    let i = s.project.media.len()
+    while i > 0 {
+        i -= 1
+        let m = s.project.media[i]
+        if !brought.contains(m.path) || wanted.contains(m.path) || used.contains(m.id) { continue }
+        let _ = try s.project.media.remove(i)
+        changed = true
+    }
+    for p in s.evaluator.script.params {
+        let name = p.text_or("name", "")
+        let given = own(s.project.params.get(name))
+        if !given.is_object() { continue }
+        s.project.params.set(name, own(given.get(if p.text_or("kind", "") == "file" { "path" } else { "value" })))
+        changed = true
+    }
+    changed
+}
+
+// ---- trying values on ----
+
+/// Gives the evaluator a project that is no revision. `take_off` puts the real one back.
+fn Session.try_on(mut s: Session) needs { mf.native.Machine } {
+    s.evaluator.set_project(s.project)
+    s.evaluated = s.revision
+    s.pull_logs()
+}
+
+/// Ends the trial of other values.
+fn Session.take_off(mut s: Session, move kept: mf.model.Project) {
+    s.project = kept
+    s.evaluator.clear_runtime_errors()
+    // Never a revision, so that the next `sync` runs.
+    s.evaluated = 0
+}
+
+/// How a project's script took to other values.
+struct Fitted {
+    /// Values of the wrong kind, and names that the script does not know.
+    wrong: Vec<str>
+    unknown: Vec<str>
+    /// Why the script stopped, or empty.
+    failure: str
+    /// What the script declared, with the values it got.
+    params: Vec<mf.core.Json>
+}
+
+/// Makes the session show `base` with these values, until `take_off`. `brought` is the media that the
+/// script imports without them.
+fn Session.fit(mut s: Session, base: mf.model.Project, brought: Vec<str>, values: mf.core.Json) -> Fitted needs { mf.native.Machine } {
+    s.project = base.clone()
+    s.project.params = values.clone()
+    s.evaluator.clear_runtime_errors()
+    s.try_on()
+    let done = try s.set_up(base.folder, false)
+    let out = Fitted { wrong: s.evaluator.script.wrong_values.clone(), unknown: s.evaluator.script.unknown_values.clone(), failure: "", params: [] }
+    for name in out.unknown { let _ = s.project.params.remove(name) }
+    if s.settle(brought) || !out.unknown.is_empty() { s.try_on() }
+    out.params = s.evaluator.script.params.clone()
+    if done is .Err(why) { out.failure = why.message.clone() }
+    else if s.evaluator.script.error is .Some(e) {
+        if out.wrong.is_empty() { out.failure = "${if e.file.is_empty() { "" } else { "${e.file} " }}${if e.line > 0 { "line ${e.line}: " } else { "" }}${e.message}" }
+    }
+    out
+}
+
+/// Runs a command on the project as it is with the values in `params` over those that it keeps, which
+/// changes nothing in it.
+fn Session.perform_with(mut s: Session, spec: CommandSpec, request: mf.core.Json, a: mf.core.Json, cwd: str) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let given = s.given_values(a, cwd, s.project.folder)?
+    let values = s.project.params.clone()
+    if given is .Object(o) { for i in 0..o.keys.len() { values.set(o.keys[i], o.values[i].clone()) } }
+    s.sync()
+    let brought = s.script_files()
+    let kept = s.project.clone()
+    let fitted = s.fit(kept, brought, values)
+    // A param may be declared only with some values, so one that the project keeps can be gone.
+    fitted.unknown = [n.clone() for n in fitted.unknown if given.has(n)]
+    let done = try s.perform_fitted(fitted, spec, request, cwd)
+    s.take_off(kept)
+    done?
+}
+
+priv fn Session.perform_fitted(mut s: Session, f: Fitted, spec: CommandSpec, request: mf.core.Json, cwd: str) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let wrong = f.wrong.clone()
+    let names = [p.text_or("name", "") for p in f.params]
+    for n in f.unknown { wrong.push(mf.engine.unknown_param(n, names)) }
+    if !wrong.is_empty() { fail bad(std.text.join(wrong, "\n")) }
+    // The frame rate, and so the times, may follow from the values.
+    let a = read_args(spec, request, cwd, s.project)?
+    if spec.name == "export" {
+        let values = named_values(f.params, mf.core.Json.object())
+        a.put_text("path", fill_name(arg_text(a, "path"), values, 0)?)
+    }
+    s.dispatch(spec, request, a, cwd)?
+}
+
+/// The values of params by name. A file's is what `given` has for it, not its path from the script.
+fn named_values(params: Vec<mf.core.Json>, given: mf.core.Json) -> mf.core.Json {
+    let out = mf.core.Json.object()
+    for p in params {
+        let name = p.text_or("name", "")
+        let value = own(p.get("value"))
+        if p.text_or("kind", "") == "file" && p.bool_or("given", false) { if given.get(name) is .Some(v) { value = v.to_owned() } }
+        out.set(name, value)
+    }
+    out
+}
+
+// ---- showing them ----
+
+/// A value as people write it.
+fn value_words(v: mf.core.Json) -> str {
+    match v {
+        .Num(n) => mf.core.shortest(n)
+        .List(items) => std.text.join([value_words(i) for i in items], "; ")
+        _ => plain(v)
+    }
+}
+
+/// `name = Ada, size = 3`
+fn values_line(params: Vec<mf.core.Json>) -> str {
+    std.text.join(["${p.text_or("name", "")} = ${quote_text(value_words(own(p.get("value"))))}" for p in params], ", ")
+}
+
+fn Session.show_params(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    if !a.has("file") {
+        s.sync()
+        return params_json(s.evaluator.script, "")
+    }
+    let path = absolute_path(arg_text(a, "file"))
+    let base = mf.model.Project.make_default()
+    base.script = read_source(path)?
+    base.folder = std.path.parent(path) ?? ""
+    let kept = s.project.clone()
+    let fitted = s.fit(base, [], mf.core.Json.object())
+    let out = params_json(s.evaluator.script, fitted.failure)
+    s.take_off(kept)
+    out
+}
+
+priv fn params_json(script: mf.engine.ScriptOutput, failure: str) -> mf.core.Json {
+    let j = obj([("params", .List(script.params.clone()))])
+    let error = failure.clone()
+    if error.is_empty() { if script.error is .Some(e) { error = "${if e.line > 0 { "line ${e.line}: " } else { "" }}${e.message}" } }
+    if !error.is_empty() { j.put_text("error", error) }
+    j
+}
+
+priv fn pad_right(s: str, n: u64) -> str { "$s${" ".repeat(if s.len() < n { n - s.len() } else { 0 })}" }
+
+/// Plain text for a `params` result, a line for each.
+pub fn params_text(r: mf.core.Json) -> str {
+    let out = ""
+    let .Some(.List(list)) = r.get("params") else { return out }
+    if list.is_empty() { out = "The script declares no params; mf.param('name', 'Ada') makes one.\n" }
+    let rows: Vec<(str, str, str)> = []
+    let widths: [u64; 3] = [0, 0, 0]
+    for p in list {
+        let row = (p.text_or("name", ""), p.text_or("kind", ""), quote_text(value_words(own(p.get("value")))))
+        widths[0] = std.num.max(widths[0], row.0.len())
+        widths[1] = std.num.max(widths[1], row.1.len())
+        widths[2] = std.num.max(widths[2], row.2.len())
+        rows.push(row)
+    }
+    for i in 0..list.len() {
+        let p = list[i]
+        let notes: Vec<str> = []
+        if p.bool_or("given", false) { notes.push("default ${quote_text(value_words(own(p.get("default"))))}") }
+        if p.get("choices") is .Some(.List(c)) { notes.push("one of ${std.text.join([value_words(x) for x in c], ", ")}") }
+        if p.bool_or("whole", false) { notes.push("whole") }
+        if p.has("min") { notes.push("min ${value_words(own(p.get("min")))}") }
+        if p.has("max") { notes.push("max ${value_words(own(p.get("max")))}") }
+        if p.has("about") { notes.push(p.text_or("about", "")) }
+        notes.push("${if p.has("file") { "${p.text_or("file", "")} " } else { "" }}line ${p.int_or("line", 0)}")
+        let r = rows[i]
+        out.push("${pad_right(r.0, widths[0])}  ${pad_right(r.1, widths[1])}  ${pad_right(r.2, widths[2])}  ${std.text.join(notes, "; ")}\n")
+    }
+    if r.has("error") { out.push("ERROR: ${r.text_or("error", "")}\n") }
+    out
+}

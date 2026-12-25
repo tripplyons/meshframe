@@ -119,6 +119,9 @@ pub struct ExportJob {
     cache: mf.media.MediaCache = mf.media.MediaCache.new(EXPORT_CACHE)
     mixer: Mixer = Mixer.new()
     renderer: FrameRenderer = FrameRenderer.new()
+    /// Keeps decoded media and what was measured of songs for the next export, until `rest`.
+    pub keeps: bool = false
+    levels: mf.audio.Levels = mf.audio.Levels.new()
     start_at: f64 = 0.0
     end_at: f64 = 0.0
 }
@@ -152,6 +155,7 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     }
     j.codec = j.output.codec.clone()
     let e = Evaluator.new()
+    if j.keeps { std.mem.swap(mut e.levels, mut j.levels) }
     e.set_project(p)
     e.ready_shaders()
     // Script clips count toward the default end.
@@ -222,6 +226,21 @@ priv fn Sink.close(s: Sink) needs { mf.native.Av } {
     }
 }
 
+/// Why no export can be made with these options, by themselves, or empty.
+pub fn options_problem(o: ExportOptions) -> str {
+    match try output_of(o) {
+        .Ok(_) => ""
+        .Err(why) => why.message
+    }
+}
+
+/// Lets go of what `keeps` held on to.
+pub fn ExportJob.rest(mut j: ExportJob) needs { mf.native.Machine } {
+    j.keeps = false
+    j.levels = mf.audio.Levels.new()
+    if !j.running { j.cache.clear() }
+}
+
 /// Ends the job, and removes the partial file when there was an error.
 priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machine } {
     let stage = std.mem.replace(mut j.stage, Stage.Idle)
@@ -244,12 +263,15 @@ priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machi
         _ => {}
     }
     if wrote && !error.is_empty() { let _ = try std.sys.Fs.remove(j.options.path) }
-    if move j.evaluator is .Some(e) { e.close() }
+    if move j.evaluator is .Some(e) {
+        if j.keeps { std.mem.swap(mut e.levels, mut j.levels) }
+        e.close()
+    }
     j.evaluator = .None
     j.mixer.reset()
     j.mixer = Mixer.new()
     j.renderer.clear()
-    j.cache.clear()
+    if !j.keeps { j.cache.clear() }
     j.error = error.clone()
     j.finished = true
     j.running = false

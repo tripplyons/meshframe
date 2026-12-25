@@ -119,14 +119,40 @@ priv fn Session.read_scripts(s: Session, v: mf.core.Json, cwd: str) -> str needs
     mf.engine.bundle_script_files(files)
 }
 
-/// Sets the script, then does what its mf.project and mf.import calls ask for. Paths start from
-/// `folder`. All of it is one undo step.
-fn Session.use_script(mut s: Session, source: str, folder: str) needs { mf.native.Machine } fails { mf.model.EditError } {
+/// Sets the script and the values of its params, then does what its mf.project and mf.import calls ask
+/// for. Paths start from `folder`. All of it is one undo step. Bad values leave the project as it was.
+fn Session.use_script(mut s: Session, source: str, folder: str, values: mf.core.Json) needs { mf.native.Machine } fails { mf.model.EditError } {
+    // Files that only other values brought in go when these do not use them.
+    let brought: Vec<str> = []
+    if values.len() > 0 || s.project.params.len() > 0 {
+        s.sync()
+        brought = s.script_files()
+    }
+    // A batch of commands undoes all of itself when one fails.
+    let whole = values.len() > 0 && s.batch.is_none()
+    if whole { s.begin_batch() }
     s.begin()
     s.project.set_script(source)
     s.project.folder = folder.clone()
+    s.project.params = values.clone()
     s.commit("edit script")
     s.sync()
+    let done = try s.set_up(folder, true)
+    if done is .Ok(_) {
+        if s.settle(brought) {
+            s.changed("script setup")
+            s.sync()
+        }
+    }
+    let wrong = s.evaluator.script.value_problems()
+    if whole { if done is .Err(_) || !wrong.is_empty() { s.rollback_batch() } else { let _ = s.commit_batch("edit script") } }
+    done?
+    if !wrong.is_empty() { fail bad(std.text.join(wrong, "\n")) }
+}
+
+/// Does what mf.project and mf.import ask for. With `recorded` each change is a revision; without, the
+/// project is one that the session only tries.
+fn Session.set_up(mut s: Session, folder: str, recorded: bool) needs { mf.native.Machine } fails { mf.model.EditError } {
     let settings = s.evaluator.script.settings.clone()
     let before = s.project.settings
     if settings.len() > 0 {
@@ -171,8 +197,12 @@ fn Session.use_script(mut s: Session, source: str, folder: str) needs { mf.nativ
         }
         if !added && !set { break }
         set = false
-        s.changed("script setup")
-        s.sync()
+        if recorded {
+            s.changed("script setup")
+            s.sync()
+        } else {
+            s.try_on()
+        }
     }
     if !missing.is_empty() { fail bad("mf.import: no file at ${missing[0]} (paths start from $folder)") }
 }
@@ -182,7 +212,7 @@ fn Session.script_set(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json
     let source = if a.has("file") { read_source(arg_text(a, "file"))? }
         else if a.get("files") is .Some(v) { s.read_scripts(v, cwd)? }
         else { arg_text(a, "source") }
-    s.use_script(source, if a.has("file") { std.path.parent(absolute_path(arg_text(a, "file"))) ?? "" } else { cwd.clone() })?
+    s.use_script(source, if a.has("file") { std.path.parent(absolute_path(arg_text(a, "file"))) ?? "" } else { cwd.clone() }, mf.core.Json.object())?
     let out = s.evaluator.script
     let j = script_json(out)
     if !out.files.is_empty() { j.set("files", texts(out.files)) }

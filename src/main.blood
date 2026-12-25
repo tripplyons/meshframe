@@ -94,6 +94,8 @@ priv fn run(args: Vec<str>) -> u8 needs { mf.native.Machine, Sockets } fails { U
         for w in o.words { if w.starts_with("file=") { named = w[5..].clone() } }
         o.project = "${mf.session.without_extension(named)}.mfproj"
     }
+    // The params of a Lua file need no project.
+    if !o.lines && o.words[0] == "params" && o.words.len() > 1 && o.project.is_empty() && o.session.is_none() && o.socket.is_empty() { return run_alone(o)? }
     if !o.project.is_empty() { return run_headless(o)? }
     if o.session.is_some() || !o.socket.is_empty() { return run_remote(o, find_socket(o)?)? }
     run_default(o)?
@@ -213,14 +215,17 @@ priv fn run_default(o: Options) -> u8 needs { mf.native.Machine, Sockets } fails
         let file = sole_project()
         if !file.is_empty() { return run_headless(Options { project: file, ..o.clone() })? }
         // These describe this build and this computer, so they need no session.
-        if !o.lines && (o.words[0] == "help" || o.words[0] == "schema" || o.words[0] == "fonts") {
-            let s = mf.session.Session.new()
-            let status = try run_all(mut s, o)
-            s.close()
-            return status?
-        }
+        if !o.lines && (o.words[0] == "help" || o.words[0] == "schema" || o.words[0] == "fonts") { return run_alone(o)? }
     }
     run_remote(o, find_socket(o)?)?
+}
+
+/// Runs a command that needs no project.
+priv fn run_alone(o: Options) -> u8 needs { mf.native.Machine, Sockets } fails { UsageError } {
+    let s = mf.session.Session.new()
+    let status = try run_all(mut s, o)
+    s.close()
+    status?
 }
 
 /// The one .mfproj file in the working directory; empty when there are none or several.
@@ -338,6 +343,8 @@ priv fn request_from_line(line: str, cwd: str) -> mf.core.Json fails { mf.model.
 priv fn Feed.show(mut f: Feed, reply: mf.core.Json) needs { std.sys.Stdio } {
     let ok = reply.bool_or("ok", false)
     if !ok { f.status = 1 }
+    // A batch of exports goes on after a row that failed.
+    if reply.get("result") is .Some(r) { if r.has("manifest") && (r.int_or("failed", 0) > 0 || r.bool_or("canceled", false)) { f.status = 1 } }
     if f.options.json || f.options.lines {
         print("${reply.dump()}\n")
         return
@@ -358,6 +365,11 @@ priv fn Feed.show(mut f: Feed, reply: mf.core.Json) needs { std.sys.Stdio } {
     if f.options.words[0] == "build" && r.has("report") {
         print(r.text_or("report", ""))
         if r.get("errors") is .Some(list) { if list.len() > 0 { f.status = 1 } }
+        return
+    }
+    if f.options.words[0] == "params" {
+        print(mf.session.params_text(r))
+        if r.has("error") { f.status = 1 }
         return
     }
     match r {

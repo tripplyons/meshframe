@@ -148,9 +148,10 @@ pub fn Evaluator.close(mut e: Evaluator) needs { mf.native.Machine } {
 /// Copies the project, reruns the script if something it reads changed, and rebuilds the graph.
 pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.native.Machine } {
     // A failed script may need only a file that is there by now.
-    let rerun = !e.script_ran || p.script != e.last_script || p.folder != e.project.folder || e.script.error.is_some()
+    let rerun = !e.script_ran || p.script != e.last_script || p.folder != e.project.folder || p.params != e.project.params || e.script.error.is_some()
     e.fonts.set_folder(p.folder)
     let _ = try e.lua.call("set_folder", [.Text(p.folder.clone())], 0)
+    let _ = try e.lua.call("set_params", [.Data(p.params.clone())], 0)
     e.luts.clear()
     e.levels.refresh()
     for f in e.data_files { if mf.media.file_stamp(f.0) != f.1 { rerun = true } }
@@ -197,7 +198,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     e.graph = Graph.new()
     e.computes.clear()
     if rerun {
-        e.run_script(p.script)
+        e.run_script(p.script, p.params)
         e.last_script = p.script.clone()
         e.script_ran = true
         e.shaders_ready = false
@@ -232,11 +233,14 @@ priv fn Evaluator.add_layers(mut e: Evaluator, m: mf.model.MediaSource) needs { 
     for k in p.markers { let _ = try e.lua.call("add_lottie_marker", [.Text(m.name.clone()), .Text(k.name.clone()), .Num(k.time), .Num(k.duration)], 0) }
 }
 
-priv fn Evaluator.run_script(mut e: Evaluator, source: str) needs { mf.native.Machine } {
+priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json) needs { mf.native.Machine } {
     e.script = ScriptOutput {}
     e.data_files.clear()
     e.lua.begin_script()
-    if source.is_empty() { return }
+    if source.is_empty() {
+        if values is .Object(o) { e.script.unknown_values = o.keys.clone() }
+        return
+    }
     let chunks = split_script_files(source)
     for c in chunks {
         e.script.chunk_lines.push((c.name.clone(), c.first_line))
@@ -271,7 +275,13 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str) needs { mf.native.Ma
         let text = lua_text(e.lua.l, 1)
         read_declarations(mut e.script, text)
     }
-    if error.is_empty() { return }
+    if error.is_empty() {
+        let names = e.script.param_names()
+        if values is .Object(o) { e.script.unknown_values = [k.clone() for k in o.keys if !names.contains(k)] }
+        let wrong = e.script.value_problems()
+        if !wrong.is_empty() { e.script.error = .Some(ScriptError { message: std.text.join(wrong, "; ") }) }
+        return
+    }
     e.script.error = .Some(match e.script.locate(error) {
         .Some(at) => e.script.error_at(at.0, at.1, at.2)
         .None => ScriptError { message: error }
@@ -772,6 +782,12 @@ pub fn Evaluator.report_runtime_error(mut e: Evaluator, key: str, message: str) 
     }
     e.runtime_keys.push(key.clone())
     e.runtime_messages.push(message.clone())
+}
+
+/// Forgets what went wrong while drawing, for when another version of the project comes next.
+pub fn Evaluator.clear_runtime_errors(mut e: Evaluator) {
+    e.runtime_keys.clear()
+    e.runtime_messages.clear()
 }
 
 pub fn Evaluator.clear_runtime_error(mut e: Evaluator, key: str) {
