@@ -101,8 +101,11 @@ argument with its type and description. Add `--json` for the same as JSON.
      motion, cuts, and timing in one look. By default it shows 12 frames
      across the project. `clip=NAME` limits it to one clip, `start` and `end`
      set the range, `count=N` or `every=15f` set the sampling, and `width`
-     and `columns` set the layout. The reply lists each cell's time.
+     and `columns` set the layout. The reply lists each cell's time. `mode`
+     draws other pictures; see [Sheets that explain](#sheets-that-explain).
    - `frame out.png TIME [WIDTH]` renders one frame to PNG. Read the image.
+     `crop`, `clip`, and `ids` show parts and names; see
+     [Close-ups and names](#close-ups-and-names).
    - `clip.bounds CLIP TIME` shows where a video clip actually draws: the box
      of covered pixels after effects (`left`, `top`, `right`, `bottom` from
      the frame's top-left), its `center` in clip `x`, `y` terms, `inFrame`
@@ -137,6 +140,67 @@ argument with its type and description. Add `--json` for the same as JSON.
    the user asked for (a fade to black is intentional).
 5. Run `export out.mp4 wait=true` if the user wants a video, and fix the
    `problems` it lists. Changes are already saved.
+
+## Sheets that explain
+
+`sheet PATH mode=...` draws one PNG that shows what single frames do not. Without `mode` it is the plain grid.
+Every reply lists the times shown, and `errors` met on the way. An argument that a mode does not take is an error.
+`scene=` takes a scene's name or number.
+
+**`mode=onion`** lays moments of one stretch over each other, to judge motion:
+
+```sh
+meshframe-cli sheet a.png mode=onion scene=arc              # the first second of a scene
+meshframe-cli sheet a.png mode=onion start=3 end=3.8 count=10
+meshframe-cli sheet a.png mode=onion clip=title             # one clip or group, with its path
+```
+
+- The moments are numbered and colored from blue (first) to orange (last), and a strip below gives their times.
+  The last is drawn in full, the first a little lighter, and those between grow stronger.
+- Steps are equal, so the gaps show the speed. Even gaps are linear; gaps that shrink ease out; gaps that grow ease
+  in; numbers that pass the last place and come back overshoot. `5-8` means that it rested from 5 on.
+- It needs `scene`, `clip`, or `start`. It shows one second unless `end` says more. A scene starts after the
+  transition into it. `count` is 2 to 24 (8), or `every=0.05` sets the step.
+- Without `clip`, what moves is told from what stands still by comparing the frames. When most of the picture
+  changes, as in footage from a moving camera, that fails, and `note` says so. Take one clip then.
+- With `clip`, only that clip or group is drawn over the last frame, which is toned down, with the path of its middle.
+  `moments` lists its middle `x`, `y` in project pixels from the top left, `moved` since the moment before, `scale`,
+  `rotation`, and `opacity`. The strip shows opacity and scale when they change, for fades and pops.
+  A drawing is a clip too, but its middle is that of all it draws, so use `scene` or `start` for the shapes in one.
+- A scene's camera is held still where it shows the most, so that it does not smear everything. `cameraHeld` in
+  the reply says when it would have moved. `camera=true` lets it move. Elements with a `z` still shift a little.
+- `width` is the project's up to 1920. Use `width=1200` for a smaller file.
+
+**`mode=cuts`** draws a row for each scene change: five frames from before it to after it.
+
+- A plain cut shows -0.2 s, the last frame before, the first after, +0.1, and +0.2 s. A transition is spread over its
+  whole length. Each row is titled with both scenes, the transition, and the line.
+- Look for a flash of an empty or black frame, a jump in color that has no cause, and an incoming scene that is
+  still empty when it should land.
+- `scene=NAME` shows only the cuts into and out of it; `start` and `end` limit the range. Long videos have pages of
+  about 7 cuts: `pages` in the reply says how many, and `page=2` draws the next. `count` sets the cuts to a page.
+- Without `mf.scene`, the cuts are those of the timeline: where a clip starts as another on its track ends, and where
+  footage starts or ends over another track. `clip=NAME` shows those at both ends of a clip.
+
+**`mode=phone`** draws frames of each scene 360 px wide, which is how large a phone held upright shows them.
+Text that you cannot read here is too small. `count` is the frames of each scene (2, late enough for text to have
+arrived), and `scene` and `page` work as above. Pages stay small enough that viewers do not shrink them.
+
+`build video.lua mode=onion scene=NAME`, `mode=cuts`, and `mode=phone` draw the same after running the script, to
+`video-onion.png` and so on. There, `frames` is the `count` of `onion` and `phone`.
+
+## Close-ups and names
+
+- `frame a.png 3.2 crop=600,300,400,225 zoom=3` draws only that part: `x,y,w,h` in project pixels from the top left.
+  The frame is drawn at `zoom` times its size and then cut, so type and shapes are sharp, not enlarged pixels.
+  Footage and images have no more detail than their files. Without `zoom` the longer side comes out at about 1200 px.
+  Zoom goes to 5.55 at 1920x1080 and to 8 for small projects.
+- `frame a.png 3.2 clip=title` crops around a clip or group, with some room. `crop` in the reply says where.
+- `frame a.png 3.2 ids=true` puts a thin box and a label on each element: its number, its name or kind, its text, and
+  the script line after a colon. `elements` in the reply lists the same with `id`, `scene`, and `box`, so it helps
+  without the image too. The lowest comes first. Text in `s:draw` is listed as `drawn text`. What covers the whole
+  frame is listed with `wholeFrame` and gets no box. At most 40 boxes are drawn, the largest, and 150 elements listed;
+  `more` counts the rest. `crop` and `ids` go together.
 
 ## Model
 
@@ -232,7 +296,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -308,6 +372,7 @@ Notes:
 | --- | --- | --- |
 | `script`, `expression` | An error in the script, or in a property at a sampled time | |
 | `missing-media`, `past-media`, `unused-media` | A file that is gone or cannot be read, that ends before its clip, or that nothing shows | |
+| `lottie` | Something in a Lottie file that is not drawn, with its layer | |
 | `gap` | No video for a while | |
 | `silent`, `sound`, `clipping`, `loudness`, `true-peak` | No sound, errors in it, or a mix that is off target | |
 | `black`, `empty`, `still` | A black frame, or nothing at all in a project without a background; nothing moves for 2.5 s | scene |

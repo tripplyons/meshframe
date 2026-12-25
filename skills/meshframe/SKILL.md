@@ -29,7 +29,8 @@ mkdir -p bin && blood build --release -o bin/meshframe-cli && export PATH="$PWD/
    line, looks for problems, and draws `video-sheet.png` with three frames of every scene. The
    project goes to `video.mfproj` beside the script. It takes about a second.
 4. **Look at the sheet.** Then look closer: `build video.lua scene=NAME frames=8 width=640` for one
-   scene, and `meshframe-cli --project video.mfproj frame out.png 3.2` for one full-size frame.
+   scene, and `meshframe-cli --project video.mfproj frame out.png 3.2` for one full-size frame. Stills can also show
+   motion, cuts, and details: see [Look closer](#look-closer).
 5. **Change the script and go back to 3.** Expect several rounds. In each, name the weakest scene and
    fix that one.
 6. **Enrich it.** When every scene reads well, go through them once more and add what makes them worth
@@ -66,6 +67,19 @@ end)
 
 Times inside a scene start from the scene, and `x`, `y` from the middle of the frame, in pixels, with
 `y` down. `s:beat(n)` and `s:bar(n)` give times on the music.
+
+## Look closer
+
+Each of these draws one picture. All but the first need `--project video.mfproj` or `MESHFRAME_PROJECT`.
+
+| To judge | Run |
+| --- | --- |
+| Motion: easing, path, overshoot | `build video.lua scene=NAME mode=onion` lays eight moments over each other. Even gaps are linear, shrinking gaps ease out |
+| One element's motion | `sheet a.png mode=onion clip=NAME start=3 end=3.8` (give it a `name`), with its path, and its places in the reply |
+| Cuts and transitions | `sheet a.png mode=cuts`, five frames for each. Look for flashes, empty frames, and jumps |
+| If text can be read on a phone | `sheet a.png mode=phone` |
+| Fine detail | `frame a.png 3.2 crop=600,300,400,225 zoom=3`, or `clip=NAME` for the part around an element |
+| What is what, and which line drew it | `frame a.png 3.2 ids=true` |
 
 ## What makes the difference
 

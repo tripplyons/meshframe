@@ -1,0 +1,156 @@
+/// Draws elements one at a time and holds cameras still, for pictures that explain how things move.
+namespace mf.engine
+
+/// Where the middle of an element's own space is, in project pixels from the frame's top-left corner.
+@derive(Copy)
+pub struct ElementSpot {
+    pub x: f64
+    pub y: f64
+    pub scale: f64
+    /// Radians.
+    pub rotation: f64
+    pub opacity: f64
+}
+
+/// A line of text that a generator draws, as a box in project pixels from the frame's top-left corner.
+pub struct DrawnText {
+    pub text: str
+    pub left: f64
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+}
+
+/// Whether a clip is the camera of a scene, which holds the scene's elements.
+priv fn is_camera(e: Evaluator, c: mf.model.Clip) -> bool {
+    if !(c.kind is .Group) || !c.script_owned() || !c.name.ends_with(" camera") { return false }
+    for s in e.script.scenes { if c.name == "${s.name} camera" { return true } }
+    false
+}
+
+/// Keeps every camera that some moments show at the one of its poses that shows the most: the latest of
+/// the least zoomed. Returns whether one of them would have moved.
+pub fn FrameRenderer.hold_cameras(mut r: FrameRenderer, mut e: Evaluator, times: Vec<f64>) -> bool needs { mf.native.Machine } {
+    r.held.clear()
+    let cameras = [c.id for c in e.project.clips if is_camera(e, c)]
+    let moves = false
+    for id in cameras {
+        let first: Option<Pose> = .None
+        let best: Option<Pose> = .None
+        for t in times {
+            if !e.clip_visible_at(id, t) { continue }
+            e.set_time(t)
+            let .Some(p) = pose_of(mut e, id) else { continue }
+            if first is .Some(a) {
+                if (a.x - p.x).abs() > 0.5 || (a.y - p.y).abs() > 0.5 || (a.scale - p.scale).abs() > 1e-4 || (a.rotation - p.rotation).abs() > 1e-4 { moves = true }
+            } else { first = .Some(p) }
+            if best is .Some(b) { if p.scale > b.scale + 1e-6 { continue } }
+            best = .Some(p)
+        }
+        if best is .Some(b) { r.held.push((id, b)) }
+    }
+    moves
+}
+
+pub fn FrameRenderer.free_cameras(mut r: FrameRenderer) { r.held.clear() }
+
+/// A clip's pose, or the one it is held at.
+fn FrameRenderer.pose_now(r: FrameRenderer, mut e: Evaluator, clip: u64) -> Option<Pose> needs { mf.native.Machine } {
+    for h in r.held {
+        if h.0 != clip { continue }
+        return .Some(h.1)
+    }
+    pose_of(mut e, clip)
+}
+
+priv fn descends(e: Evaluator, clip: u64, from: u64) -> bool {
+    let at = e.parent_of(clip)
+    while at is .Some(id) {
+        if id == from { return true }
+        at = e.parent_of(id)
+    }
+    false
+}
+
+/// Renders one element alone over transparency, with its matte. A group is all that it holds.
+pub fn FrameRenderer.render_element(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, clip: u64, t: f64, w: i64, h: i64) -> mf.render.Image needs { mf.native.Machine } {
+    e.set_time(t)
+    r.fill_pending = false
+    r.space = .None
+    let unit = w.to_f64() / e.project.settings.width.to_f64()
+    let out = r.canvas(w, h, false)
+    let stage = stage_of(e, clip)
+    let kind = if e.project.clip_index(clip) is .Some(i) { e.project.clips[i].kind } else { mf.model.ClipKind.Solid }
+    if !e.clip_visible_at(clip, t) { return out.image }
+    if !(kind is .Group) || has_canvas(e, clip) {
+        r.stage = stage
+        r.draw_clip(mut e, mut cache, mut out, clip, t, unit, false)
+    } else {
+        r.stage = stage
+        for k in 0..e.project.tracks.len() {
+            if !(e.project.tracks[k].kind is .Video) || e.project.tracks[k].hidden { continue }
+            for id in visible_clips(e, e.project.tracks[k].id, t) {
+                if !descends(e, id, clip) || stage_of(e, id) != stage || e.is_matte(id) { continue }
+                r.draw_clip(mut e, mut cache, mut out, id, t, unit, true)
+            }
+        }
+    }
+    r.stage = .None
+    e.refresh_outputs()
+    out.image
+}
+
+/// Where a clip is at a time, with its parents and what is held. None when its motion path is broken.
+pub fn FrameRenderer.spot_at(mut r: FrameRenderer, mut e: Evaluator, clip: u64, t: f64) -> Option<ElementSpot> needs { mf.native.Machine } {
+    e.set_time(t)
+    r.space = .None
+    let s = r.spot_of(mut e, clip, 0.0, 0.0)?
+    let st = e.project.settings
+    .Some(ElementSpot { x: st.width.to_f64() / 2.0 + s.center.0, y: st.height.to_f64() / 2.0 + s.center.1, scale: s.scale, rotation: s.rotation, opacity: s.opacity })
+}
+
+priv fn text_runs(cmds: Vec<mf.render.DrawCmd>, mut out: Vec<mf.render.TextRun>) {
+    for c in cmds {
+        match c {
+            .Text(run) => if run.color.a >= 0.1 { out.push(run.clone()) }
+            .Group { cmds: inner, opacity, clip: _ } => if opacity >= 0.1 { text_runs(inner, mut out) }
+            .Treated(t) => if t.opacity >= 0.1 { text_runs(t.cmds, mut out) }
+            _ => {}
+        }
+    }
+}
+
+/// The lines of text that a generator draws at a time, where the clip and its parents put them.
+pub fn FrameRenderer.drawn_text(mut r: FrameRenderer, mut e: Evaluator, clip: u64, t: f64) -> Vec<DrawnText> needs { mf.native.Machine } {
+    let out: Vec<DrawnText> = []
+    let .Some(at) = r.spot_at(mut e, clip, t) else { return out }
+    let drawn = try e.draw_generator(clip)
+    let .Ok(cmds) = move drawn else { return out }
+    let runs: Vec<mf.render.TextRun> = []
+    text_runs(cmds, mut runs)
+    let st = e.project.settings
+    let cx = st.width.to_f64() / 2.0
+    let cy = st.height.to_f64() / 2.0
+    let cs = at.rotation.cos() * at.scale
+    let sn = at.rotation.sin() * at.scale
+    for run in runs {
+        if run.text.trim().is_empty() { continue }
+        let .Some(b) = mf.render.run_box(mut e.fonts, run) else { continue }
+        let x0 = std.f64.INFINITY
+        let y0 = std.f64.INFINITY
+        let x1 = -std.f64.INFINITY
+        let y1 = -std.f64.INFINITY
+        for p in b {
+            let dx = p.x.to_f64() - cx
+            let dy = p.y.to_f64() - cy
+            let x = at.x + dx * cs - dy * sn
+            let y = at.y + dx * sn + dy * cs
+            x0 = std.f64.min(x0, x)
+            x1 = std.f64.max(x1, x)
+            y0 = std.f64.min(y0, y)
+            y1 = std.f64.max(y1, y)
+        }
+        out.push(DrawnText { text: run.text.clone(), left: x0, top: y0, right: x1, bottom: y1 })
+    }
+    out
+}

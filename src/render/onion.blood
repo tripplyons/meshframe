@@ -1,0 +1,453 @@
+/// Onion skins: some moments of a video in one picture, so that spacing shows speed.
+namespace mf.render
+
+/// Where something is at one moment, in pixels.
+@derive(Copy)
+pub struct OnionMark {
+    pub moment: u64
+    pub box: Box4
+}
+
+/// Blue for the first moment, over violet and red, to orange for the last.
+pub fn moment_color(i: u64, count: u64) -> mf.core.Color {
+    let stops: [[f32; 3]; 4] = [[0.09, 0.42, 0.98], [0.50, 0.22, 0.90], [0.86, 0.12, 0.46], [0.93, 0.36, 0.0]]
+    let at = if count <= 1 { 3.0f32 } else { 3.0 * i.to_f32() / (count - 1).to_f32() }
+    let k = std.num.min(at.to_i64(), 2).to_u64()
+    let f = at - k.to_f32()
+    let a = stops[k]
+    let b = stops[k + 1]
+    mf.core.Color { r: a[0] + (b[0] - a[0]) * f, g: a[1] + (b[1] - a[1]) * f, b: a[2] + (b[2] - a[2]) * f, a: 1.0 }
+}
+
+/// How strongly a moment shows. The first is stronger than those after it, and the last is whole.
+priv fn moment_strength(i: u64, count: u64) -> f32 {
+    if i + 1 >= count { return 1.0 }
+    let u = i.to_f32() / (count - 1).to_f32()
+    if i == 0 { 0.6 } else { 0.38 + 0.4 * u }
+}
+
+/// The largest difference of a channel between two pixels.
+@inline
+priv fn apart(a: [u8], i: u64, b: [u8], j: u64) -> i64 {
+    let r = (a[i].to_i64() - b[j].to_i64()).abs()
+    let g = (a[i + 1].to_i64() - b[j + 1].to_i64()).abs()
+    let c = (a[i + 2].to_i64() - b[j + 2].to_i64()).abs()
+    std.num.max(r, std.num.max(g, c))
+}
+
+/// The least difference that counts as a change: more than what grain does to most pixels.
+priv fn noise_floor(frames: Vec<Image>) -> i64 {
+    let counts: Vec<i64> = Vec.filled(256, 0)
+    let total: i64 = 0
+    let n = frames[0].px.len()
+    for k in 1..frames.len() {
+        let i: u64 = 0
+        while i + 3 < n {
+            counts[apart(frames[k].px, i, frames[k - 1].px, i).to_u64()] += 1
+            total += 1
+            i += 4 * 97
+        }
+    }
+    let below: i64 = 0
+    for d in 0..256u64 {
+        below += counts[d]
+        if below * 2 >= total { return std.num.clamp(d.to_i64() * 3 + 12, 14, 56) }
+    }
+    14
+}
+
+/// A guess at what is behind the changing pixels, from the still ones around them, at a quarter of the
+/// size: r, g, b and how much is known, per cell.
+priv struct Around {
+    w: i64
+    h: i64
+    v: Vec<f32>
+}
+
+priv const CELL: i64 = 4
+
+priv fn Around.halved(a: Around) -> Around {
+    let out = Around { w: (a.w + 1) / 2, h: (a.h + 1) / 2, v: [] }
+    out.v = Vec.filled((out.w * out.h * 4).to_u64(), 0.0)
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let i = ((y * a.w + x) * 4).to_u64()
+            let k = (((y / 2) * out.w + x / 2) * 4).to_u64()
+            for c in 0..3u64 { out.v[k + c] += a.v[i + c] * a.v[i + 3] }
+            out.v[k + 3] += a.v[i + 3]
+        }
+    }
+    let k: u64 = 0
+    while k + 3 < out.v.len() {
+        let sum = out.v[k + 3]
+        if sum > 0.0 {
+            for c in 0..3u64 { out.v[k + c] /= sum }
+            out.v[k + 3] = std.f32.min(1.0, sum)
+        }
+        k += 4
+    }
+    out
+}
+
+/// Fills what is not known from the next coarser level.
+priv fn Around.fill_from(mut a: Around, b: Around) {
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let i = ((y * a.w + x) * 4).to_u64()
+            let known = a.v[i + 3]
+            if known >= 1.0 { continue }
+            // Between the four nearest cells of the coarser level.
+            let fx = std.f32.max(0.0, (x.to_f32() + 0.5) / 2.0 - 0.5)
+            let fy = std.f32.max(0.0, (y.to_f32() + 0.5) / 2.0 - 0.5)
+            let x0 = fx.to_i64()
+            let y0 = fy.to_i64()
+            let x1 = std.num.min(x0 + 1, b.w - 1)
+            let y1 = std.num.min(y0 + 1, b.h - 1)
+            let u = fx - x0.to_f32()
+            let v = fy - y0.to_f32()
+            let p = ((y0 * b.w + x0) * 4).to_u64()
+            let q = ((y0 * b.w + x1) * 4).to_u64()
+            let r = ((y1 * b.w + x0) * 4).to_u64()
+            let s = ((y1 * b.w + x1) * 4).to_u64()
+            for c in 0..3u64 {
+                let far = (b.v[p + c] * (1.0 - u) + b.v[q + c] * u) * (1.0 - v) + (b.v[r + c] * (1.0 - u) + b.v[s + c] * u) * v
+                a.v[i + c] = a.v[i + c] * known + far * (1.0 - known)
+            }
+            a.v[i + 3] = 1.0
+        }
+    }
+}
+
+/// None when hardly anything stands still.
+priv fn around_changes(frame: Image, changed: Vec<u8>) -> Option<Around> {
+    let a = Around { w: (frame.w + CELL - 1) / CELL, h: (frame.h + CELL - 1) / CELL, v: [] }
+    a.v = Vec.filled((a.w * a.h * 4).to_u64(), 0.0)
+    let still: i64 = 0
+    for cy in 0..a.h {
+        for cx in 0..a.w {
+            let sum: [f32; 3] = [0.0, 0.0, 0.0]
+            let count: f32 = 0.0
+            let all = true
+            for y in cy * CELL..std.num.min((cy + 1) * CELL, frame.h) {
+                for x in cx * CELL..std.num.min((cx + 1) * CELL, frame.w) {
+                    if changed[(y * frame.w + x).to_u64()] != 0 { all = false }
+                    let i = frame.at(x, y)
+                    for c in 0..3u64 { sum[c] += frame.px[i + c].to_f32() }
+                    count += 1.0
+                }
+            }
+            if !all { continue }
+            still += 1
+            let k = ((cy * a.w + cx) * 4).to_u64()
+            for c in 0..3u64 { a.v[k + c] = sum[c] / count }
+            a.v[k + 3] = 1.0
+        }
+    }
+    if still * 50 < a.w * a.h { return .None }
+    let levels: Vec<Around> = [a]
+    while levels[levels.len() - 1].w > 1 || levels[levels.len() - 1].h > 1 { levels.push(levels[levels.len() - 1].halved()) }
+    let k = levels.len() - 1
+    while k > 0 {
+        k -= 1
+        let coarse = Around { w: levels[k + 1].w, h: levels[k + 1].h, v: levels[k + 1].v.clone() }
+        levels[k].fill_from(coarse)
+    }
+    (try levels.swap_remove(0)).ok()
+}
+
+/// What moves in some frames, cut out of each.
+pub struct Moving {
+    /// The still picture behind.
+    pub back: Image
+    /// For each frame, what differs from that, over transparency.
+    pub layers: Vec<Image>
+    /// The share of the pixels that change.
+    pub share: f64
+}
+
+/// Tells what moves from what is behind it. For a pixel that changes, the background is the value that
+/// fits the still pixels around it, and that it has in many of the frames: neither alone tells a shape that
+/// arrives and rests from one that rests and leaves.
+pub fn find_moving(frames: Vec<Image>) -> Moving {
+    let n = frames.len()
+    let least = noise_floor(frames)
+    let w = frames[0].w
+    let h = frames[0].h
+    let changed: Vec<u8> = Vec.zeroed_u8((w * h).to_u64())
+    let count: i64 = 0
+    for p in 0..changed.len() {
+        for k in 1..n {
+            if apart(frames[k].px, p * 4, frames[0].px, p * 4) > least {
+                changed[p] = 1
+                count += 1
+                break
+            }
+        }
+    }
+    let around = around_changes(frames[0], changed)
+    let back = frames[n - 1].clone()
+    let layers: Vec<Image> = []
+    for _ in 0..n { layers.push(Image.new(w, h)) }
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x).to_u64()
+            if changed[p] == 0 { continue }
+            let i = p * 4
+            let best: u64 = 0
+            let lowest: f32 = 1e30
+            for k in 0..n {
+                let cost: f32 = 0.0
+                if around is .Some(a) {
+                    let j = (((y / CELL) * a.w + x / CELL) * 4).to_u64()
+                    for c in 0..3u64 { cost = std.f32.max(cost, (frames[k].px[i + c].to_f32() - a.v[j + c]).abs()) }
+                }
+                for o in 0..n { if apart(frames[k].px, i, frames[o].px, i) <= least { cost -= 48.0 / n.to_f32() } }
+                if cost < lowest {
+                    lowest = cost
+                    best = k
+                }
+            }
+            for c in 0..3u64 { back.px[i + c] = frames[best].px[i + c] }
+            for k in 0..n {
+                let d = apart(frames[k].px, i, frames[best].px, i)
+                let a = std.f32.clamp((d - least / 2).to_f32() / least.to_f32(), 0.0, 1.0)
+                if a <= 0.0 { continue }
+                for c in 0..3u64 { layers[k].px[i + c] = to_byte(frames[k].px[i + c].to_f32() * a) }
+                layers[k].px[i + 3] = to_byte(255.0 * a)
+            }
+        }
+    }
+    Moving { back, layers, share: count.to_f64() / (w * h).to_f64() }
+}
+
+/// Takes most of the contrast out of a picture, so that what is laid over it stands out.
+pub fn quieten(mut img: Image) {
+    let sum: f64 = 0.0
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        sum += 0.2126 * img.px[i].to_f64() + 0.7152 * img.px[i + 1].to_f64() + 0.0722 * img.px[i + 2].to_f64()
+        i += 4
+    }
+    let mean = (sum / std.f64.max(1.0, (img.px.len() / 4).to_f64())).to_f32()
+    i = 0
+    while i + 3 < img.px.len() {
+        let gray = 0.2126 * img.px[i].to_f32() + 0.7152 * img.px[i + 1].to_f32() + 0.0722 * img.px[i + 2].to_f32()
+        for c in 0..3u64 { img.px[i + c] = to_byte(mean + (gray * 0.6 + img.px[i + c].to_f32() * 0.4 - mean) * 0.3) }
+        i += 4
+    }
+}
+
+/// Lays the moments over each other with rising strength, each with an edge of its color.
+pub fn stack_layers(mut on: Image, layers: Vec<Image>) {
+    let n = layers.len()
+    let w = on.w
+    let h = on.h
+    for k in 0..n {
+        let strength = moment_strength(k, n)
+        let i: u64 = 0
+        while i + 3 < on.px.len() {
+            let a = layers[k].px[i + 3].to_f32() / 255.0 * strength
+            if a > 0.0 { for c in 0..3u64 { on.px[i + c] = to_byte(layers[k].px[i + c].to_f32() * strength + on.px[i + c].to_f32() * (1.0 - a)) } }
+            i += 4
+        }
+        let color = color_bytes(moment_color(k, n))
+        let ends = k == 0 || k + 1 == n
+        let reach: i64 = if ends { std.num.max(1, w / 640) } else { std.num.max(1, w / 1100) }
+        let keep = if ends { 0.1f32 } else { 0.35 }
+        // Thin strokes, such as those of small text, get no edge: it would hide them.
+        let deep = 4 * reach
+        for y in 0..h {
+            for x in 0..w {
+                let at = on.at(x, y)
+                if layers[k].px[at + 3] < 128 { continue }
+                let left = covered_at(layers[k], x - reach, y)
+                let right = covered_at(layers[k], x + reach, y)
+                let up = covered_at(layers[k], x, y - reach)
+                let down = covered_at(layers[k], x, y + reach)
+                if left && right && up && down { continue }
+                let thick = (left || right) && (up || down) && (left && right || covered_at(layers[k], if left { x - deep } else { x + deep }, y)) && (up && down || covered_at(layers[k], x, if up { y - deep } else { y + deep }))
+                if !thick { continue }
+                for c in 0..3u64 { on.px[at + c] = to_byte(on.px[at + c].to_f32() * keep + color[c].to_f32() * (1.0 - keep)) }
+            }
+        }
+    }
+}
+
+/// Whether a layer is mostly opaque at a pixel. It goes on past the picture as it is at the edge.
+@inline
+priv fn covered_at(img: Image, x: i64, y: i64) -> bool { img.px[img.at(std.num.clamp(x, 0, img.w - 1), std.num.clamp(y, 0, img.h - 1)) + 3] >= 128 }
+
+/// The box around the pixels of a layer that are at least 3% opaque.
+pub fn layer_box(img: Image) -> Option<Box4> {
+    let x0 = img.w
+    let y0 = img.h
+    let x1: i64 = -1
+    let y1: i64 = -1
+    let i: u64 = 3
+    for y in 0..img.h {
+        for x in 0..img.w {
+            if img.px[i] >= 8 {
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x)
+                y0 = std.num.min(y0, y)
+                y1 = y
+            }
+            i += 4
+        }
+    }
+    if x1 < 0 { return .None }
+    .Some(Box4 { x0: x0.to_f32(), y0: y0.to_f32(), x1: (x1 + 1).to_f32(), y1: (y1 + 1).to_f32() })
+}
+
+/// The largest separate things of a layer, at most `most`. Letters of a word count as one.
+pub fn layer_parts(img: Image, most: u64) -> Vec<Box4> {
+    let size = std.num.max(6, img.w / 110)
+    let cw = (img.w + size - 1) / size
+    let ch = (img.h + size - 1) / size
+    let full: Vec<i64> = Vec.filled((cw * ch).to_u64(), 0)
+    for y in 0..img.h {
+        for x in 0..img.w { if img.px[img.at(x, y) + 3] >= 60 { full[((y / size) * cw + x / size).to_u64()] += 1 } }
+    }
+    let least = std.num.max(3, size * size / 40)
+    let found: Vec<(i64, Box4)> = []
+    let todo: Vec<i64> = []
+    for start in 0..cw * ch {
+        if full[start.to_u64()] < least { continue }
+        let area: i64 = 0
+        let x0 = cw
+        let y0 = ch
+        let x1: i64 = 0
+        let y1: i64 = 0
+        todo.push(start)
+        area += full[start.to_u64()]
+        full[start.to_u64()] = 0
+        while !todo.is_empty() {
+            let at = (try todo.pop()).ok() ?? 0
+            let x = at % cw
+            let y = at / cw
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y)
+            for ny in std.num.max(0, y - 1)..std.num.min(ch, y + 2) {
+                for nx in std.num.max(0, x - 1)..std.num.min(cw, x + 2) {
+                    let k = (ny * cw + nx).to_u64()
+                    if full[k] < least { continue }
+                    area += full[k]
+                    full[k] = 0
+                    todo.push(ny * cw + nx)
+                }
+            }
+        }
+        found.push((area, Box4 { x0: (x0 * size).to_f32(), y0: (y0 * size).to_f32(), x1: std.num.min((x1 + 1) * size, img.w).to_f32(), y1: std.num.min((y1 + 1) * size, img.h).to_f32() }))
+    }
+    found.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+    let out: Vec<Box4> = []
+    for f in found { if out.len() < most && f.0 * 12 >= found[0].0 { out.push(tightened(img, f.1)) } }
+    out
+}
+
+/// A box without the rows and columns at its sides that hold nothing.
+priv fn tightened(img: Image, b: Box4) -> Box4 {
+    let x0 = b.x1.to_i64()
+    let y0 = b.y1.to_i64()
+    let x1 = b.x0.to_i64()
+    let y1 = b.y0.to_i64()
+    for y in b.y0.to_i64()..b.y1.to_i64() {
+        for x in b.x0.to_i64()..b.x1.to_i64() {
+            if img.px[img.at(x, y) + 3] < 60 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x + 1)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y + 1)
+        }
+    }
+    Box4 { x0: x0.to_f32(), y0: y0.to_f32(), x1: x1.to_f32(), y1: y1.to_f32() }
+}
+
+/// A run of moments in which something stays in about the same place.
+priv struct Tag { from: u64, to: u64, box: Box4 }
+
+/// Numbers the moments beside what they show. Moments in one place share a label, such as 5-8.
+pub fn number_moments(mut on: Image, mut fonts: Fonts, marks: Vec<OnionMark>, count: u64, px: f32) needs { mf.native.Ft } {
+    let tags: Vec<Tag> = []
+    for m in marks {
+        let joined = false
+        for i in 0..tags.len() {
+            let b = tags[i].box
+            let near = (b.x0 + b.x1 - m.box.x0 - m.box.x1).abs() / 2.0 + (b.y0 + b.y1 - m.box.y0 - m.box.y1).abs() / 2.0
+            if tags[i].to + 1 == m.moment && near < px * 0.35 {
+                tags[i].to = m.moment
+                joined = true
+                break
+            }
+        }
+        if !joined { tags.push(Tag { from: m.moment, to: m.moment, box: m.box }) }
+    }
+    let places = Places.new([t.box for t in tags])
+    // The ends first, so that they get the best places.
+    let turn: Vec<u64> = []
+    for i in 0..tags.len() { if tags[i].from == 0 || tags[i].to + 1 == count { turn.push(i) } }
+    for i in 0..tags.len() { if !turn.contains(i) { turn.push(i) } }
+    for i in turn {
+        let t = tags[i]
+        let text = if t.from == t.to { "${t.from + 1}" } else { "${t.from + 1}-${t.to + 1}" }
+        let size = label_size(mut fonts, text, px)
+        let x = (t.box.x0 + t.box.x1 - size.0) / 2.0
+        let y = t.box.y0 - size.1 - 4.0
+        let below = t.box.y1 + 4.0
+        let spots: Vec<Vec2> = [Vec2 { x, y }, Vec2 { x, y: below }]
+        for step in 1..5i64 {
+            let far = step.to_f32() * (size.1 + 4.0)
+            spots.push(Vec2 { x, y: y - far })
+            spots.push(Vec2 { x, y: below + far })
+            spots.push(Vec2 { x: x + step.to_f32() * (size.0 + 4.0), y })
+            spots.push(Vec2 { x: x - step.to_f32() * (size.0 + 4.0), y })
+        }
+        let at = places.put(spots, size.0, size.1, on.w.to_f32(), on.h.to_f32())
+        let color = moment_color(t.to, count)
+        // A label that had to move away points to what it names.
+        let cx = at.x + size.0 / 2.0
+        let cy = at.y + size.1 / 2.0
+        let mid = (t.box.x0 + t.box.x1) / 2.0
+        if at.y + size.1 < t.box.y0 - 8.0 || at.y > t.box.y1 + 8.0 || (cx - mid).abs() > size.0 {
+            draw_segment(mut on, cx, cy, mid, if cy < t.box.y0 { t.box.y0 } else if cy > t.box.y1 { t.box.y1 } else { (t.box.y0 + t.box.y1) / 2.0 }, 1.5, color)
+        }
+        draw_label(mut on, mut fonts, text, at.x, at.y, px, color)
+    }
+}
+
+/// A picture with a dark strip under it that says when each moment is, and a line of words when there is one.
+pub fn add_legend(img: Image, mut fonts: Fonts, times: Vec<str>, note: str, px: f32) -> Image needs { mf.native.Ft } {
+    let line = (px * 1.9).ceil()
+    let widths: Vec<(f32, f32)> = []
+    for i in 0..times.len() {
+        let a = label_size(mut fonts, "${i + 1}", px).0
+        widths.push((a, a + label_size(mut fonts, times[i], px).0 + px * 0.6))
+    }
+    // As many rows as it takes.
+    let at: Vec<Vec2> = []
+    let x = px * 0.6
+    let y: f32 = 0.0
+    for w in widths {
+        if x + w.1 > img.w.to_f32() && x > px {
+            x = px * 0.6
+            y += line
+        }
+        at.push(Vec2 { x, y })
+        x += w.1
+    }
+    if !note.is_empty() { y += line }
+    let strip = (y + line).to_i64()
+    let out = Image.new(img.w, img.h + strip)
+    out.px.copy_from_slice(0, img.px, 0, img.px.len())
+    let top = img.h.to_f32()
+    fill_rect(mut out, 0.0, top, img.w.to_f32(), strip.to_f32(), mf.core.Color.gray(0.1))
+    for i in 0..times.len() {
+        let ly = top + at[i].y + px * 0.28
+        draw_label(mut out, mut fonts, "${i + 1}", at[i].x, ly, px, moment_color(i, times.len()))
+        if fonts.sans() is .Some(face) { draw_text(mut out, mut fonts, face, times[i], at[i].x + widths[i].0 + px * 0.35, ly + px * 0.08, px, mf.core.Color.gray(0.92)) }
+    }
+    if !note.is_empty() { if fonts.sans() is .Some(face) { draw_text(mut out, mut fonts, face, note, px * 0.6, top + y + px * 0.36, px, mf.core.Color.gray(0.7)) } }
+    out
+}
