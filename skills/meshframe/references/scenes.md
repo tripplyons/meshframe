@@ -363,7 +363,7 @@ end, {at = 0})
 | `g:shade{x, y, w, h, turn, ...}` | The same for a box, from its middle |
 | `g:shade{points = {x1, y1, ...}, ...}` | The same for any polygon |
 | `g:text(str, x, y, size, color, {font, weight, align, tracking, anchor, turn, wrap, lineHeight})` | From the top left. `wrap` breaks lines at a width. With `anchor = 'cap'`, `y` is the middle of the capitals, which centers a label in a button, also one of several lines; with `'baseline'`, the first baseline |
-| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time, loop, parts})` | An imported image, SVG, or video, from its top-left corner; see below |
+| `g:image(name, x, y, w, h, {crop, fit, radius, opacity, time, loop, parts})` | An imported image, SVG, Lottie, or video, from its top-left corner; see below |
 | `g:at(x, y, {scale, turn, from, opacity, effects, blend}, function() ... end)` | Moves, scales, turns, and fades a whole drawing; see below |
 | `g:effects(chain, function() ... end)` | Runs an [effect chain](#effect-chains) over part of the drawing. `x`, `y` in it are from the middle of the frame, and inside `g:at` from its point |
 | `g:blend('multiply', function() ... end)` | Prints what the function draws over what is there, as one ink over another |
@@ -540,6 +540,53 @@ in it looks different, the text is a group and each stretch a shape, both under 
 `font-family` that is installed is used; it can also name a font file beside the SVG (`font-family="Brand.ttf, sans-serif"`),
 which is the same everywhere. More than 100 letters make several shapes. Text on a path, underlines, filters,
 and embedded images are errors.
+
+### Lottie animations
+
+A Lottie file (`.json`, or the `.lottie` archive) plays in time and is sharp at any size:
+
+```lua
+local badge = mf.import('badge.json')               -- badge.w, badge.h, badge.dur, badge.fps, badge.markers, badge.layers
+s:lottie(badge, {w = 500, enter = 'pop'})           -- plays once, and its last picture stays
+s:lottie(badge, {w = 500, loop = 'turn', parts = {Face = {fill = 'accent'}, Sparks = {opacity = 0.5}}})
+g:image(badge, 100, 100, 400, 400, {time = u / 2})  -- in a drawing
+mf.clip{media = badge, start = 2, duration = 6, loop = true, speed = 2}
+```
+
+`s:lottie` takes all options of an element, also effects and mattes, and shows the whole picture unless `fit` says
+otherwise. `s:image` and `s:video` do the same, and fill their box as they do for photos. To take it away at its
+end, use `out` or `hold`, as for any element. These options say what plays, there and in `g:image`:
+
+| Option | |
+| --- | --- |
+| `loop` | `true` starts again at the end. A range, `{1, 2.5}`, or a marker that lasts, `'turn'`, plays up to its end once, and then only the range again and again |
+| `speed` | 2 is twice as fast, and -1 plays backwards from the end |
+| `from`, `to` | Where to start and end. `from` with a marker that lasts plays just that marker |
+| `time` | The time in the file: a number that stands still, or `function(u)` of the seconds since the element appeared. Takes the place of `speed`, `from` and `to` |
+
+A place in the file is a number of seconds, a frame such as `'24f'`, or the name of a marker. `mf.clip` takes `in`, `speed`,
+and `loop = true`.
+
+`parts` recolors layers and shapes by their names, with `fill`, `stroke`, `strokeWidth`, `opacity`, and `fillOpacity`.
+All that have a name change together. What a layer or group gets applies to all in it, unless something in it is named too. A
+flat color takes the place of a gradient. `parts = function(p, u)` is asked for each name, with `p.id`, and whether it has a
+`p.fill` and a `p.stroke`. `media.inspect badge.json` lists the names and the markers, and what cannot be drawn.
+
+An archive may hold several animations: `mf.import('pack.lottie', {animation = 'wave'})`. A wrong name lists them. Without
+one, it is the one that the archive starts with. Other JSON is data; read it with `mf.data`.
+
+| | Drawn | Left out, which `check` says once for each layer |
+| --- | --- | --- |
+| Layers | shapes, solids, compositions with time remapping and stretch, pictures (in the file, the archive, or beside the file), text; parents, auto-orient | sound, cameras |
+| Shapes | rectangles, ellipses, stars, paths, fills, strokes with dashes, linear and radial gradients with transparency, trim, repeater, round corners, merge, offset, pucker and bloat | twist, zig zag |
+| Movement | keys with easing for each number, held keys, curved ways, separate x and y, animated paths, colors, gradients; exact between frames too, for motion blur | expressions: the keys below them show |
+| Cutting | all mask modes with opacity, feather, and expansion; mattes by opacity or light, also inverted, from any layer | |
+| Blending | the modes that meshframe has | hue, saturation, hard mix; the mode of a group in a layer |
+| Effects | fill, tint, tritone, drop shadow, gaussian blur; the styles drop shadow and color overlay | all others |
+| 3D | position, scale, and the turn around z | turns around x and y, distance |
+| Text | letters in the file, else installed fonts; boxes, tracking, animators with ranges | text on a path, small capitals, random order |
+
+`examples/badge.json` in the repository is a small one to try.
 
 ## Data
 
