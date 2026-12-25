@@ -1,0 +1,286 @@
+/// mf.shader: pixel effects, transitions and pictures that a script writes itself.
+namespace mf.engine
+
+const SHADERS: str = r#"
+-- A shader is one of three things, by what its body reads: from(p) and to(p) make it a transition, src(p)
+-- an effect, and without either it is a picture, which can also take the place of an element's.
+local D = ...
+local K, rgba = D.K, D.rgba
+local fail, copy, curve = K.fail, K.copy, mf.ease
+local concat, sort = table.concat, table.sort
+
+-- Steps that have all their settings. An element's chain is read twice.
+local settled = setmetatable({}, {__mode = 'k'})
+local USAGE = "write mf.shader('name', {amount = 0.5, tint = 'accent'}, [[float4 pixel(float2 p) { return src(p) * amount; }]])"
+local KINDS = {n = 'a number', c = 'a color', p = 'a point {x, y}'}
+-- What a use of an effect or a transition says besides its settings.
+local WORDS = {type = 1, enabled = 1, mix = 1, blend = 1, map = 1, effects = 1, settings = 1}
+local CUT = {duration = 1, ease = 1, sound = 1, gain = 1}
+
+local function names_of(shader)
+  local out = copy(shader.names)
+  out[#out + 1] = 'margin'
+  if shader.map then out[#out + 1] = 'map' end
+  return concat(out, ', ')
+end
+-- A number, color or point as plain numbers, or nothing.
+local function plain(kind, v)
+  if kind == 'n' then
+    if type(v) == 'boolean' then return v and 1 or 0 end
+    return type(v) == 'number' and v or nil
+  elseif kind == 'c' then
+    if type(v) ~= 'table' and type(v) ~= 'string' then return nil end
+    local r, g, b, a = rgba(v)
+    return r and {r, g, b, a} or nil
+  elseif type(v) == 'table' then
+    local x, y = v.x or v[1], v.y or v[2]
+    if type(x) == 'number' and type(y) == 'number' and v[3] == nil then return {x, y} end
+  end
+end
+local function wrong(shader, name, v)
+  local kind = shader.kinds[name]
+  local got = type(v) == 'string' and "'" .. v .. "'" or type(v) == 'number' and tostring(v) or v == nil and 'nothing' or 'a ' .. type(v)
+  return 'needs ' .. KINDS[kind] .. ' for ' .. name .. ', not ' .. got
+end
+
+-- The settings of one use, all of them, as constants or functions that check what they return.
+local function settle(shader, given)
+  local out, moving, theme = {}, false, D.theme
+  -- What goes wrong later names this line, as it does now.
+  local file, line = D.call_site(2)
+  local function stop(why) error((line > 0 and file .. ':' .. line .. ': ' or '') .. "'" .. shader.name .. "' " .. why, 0) end
+  for _, name in ipairs(shader.names) do
+    local v = given[name]
+    if v == nil then v = shader.defaults[name] end
+    local kind = shader.kinds[name]
+    if type(v) == 'function' then
+      moving = true
+      out[name] = function(...)
+        local w = v(...)
+        local old = D.theme
+        D.theme = theme or old
+        local x = plain(kind, w)
+        D.theme = old
+        if x == nil then stop(wrong(shader, name, w)) end
+        return x
+      end
+    elseif kind == 'n' and type(v) == 'table' and (v.expr or v.curve) then out[name] = v
+    else
+      out[name] = plain(kind, v)
+      if out[name] == nil then return nil, wrong(shader, name, v) end
+    end
+  end
+  local margin = given.margin
+  if margin == nil then margin = shader.margin end
+  if type(margin) == 'function' and given.margin == nil then
+    local reach = margin
+    -- From the settings as they are at the moment.
+    local function now(...)
+      local o = {}
+      for _, k in ipairs(shader.names) do local v = out[k]; if type(v) == 'function' then o[k] = v(...) else o[k] = v end end
+      local far = reach(o)
+      if type(far) ~= 'number' then stop('needs a margin that returns a number') end
+      return far
+    end
+    margin = now
+    if not moving then
+      margin = now()
+    end
+  elseif type(margin) ~= 'number' and type(margin) ~= 'function' then return nil, 'needs a number for margin' end
+  out.margin = margin
+  return out
+end
+-- As the properties of a clip's effect, where a point is two numbers.
+local function props_of(shader, values)
+  local out = {margin = values.margin}
+  for _, name in ipairs(shader.names) do
+    local v = values[name]
+    if shader.kinds[name] ~= 'p' then out[name] = v
+    elseif type(v) == 'function' then
+      out[name .. '.x'], out[name .. '.y'] = function() return v()[1] end, function() return v()[2] end
+    else out[name .. '.x'], out[name .. '.y'] = v[1], v[2] end
+  end
+  return out
+end
+
+-- One use of a shader among effects as a plain step, or nothing and what is wrong.
+function D.shader_step(shader, fx)
+  if settled[fx] then
+    local again = copy(fx)
+    settled[again] = true
+    return again
+  end
+  if shader.transition and fx.map ~= '@below' then return nil, " is a transition, because it reads from(p) or to(p); use it as transition = {'" .. shader.name .. "'}, or read src(p) in an effect" end
+  for k in pairs(fx) do
+    if k ~= 1 and k ~= 'type' and k ~= 'enabled' and k ~= 'margin' and not shader.kinds[k] and not (k == 'map' and shader.map) and not (shader.transition and (k == 'u' or k == 'map')) then
+      if k == 'map' then return nil, " takes no map, since the shader does not read map(p)" end
+      return nil, " has no setting '" .. tostring(k) .. "'; use " .. names_of(shader)
+    end
+  end
+  if shader.map and not shader.transition and fx.map == nil then return nil, " reads map(p), so it needs a map: {type = '" .. shader.name .. "', map = function(m) m:draw(function(g) ... end) end}" end
+  local values, why = settle(shader, fx)
+  if not values then return nil, ' ' .. why end
+  local step = props_of(shader, values)
+  step.type, step.enabled, step.map, step.u = shader.name, fx.enabled, fx.map, fx.u
+  settled[step] = true
+  return step
+end
+
+-- What the body reads, from its text without comments. A name that it defines itself does not count.
+local function reader(body)
+  body = ' ' .. body:gsub('/%*.-%*/', ' '):gsub('//[^\n]*', '')
+  return function(...)
+    for _, name in ipairs{...} do
+      if body:find('%f[%w_]' .. name .. '%s*%(') and not body:find('%f[%w_]%a[%w_]*%s+' .. name .. '%s*%b()%s*{') then return true end
+    end
+    return false
+  end, function(name) return body:find('%f[%w_]' .. name .. '%f[^%w_]') ~= nil end
+end
+
+-- A shader as a picture. `seen` fades it.
+local function draw_shader(g, shader, x, y, w, h, given, seen, what)
+  local values, why = settle(shader, given)
+  if not values then error(what .. ": '" .. shader.name .. "' " .. why, 0) end
+  D.draw_framed(g, what, x, y, w, h, seen, {D.shader_step(shader, copy(given, {type = shader.name}))})
+end
+local function picture(name, what)
+  local shader = D.shaders[name]
+  if not shader then
+    local all = {}
+    for _, s in ipairs(D.shader_list) do if not s.reads and not s.transition then all[#all + 1] = s.name end end
+    sort(all)
+    return nil, what .. ": no shader '" .. tostring(name) .. "'; " .. (#all > 0 and 'there is ' .. concat(all, ', ') or 'declare it before with mf.shader')
+  end
+  if shader.transition then return nil, what .. ": '" .. name .. "' is a transition; use it as transition = {'" .. name .. "'}" end
+  if shader.reads then return nil, what .. ": '" .. name .. "' changes a picture, because it reads src(p); use it in effects = {{type = '" .. name .. "'}}" end
+  if shader.map then return nil, what .. ": '" .. name .. "' reads map(p), and only effects have a map" end
+  return shader
+end
+local function check_settings(shader, given, what)
+  if type(given) ~= 'table' then return what .. ': the settings must be a table like {amount = 0.5}' end
+  for k in pairs(given) do if not shader.kinds[k] and k ~= 'margin' then return what .. ": '" .. shader.name .. "' has no setting '" .. tostring(k) .. "'; use " .. names_of(shader) end end
+end
+-- g:shader('paper', 0, 0, g.w, g.h, {scale = 2}) draws one in a box.
+D.canvas.shader = function(g, name, x, y, w, h, given)
+  local shader, why = picture(name, 'g:shader')
+  if not shader then error(why, 2) end
+  for _, v in ipairs{x or false, y or false, w or false, h or false} do if type(v) ~= 'number' then error("write g:shader('" .. name .. "', x, y, w, h, {...})", 2) end end
+  given = given or {}
+  why = check_settings(shader, given, 'g:shader')
+  if why then error(why, 2) end
+  if g.__m and g.__m[6] % 360 ~= 0 then error('g:shader cannot be turned; use s:shader with a rotation', 2) end
+  if w > 0 and h > 0 then draw_shader(g, shader, x, y, w, h, given, 1, 'g:shader') end
+end
+
+-- What an element takes itself. A setting with one of these names goes in settings = {...}.
+local ELEMENT = {}
+for k in ('x y z scale rotation opacity at out hold enter exit enterTime exitTime sound float pulse sway spin glow shadow tilt effects matte pivot blend name w h width height settings'):gmatch('%a+') do ELEMENT[k] = true end
+-- s:shader('paper', {w = 600, h = 400, amount = 2, at = 1, enter = 'fade'}): a shader as an element.
+function K.B.shader(b, name, o)
+  local shader, why = picture(name, 's:shader')
+  if not shader then fail(why) end
+  if o ~= nil and type(o) ~= 'table' then fail("write s:shader('" .. name .. "', {w = 600, h = 400})") end
+  o = copy(o)
+  local given = o.settings or {}
+  if type(given) ~= 'table' then fail('s:shader: settings is a table like {amount = 0.5}') end
+  given = copy(given)
+  local w, h = o.w or b.w, o.h or b.h
+  o.w, o.h, o.settings = nil, nil, nil
+  for k, v in pairs(o) do
+    if not ELEMENT[k] then given[k], o[k] = v, nil end
+  end
+  why = check_settings(shader, given, 's:shader')
+  if why then fail(why .. '; the options of every element also work') end
+  local fine
+  fine, why = settle(shader, given)
+  if not fine then fail("s:shader: '" .. name .. "' " .. why) end
+  local function now(v) if type(v) == 'function' then return v() end return v end
+  for _, v in ipairs{w, h} do if type(v) ~= 'number' and type(v) ~= 'function' then fail('s:shader takes numbers or functions for w and h') end end
+  local e = K.B.draw(b, function(g)
+    local w, h = now(w), now(h)
+    if w > 0 and h > 0 then draw_shader(g, shader, g.cx - w / 2, g.cy - h / 2, w, h, given, 1, 's:shader') end
+  end, o)
+  if type(w) == 'number' and type(h) == 'number' then e.width_, e.height_ = w, h end
+  return e
+end
+
+local function add_backdrop(shader)
+  K.add_backdrop(shader.name, function(g, u, o, c, k)
+    local given = {}
+    for name, v in pairs(o) do if shader.kinds[name] or name == 'margin' then given[name] = v end end
+    draw_shader(g, shader, 0, 0, g.w, g.h, given, shader.kinds.strength and 1 or k, 'background')
+  end)
+end
+-- What is wrong with the options of a background that is one shader.
+function K.check_backdrop(name, o)
+  local shader = D.shaders[name]
+  if not shader then return end
+  local given = {}
+  for k, v in pairs(o) do if k ~= 'strength' and k ~= 'color' or shader.kinds[k] then given[k] = v end end
+  local why = check_settings(shader, given, 'background')
+  if why then return why .. ', strength' end
+  local fine
+  fine, why = settle(shader, given)
+  if not fine then return "background: '" .. name .. "' " .. why end
+end
+
+local function add_cut(shader)
+  local defaults = copy(shader.defaults, shader.cut)
+  mf.transition(shader.name, defaults, function(a, z, o)
+    o.shader = shader.name
+    local kind = o.ease or 'ease-in-out'
+    local step = {type = shader.name, map = '@below', u = function(u)
+      -- At 1 it is over, which an ease that goes too far must not say before.
+      if u >= 1 then return 1 end
+      return min(0.9999, max(0, curve(kind, u)))
+    end}
+    local given = {}
+    for _, name in ipairs(shader.names) do given[name] = o[name] end
+    local values, why = settle(shader, given)
+    if not values then fail("transition: '" .. shader.name .. "' " .. why) end
+    for _, name in ipairs(shader.names) do step[name] = values[name] end
+    z.effects = {step}
+  end)
+end
+
+-- Declares a shader. The table gives its settings with what they are when a use does not say: numbers,
+-- colors, points {x, y}, and `margin`, how far it draws past the edges of what it changes.
+function mf.shader(name, settings, body)
+  if type(settings) == 'string' and body == nil then settings, body = {}, settings end
+  if type(name) ~= 'string' or not name:find('^[%a_][%w_%-]*$') or type(settings) ~= 'table' or type(body) ~= 'string' then fail(USAGE) end
+  K.ready()
+  local function clash(what) fail("mf.shader: '" .. name .. "' is " .. what .. ' already; choose another name') end
+  if D.shaders[name] then clash('a shader') end
+  if D.has_effect(name) then clash('an effect') end
+  local calls, names = reader(body)
+  local shader = {name = name, body = body, names = {}, kinds = {}, defaults = {}, margin = 0, cut = {}}
+  shader.transition = calls('from', 'to', 'getFromColor', 'getToColor')
+  shader.map = calls('map') or names('iChannel1')
+  shader.reads = calls('src', 'srcEdge', 'srcSoft') or names('iChannel0')
+  local pictured = not (shader.transition or shader.reads or shader.map)
+  if shader.transition and K.names.transitions[name] then clash('a transition') end
+  if pictured and K.names.backgrounds[name] then clash('a background') end
+  if shader.transition and (shader.reads or shader.map) then fail("mf.shader: '" .. name .. "' reads from(p) or to(p), which makes it a transition, so it cannot also read " .. (shader.reads and 'src(p)' or 'map(p)')) end
+  for k, v in pairs(settings) do
+    if k == 'margin' then
+      if type(v) ~= 'function' and not (type(v) == 'number' and v >= 0) then fail("mf.shader: the margin of '" .. name .. "' must be a number from 0 up, or a function of the settings") end
+      shader.margin = v
+    elseif shader.transition and CUT[k] then shader.cut[k] = v
+    elseif type(k) ~= 'string' or not k:find('^[%a_][%w_]*$') or WORDS[k] then fail("mf.shader: '" .. name .. "' cannot have a setting '" .. tostring(k) .. "'; write settings as {amount = 0.5}, with another name")
+    else
+      local kind
+      if type(v) == 'number' or type(v) == 'boolean' then kind = 'n'
+      elseif plain('p', v) then kind = 'p'
+      elseif plain('c', v) then kind = 'c'
+      else fail("mf.shader: '" .. name .. "' has the setting " .. k .. ', which must be a number, a color or a point {x, y}' .. (type(v) == 'function' and '; give functions where the shader is used' or type(v) == 'string' and ", and '" .. v .. "' is not a color" or '')) end
+      shader.kinds[k], shader.defaults[k] = kind, v
+      shader.names[#shader.names + 1] = k
+    end
+  end
+  sort(shader.names)
+  local file, line = D.call_site(2)
+  shader.file, shader.line = file, line
+  if shader.transition then add_cut(shader) elseif pictured then add_backdrop(shader) end
+  D.add_shader(shader)
+end
+"#

@@ -1,0 +1,189 @@
+/// The shaders that a script declares with mf.shader: compiling them all, and their settings at a moment.
+namespace mf.engine
+
+/// A shader as the script wrote it. Its spec is that of an effect, which it is in every other way.
+pub struct ScriptShader {
+    pub spec: mf.model.EffectSpec
+    /// The settings as the shader sees them. A point is two numbers of the spec, NAME.x and NAME.y.
+    pub settings: Vec<(str, mf.render.ShaderKind)>
+    pub body: str
+    pub transition: bool
+    pub map: bool
+    /// Where mf.shader was called.
+    pub file: str
+    pub line: i64
+}
+
+/// A shader ready to run, or without a program when something is wrong with it.
+priv struct ReadyShader {
+    name: str
+    settings: Vec<(str, mf.render.ShaderKind)>
+    map: bool
+    program: Option<mf.native.Program> = .None
+    moves: bool = false
+    transition: bool = false
+    /// The script has been told that it stopped.
+    told: bool = false
+}
+
+fn ready_effect(s: ReadyShader) -> mf.model.EffectSpec { shader_spec(s.name, s.settings, s.map, s.transition) }
+
+/// What stands for the picture below a layer among the maps of its effects, as a transition reads it.
+priv const BELOW: str = "@below"
+
+/// The settings that are not the script's own.
+priv const MARGIN: str = "margin"
+priv const PROGRESS: str = "u"
+
+pub fn shader_kind(name: str) -> Option<mf.render.ShaderKind> {
+    if name == "n" { return .Some(.Number) }
+    if name == "c" { return .Some(.Color) }
+    if name == "p" { return .Some(.Point) }
+    .None
+}
+
+/// The spec that lets a shader be used as an effect.
+pub fn shader_spec(name: str, settings: Vec<(str, mf.render.ShaderKind)>, map: bool, transition: bool) -> mf.model.EffectSpec {
+    let props: Vec<mf.model.PropSpec> = []
+    for s in settings {
+        match s.1 {
+            .Number => props.push(mf.model.PropSpec { name: s.0.clone(), def: .Number(0.0) })
+            .Color => props.push(mf.model.PropSpec { name: s.0.clone(), kind: .Color, def: .Color(mf.core.Color {}) })
+            .Point => { for axis in ["x", "y"] { props.push(mf.model.PropSpec { name: "${s.0}.$axis", def: .Number(0.0) }) } }
+        }
+    }
+    props.push(mf.model.PropSpec { name: MARGIN, def: .Number(0.0) })
+    if transition { props.push(mf.model.PropSpec { name: PROGRESS, def: .Number(1.0) }) }
+    if map || transition { props.push(mf.model.PropSpec { name: "map", kind: .Text, def: .Text(""), animatable: false }) }
+    mf.model.EffectSpec { kind: name.clone(), label: name.clone(), props }
+}
+
+fn ScriptOutput.shader_named(s: ScriptOutput, name: str) -> Option<view ScriptShader> {
+    for x in s.shaders { if x.spec.kind == name { return .Some(x) } }
+    .None
+}
+
+/// The properties of a built-in effect, or of a shader.
+fn Evaluator.effect_props(e: Evaluator, set: mf.model.EffectSet, kind: str) -> Vec<mf.model.PropSpec> {
+    if mf.model.find_effect(set, kind) is .Some(s) { return s.props }
+    if set is .Video { if e.script.shader_named(kind) is .Some(s) { return s.spec.props.clone() } }
+    []
+}
+
+/// The line of its file where the text of a shader starts, when that is in the script as it is.
+priv fn body_line(text: str, body: str, near: i64) -> Option<i64> {
+    if body.is_empty() { return .None }
+    let best: Option<i64> = .None
+    let at: u64 = 0
+    let line: i64 = 1
+    while (try text.find_from(body, at)).ok() is .Some(found) {
+        for i in at..found { if text.byte(i) == '\n' { line += 1 } }
+        // One of several is the last before the end of the call.
+        if best.is_none() || line <= near { best = .Some(line) }
+        at = found + 1
+        if text.byte(found) == '\n' { line += 1 }
+    }
+    best
+}
+
+/// Compiles every shader of the script, once for each run of that. What is wrong with one is an error of
+/// the script, also when nothing uses it.
+pub fn Evaluator.ready_shaders(mut e: Evaluator) needs { mf.native.Machine } {
+    if e.shaders_ready { return }
+    e.shaders_ready = true
+    e.shaders.clear()
+    e.shader_errors.clear()
+    if e.script.shaders.is_empty() { return }
+    let can = e.programs.ready()
+    if !can {
+        let first = e.script.shaders[0]
+        e.shader_errors.push(e.script.error_at(first.file, first.line, "shaders need a GPU with Metal, which this machine has not; they leave the picture as it is"))
+    }
+    let chunks = split_script_files(e.last_script)
+    let found: Vec<ReadyShader> = []
+    let errors: Vec<ScriptError> = []
+    for s in e.script.shaders {
+        let ready = ReadyShader { name: s.spec.kind.clone(), settings: s.settings.clone(), map: s.map, transition: s.transition }
+        if can {
+            let made = try {
+                let text = mf.render.write_shader(mf.render.ShaderSource { settings: s.settings.clone(), body: s.body.clone(), transition: s.transition })?
+                ready.moves = text.moves
+                e.programs.compile(text)?
+            }
+            match made {
+                .Ok(p) => {
+                    mf.render.clear_fault(p)
+                    ready.program = .Some(p)
+                }
+                .Err(why) => {
+                    let line = s.line
+                    let message = "shader '${s.spec.kind}': ${why.message}"
+                    if why.line > 0 {
+                        let start: Option<i64> = .None
+                        for c in chunks { if c.name == s.file { start = body_line(c.text, s.body, s.line) } }
+                        if start is .Some(from) { line = from + why.line - 1 } else { message.push(" (line ${why.line} of the shader)") }
+                    }
+                    errors.push(e.script.error_at(s.file, line, message))
+                }
+            }
+        }
+        found.push(ready)
+    }
+    e.shaders = found
+    for x in errors { e.shader_errors.push(x.clone()) }
+}
+
+/// Tells the script of shaders that stopped since the last time.
+pub fn Evaluator.note_shaders(mut e: Evaluator) needs { mf.native.Machine } {
+    for i in 0..e.shaders.len() {
+        let .Some(p) = e.shaders[i].program else { continue }
+        if e.shaders[i].told { continue }
+        let why = mf.render.fault_of(p)
+        if why == 0 { continue }
+        e.shaders[i].told = true
+        if e.script.shader_named(e.shaders[i].name) is .Some(s) {
+            e.shader_errors.push(e.script.error_at(s.file, s.line, "shader '${s.spec.kind}': ${mf.render.fault_text(why)}. It leaves the picture as it is"))
+        }
+    }
+}
+
+/// What a shader's layer depends on besides its settings: which shader it is, and the time if it reads that.
+fn Evaluator.append_shader(e: Evaluator, kind: str, start: f64, mut key: std.bytes.Bytes) {
+    for s in e.shaders {
+        if s.name != kind { continue }
+        key.push_u64_le(if s.program is .Some(p) { p.id } else { std.u64.MAX })
+        if s.moves { for v in [e.time, start] { key.push_u64_le(std.f64.to_bits(v)) } }
+    }
+}
+
+/// Gives a shader its settings and moment. One that cannot run, and a transition that is over, stay
+/// without, so that they change nothing.
+fn use_shader(shaders: Vec<ReadyShader>, kind: str, mut params: mf.core.Params, time: f64, start: f64, fps: f64, framed: bool = false) needs { mf.native.Machine } {
+    for s in shaders {
+        if s.name != kind { continue }
+        let u = params.num(PROGRESS, 0.0)
+        if s.transition && u >= 1.0 {
+            params.set("map", .Text(""))
+            return
+        }
+        let .Some(program) = s.program else { return }
+        if mf.render.fault_of(program) != 0 { return }
+        let values: Vec<f32> = []
+        for x in s.settings {
+            match x.1 {
+                .Number => { for v in [params.num(x.0, 0.0), 0.0, 0.0, 0.0] { values.push(v.to_f32()) } }
+                .Point => { for v in [params.num("${x.0}.x", 0.0), params.num("${x.0}.y", 0.0), 0.0, 0.0] { values.push(v.to_f32()) } }
+                // As in pictures, colors are multiplied by their alpha.
+                .Color => {
+                    let c = params.color(x.0, mf.core.Color {})
+                    for v in [c.r * c.a, c.g * c.a, c.b * c.a, c.a] { values.push(v) }
+                }
+            }
+        }
+        params.shader = .Some(mf.core.ShaderUse {
+            program, values, margin: std.f64.max(0.0, params.num(MARGIN, 0.0)), u, fps, framed
+            time: if s.moves { time } else { 0.0 }, since: if s.moves { std.f64.max(0.0, time - start) } else { 0.0 }
+        })
+        return
+    }
+}

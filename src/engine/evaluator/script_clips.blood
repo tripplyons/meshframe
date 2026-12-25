@@ -58,7 +58,7 @@ priv fn script_track(p: mf.model.Project, s: ScriptClip) -> mf.model.Track fails
 }
 
 /// Builds a script clip. Also returns the handles that its links were given as, or 0.
-priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, Vec<GivenLink>) fails { ClipProblem } {
+priv fn build_clip(p: mf.model.Project, script: ScriptOutput, s: ScriptClip, number: u64, count: i64) -> (mf.model.Clip, Vec<GivenLink>) fails { ClipProblem } {
     let track = script_track(p, s)?
     let c = mf.model.Clip {
         kind: s.kind, track: track.id, name: if s.name.is_empty() { "script $number" } else { s.name.clone() }
@@ -84,7 +84,9 @@ priv fn build_clip(p: mf.model.Project, s: ScriptClip, number: u64, count: i64) 
     for k in 0..s.effects.len() {
         let fx = s.effects[k].clone()
         if !audio { take_link(mut fx.props, "map", .Some(k), count, mut links)? }
-        let .Some(spec) = mf.model.find_effect(if audio { .Audio } else { .Video }, fx.kind) else {
+        let found = mf.model.find_effect(if audio { .Audio } else { .Video }, fx.kind)
+        if found.is_none() && !audio { if script.shader_named(fx.kind) is .Some(own) { found = .Some(own.spec.clone()) } }
+        let .Some(spec) = found else {
             if !audio && mf.model.find_effect(.Audio, fx.kind).is_some() { fail ClipProblem { message: "${fx.kind} is for sound, and this clip shows a picture; for the sound of a video, add audio = true" } }
             fail ClipProblem { message: "effects[${k + 1}]: unknown ${if audio { "audio" } else { "video" }} effect '${fx.kind}'" }
         }
@@ -139,7 +141,7 @@ fn Evaluator.add_script_clips(mut e: Evaluator) {
     let ids: Vec<u64> = Vec.filled(count, 0)
     let links: Vec<(u64, GivenLink)> = []
     for i in 0..count {
-        let built = try build_clip(e.project, e.script.clips[i], i + 1, count.to_i64())
+        let built = try build_clip(e.project, e.script, e.script.clips[i], i + 1, count.to_i64())
         match move built {
             .Err(why) => e.fail_clip(i, why.message)
             .Ok(made) => {
@@ -210,7 +212,7 @@ priv fn Evaluator.find_link(e: Evaluator, i: u64, props: mf.model.Props, link: s
         .Constant(k) => if k is .None { "" } else { mf.core.as_text(k) }
         _ => fail ClipProblem { message: "$who: $link must be a constant clip name or #id" }
     }
-    if name.is_empty() { return .None }
+    if name.is_empty() || link == "map" && name == BELOW { return .None }
     let found: Option<u64> = .None
     if name.starts_with("#") {
         if (try std.num.parse_u64(name[1..])).ok() is .Some(id) { found = e.clip_at.lookup(id) }

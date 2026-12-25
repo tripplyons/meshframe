@@ -22,7 +22,8 @@ pub fn Evaluator.draw_generator(mut e: Evaluator, clip: u64) -> Vec<mf.render.Dr
     if failure.is_none() {
         let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 2).to_u64(), 0.0)
         mf.native.Lua.numbers(co, 1, mut ops)
-        match (try read_draw_list(mut e.fonts, mut e.looks, mut e.luts, e.project.folder, e.project.media, co, ops, e.time, e.project.settings.fps)) {
+        e.ready_shaders()
+        match (try read_draw_list(mut e.fonts, mut e.looks, mut e.luts, e.shaders, start, e.project.folder, e.project.media, co, ops, e.time, e.project.settings.fps)) {
             .Ok(list) => {
                 out = list
                 note_pictures(e.project.media, out, mut e.drawn)
@@ -76,7 +77,8 @@ priv struct OpenGroup {
 /// Puts what a finished group drew back among the commands around it.
 priv fn close_group(mut out: Vec<mf.render.DrawCmd>, move g: OpenGroup) {
     let cmds = std.mem.replace(mut out, g.before)
-    if cmds.is_empty() { return }
+    let filled = if g.treated is .Some(t) { t.frame.is_some() } else { false }
+    if cmds.is_empty() && !filled { return }
     if move g.treated is .Some(t) {
         t.cmds = cmds
         out.push(.Treated(t))
@@ -100,11 +102,15 @@ fn complete_effect(mut luts: mf.render.Luts, folder: str, kind: str, mut params:
 
 /// The effects of a group from `i` on: how many, and for each its place in the schema, how many
 /// settings, and each of those as its place, then its value. Returns where the next command starts.
-priv fn op_effects(mut luts: mf.render.Luts, folder: str, co: u64, ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<mf.render.EffectUse>) -> u64 needs { mf.native.Machine } fails { mf.render.FileError } {
+priv fn op_effects(mut luts: mf.render.Luts, shaders: Vec<ReadyShader>, start: f64, framed: bool, folder: str, co: u64, ops: Vec<f64>, first: u64, time: f64, fps: f64, mut out: Vec<mf.render.EffectUse>) -> u64 needs { mf.native.Machine } fails { mf.render.FileError } {
     let i = first + 1
     for _ in 0..ops[first].to_u64() {
         let params = mf.core.Params.new()
-        let .Some(spec) = mf.model.video_effect_at(ops[i].to_u64()) else { return ops.len() }
+        // Those of the script come after the built-in ones.
+        let place = ops[i].to_u64()
+        let found = mf.model.video_effect_at(place)
+        if found.is_none() && place - mf.model.video_effect_count() < shaders.len() { found = .Some(ready_effect(shaders[place - mf.model.video_effect_count()])) }
+        let .Some(spec) = found else { return ops.len() }
         for p in spec.props { params.set(p.name, p.def.clone()) }
         let count = ops[i + 1].to_u64()
         i += 2
@@ -119,6 +125,7 @@ priv fn op_effects(mut luts: mf.render.Luts, folder: str, co: u64, ops: Vec<f64>
             i += if p.kind is .Color { 5 } else { 2 }
         }
         complete_effect(mut luts, folder, spec.kind, mut params, time, fps)?
+        if place >= mf.model.video_effect_count() { use_shader(shaders, spec.kind, mut params, time, start, fps, framed) }
         out.push(mf.render.EffectUse { kind: spec.kind, params })
     }
     i
@@ -152,10 +159,11 @@ priv fn faded(cmd: mf.render.DrawCmd, k: f32) -> Option<mf.render.DrawCmd> {
 priv fn faint(c: mf.core.Color, k: f32) -> mf.core.Color { mf.core.Color { r: c.r, g: c.g, b: c.b, a: c.a * k } }
 
 /// The draw list as the prelude's canvas wrote it.
-priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut luts: mf.render.Luts, folder: str, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>, time: f64, fps: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
+priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut luts: mf.render.Luts, shaders: Vec<ReadyShader>, start: f64, folder: str, media: Vec<mf.model.MediaSource>, co: u64, ops: Vec<f64>, time: f64, fps: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } fails { ScriptFailure } {
     let out: Vec<mf.render.DrawCmd> = []
     let groups: Vec<OpenGroup> = []
     let pictures: u64 = 0
+    let frame: Option<mf.render.Box4> = .None
     let i: u64 = 0
     while i < ops.len() {
         let op = ops[i].to_i64()
@@ -227,10 +235,15 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut
             // Opacity, the box it is cut to, the middle, the scale, the blend mode, and the effects.
             let t = mf.render.Treatment {
                 cmds: [], opacity: ops[i].to_f32(), clip: op_box(ops, i + 1), x: ops[i + 6].to_f32(), y: ops[i + 7].to_f32(), scale: ops[i + 8].to_f32()
-                blend: mf.render.blend_at(ops[i + 9].to_u32())
+                blend: mf.render.blend_at(ops[i + 9].to_u32()), frame
             }
-            i = op_effects(mut luts, folder, co, ops, i + 10, time, fps, mut t.effects) catch { mf.render.FileError { message } => fail ScriptFailure { message } }
+            i = op_effects(mut luts, shaders, start, frame.is_some(), folder, co, ops, i + 10, time, fps, mut t.effects) catch { mf.render.FileError { message } => fail ScriptFailure { message } }
+            frame = .None
             groups.push(OpenGroup { before: std.mem.replace(mut out, []), opacity: t.opacity, clip: .None, treated: .Some(t) })
+        } else if op == 17 {
+            // The frame of the group that starts next.
+            frame = .Some(mf.render.Box4 { x0: ops[i].to_f32(), y0: ops[i + 1].to_f32(), x1: ops[i + 2].to_f32(), y1: ops[i + 3].to_f32() })
+            i += 4
         } else if op == 15 {
             let name = op_text(co, ops[i].to_i32())
             let look: Option<u64> = .None

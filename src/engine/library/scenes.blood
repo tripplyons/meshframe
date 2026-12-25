@@ -378,7 +378,7 @@ local function draw_maps(b, steps, holder, start, stop, early)
   for _, fx in ipairs(steps) do
     if fx.map ~= nil then
       if type(fx.map) ~= 'function' then fail('write {type = ' .. "'" .. fx.type .. "', map = function(m) m:draw(function(g) ... end) end}") end
-      if fx.type ~= 'displace' and fx.type ~= 'relief' then fail(fx.type .. ' takes no map; displace and relief do') end
+      if fx.type ~= 'displace' and fx.type ~= 'relief' and not D.shaders[fx.type] then fail(fx.type .. ' takes no map; displace and relief do, and shaders that read map(p)') end
       if fx.type == 'displace' then fx.size = fx.size or 10 * unit end
       fx.map = aside(b, holder, start, stop, early, fx.map)
     end
@@ -1124,6 +1124,10 @@ function B.background(b, names, o)
   local layers = {}
   for i, name in ipairs(names) do layers[i] = known(BACKDROPS, name, 'background') end
   local options = copy(shared, o)
+  if #names == 1 then
+    local why = K.check_backdrop(names[1], options)
+    if why then fail(why) end
+  end
   local colors, k = palette(options), options.strength or 1
   local start = b.scene.start
   local full = names[1] == 'solid' or names[1] == 'gradient'
@@ -1295,10 +1299,14 @@ local TAKES = {through = 'matte', ripple = 'x y amount size softness', glass = '
 -- move: a and z take x, y, scale, zoom and opacity as functions of u, which goes from 0 to 1, and a
 -- list of effects whose settings may be such functions too. z also takes a matte.
 local own = {}
+-- The backgrounds that are shaders of the script.
+local shown = {}
+function K.add_backdrop(name, fn) BACKDROPS[name], shown[name] = fn, true end
 function mf.transition(name, defaults, fn)
   if type(defaults) == 'function' then defaults, fn = {}, defaults end
   if type(name) ~= 'string' or type(defaults) ~= 'table' or type(fn) ~= 'function' then fail("write mf.transition('name', {duration = 0.6}, function(a, z, o) z.opacity = function(u) return u end end)") end
   if CUTS[name] and not own[name] then fail("transition '" .. name .. "' is built in; choose another name") end
+  if D.shaders[name] then fail("transition '" .. name .. "' is a shader already; choose another name") end
   own[name] = defaults
   local takes = {}
   for k in pairs(defaults) do if k ~= 'duration' and k ~= 'sound' and k ~= 'gain' and k ~= 'ease' then takes[#takes + 1] = k end end
@@ -1322,6 +1330,7 @@ end
 function K.reset_cuts()
   for name in pairs(own) do CUTS[name], TAKES[name], LENGTHS[name], SOUNDS[name] = nil, nil, nil, nil end
   own = {}
+  for name in pairs(shown) do BACKDROPS[name], shown[name] = nil, nil end
 end
 local function read_cut(v)
   if v == nil or v == 'cut' or v == false then return nil end
@@ -1543,7 +1552,9 @@ flush = function(s)
   if s.enter then
     if s.enter.first then
       local T = s.enter.duration
-      parts[#parts + 1] = {s.enter.z, function() return clamp(0.5 + (t - s.start) / T * 0.5) end}
+      -- What a shader makes of the background is worth seeing from the start.
+      local from = s.enter.shader and 0 or 0.5
+      parts[#parts + 1] = {s.enter.z, function() return clamp(from + (t - s.start) / T * (1 - from)) end}
     else parts[#parts + 1] = {side(s.enter, s.enter.z, s.start)} end
   end
   if s.leave then parts[#parts + 1] = {side(s.leave, s.leave.a, s.finish)} end
@@ -1691,7 +1702,7 @@ function mf.finish_()
     local own = false
     for _, s in ipairs(scenes) do own = own or s.look ~= nil end
     -- With looks of their own, scenes carry them through their transitions.
-    if own then for _, s in ipairs(scenes) do D.add_effects(s.stage.handle_, grade(s.look)) end end
+    if own then for _, s in ipairs(scenes) do D.add_effects(s.stage.handle_, grade(s.look), s.enter and s.enter.shader) end end
     local fx = own and {} or grade()
     if #fx > 0 then mf.clip{kind = 'adjustment', name = 'look', z = 1000, start = 0, duration = total, effects = fx} end
     if l.letterbox then

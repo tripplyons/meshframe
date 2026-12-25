@@ -86,6 +86,11 @@ pub struct Evaluator {
     /// Every user of fonts shares these.
     pub fonts: mf.render.Fonts
     luts: mf.render.Luts
+    /// The script's shaders, once `ready_shaders` has compiled them, and what is wrong with them.
+    shaders: Vec<ReadyShader>
+    shader_errors: Vec<ScriptError>
+    shaders_ready: bool
+    programs: mf.render.Programs
     levels: mf.audio.Levels
     /// The data files the script has read, as they were then.
     data_files: Vec<(str, Option<(i64, i64)>)>
@@ -126,7 +131,7 @@ priv const SYNTH_SECONDS: f64 = 8.0
 
 pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
     Evaluator {
-        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), levels: mf.audio.Levels.new(), data_files: [], logs: [], time: 0.0, drawn: [], looks: []
+        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), shaders: [], shader_errors: [], shaders_ready: false, programs: mf.render.Programs.new(), levels: mf.audio.Levels.new(), data_files: [], logs: [], time: 0.0, drawn: [], looks: []
         lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
         clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), transition_nodes: std.Map.new()
         script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
@@ -134,8 +139,11 @@ pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
     }
 }
 
-/// Frees the Lua state. The evaluator is no use afterwards.
-pub fn Evaluator.close(mut e: Evaluator) needs { mf.native.Machine } { e.lua.close() }
+/// Frees the Lua state and the shaders. The evaluator is no use afterwards.
+pub fn Evaluator.close(mut e: Evaluator) needs { mf.native.Machine } {
+    e.programs.close()
+    e.lua.close()
+}
 
 /// Copies the project, reruns the script if something it reads changed, and rebuilds the graph.
 pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.native.Machine } {
@@ -191,6 +199,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
         e.run_script(p.script)
         e.last_script = p.script.clone()
         e.script_ran = true
+        e.shaders_ready = false
     }
     e.project = p.clone()
     e.add_script_clips()
@@ -360,13 +369,6 @@ priv fn Evaluator.add_owner(mut e: Evaluator, id: u64, label: str, props: mf.mod
     nodes
 }
 
-priv fn effect_props(set: mf.model.EffectSet, kind: str) -> Vec<mf.model.PropSpec> {
-    match mf.model.find_effect(set, kind) {
-        .Some(s) => s.props
-        .None => []
-    }
-}
-
 priv fn Evaluator.rebuild_graph(mut e: Evaluator) {
     e.owners.clear()
     e.owner_at.clear()
@@ -396,8 +398,8 @@ priv fn Evaluator.rebuild_graph(mut e: Evaluator) {
         let kind = e.project.tracks[t].kind
         let ctx = Context { set: true, start: c.start, duration: c.duration }
         let nodes = e.add_owner(c.id, c.name, c.props, mf.model.clip_prop_specs(c.kind, kind), ctx)
-        for fx in c.video_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, effect_props(.Video, fx.kind), ctx)) }
-        for fx in c.audio_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, effect_props(.Audio, fx.kind), ctx)) }
+        for fx in c.video_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, e.effect_props(.Video, fx.kind), ctx)) }
+        for fx in c.audio_effects { nodes.append_copy(e.add_owner(fx.id, "${c.name}.${fx.kind}", fx.props, e.effect_props(.Audio, fx.kind), ctx)) }
         let n = e.add_node("clip:${c.id}", c.name, .Clip, .None, c.id, .Clip { id: c.id, nodes })
         if kind is .Video { video.push(n) } else { audio.push(n) }
     }
@@ -411,7 +413,7 @@ priv fn Evaluator.rebuild_graph(mut e: Evaluator) {
     for t in transitions {
         let w = transition_window(e.project, t)
         let ctx = Context { set: true, start: w.0, duration: w.1 - w.0 }
-        let _ = e.add_owner(t.id, "transition", t.props, effect_props(.Transition, t.kind), ctx)
+        let _ = e.add_owner(t.id, "transition", t.props, e.effect_props(.Transition, t.kind), ctx)
         let n = e.add_node("transition:${t.id}", "${t.kind} ${t.id}", .Transition, .None, t.id, .Transition {
             curve: t.curve.clone(), start: w.0, length: std.f64.max(1e-9, w.1 - w.0)
         })
@@ -589,7 +591,7 @@ pub fn Evaluator.text(mut e: Evaluator, owner: u64, name: str) -> str needs { mf
 /// Every parameter of an effect or transition, with its default when it has no value.
 pub fn Evaluator.effect_params(mut e: Evaluator, effect: u64, kind: str, set: mf.model.EffectSet) -> mf.core.Params needs { mf.native.Machine } {
     let out = mf.core.Params.new()
-    for s in effect_props(set, kind) {
+    for s in e.effect_props(set, kind) {
         let v = e.prop(effect, s.name)
         out.set(s.name, if v is .None { s.def.clone() } else { v })
     }
@@ -599,10 +601,18 @@ pub fn Evaluator.effect_params(mut e: Evaluator, effect: u64, kind: str, set: mf
 /// The settings of a video effect as `effect_step` takes them.
 fn Evaluator.video_params(mut e: Evaluator, effect: u64, kind: str) -> mf.core.Params needs { mf.native.Machine } {
     let p = e.effect_params(effect, kind, .Video)
+    e.ready_shaders()
     let done = try complete_effect(mut e.luts, e.project.folder, kind, mut p, e.time, e.project.settings.fps)
+    if e.script.shader_named(kind) is .Some(_) { use_shader(e.shaders, kind, mut p, e.time, e.start_of(effect), e.project.settings.fps) }
     let key = "effect:$effect"
     if done is .Err(why) { e.report_runtime_error(key, why.message) } else { e.clear_runtime_error(key) }
     p
+}
+
+/// When the clip that an effect is on starts.
+fn Evaluator.start_of(e: Evaluator, effect: u64) -> f64 {
+    for c in e.project.clips { for fx in c.video_effects { if fx.id == effect { return c.start } } }
+    0.0
 }
 
 /// A transition's eased 0..1 mix at the current time.
@@ -722,6 +732,7 @@ pub fn Evaluator.errors(e: Evaluator) -> Vec<NodeError> {
     let out: Vec<NodeError> = []
     if e.script.error is .Some(s) { out.push(script_node_error(s)) }
     for s in e.script_errors { out.push(script_node_error(s)) }
+    for s in e.shader_errors { out.push(script_node_error(s)) }
     for m in e.parent_errors { out.push(NodeError { key: "parent", message: m.clone() }) }
     for n in e.graph.nodes {
         if n.error.is_empty() { continue }
