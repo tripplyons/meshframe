@@ -88,7 +88,7 @@ fn LottieReader.read_fonts(mut r: LottieReader, j: mf.core.Json) fails { PathErr
 }
 
 /// The place of a letter's outline among those read so far.
-priv fn LottieReader.glyph(mut r: LottieReader, letter: str, cp: u32, font: LottieFont, mut fonts: Fonts) -> Option<u64> needs { FontFiles } fails { PathError } {
+priv fn LottieReader.glyph(mut r: LottieReader, letter: str, font: LottieFont, mut fonts: Fonts) -> Option<u64> needs { FontFiles } fails { PathError } {
     let key = "$letter\n${font.style}\n${font.family}"
     if r.glyphs.place.get_cloned_str(key) is .Some(i) { return .Some(i) }
     let lower = std.text.lower("${font.style} ${font.name}")
@@ -106,20 +106,20 @@ priv fn LottieReader.glyph(mut r: LottieReader, letter: str, cp: u32, font: Lott
         face = fonts.sans()
     }
     let .Some(f) = face else { return .None }
-    let ops: Vec<f64> = Vec.filled(4096, 0.0)
-    let handle = fonts.faces[f].handle
-    let n = mf.native.Ft.outline(handle, cp, mut ops)
-    if n > ops.len().to_i64() {
-        ops = Vec.filled(n.to_u64(), 0.0)
-        n = mf.native.Ft.outline(handle, cp, mut ops)
-    }
-    if n < 1 || n > ops.len().to_i64() {
-        r.note("the font '$family' has no '$letter'")
+    let line = fonts.outlined(f, letter)
+    if !line.missing.is_empty() {
+        r.note("no installed font has '$letter'")
         return .None
     }
-    ops.truncate(n.to_u64())
+    if line.pictures { r.note("the emoji '$letter' is left out, as letters here are outlines") }
+    let paths: Vec<BendPath> = []
+    for g in line.glyphs {
+        for b in glyph_bends(fonts.glyph_outline(g.face, g.index)) {
+            paths.push(BendPath { points: [p.mapped(Affine { e: g.x, f: 0.0 - g.y }) for p in b.points], closed: b.closed })
+        }
+    }
     r.glyphs.place.insert(key, r.glyphs.all.len())
-    r.glyphs.all.push(LottieGlyph { paths: glyph_bends(ops), wide: ops[0] })
+    r.glyphs.all.push(LottieGlyph { paths, wide: line.width })
     .Some(r.glyphs.all.len() - 1)
 }
 
@@ -240,6 +240,7 @@ priv fn LottieReader.doc(mut r: LottieReader, s: mf.core.Json, t: f64, mut fonts
     // Where the current word starts, for when it does not fit.
     let opened: u64 = 0
     let before: u32 = 0
+    if has_right_to_left(read_characters(text)) { r.note("text that runs from right to left stands letter by letter from the left") }
     for c in text.chars() {
         let cp: u32 = c
         // A line break is any of these, and a pair of them is one.
@@ -258,7 +259,7 @@ priv fn LottieReader.doc(mut r: LottieReader, s: mf.core.Json, t: f64, mut fonts
         if r.glyphs.letters > LOTTIE_LETTERS { fail lottie_error("Lottie has more than $LOTTIE_LETTERS letters") }
         let letter: str = ""
         if std.text.Char.check(cp) is .Some(ch) { letter.push_char(ch) }
-        let glyph = r.glyph(letter, cp, font, mut fonts)?
+        let glyph = r.glyph(letter, font, mut fonts)?
         let blank = cp == 32 || cp == 9 || cp == 160
         let long = if glyph is .Some(g) { r.glyphs.all[g].wide * size } else { 0.0 }
         if blank { word += 1 }

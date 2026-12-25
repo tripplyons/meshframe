@@ -1,0 +1,409 @@
+/// Shadows. Soft light is taken as light from many places, each with a small map of what it reaches. A map is
+/// read the more blurred, the further a place is behind what shades it, so shadows are sharp where things touch,
+/// get softer further away, and the many places never show. The same goes for the light from all around, which
+/// leaves corners and the ground below things darker.
+namespace mf.space
+
+/// Directions that the light around is taken from.
+priv const AROUND_COUNT: u64 = 24
+priv const AROUND_SIDE: i64 = 128
+/// Places on a soft light.
+priv const SOFT_COUNT: u64 = 8
+priv const SOFT_SIDE: i64 = 512
+/// With more than two lights, their maps are half as large each way.
+priv const SOFT_SIDE_MANY: i64 = 256
+priv const SHARP_SIDE: i64 = 2048
+
+/// Looks from a light at everything that throws shadows. Places in the map are 0 to `side` both ways.
+@derive(Copy)
+priv struct ShadowEye {
+    /// A sun's rows give x, y and nearness. A lamp's give x and y times the depth, and the depth.
+    u: V3
+    v: V3
+    w: V3
+    pu: f32
+    pv: f32
+    pw: f32
+    lamp: bool
+    side: i64
+    /// Where its map starts among all.
+    first: u64
+}
+
+/// The maps of one light, or of the light around.
+struct ShadowSet {
+    eyes: Vec<ShadowEye>
+    /// Each map with smaller copies of itself. A pixel has four numbers: the share of it that is covered, and that times the
+    /// nearness and its square, from which a blurred map still knows about how much of it is nearer than a place, and one that is not used. A sharp light has one map with
+    /// just the nearness.
+    maps: Vec<f32>
+    /// For the light around: how much comes from each eye.
+    toward: Vec<V3>
+    share: Vec<f32>
+    /// How far to step off a surface before asking.
+    step: f32
+    /// How many pixels a shadow is blurred for each unit of nearness between a place and what shades it.
+    spread: f32
+}
+
+fn ShadowSet.none() -> ShadowSet { ShadowSet { eyes: [], maps: [], toward: [], share: [], step: 0.0, spread: 0.0 } }
+
+/// Numbers in a map with its copies.
+priv fn map_size(side: i64) -> u64 {
+    let n = side
+    let sum: i64 = 0
+    while n > 0 {
+        sum += n * n * 4
+        n /= 2
+    }
+    sum.to_u64()
+}
+
+/// The numbers of eight suns side by side.
+struct EyeRows {
+    u: [[f32; 8]; 4]
+    v: [[f32; 8]; 4]
+    w: [[f32; 8]; 4]
+    d: [[f32; 8]; 3]
+    share: [f32; 8]
+}
+
+/// A ball around what throws shadows.
+@derive(Copy)
+struct Ball { at: V3, r: f32 }
+
+priv fn sun_eye(d: V3, ball: Ball, side: i64, first: u64) -> ShadowEye {
+    let f = d.frame()
+    let k = side.to_f32() / (2.0 * ball.r)
+    let half = side.to_f32() / 2.0
+    ShadowEye { u: f.0.mul(k), v: f.1.mul(k), w: d, pu: half - f.0.dot(ball.at) * k, pv: half - f.1.dot(ball.at) * k, pw: 0.0 - d.dot(ball.at), lamp: false, side, first }
+}
+
+priv fn lamp_eye(from: V3, ball: Ball, side: i64, first: u64) -> ShadowEye {
+    let to = ball.at.sub(from)
+    let far = to.length()
+    let d = to.unit(v3(0.0, -1.0, 0.0))
+    let f = d.frame()
+    // Wide enough for all of the ball, up to a very wide view when the lamp is inside it.
+    let wide = if far > ball.r * 1.05 { ball.r / (far * far - ball.r * ball.r).sqrt() } else { 4.0 }
+    wide = std.f32.min(wide, 4.0)
+    let half = side.to_f32() / 2.0
+    let k = half / wide
+    let u = f.0.mul(k).add(d.mul(half))
+    let v = f.1.mul(k).add(d.mul(half))
+    ShadowEye { u, v, w: d, pu: 0.0 - u.dot(from), pv: 0.0 - v.dot(from), pw: 0.0 - d.dot(from), lamp: true, side, first }
+}
+
+/// Where a place is on the map, and how near to the light: larger is nearer.
+@inline
+priv fn ShadowEye.look(e: ShadowEye, p: V3) -> V3 {
+    let x = e.u.dot(p) + e.pu
+    let y = e.v.dot(p) + e.pv
+    let w = e.w.dot(p) + e.pw
+    if !e.lamp { return v3(x, y, w) }
+    if w < 1e-4 { return v3(-1.0, -1.0, 0.0) }
+    let k = 1.0 / w
+    v3(x * k, y * k, k)
+}
+
+/// Draws the triangles that throw shadows into a map.
+@overflow(wrap)
+priv fn ShadowEye.draw(e: ShadowEye, mut map: [f32], places: Vec<V3>, index: Vec<u32>) {
+    let far: f32 = if e.lamp { 0.0 } else { -1e30 }
+    for i in 0..map.len() { map[i] = far }
+    let side = e.side
+    let end = side.to_f32()
+    for i in 0..index.len() / 3 {
+        let a = e.look(places[index[i * 3].to_u64()])
+        let b = e.look(places[index[i * 3 + 1].to_u64()])
+        let c = e.look(places[index[i * 3 + 2].to_u64()])
+        if e.lamp && (a.z <= 0.0 || b.z <= 0.0 || c.z <= 0.0) { continue }
+        let x0 = (std.f32.min(a.x, std.f32.min(b.x, c.x)) - 0.5).ceil()
+        let x1 = (std.f32.max(a.x, std.f32.max(b.x, c.x)) - 0.5).floor()
+        let y0 = (std.f32.min(a.y, std.f32.min(b.y, c.y)) - 0.5).ceil()
+        let y1 = (std.f32.max(a.y, std.f32.max(b.y, c.y)) - 0.5).floor()
+        if x0 > x1 || y0 > y1 || !(x1 >= 0.0) || !(y1 >= 0.0) || !(x0 < end) || !(y0 < end) { continue }
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+        if !(area.abs() > 1e-12) { continue }
+        let k = 1.0 / area
+        // Shares of b and c, and the nearness, grow evenly over the map.
+        let bx = (c.y - a.y) * k
+        let by = (a.x - c.x) * k
+        let cx = (a.y - b.y) * k
+        let cy = (b.x - a.x) * k
+        let zx = bx * (b.z - a.z) + cx * (c.z - a.z)
+        let from = std.f32.max(x0, 0.0).to_i64()
+        let to = std.f32.min(x1, end - 1.0).to_i64()
+        for y in std.f32.max(y0, 0.0).to_i64()..std.f32.min(y1, end - 1.0).to_i64() + 1 {
+            let px = from.to_f32() + 0.5 - a.x
+            let py = y.to_f32() + 0.5 - a.y
+            let sb = px * bx + py * by
+            let sc = px * cx + py * cy
+            let z = a.z + sb * (b.z - a.z) + sc * (c.z - a.z)
+            let at = (y * side + from).to_u64()
+            for _ in from..to + 1 {
+                if sb >= 0.0 && sc >= 0.0 && sb + sc <= 1.0 && z > map[at] { map[at] = z }
+                sb += bx
+                sc += cx
+                z += zx
+                at += 1
+            }
+        }
+    }
+}
+
+priv fn ShadowSet.draw(mut s: ShadowSet, places: Vec<V3>, index: Vec<u32>) needs { std.tasks.Tasks } {
+    if s.eyes.is_empty() { return }
+    let side = s.eyes[0].side
+    let each = if s.spread > 0.0 { map_size(side) } else { (side * side).to_u64() }
+    let blurred = s.spread > 0.0
+    let maps: Vec<f32> = Vec.filled(each * s.eyes.len(), 0.0)
+    let eyes: view Vec<ShadowEye> = s.eyes
+    std.tasks.par_for_chunks_mut(mut maps, each, { i, mut map =>
+        if !blurred {
+            eyes[i].draw(mut map, places, index)
+            return
+        }
+        let near: Vec<f32> = Vec.filled((side * side).to_u64(), 0.0)
+        eyes[i].draw(mut near, places, index)
+        let far: f32 = if eyes[i].lamp { 0.0 } else { -1e29 }
+        for k in 0..near.len() {
+            let z = near[k]
+            if z > far {
+                map[k * 4] = 1.0
+                map[k * 4 + 1] = z
+                map[k * 4 + 2] = z * z
+            }
+        }
+        shrink(mut map, side)
+    })
+    s.maps = maps
+}
+
+/// Makes the smaller copies of a map, which follow it.
+@overflow(wrap)
+priv fn shrink(mut map: [f32], side: i64) {
+    let from: u64 = 0
+    let n = side.to_u64()
+    while n > 1 {
+        let to = from + n * n * 4
+        let half = n / 2
+        for y in 0..half {
+            for x in 0..half {
+                let a = from + (y * 2 * n + x * 2) * 4
+                let b = a + n * 4
+                let c = to + (y * half + x) * 4
+                for k in 0..3u64 { map[c + k] = (map[a + k] + map[a + 4 + k] + map[b + k] + map[b + 4 + k]) * 0.25 }
+            }
+        }
+        from = to
+        n = half
+    }
+}
+
+/// Points spread evenly over a disc.
+priv fn on_disc(i: u64, n: u64) -> (f32, f32) {
+    let r = ((i.to_f32() + 0.5) / n.to_f32()).sqrt()
+    let a = i.to_f32() * 2.3999632 + 0.4
+    (r * a.cos(), r * a.sin())
+}
+
+/// The maps of the light around. With a floor, none comes from below.
+fn shadows_around(sky: Sky, ball: Ball, floor: bool, places: Vec<V3>, index: Vec<u32>) -> ShadowSet needs { std.tasks.Tasks } {
+    let s = ShadowSet.none()
+    s.step = ball.r * 2.0 / AROUND_SIDE.to_f32() * 1.6
+    // As wide as the part of the sky that each stands for.
+    s.spread = AROUND_SIDE.to_f32() / (2.0 * ball.r) * if floor { 0.7 } else { 0.95 }
+    let each = map_size(AROUND_SIDE)
+    for i in 0..AROUND_COUNT {
+        let y = 1.0 - (i.to_f32() + 0.5) / AROUND_COUNT.to_f32() * 2.0
+        if floor { y = 1.0 - (i.to_f32() + 0.5) / AROUND_COUNT.to_f32() }
+        let r = (1.0 - y * y).sqrt()
+        let a = i.to_f32() * 2.3999632
+        let d = v3(r * a.cos(), y, r * a.sin())
+        s.eyes.push(sun_eye(d, ball, AROUND_SIDE, i * each))
+        s.toward.push(d)
+        s.share.push(brightness(sky.seen(d, 0.5)))
+    }
+    s.draw(places, index)
+    s
+}
+
+fn ShadowSet.rows(s: ShadowSet) -> Vec<EyeRows> {
+    let out: Vec<EyeRows> = []
+    let zero: [f32; 8] = [0.0; 8]
+    for i in 0..s.eyes.len() {
+        if i % 8 == 0 { out.push(EyeRows { u: [zero; 4], v: [zero; 4], w: [zero; 4], d: [zero; 3], share: zero }) }
+        let at = out.len() - 1
+        let e = s.eyes[i]
+        let k = i % 8
+        let us: [f32; 4] = [e.u.x, e.u.y, e.u.z, e.pu]
+        let vs: [f32; 4] = [e.v.x, e.v.y, e.v.z, e.pv]
+        let ws: [f32; 4] = [e.w.x, e.w.y, e.w.z, e.pw]
+        for j in 0..4u64 {
+            out[at].u[j][k] = us[j]
+            out[at].v[j][k] = vs[j]
+            out[at].w[j][k] = ws[j]
+        }
+        let d = s.toward[i]
+        out[at].d[0][k] = d.x
+        out[at].d[1][k] = d.y
+        out[at].d[2][k] = d.z
+        out[at].share[k] = s.share[i]
+    }
+    out
+}
+
+/// A map between its pixels. Outside, nothing is covered.
+@inline
+@overflow(wrap)
+priv fn read_map(maps: Vec<f32>, first: u64, side: i64, x: f32, y: f32) -> simd<f32, 4> {
+    let fx = x - 0.5
+    let fy = y - 0.5
+    let end = side.to_f32()
+    let none = std.simd.f32x4.splat(0.0)
+    if !(fx > -1.0 && fy > -1.0 && fx < end && fy < end) { return none }
+    let ix = fx.floor()
+    let iy = fy.floor()
+    let kx = std.simd.f32x4.splat(fx - ix)
+    let ky = std.simd.f32x4.splat(fy - iy)
+    let cx = ix.to_i64()
+    let cy = iy.to_i64()
+    let at = first.to_i64() + (cy * side + cx) * 4
+    let left = cx >= 0
+    let right = cx + 1 < side
+    let above = cy >= 0
+    let below = cy + 1 < side
+    let a = if left && above { std.simd.f32x4.load_slice(maps, at.to_u64()) } else { none }
+    let b = if right && above { std.simd.f32x4.load_slice(maps, (at + 4).to_u64()) } else { none }
+    let c = if left && below { std.simd.f32x4.load_slice(maps, (at + side * 4).to_u64()) } else { none }
+    let d = if right && below { std.simd.f32x4.load_slice(maps, (at + side * 4 + 4).to_u64()) } else { none }
+    let up = a + (b - a) * kx
+    let low = c + (d - c) * kx
+    up + (low - up) * ky
+}
+
+/// How much of what a blurred map has here is not nearer to the light than z (after Donnelly and Lauritzen).
+@inline
+priv fn past(v: simd<f32, 4>, z: f32) -> f32 {
+    let m = std.simd.f32x4.to_array(v)
+    if m[0] < 1e-4 { return 1.0 }
+    let mean = m[1] / m[0]
+    let off = mean - z
+    if off <= 0.0 { return 1.0 }
+    let spread = std.f32.max(m[2] / m[0] - mean * mean, 0.0) + z * z * 1e-7
+    // Cut below, where the estimate lets light through things.
+    let free = clampf((spread / (spread + off * off) - 0.2) / 0.8, 0.0, 1.0)
+    1.0 - m[0] * (1.0 - free)
+}
+
+/// Where the copy of a map that is 1 / 2^level as large starts.
+@inline
+@overflow(wrap)
+priv fn copy_at(side: i64, level: i64) -> u64 {
+    let n = side >> level
+    ((side * side - n * n) * 16 / 3).to_u64()
+}
+
+/// How much of a square of 4 x 4 pixels around (x, y) is not nearer to a sharp light than z.
+@overflow(wrap)
+priv fn sharp_pass(map: Vec<f32>, first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
+    let fx = x - 1.5
+    let fy = y - 1.5
+    let end = side.to_f32() - 4.0
+    if !(fx >= 0.0 && fy >= 0.0 && fx < end && fy < end) { return 1.0 }
+    let ix = fx.floor()
+    let iy = fy.floor()
+    let kx = fx - ix
+    let ky = fy - iy
+    let across: [f32; 4] = [1.0 - kx, 1.0, 1.0, kx]
+    let down: [f32; 4] = [1.0 - ky, 1.0, 1.0, ky]
+    let sum: f32 = 0.0
+    for j in 0..4u64 {
+        let at = first + ((iy.to_i64() + j.to_i64()) * side + ix.to_i64()).to_u64()
+        for i in 0..4u64 { if map[at + i] <= z { sum += across[i] * down[j] } }
+    }
+    sum / 9.0
+}
+
+/// How much light from one eye passes to (x, y, z) on its map.
+@overflow(wrap)
+priv fn ShadowSet.pass(s: ShadowSet, first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
+    if s.spread <= 0.0 { return sharp_pass(s.maps, first, side, x, y, z) }
+    // What shades it at all is asked of a small copy.
+    let few: i64 = if side > AROUND_SIDE { 4 } else { 3 }
+    let shrunk = 1.0 / (1i64 << few).to_f32()
+    let rough = std.simd.f32x4.to_array(read_map(s.maps, first + copy_at(side, few), side >> few, x * shrunk, y * shrunk))
+    if rough[0] < 1e-4 { return 1.0 }
+    let off = std.f32.max(rough[1] / rough[0] - z, 0.0)
+    let wide = clampf(off * s.spread, if side > AROUND_SIDE { 3.0 } else { 1.5 }, 32.0)
+    let l: i64 = if wide < 2.0 { 0 } else if wide < 4.0 { 1 } else if wide < 8.0 { 2 } else if wide < 16.0 { 3 } else { 4 }
+    let small = 1.0 / (1i64 << l).to_f32()
+    let k = wide * small - 1.0
+    let a = read_map(s.maps, first + copy_at(side, l), side >> l, x * small, y * small)
+    let b = read_map(s.maps, first + copy_at(side, l + 1), side >> (l + 1), x * small * 0.5, y * small * 0.5)
+    past(a + (b - a) * std.simd.f32x4.splat(k), z)
+}
+
+/// How much of the light around reaches a place with this normal, from 0 to 1.
+fn ShadowSet.open(s: ShadowSet, rows: Vec<EyeRows>, at: V3, n: V3) -> f32 {
+    let p = at.add(n.mul(s.step))
+    let px = std.simd.f32x8.splat(p.x)
+    let py = std.simd.f32x8.splat(p.y)
+    let pz = std.simd.f32x8.splat(p.z)
+    let nx = std.simd.f32x8.splat(n.x)
+    let ny = std.simd.f32x8.splat(n.y)
+    let nz = std.simd.f32x8.splat(n.z)
+    let zero = std.simd.f32x8.splat(0.0)
+    let all: f32 = 0.0
+    let got: f32 = 0.0
+    for r in 0..rows.len() {
+        let q = rows[r]
+        let face = std.simd.f32x8.from_array(q.d[0]) * nx + std.simd.f32x8.from_array(q.d[1]) * ny + std.simd.f32x8.from_array(q.d[2]) * nz
+        let k = std.simd.f32x8.to_array(std.simd.f32x8.max(face, zero) * std.simd.f32x8.from_array(q.share))
+        let x = std.simd.f32x8.to_array(std.simd.f32x8.from_array(q.u[0]) * px + std.simd.f32x8.from_array(q.u[1]) * py + std.simd.f32x8.from_array(q.u[2]) * pz + std.simd.f32x8.from_array(q.u[3]))
+        let y = std.simd.f32x8.to_array(std.simd.f32x8.from_array(q.v[0]) * px + std.simd.f32x8.from_array(q.v[1]) * py + std.simd.f32x8.from_array(q.v[2]) * pz + std.simd.f32x8.from_array(q.v[3]))
+        let z = std.simd.f32x8.to_array(std.simd.f32x8.from_array(q.w[0]) * px + std.simd.f32x8.from_array(q.w[1]) * py + std.simd.f32x8.from_array(q.w[2]) * pz + std.simd.f32x8.from_array(q.w[3]))
+        for i in 0..8u64 {
+            let at_eye = r * 8 + i
+            if !(k[i] > 0.0) || at_eye >= s.eyes.len() { continue }
+            all += k[i]
+            got += k[i] * s.pass(s.eyes[at_eye].first, AROUND_SIDE, x[i], y[i], z[i])
+        }
+    }
+    if all > 1e-6 { got / all } else { 1.0 }
+}
+
+/// The maps of a light that throws shadows.
+fn shadows_of(l: Light, ball: Ball, many: bool, places: Vec<V3>, index: Vec<u32>) -> ShadowSet needs { std.tasks.Tasks } {
+    let count = if l.soft > 1e-4 { SOFT_COUNT } else { 1 }
+    let side = if count == 1 { SHARP_SIDE } else if many { SOFT_SIDE_MANY } else { SOFT_SIDE }
+    let s = ShadowSet.none()
+    // The part of a map that is read at once is a few pixels wide.
+    s.step = ball.r * 2.0 / side.to_f32() * if count == 1 { 5.0 } else if many { 2.0 } else { 3.2 }
+    let each = if count > 1 { map_size(side) } else { (side * side).to_u64() }
+    let toward = if l.kind is .Sun { l.at.sub(l.to).unit(v3(0.0, 1.0, 0.0)) } else { l.at.sub(ball.at).unit(v3(0.0, 1.0, 0.0)) }
+    let f = toward.frame()
+    for i in 0..count {
+        let q: (f32, f32) = if count > 1 { on_disc(i, count) } else { (0.0f32, 0.0f32) }
+        let off = f.0.mul(q.0 * l.soft).add(f.1.mul(q.1 * l.soft))
+        s.eyes.push(if l.kind is .Sun { sun_eye(toward.add(off).unit(), ball, side, i * each) } else { lamp_eye(l.at.add(off), ball, side, i * each) })
+    }
+    // Pixels to a unit, times the width of the part of the light that each stands for.
+    if count > 1 { s.spread = s.eyes[0].u.sub(s.eyes[0].w.mul(s.eyes[0].u.dot(s.eyes[0].w))).length() * l.soft * 1.05 }
+    s.draw(places, index)
+    s
+}
+
+/// How much of a light reaches a place with this normal, from 0 to 1.
+fn ShadowSet.reach(s: ShadowSet, at: V3, n: V3) -> f32 {
+    if s.eyes.is_empty() { return 1.0 }
+    let sum: f32 = 0.0
+    for e in s.eyes {
+        // A lamp far away has coarser steps.
+        let q = e.look(at.add(n.mul(s.step)))
+        let z = if e.lamp { q.z * 1.002 } else { q.z }
+        sum += s.pass(e.first, e.side, q.x, q.y, z)
+    }
+    sum / s.eyes.len().to_f32()
+}

@@ -1,0 +1,524 @@
+/// Reads glTF 2.0 files, .glb and .gltf, as models: node trees, meshes with morph targets and skins, materials
+/// with their textures, and animations.
+namespace mf.gltf
+
+/// Pixels in all textures of a file, and in one.
+priv const MAX_PIXELS: u64 = 160000000
+priv const MAX_IMAGE: u64 = 67000000
+priv const MAX_NODES: u64 = 100000
+
+/// What the materials of a file are read into, with the images they need.
+priv struct Textures {
+    list: Vec<mf.space.Texture>
+    /// Where each image of the file is in the list, once it is read.
+    at: Vec<Option<u64>>
+    pixels: u64
+    /// Whether to leave the images unread, for when only the names in a file matter.
+    skip: bool
+}
+
+/// Reads a model file. Without `pictures` its textures are blank.
+pub fn load_model(path: str, pictures: bool = true) -> mf.space.Model needs { std.sys.Fs, std.tasks.Tasks } fails { GltfError } {
+    let f = open_gltf(path)?
+    let m = mf.space.Model { nodes: [], order: [], meshes: [], materials: [], textures: [], skins: [], animations: [] }
+    let t = Textures { list: [], at: Vec.filled(f.count("images"), .None), pixels: 0, skip: !pictures }
+    for i in 0..f.count("materials") {
+        let made = f.material(i, mut t)?
+        m.materials.push(made)
+    }
+    let kept = std.mem.replace(mut t.list, [])
+    m.textures = kept
+    // For meshes that name no material.
+    m.materials.push(mf.space.ModelMaterial { name: "", metal: 0.0, roughness: 0.7, color: mf.space.V3 { x: 0.8, y: 0.8, z: 0.8 } })
+    let total: u64 = 0
+    for i in 0..f.count("meshes") {
+        let made = f.mesh(i, m.materials)?
+        total += made.mesh.triangles()
+        if total > mf.space.MAX_TRIANGLES { fail bad("it has more than ${mf.space.MAX_TRIANGLES} triangles; make it simpler first") }
+        m.meshes.push(made)
+    }
+    f.nodes(mut m)?
+    for i in 0..f.count("skins") {
+        let s = f.skin(i)?
+        m.skins.push(s)
+    }
+    for i in m.order {
+        let n = m.nodes[i]
+        if n.skin is .Some(s) {
+            if n.mesh is .Some(k) {
+                for j in m.meshes[k].joints { for q in j { if q.to_u64() >= m.skins[s].joints.len() { fail bad("a mesh hangs on joint $q of a skin with ${m.skins[s].joints.len()}") } } }
+            }
+        }
+    }
+    for i in 0..f.count("animations") {
+        let a = f.animation(i, m)?
+        m.animations.push(a)
+    }
+    let shown = m.triangles()
+    if shown == 0 { fail bad("it shows no triangles") }
+    if shown > mf.space.MAX_TRIANGLES { fail bad("it shows $shown triangles, and the most is ${mf.space.MAX_TRIANGLES}; make it simpler first") }
+    m.measure()
+    m
+}
+
+/// The numbers of a list in an object, or `other` when it is not there.
+priv fn floats(j: mf.core.Json, key: str, other: Vec<f32>) -> Vec<f32> fails { GltfError } {
+    let .Some(l) = j.get(key) else { return other.clone() }
+    if l.len() != other.len() || !l.is_list() { fail bad("'$key' should have ${other.len()} numbers") }
+    let out: Vec<f32> = []
+    for i in 0..l.len() {
+        let v: Option<f64> = if l.at(i) is .Some(x) { x.as_num() } else { .None }
+        let .Some(x) = v else { fail bad("'$key' should have ${other.len()} numbers") }
+        if !x.to_f32().is_finite() { fail bad("'$key' has a value that is not a number") }
+        out.push(x.to_f32())
+    }
+    out
+}
+
+priv fn share(j: mf.core.Json, key: str, other: f64) -> f32 { mf.core.clamp(j.num_or(key, other), 0.0, 1.0).to_f32() }
+
+priv fn v3(v: Vec<f32>, at: u64 = 0) -> mf.space.V3 { mf.space.V3 { x: v[at], y: v[at + 1], z: v[at + 2] } }
+
+priv fn extension(j: mf.core.Json, name: str) -> Option<view mf.core.Json> { if j.get("extensions") is .Some(x) { x.get(name) } else { .None } }
+
+/// The texture that a material names under `key`.
+priv fn GltfFile.map(f: GltfFile, j: mf.core.Json, key: str, mut t: Textures) -> Option<mf.space.MapUse> needs { std.sys.Fs, std.tasks.Tasks } fails { GltfError } {
+    let .Some(info) = j.get(key) else { return .None }
+    let .Some(i) = f.link(info, "index", "textures")? else { return .None }
+    let texture = f.entry("textures", i)?
+    if extension(texture, "KHR_texture_basisu").is_some() && !texture.has("source") { fail bad(PACKED[3].1) }
+    let source = f.link(texture, "source", "images")?
+    if source.is_none() { if extension(texture, "EXT_texture_webp") is .Some(x) { source = f.link(x, "source", "images")? } }
+    let .Some(img) = source else { return .None }
+    if t.at[img].is_none() {
+        let made = if t.skip { mf.space.Texture.new([255, 255, 255, 255], 1, 1, false) } else { f.image(img, mut t.pixels)? }
+        t.list.push(made)
+        t.at[img] = .Some(t.list.len() - 1)
+    }
+    let use = mf.space.MapUse { texture: t.at[img] ?? 0 }
+    if f.link(texture, "sampler", "samplers")? is .Some(k) {
+        let s = f.entry("samplers", k)?
+        use.wrap_u = wrap(number(s, "wrapS", 10497)?)
+        use.wrap_v = wrap(number(s, "wrapT", 10497)?)
+    }
+    let set = number(info, "texCoord", 0)?
+    if extension(info, "KHR_texture_transform") is .Some(x) {
+        let off = floats(x, "offset", [0.0, 0.0])?
+        let size = floats(x, "scale", [1.0, 1.0])?
+        let turn = x.num_or("rotation", 0.0).to_f32()
+        if !turn.is_finite() { fail bad("'rotation' is not a number") }
+        use.a = turn.cos() * size[0]
+        use.b = turn.sin() * size[1]
+        use.c = 0.0 - turn.sin() * size[0]
+        use.d = turn.cos() * size[1]
+        use.e = off[0]
+        use.f = off[1]
+        set = number(x, "texCoord", set)?
+    }
+    if set > 1 { fail bad("a texture uses the places TEXCOORD_$set, and only 0 and 1 are supported") }
+    use.second = set == 1
+    .Some(use)
+}
+
+priv fn wrap(mode: u64) -> mf.space.Wrap { if mode == 33071 { .Clamp } else if mode == 33648 { .Mirror } else { .Repeat } }
+
+priv fn GltfFile.image(f: GltfFile, i: u64, mut pixels: u64) -> mf.space.Texture needs { std.sys.Fs, std.tasks.Tasks } fails { GltfError } {
+    let j = f.entry("images", i)?
+    let uri = j.text_or("uri", "")
+    let bytes = if uri.is_empty() {
+        let .Some(v) = f.link(j, "bufferView", "bufferViews")? else { fail bad("image $i has no data") }
+        let r = f.range(v)?
+        f.buffers[r.buffer][r.at..r.at + r.len].to_vec()
+    } else { load_uri(uri, f.folder)? }
+    let made = try image.decode(bytes, image.Caps { max_pixels: MAX_IMAGE })
+    let pic = match move made {
+        .Ok(p) => p
+        .Err(.Malformed) => fail bad("image $i is damaged")
+        .Err(.Unsupported) => fail bad("image $i is not a PNG or JPEG file")
+        .Err(.PixelLimit { w, h }) => fail bad("image $i is $w x $h pixels large, which is too much")
+    }
+    if pic.w == 0 || pic.h == 0 { fail bad("image $i is empty") }
+    pixels += pic.w.to_u64() * pic.h.to_u64()
+    if pixels > MAX_PIXELS { fail bad("its textures have more than ${MAX_PIXELS / 1000000} million pixels; make them smaller") }
+    let w = pic.w.to_i64()
+    let h = pic.h.to_i64()
+    mf.space.Texture.new(pic.pixels, w, h, false)
+}
+
+priv fn GltfFile.material(f: GltfFile, i: u64, mut t: Textures) -> mf.space.ModelMaterial needs { std.sys.Fs, std.tasks.Tasks } fails { GltfError } {
+    let j = f.entry("materials", i)?
+    let m = mf.space.ModelMaterial { name: j.text_or("name", "") }
+    if j.get("pbrMetallicRoughness") is .Some(p) {
+        let c = floats(p, "baseColorFactor", [1.0, 1.0, 1.0, 1.0])?
+        m.color = v3(c)
+        m.opacity = std.f32.clamp(c[3], 0.0, 1.0)
+        m.metal = share(p, "metallicFactor", 1.0)
+        m.roughness = share(p, "roughnessFactor", 1.0)
+        m.color_map = f.map(p, "baseColorTexture", mut t)?
+        m.metal_map = f.map(p, "metallicRoughnessTexture", mut t)?
+    } else if extension(j, "KHR_materials_pbrSpecularGlossiness") is .Some(p) {
+        // An older way to write materials, taken for what it comes closest to.
+        let c = floats(p, "diffuseFactor", [1.0, 1.0, 1.0, 1.0])?
+        m.color = v3(c)
+        m.opacity = std.f32.clamp(c[3], 0.0, 1.0)
+        m.metal = 0.0
+        m.roughness = 1.0 - share(p, "glossinessFactor", 1.0)
+        m.color_map = f.map(p, "diffuseTexture", mut t)?
+    }
+    m.normal_map = f.map(j, "normalTexture", mut t)?
+    if j.get("normalTexture") is .Some(n) { m.normal_scale = mf.core.clamp(n.num_or("scale", 1.0), -10.0, 10.0).to_f32() }
+    m.occlusion_map = f.map(j, "occlusionTexture", mut t)?
+    if j.get("occlusionTexture") is .Some(o) { m.occlusion = share(o, "strength", 1.0) }
+    m.emission_map = f.map(j, "emissiveTexture", mut t)?
+    let e = v3(floats(j, "emissiveFactor", [0.0, 0.0, 0.0])?)
+    let strong: f64 = if extension(j, "KHR_materials_emissive_strength") is .Some(x) { x.num_or("emissiveStrength", 1.0) } else { 1.0 }
+    let k = mf.core.clamp(strong, 0.0, 1e4).to_f32()
+    m.emission = mf.space.V3 { x: e.x * k, y: e.y * k, z: e.z * k }
+    let mode = j.text_or("alphaMode", "OPAQUE")
+    if mode == "MASK" { m.cutoff = .Some(share(j, "alphaCutoff", 0.5)) } else if mode == "BLEND" { m.blend = true } else if mode != "OPAQUE" { fail bad("material $i has the unknown alphaMode '$mode'") }
+    if extension(j, "KHR_materials_transmission") is .Some(x) {
+        // Glass: what is behind it shows through, and is not bent.
+        let through = share(x, "transmissionFactor", 0.0)
+        if through > 0.0 {
+            m.opacity *= 1.0 - 0.88 * through
+            m.blend = true
+        }
+    }
+    if !m.blend && m.cutoff.is_none() { m.opacity = 1.0 }
+    if extension(j, "KHR_materials_clearcoat") is .Some(x) { m.coat = share(x, "clearcoatFactor", 0.0) }
+    m.two_sided = j.bool_or("doubleSided", false)
+    m.unlit = extension(j, "KHR_materials_unlit").is_some()
+    m
+}
+
+/// A primitive's lists, before they join those of its mesh.
+priv struct Piece {
+    mesh: mf.space.Mesh
+    joints: Vec<[u32; 4]> = []
+    pulls: Vec<[f32; 4]> = []
+    targets: Vec<mf.space.MorphTarget> = []
+}
+
+priv fn rows3(n: Numbers) -> Vec<mf.space.V3> {
+    let out: Vec<mf.space.V3> = []
+    for i in 0..n.len() { out.push(v3(n.values, i * 3)) }
+    out
+}
+
+priv fn GltfFile.uv(f: GltfFile, a: mf.core.Json, key: str, count: u64) -> Vec<[f32; 2]> fails { GltfError } {
+    let out: Vec<[f32; 2]> = []
+    let .Some(i) = f.link(a, key, "accessors")? else { return out }
+    let n = f.numbers(i, ["VEC2"], key)?
+    if n.len() != count { fail bad("$key has ${n.len()} items for $count points") }
+    for k in 0..count { out.push([n.values[k * 2], n.values[k * 2 + 1]]) }
+    out
+}
+
+/// None for points and lines, which are not drawn.
+priv fn GltfFile.piece(f: GltfFile, p: mf.core.Json, materials: Vec<mf.space.ModelMaterial>) -> Option<Piece> fails { GltfError } {
+    let mode = number(p, "mode", 4)?
+    if mode < 4 { return .None }
+    if mode > 6 { fail bad("a mesh has the unknown mode $mode") }
+    let .Some(a) = p.get("attributes") else { fail bad("a mesh has no points") }
+    let .Some(at) = f.link(a, "POSITION", "accessors")? else { return .None }
+    if extension(p, "KHR_draco_mesh_compression").is_some() {
+        // Some files have a plain copy as well.
+        let plain = f.entry("accessors", at)?
+        if !plain.has("bufferView") { fail bad(PACKED[0].1) }
+    }
+    let m = mf.space.Mesh.new()
+    m.places = rows3(f.numbers(at, ["VEC3"], "POSITION")?)
+    let count = m.places.len()
+    let line: Vec<u32> = []
+    if f.link(p, "indices", "accessors")? is .Some(i) { line = f.indices(i, count)? } else { for i in 0..count { line.push(i.to_u32()) } }
+    if mode == 4 {
+        line.truncate(line.len() / 3 * 3)
+        m.index = line
+    } else {
+        for i in 2..line.len() {
+            // A strip turns every other triangle round, and a fan starts all at its first point.
+            let t: [u32; 3] = if mode == 6 { [line[0], line[i - 1], line[i]] } else if i % 2 == 0 { [line[i - 2], line[i - 1], line[i]] } else { [line[i - 1], line[i - 2], line[i]] }
+            for k in t { m.index.push(k) }
+        }
+    }
+    let slot = f.link(p, "material", "materials")? ?? (materials.len() - 1)
+    m.uv = f.uv(a, "TEXCOORD_0", count)?
+    m.uv2 = f.uv(a, "TEXCOORD_1", count)?
+    if m.uv.is_empty() { m.uv = Vec.filled(count, [0.0f32, 0.0f32]) }
+    if f.link(a, "NORMAL", "accessors")? is .Some(i) {
+        m.normals = rows3(f.numbers(i, ["VEC3"], "NORMAL")?)
+        if m.normals.len() != count { fail bad("NORMAL has ${m.normals.len()} items for $count points") }
+    }
+    if f.link(a, "TANGENT", "accessors")? is .Some(i) {
+        let n = f.numbers(i, ["VEC4"], "TANGENT")?
+        if n.len() != count { fail bad("TANGENT has ${n.len()} items for $count points") }
+        for k in 0..count { m.tangents.push([n.values[k * 4], n.values[k * 4 + 1], n.values[k * 4 + 2], if n.values[k * 4 + 3] < 0.0 { -1.0 } else { 1.0 }]) }
+    }
+    if f.link(a, "COLOR_0", "accessors")? is .Some(i) {
+        let n = f.numbers(i, ["VEC3", "VEC4"], "COLOR_0")?
+        if n.len() != count { fail bad("COLOR_0 has ${n.len()} items for $count points") }
+        for k in 0..count { m.colors.push([n.values[k * n.width], n.values[k * n.width + 1], n.values[k * n.width + 2], if n.width == 4 { n.values[k * 4 + 3] } else { 1.0 }]) }
+    }
+    let out = Piece { mesh: m }
+    let joints = f.link(a, "JOINTS_0", "accessors")?
+    let pulls = f.link(a, "WEIGHTS_0", "accessors")?
+    if joints is .Some(j) {
+        if pulls is .Some(w) {
+            let n = f.numbers(j, ["VEC4"], "JOINTS_0")?
+            let q = f.numbers(w, ["VEC4"], "WEIGHTS_0")?
+            if n.len() != count || q.len() != count { fail bad("JOINTS_0 and WEIGHTS_0 do not have $count items") }
+            for k in 0..count {
+                let js: [u32; 4] = [0; 4]
+                let ws: [f32; 4] = [0.0; 4]
+                for c in 0..4u64 {
+                    ws[c] = std.f32.max(q.values[k * 4 + c], 0.0)
+                    // A joint that does not pull may be any number.
+                    if ws[c] > 0.0 { js[c] = std.f32.max(n.values[k * 4 + c], 0.0).to_u32() }
+                }
+                out.joints.push(js)
+                out.pulls.push(ws)
+            }
+        }
+    }
+    if p.get("targets") is .Some(list) {
+        if list.len() > 512 { fail bad("a mesh has ${list.len()} morph targets, which is too many") }
+        for i in 0..list.len() {
+            let .Some(t) = list.at(i) else { continue }
+            let made = mf.space.MorphTarget { places: Vec.filled(count, v3([0.0, 0.0, 0.0])), normals: [] }
+            if f.link(t, "POSITION", "accessors")? is .Some(k) { made.places = rows3(f.numbers(k, ["VEC3"], "a morph target")?) }
+            if f.link(t, "NORMAL", "accessors")? is .Some(k) { made.normals = rows3(f.numbers(k, ["VEC3"], "a morph target")?) }
+            if made.places.len() != count || (!made.normals.is_empty() && made.normals.len() != count) { fail bad("a morph target does not have $count points") }
+            out.targets.push(made)
+        }
+    }
+    // Without normals, triangles are flat, so none share a point.
+    if out.mesh.normals.is_empty() {
+        out.split()
+        out.mesh.add_normals()
+    }
+    if out.mesh.tangents.is_empty() { if materials[slot].normal_map is .Some(u) { out.mesh.add_tangents(u.second) } }
+    let n = out.mesh.index.len() / 3
+    if n > 0 { out.mesh.parts.push(mf.space.MeshPart { first: 0, count: n, slot }) }
+    .Some(out)
+}
+
+priv fn picked<T: Copy>(from: Vec<T>, index: Vec<u32>) -> Vec<T> {
+    let out: Vec<T> = []
+    if from.is_empty() { return out }
+    for i in index { out.push(from[i.to_u64()].clone()) }
+    out
+}
+
+/// Gives every triangle points of its own.
+priv fn Piece.split(mut p: Piece) {
+    let index = std.mem.replace(mut p.mesh.index, [])
+    p.mesh.places = picked(p.mesh.places, index)
+    p.mesh.uv = picked(p.mesh.uv, index)
+    p.mesh.uv2 = picked(p.mesh.uv2, index)
+    p.mesh.tangents = []
+    p.mesh.colors = picked(p.mesh.colors, index)
+    p.joints = picked(p.joints, index)
+    p.pulls = picked(p.pulls, index)
+    for i in 0..p.targets.len() {
+        p.targets[i].places = picked(p.targets[i].places, index)
+        p.targets[i].normals = []
+    }
+    for i in 0..index.len() { p.mesh.index.push(i.to_u32()) }
+}
+
+/// Adds `more` to a list that has an item for each of `before` points, or none when no part had any so far.
+priv fn join<T: Copy>(mut to: Vec<T>, more: Vec<T>, before: u64, count: u64, blank: T) {
+    if to.is_empty() && more.is_empty() { return }
+    while to.len() < before { to.push(blank.clone()) }
+    if more.is_empty() { for _ in 0..count { to.push(blank.clone()) } } else { for v in more { to.push(v.clone()) } }
+}
+
+priv fn GltfFile.mesh(f: GltfFile, i: u64, materials: Vec<mf.space.ModelMaterial>) -> mf.space.ModelMesh fails { GltfError } {
+    let j = f.entry("meshes", i)?
+    let out = mf.space.ModelMesh { mesh: mf.space.Mesh.new() }
+    let zero = v3([0.0, 0.0, 0.0])
+    let .Some(list) = j.get("primitives") else { return out }
+    for k in 0..list.len() {
+        let .Some(p) = list.at(k) else { continue }
+        let .Some(piece) = f.piece(p, materials)? else { continue }
+        let before = out.mesh.places.len()
+        let count = piece.mesh.places.len()
+        if before + count > MAX_NUMBERS { fail bad("a mesh has too many points") }
+        let m = piece.mesh
+        join(mut out.mesh.places, m.places, before, count, zero)
+        join(mut out.mesh.normals, m.normals, before, count, zero)
+        join(mut out.mesh.uv, m.uv, before, count, [0.0f32, 0.0f32])
+        join(mut out.mesh.uv2, m.uv2, before, count, [0.0f32, 0.0f32])
+        join(mut out.mesh.tangents, m.tangents, before, count, [1.0f32, 0.0f32, 0.0f32, 1.0f32])
+        join(mut out.mesh.colors, m.colors, before, count, [1.0f32; 4])
+        join(mut out.joints, piece.joints, before, count, [0u32; 4])
+        join(mut out.pulls, piece.pulls, before, count, [0.0f32; 4])
+        while out.targets.len() < piece.targets.len() { out.targets.push(mf.space.MorphTarget { places: Vec.filled(before, zero), normals: [] }) }
+        for t in 0..out.targets.len() {
+            let none: Vec<mf.space.V3> = []
+            if t < piece.targets.len() {
+                join(mut out.targets[t].places, piece.targets[t].places, before, count, zero)
+                join(mut out.targets[t].normals, piece.targets[t].normals, before, count, zero)
+            } else {
+                for _ in 0..count { out.targets[t].places.push(zero) }
+                join(mut out.targets[t].normals, none, before, count, zero)
+            }
+        }
+        let first = out.mesh.index.len() / 3
+        for q in m.index { out.mesh.index.push(before.to_u32() + q) }
+        for q in m.parts { out.mesh.parts.push(mf.space.MeshPart { first: first + q.first, count: q.count, slot: q.slot }) }
+    }
+    out.weights = weights_of(j)?
+    out
+}
+
+priv fn weights_of(j: mf.core.Json) -> Vec<f32> fails { GltfError } {
+    let .Some(w) = j.get("weights") else { return [] }
+    floats(j, "weights", Vec.filled(w.len(), 0.0))?
+}
+
+priv fn columns(v: Vec<f32>, at: u64 = 0) -> mf.space.Map3 { mf.space.Map3 { x: v3(v, at), y: v3(v, at + 4), z: v3(v, at + 8), at: v3(v, at + 12) } }
+
+/// Reads the nodes and finds the order to place them in: those of the scene first.
+priv fn GltfFile.nodes(f: GltfFile, mut m: mf.space.Model) fails { GltfError } {
+    let count = f.count("nodes")
+    if count > MAX_NODES { fail bad("it has $count nodes, which is too many") }
+    let children: Vec<Vec<u64>> = []
+    for i in 0..count {
+        let j = f.entry("nodes", i)?
+        let n = mf.space.ModelNode {}
+        if j.has("matrix") {
+            let same: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            n.matrix = .Some(columns(floats(j, "matrix", same)?))
+        }
+        n.at = v3(floats(j, "translation", [0.0, 0.0, 0.0])?)
+        let q = floats(j, "rotation", [0.0, 0.0, 0.0, 1.0])?
+        n.turn = mf.space.Quat { x: q[0], y: q[1], z: q[2], w: q[3] }.unit()
+        n.size = v3(floats(j, "scale", [1.0, 1.0, 1.0])?)
+        n.mesh = f.link(j, "mesh", "meshes")?
+        n.skin = f.link(j, "skin", "skins")?
+        n.weights = weights_of(j)?
+        m.nodes.push(n)
+        let under: Vec<u64> = []
+        if j.get("children") is .Some(l) {
+            for k in 0..l.len() {
+                let c = if l.at(k) is .Some(x) { x.as_int() ?? -1 } else { -1 }
+                if c < 0 || c.to_u64() >= count { fail bad("node $i has the child $c, and the file has $count nodes") }
+                under.push(c.to_u64())
+            }
+        }
+        children.push(under)
+    }
+    for i in 0..count {
+        for c in children[i] {
+            if m.nodes[c].parent.is_some() || c == i { fail bad("node $c hangs on more than one node") }
+            m.nodes[c].parent = .Some(i)
+        }
+    }
+    let roots: Vec<u64> = []
+    if f.count("scenes") > 0 {
+        let s = f.entry("scenes", f.link(f.doc, "scene", "scenes")? ?? 0)?
+        if s.get("nodes") is .Some(l) {
+            for k in 0..l.len() {
+                let c = if l.at(k) is .Some(x) { x.as_int() ?? -1 } else { -1 }
+                if c < 0 || c.to_u64() >= count { fail bad("its scene shows node $c, and the file has $count nodes") }
+                roots.push(c.to_u64())
+            }
+        }
+    } else { for i in 0..count { if m.nodes[i].parent.is_none() { roots.push(i) } } }
+    let done: Vec<bool> = Vec.filled(count, false)
+    walk(roots, children, mut done, mut m.order)
+    // Joints can lie outside the scene. Those nodes are placed as well, and show nothing.
+    let rest: Vec<u64> = []
+    for i in 0..count {
+        if done[i] { continue }
+        m.nodes[i].mesh = .None
+        if m.nodes[i].parent.is_none() { rest.push(i) }
+    }
+    walk(rest, children, mut done, mut m.order)
+    for i in m.order {
+        if m.nodes[i].parent is .Some(p) { if !done[p] { fail bad("its nodes hang on each other in a circle") } }
+    }
+    let placed: Vec<bool> = Vec.filled(count, false)
+    for i in m.order {
+        // A scene may start in the middle of a tree.
+        if m.nodes[i].parent is .Some(p) { if !placed[p] { m.nodes[i].parent = .None } }
+        placed[i] = true
+    }
+}
+
+priv fn walk(roots: Vec<u64>, children: Vec<Vec<u64>>, mut done: Vec<bool>, mut order: Vec<u64>) {
+    let stack = roots.clone()
+    stack.reverse()
+    while stack.try_pop() is .Some(i) {
+        if done[i] { continue }
+        done[i] = true
+        order.push(i)
+        for c in children[i] { stack.push(c) }
+    }
+}
+
+priv fn GltfFile.skin(f: GltfFile, i: u64) -> mf.space.ModelSkin fails { GltfError } {
+    let j = f.entry("skins", i)?
+    let out = mf.space.ModelSkin { joints: [], inverse: [] }
+    let count = f.count("nodes")
+    if j.get("joints") is .Some(l) {
+        for k in 0..l.len() {
+            let c = if l.at(k) is .Some(x) { x.as_int() ?? -1 } else { -1 }
+            if c < 0 || c.to_u64() >= count { fail bad("skin $i has the joint $c, and the file has $count nodes") }
+            out.joints.push(c.to_u64())
+        }
+    }
+    if out.joints.is_empty() { fail bad("skin $i has no joints") }
+    if f.link(j, "inverseBindMatrices", "accessors")? is .Some(a) {
+        let n = f.numbers(a, ["MAT4"], "inverseBindMatrices")?
+        if n.len() < out.joints.len() { fail bad("skin $i has ${n.len()} matrices for ${out.joints.len()} joints") }
+        for k in 0..out.joints.len() { out.inverse.push(columns(n.values, k * 16)) }
+    } else { out.inverse = Vec.filled(out.joints.len(), mf.space.SAME) }
+    out
+}
+
+priv fn GltfFile.animation(f: GltfFile, i: u64, m: mf.space.Model) -> mf.space.ModelAnimation fails { GltfError } {
+    let j = f.entry("animations", i)?
+    let out = mf.space.ModelAnimation { name: j.text_or("name", ""), length: 0.0, channels: [] }
+    let .Some(channels) = j.get("channels") else { return out }
+    let .Some(samplers) = j.get("samplers") else { return out }
+    for k in 0..channels.len() {
+        let .Some(c) = channels.at(k) else { continue }
+        let .Some(target) = c.get("target") else { continue }
+        // Channels for something else than a node are another extension's.
+        let .Some(node) = f.link(target, "node", "nodes")? else { continue }
+        let way = target.text_or("path", "")
+        let at = number(c, "sampler", 0)?
+        let .Some(s) = samplers.at(at) else { fail bad("animation $i names sampler $at, and has ${samplers.len()}") }
+        let width: u64 = match way {
+            "translation" | "scale" => 3
+            "rotation" => 4
+            "weights" => if m.nodes[node].mesh is .Some(x) { m.meshes[x].targets.len() } else { 0 }
+            _ => continue
+        }
+        if width == 0 { continue }
+        let kind: mf.space.ChannelKind = match way {
+            "translation" => .Move
+            "scale" => .Size
+            "rotation" => .Turn
+            _ => .Weights
+        }
+        let mode: mf.space.ChannelMode = match s.text_or("interpolation", "LINEAR") {
+            "STEP" => .Step
+            "CUBICSPLINE" => .Cubic
+            _ => .Line
+        }
+        let .Some(input) = f.link(s, "input", "accessors")? else { fail bad("animation $i has no times") }
+        let .Some(output) = f.link(s, "output", "accessors")? else { fail bad("animation $i has no values") }
+        let times = f.numbers(input, ["SCALAR"], "the times of animation $i")?.values
+        let values = f.numbers(output, ["SCALAR", "VEC3", "VEC4"], "the values of animation $i")?.values
+        if times.is_empty() { continue }
+        for q in 1..times.len() { if times[q] < times[q - 1] { fail bad("the times of animation $i do not go up") } }
+        let need = times.len() * width * (if mode is .Cubic { 3 } else { 1 })
+        if values.len() < need { fail bad("animation $i has ${values.len()} values, and needs $need") }
+        out.length = std.f32.max(out.length, times[times.len() - 1])
+        out.channels.push(mf.space.ModelChannel { node, kind, mode, times, values, width })
+    }
+    out
+}

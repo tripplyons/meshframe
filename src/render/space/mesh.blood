@@ -1,0 +1,250 @@
+/// Surfaces made of triangles, and the shapes that are built in.
+namespace mf.space
+
+/// Triangles that share a material. Slot 0 is the face of a shape that shows its texture or screen, and slot 1
+/// is the rest of it. In a model, slots are the file's materials.
+@derive(Copy)
+pub struct MeshPart {
+    pub first: u64
+    pub count: u64
+    pub slot: u64
+}
+
+pub struct Mesh {
+    pub places: Vec<V3>
+    pub normals: Vec<V3>
+    /// Places in a texture from its top left corner, 0 to 1.
+    pub uv: Vec<[f32; 2]>
+    /// A second set, or empty.
+    pub uv2: Vec<[f32; 2]> = []
+    /// The way u grows and, in the fourth number, whether v grows to its left (1) or right (-1). Or empty.
+    pub tangents: Vec<[f32; 4]> = []
+    /// Linear colors that the material's is multiplied by, or empty.
+    pub colors: Vec<[f32; 4]> = []
+    /// Three places in the lists above for each triangle, counterclockwise from outside.
+    pub index: Vec<u32>
+    pub parts: Vec<MeshPart>
+}
+
+pub fn Mesh.new() -> Mesh { Mesh { places: [], normals: [], uv: [], index: [], parts: [] } }
+
+pub fn Mesh.triangles(m: Mesh) -> u64 { m.index.len() / 3 }
+
+fn Mesh.bounds(m: Mesh) -> Box3 {
+    let b = Box3.none()
+    for p in m.places { b = b.with(p) }
+    b
+}
+
+fn Mesh.point(mut m: Mesh, at: V3, normal: V3, u: f32, v: f32) -> u32 {
+    m.places.push(at)
+    m.normals.push(normal)
+    m.uv.push([u, v])
+    (m.places.len() - 1).to_u32()
+}
+
+fn Mesh.triangle(mut m: Mesh, a: u32, b: u32, c: u32) {
+    m.index.push(a)
+    m.index.push(b)
+    m.index.push(c)
+}
+
+/// Ends a part: what was added since the last one.
+fn Mesh.close(mut m: Mesh, slot: u64) {
+    let first: u64 = 0
+    if !m.parts.is_empty() {
+        let p = m.parts[m.parts.len() - 1]
+        first = p.first + p.count
+    }
+    let count = m.index.len() / 3 - first
+    if count > 0 { m.parts.push(MeshPart { first, count, slot }) }
+}
+
+/// Adds another mesh, moved. Its slots are raised by `slots`.
+fn Mesh.append(mut m: Mesh, other: Mesh, by: V3, slots: u64 = 0) {
+    let base = m.places.len().to_u32()
+    let first = m.index.len() / 3
+    for i in 0..other.places.len() {
+        m.places.push(other.places[i].add(by))
+        m.normals.push(other.normals[i])
+        m.uv.push(other.uv[i])
+    }
+    for i in other.index { m.index.push(base + i) }
+    for p in other.parts { m.parts.push(MeshPart { first: first + p.first, count: p.count, slot: p.slot + slots }) }
+}
+
+/// Puts texture places over the box around the whole mesh, seen from the front.
+fn Mesh.spread(mut m: Mesh) {
+    let b = m.bounds()
+    if b.is_none() { return }
+    let w = std.f32.max(b.hi.x - b.lo.x, 1e-9)
+    let h = std.f32.max(b.hi.y - b.lo.y, 1e-9)
+    for i in 0..m.places.len() { m.uv[i] = [(m.places[i].x - b.lo.x) / w, (b.hi.y - m.places[i].y) / h] }
+}
+
+priv const AROUND: u64 = 96
+
+/// A surface over a grid: `at` gives the place and normal for u and v from 0 to 1. Seen from outside, u goes
+/// right and v down.
+priv fn grid(mut m: Mesh, cols: u64, rows: u64, at: |f32, f32| -> (V3, V3)) {
+    let base = m.places.len().to_u32()
+    for j in 0..rows + 1 {
+        for i in 0..cols + 1 {
+            let u = i.to_f32() / cols.to_f32()
+            let v = j.to_f32() / rows.to_f32()
+            let p = at(u, v)
+            let _ = m.point(p.0, p.1, u, v)
+        }
+    }
+    let line = (cols + 1).to_u32()
+    for j in 0..rows.to_u32() {
+        for i in 0..cols.to_u32() {
+            let a = base + j * line + i
+            m.triangle(a, a + line, a + line + 1)
+            m.triangle(a, a + line + 1, a + 1)
+        }
+    }
+}
+
+/// The direction around y for a share of a turn. u = 0.5 faces the viewer.
+priv fn around_y(u: f32) -> V3 {
+    let a = (u - 0.5) * std.f32.TAU
+    v3(a.sin(), 0.0, a.cos())
+}
+
+pub fn sphere(r: f32) -> Mesh {
+    let m = Mesh.new()
+    grid(mut m, AROUND, AROUND / 2, { u, v =>
+        let a = v * std.f32.PI
+        let n = around_y(u).mul(a.sin()).add(v3(0.0, a.cos(), 0.0))
+        (n.mul(r), n)
+    })
+    m.close(0)
+    m
+}
+
+pub fn torus(r: f32, thick: f32) -> Mesh {
+    let m = Mesh.new()
+    grid(mut m, AROUND * 3 / 2, AROUND / 2, { u, v =>
+        let d = around_y(u)
+        let a = v * std.f32.TAU
+        let n = d.mul(0.0 - a.cos()).add(v3(0.0, a.sin(), 0.0))
+        (d.mul(r).add(n.mul(thick)), n)
+    })
+    m.close(0)
+    m
+}
+
+/// A surface turned around y from a line of (distance, height, normal outwards, normal up), top to bottom.
+priv fn turned(mut m: Mesh, line: Vec<[f32; 4]>) {
+    let rows = line.len() - 1
+    grid(mut m, AROUND, rows, { u, v =>
+        let q = line[std.num.min((v * rows.to_f32()).round().to_u64(), rows)]
+        let d = around_y(u)
+        (d.mul(q[0]).add(v3(0.0, q[1], 0.0)), d.mul(q[2]).add(v3(0.0, q[3], 0.0)))
+    })
+}
+
+pub fn capsule(r: f32, h: f32) -> Mesh {
+    let m = Mesh.new()
+    let half = std.f32.max(0.0, h / 2.0 - r)
+    let line: Vec<[f32; 4]> = []
+    let steps = AROUND / 4
+    for side in 0..2u64 {
+        for i in 0..steps + 1 {
+            let a = (i + side * steps).to_f32() / (2 * steps).to_f32() * std.f32.PI
+            let y = if side == 0 { half } else { 0.0 - half }
+            line.push([a.sin() * r, y + a.cos() * r, a.sin(), a.cos()])
+        }
+    }
+    turned(mut m, line)
+    m.close(0)
+    m
+}
+
+/// A cylinder, or a cone when `top` is smaller. The rims are rounded by `round`.
+pub fn cylinder(r: f32, top: f32, h: f32, round: f32) -> Mesh {
+    let m = Mesh.new()
+    // The side leans by this angle.
+    let lean = (r - top).atan2(h)
+    let half = h / 2.0
+    let line: Vec<[f32; 4]> = []
+    let steps: u64 = 8
+    let k = std.f32.min(round, std.f32.min(h / 2.0, r) * 0.98)
+    let pointed = top < 1e-6
+    // Each rim is an arc that touches the end and the side.
+    if pointed || !(k > 1e-6) {
+        line.push([top, half, lean.cos(), lean.sin()])
+    } else {
+        let t = std.f32.min(k, top * 0.98)
+        let mid = top - t * (1.0 - lean.sin()) / lean.cos()
+        for i in 0..steps + 1 {
+            let a = std.f32.HALF_PI + (lean - std.f32.HALF_PI) * i.to_f32() / steps.to_f32()
+            line.push([std.f32.max(0.0, mid + t * a.cos()), half - t + t * a.sin(), a.cos(), a.sin()])
+        }
+    }
+    if !(k > 1e-6) {
+        line.push([r, 0.0 - half, lean.cos(), lean.sin()])
+    } else {
+        let mid = r - k * (1.0 + lean.sin()) / lean.cos()
+        for i in 0..steps + 1 {
+            let a = lean + (0.0 - std.f32.HALF_PI - lean) * i.to_f32() / steps.to_f32()
+            line.push([std.f32.max(0.0, mid + k * a.cos()), k - half + k * a.sin(), a.cos(), a.sin()])
+        }
+    }
+    turned(mut m, line)
+    m.close(0)
+    let caps: [(f32, f32, f32); 2] = [(line[0][0], half, 1.0), (line[line.len() - 1][0], 0.0 - half, -1.0)]
+    for c in caps {
+        if !(c.0 > 1e-6) { continue }
+        let n = v3(0.0, c.2, 0.0)
+        let mid = m.point(v3(0.0, c.1, 0.0), n, 0.5, 0.5)
+        for i in 0..AROUND + 1 {
+            let d = around_y(i.to_f32() / AROUND.to_f32())
+            let at = m.point(d.mul(c.0).add(v3(0.0, c.1, 0.0)), n, 0.5 + d.x / 2.0, 0.5 + d.z * c.2 / 2.0)
+            if i > 0 { if c.2 > 0.0 { m.triangle(mid, at - 1, at) } else { m.triangle(mid, at, at - 1) } }
+        }
+    }
+    m.close(1)
+    m
+}
+
+/// A rectangle's outline, counterclockwise, with corners of radius `r`.
+priv fn rounded(w: f32, h: f32, r: f32) -> Vec<P2> {
+    let x = w.to_f64() / 2.0
+    let y = h.to_f64() / 2.0
+    let k = std.f64.min(r.to_f64(), std.f64.min(x, y))
+    if !(k > 1e-7) { return [P2 { x: 0.0 - x, y: 0.0 - y }, P2 { x, y: 0.0 - y }, P2 { x, y }, P2 { x: 0.0 - x, y }] }
+    let out: Vec<P2> = []
+    let steps: u64 = 16
+    for corner in 0..4u64 {
+        let cx = if corner == 0 || corner == 3 { x - k } else { k - x }
+        let cy = if corner < 2 { y - k } else { k - y }
+        for i in 0..steps + 1 {
+            let a = (corner.to_f64() + i.to_f64() / steps.to_f64()) * std.f64.PI / 2.0
+            out.push(P2 { x: cx + k * a.cos(), y: cy + k * a.sin() })
+        }
+    }
+    out
+}
+
+/// A box with its edges rounded by `round`, and the corners seen from the front by `corner`.
+pub fn box_mesh(w: f32, h: f32, d: f32, round: f32, corner: f32) -> Mesh {
+    let least = std.f32.min(w, std.f32.min(h, d)) / 2.0
+    let k = std.f32.min(round, least * 0.999)
+    extruded([rounded(w, h, std.f32.max(corner, k))], d, k, 6)
+}
+
+/// A flat rectangle that faces the viewer.
+pub fn plane(w: f32, h: f32, corner: f32) -> Mesh {
+    let m = Mesh.new()
+    let line = rounded(w, h, corner)
+    for p in line {
+        let x = p.x.to_f32()
+        let y = p.y.to_f32()
+        let _ = m.point(v3(x, y, 0.0), v3(0.0, 0.0, 1.0), x / w + 0.5, 0.5 - y / h)
+    }
+    for i in 2..line.len().to_u32() { m.triangle(0, i - 1, i) }
+    m.close(0)
+    m
+}

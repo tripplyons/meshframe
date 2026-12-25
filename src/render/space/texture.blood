@@ -1,0 +1,181 @@
+/// Images on surfaces, sampled so that they stay sharp and still at every size and angle.
+namespace mf.space
+
+@derive(Copy, Eq)
+pub enum Wrap { Repeat, Mirror, Clamp }
+
+priv struct Level { w: i64, h: i64, px: Vec<u8> }
+
+/// An image with smaller copies of itself, each half as large as the one before.
+pub struct Texture {
+    levels: Vec<Level>
+    /// Whether colors are multiplied by alpha, as those of a drawing are.
+    premultiplied: bool
+}
+
+pub fn Texture.width(t: Texture) -> i64 { t.levels[0].w }
+pub fn Texture.height(t: Texture) -> i64 { t.levels[0].h }
+
+/// From RGBA bytes, `w` x `h` pixels of them.
+pub fn Texture.new(move px: Vec<u8>, w: i64, h: i64, premultiplied: bool) -> Texture needs { std.tasks.Tasks } {
+    let levels: Vec<Level> = [Level { w, h, px }]
+    while levels[levels.len() - 1].w > 1 || levels[levels.len() - 1].h > 1 {
+        let next = half_size(levels[levels.len() - 1])
+        levels.push(next)
+    }
+    Texture { levels, premultiplied }
+}
+
+@overflow(wrap)
+priv fn half_size(from: Level) -> Level needs { std.tasks.Tasks } {
+    let w = std.num.max(1, from.w / 2)
+    let h = std.num.max(1, from.h / 2)
+    let out: Vec<u8> = Vec.zeroed_u8((w * h * 4).to_u64())
+    let chunk = mf.render.row_chunk(w, h)
+    let src: [u8] = from.px
+    let fw = from.w
+    let fh = from.h
+    std.tasks.par_for_chunks_mut(mut out, chunk, { ci, mut part =>
+        let first = (ci * chunk / 4).to_i64() / w
+        for row in 0..part.len().to_i64() / (w * 4) {
+            let y0 = (first + row) * fh / h
+            let y1 = std.num.min(y0 + 1, fh - 1)
+            for x in 0..w {
+                let x0 = x * fw / w
+                let x1 = std.num.min(x0 + 1, fw - 1)
+                let a = ((y0 * fw + x0) * 4).to_u64()
+                let b = ((y0 * fw + x1) * 4).to_u64()
+                let c = ((y1 * fw + x0) * 4).to_u64()
+                let d = ((y1 * fw + x1) * 4).to_u64()
+                let to = ((row * w + x) * 4).to_u64()
+                for k in 0..4u64 { part[to + k] = ((src[a + k].to_u32() + src[b + k].to_u32() + src[c + k].to_u32() + src[d + k].to_u32() + 2) / 4).to_u8() }
+            }
+        }
+    })
+    Level { w, h, px: out }
+}
+
+@inline
+@overflow(wrap)
+priv fn wrapped(i: i64, n: i64, how: Wrap) -> i64 {
+    if i >= 0 && i < n { return i }
+    match how {
+        .Clamp => if i < 0 { 0 } else { n - 1 }
+        .Repeat => {
+            let k = i % n
+            if k < 0 { k + n } else { k }
+        }
+        .Mirror => {
+            let k = i % (2 * n)
+            if k < 0 { k += 2 * n }
+            if k < n { k } else { 2 * n - 1 - k }
+        }
+    }
+}
+
+/// Channels from 0 to 255 at a place in one level, between its four nearest pixels.
+@overflow(wrap)
+priv fn Level.at(t: Level, u: f32, v: f32, wu: Wrap, wv: Wrap) -> [f32; 4] {
+    let x = u * t.w.to_f32() - 0.5
+    let y = v * t.h.to_f32() - 0.5
+    let xf = x.floor()
+    let yf = y.floor()
+    let fx = x - xf
+    let fy = y - yf
+    let x0 = wrapped(xf.to_i64(), t.w, wu)
+    let x1 = wrapped(xf.to_i64() + 1, t.w, wu)
+    let y0 = wrapped(yf.to_i64(), t.h, wv)
+    let y1 = wrapped(yf.to_i64() + 1, t.h, wv)
+    let px: [u8] = t.px
+    let a = ((y0 * t.w + x0) * 4).to_u64()
+    let b = ((y0 * t.w + x1) * 4).to_u64()
+    let c = ((y1 * t.w + x0) * 4).to_u64()
+    let d = ((y1 * t.w + x1) * 4).to_u64()
+    let ka = (1.0 - fx) * (1.0 - fy)
+    let kb = fx * (1.0 - fy)
+    let kc = (1.0 - fx) * fy
+    let kd = fx * fy
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0..4u64 { out[k] = px[a + k].to_f32() * ka + px[b + k].to_f32() * kb + px[c + k].to_f32() * kc + px[d + k].to_f32() * kd }
+    out
+}
+
+/// How a place in a texture moves from one pixel of the frame to the next.
+@derive(Copy)
+struct Footprint { ux: f32, vx: f32, uy: f32, vy: f32 }
+
+/// Straight channels from 0 to 1, over the part of the texture that a pixel of the frame covers. A surface seen
+/// from the side covers a long part, which takes several samples.
+fn Texture.sample(t: Texture, u: f32, v: f32, f: Footprint, wu: Wrap, wv: Wrap) -> [f32; 4] {
+    if !u.is_finite() || !v.is_finite() { return [0.0; 4] }
+    let w = t.levels[0].w.to_f32()
+    let h = t.levels[0].h.to_f32()
+    // Texels are only counted this far out.
+    let cu = clampf(u, -1e4, 1e4)
+    let cv = clampf(v, -1e4, 1e4)
+    let across = std.f32.hypot(f.ux * w, f.vx * h)
+    let down = std.f32.hypot(f.uy * w, f.vy * h)
+    let long = std.f32.max(across, down)
+    let short = std.f32.max(std.f32.min(across, down), 1e-6)
+    let count: u64 = 1
+    if long > 1.0 { count = clampf((long / std.f32.max(short, 1.0)).ceil(), 1.0, 8.0).to_u64() }
+    let size = std.f32.max(long / count.to_f32(), 1e-6)
+    let level = clampf(size.log2(), 0.0, (t.levels.len() - 1).to_f32())
+    if !level.is_finite() { level = 0.0 }
+    let low = level.to_u64()
+    let k = level - low.to_f32()
+    let su = if across >= down { f.ux } else { f.uy }
+    let sv = if across >= down { f.vx } else { f.vy }
+    let sum: [f32; 4] = [0.0; 4]
+    for i in 0..count {
+        let s = (i.to_f32() + 0.5) / count.to_f32() - 0.5
+        let a = t.levels[low].at(cu + su * s, cv + sv * s, wu, wv)
+        if k > 0.01 && low + 1 < t.levels.len() {
+            let b = t.levels[low + 1].at(cu + su * s, cv + sv * s, wu, wv)
+            for c in 0..4u64 { a[c] += (b[c] - a[c]) * k }
+        }
+        for c in 0..4u64 { sum[c] += a[c] }
+    }
+    let scale = 1.0 / (count.to_f32() * 255.0)
+    let out: [f32; 4] = [sum[0] * scale, sum[1] * scale, sum[2] * scale, sum[3] * scale]
+    if t.premultiplied && out[3] < 0.999 && out[3] > 0.0 { for c in 0..3u64 { out[c] = std.f32.min(1.0, out[c] / out[3]) } }
+    out
+}
+
+@inline
+fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
+
+/// Curves between the bytes of a frame and amounts of light, as tables.
+struct Curves {
+    to_light: Vec<f32>
+    /// By the square root of the light.
+    to_frame: Vec<f32>
+}
+
+priv const CURVE: u64 = 1024
+
+fn Curves.new() -> Curves {
+    let c = Curves { to_light: [], to_frame: [] }
+    for i in 0..CURVE + 2 {
+        let x = i.to_f32() / CURVE.to_f32()
+        c.to_light.push(linear(x))
+        let l = x * x
+        c.to_frame.push(if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.pow(1.0 / 2.4) - 0.055 })
+    }
+    c
+}
+
+/// The light of an sRGB channel.
+pub fn linear(x: f32) -> f32 { if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+
+@inline
+priv fn read_curve(t: Vec<f32>, x: f32) -> f32 {
+    let p = clampf(x, 0.0, 1.0) * CURVE.to_f32()
+    let i = p.to_u64()
+    t[i] + (t[i + 1] - t[i]) * (p - i.to_f32())
+}
+
+@inline
+fn Curves.light(c: Curves, x: f32) -> f32 { read_curve(c.to_light, x) }
+@inline
+fn Curves.frame(c: Curves, light: f32) -> f32 { read_curve(c.to_frame, clampf(light, 0.0, 1.0).sqrt()) }

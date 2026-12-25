@@ -168,6 +168,7 @@ half a second, and small text gets none.
 | Color, type, layout, and motion that do not look generic | [references/art-direction.md](references/art-direction.md) |
 | Cutting recordings, transcripts, captions, cleaning up speech | [references/footage.md](references/footage.md) |
 | Editing clip by clip, sessions, undo, all commands | [references/commands.md](references/commands.md) |
+| 3D: models (glTF), devices, solid letters and logos, materials, light, shadows | [references/space.md](references/space.md) |
 | One script, many videos: `mf.param`, a table of names or formats, batch export | [references/batch.md](references/batch.md) |
 | Playing Lottie files (`.json`, `.lottie`) with `s:lottie`, recoloring and looping them | [references/scenes.md](references/scenes.md#lottie-animations) |
 | SVG import, stroke reveals, morphs, motion paths | [references/paths.md](references/paths.md) |

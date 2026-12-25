@@ -710,7 +710,7 @@ one, it is the one that the archive starts with. Other JSON is data; read it wit
 | Blending | the modes that meshframe has | hue, saturation, hard mix; the mode of a group in a layer |
 | Effects | fill, tint, tritone, drop shadow, gaussian blur; the styles drop shadow and color overlay | all others |
 | 3D | position, scale, and the turn around z | turns around x and y, distance |
-| Text | letters in the file, else installed fonts; boxes, tracking, animators with ranges | text on a path, small capitals, random order |
+| Text | letters in the file, else installed fonts; boxes, tracking, animators with ranges | text on a path, small capitals, random order, emoji; Arabic and Hebrew stand letter by letter from the left |
 
 `examples/badge.json` in the repository is a small one to try.
 
@@ -746,8 +746,13 @@ s:icon('check', {size = 90, color = 'accent'})             -- or an SVG path wit
 s:card({w = 460, h = 300, title = 'Fast', text = '...'})   s:pill('New', {fill = 'accent'})
 s:lower_third('Ada Lovelace', 'Mathematician')             s:marquee('WORDS', {rows = 5, strength = 0.07})
 s:mesh('sphere', {size = 640, morph = {{2, 'torus'}}})     -- wireframes: sphere, torus, cube, knot, plane, helix
+s:model(mf.import('shoe.glb'), {turn = {0, 30, 0}, light = 'studio', floor = 0.4})     -- solid, with light and shadows
+s:space({camera = {distance = 6}}, function(v) v:phone{screen = draw} v:text('Tide', {depth = 0.3}) end)
 s:equalizer{w = 900}   s:ripple{x = 0, y = 0, at = 1}   s:burst{at = 1}   s:confetti{at = 1}
 ```
+
+`s:model`, `s:space`, and `g:space` are in [Things with depth](space.md): shapes, devices, letters, logos, and glTF models with
+materials, lights, and a camera.
 
 Icons: `check` `x` `plus` `minus` `play` `pause` `right` `left` `up` `down` `star` `heart` `bolt` `sparkle` `code` `terminal`
 `film` `music` `layers` `clock` `search` `user` `lock` `globe` `chart` `trend` `cursor` `folder` `download` `eye`

@@ -1,0 +1,281 @@
+/// Shapes, outlines and pictures of simple spaces.
+namespace mf.space
+
+/// What a mesh encloses. It is above zero only when its triangles face outwards.
+priv fn volume(m: Mesh) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..m.index.len() / 3 {
+        let a = m.places[m.index[i * 3].to_u64()]
+        let b = m.places[m.index[i * 3 + 1].to_u64()]
+        let c = m.places[m.index[i * 3 + 2].to_u64()]
+        sum += a.dot(b.cross(c)).to_f64() / 6.0
+    }
+    sum
+}
+
+/// Whether normals lean to the side their triangles face.
+priv fn faces_out(m: Mesh) -> bool {
+    for i in 0..m.index.len() / 3 {
+        let a = m.index[i * 3].to_u64()
+        let b = m.index[i * 3 + 1].to_u64()
+        let c = m.index[i * 3 + 2].to_u64()
+        let n = m.places[b].sub(m.places[a]).cross(m.places[c].sub(m.places[a]))
+        if n.length() < 1e-9 { continue }
+        if n.unit().dot(m.normals[a].add(m.normals[b]).add(m.normals[c])) < 0.0 { return false }
+    }
+    true
+}
+
+priv fn near(a: f64, b: f64, off: f64) -> bool { (a - b).abs() <= off }
+
+test "shapes with depth enclose what they should" {
+    let pi = std.f64.PI
+    assert near(volume(sphere(1.0)), 4.0 / 3.0 * pi, 0.02)
+    assert near(volume(torus(1.0, 0.25)), 2.0 * pi * pi * 0.0625, 0.01)
+    assert near(volume(cylinder(1.0, 1.0, 2.0, 0.0)), 2.0 * pi, 0.02)
+    assert near(volume(cylinder(1.0, 0.0, 3.0, 0.0)), pi, 0.02)
+    assert near(volume(capsule(0.5, 2.0)), pi / 6.0 + pi * 0.25, 0.02)
+    assert near(volume(box_mesh(1.0, 2.0, 3.0, 0.0, 0.0)), 6.0, 1e-3)
+    let soft = volume(box_mesh(1.0, 1.0, 1.0, 0.1, 0.1))
+    assert soft > 0.93 && soft < 0.99
+    for m in [sphere(1.0), torus(1.0, 0.25), cylinder(1.0, 0.7, 2.0, 0.1), cylinder(1.0, 0.0, 2.0, 0.05), capsule(0.5, 2.0), box_mesh(1.0, 2.0, 0.3, 0.05, 0.2), plane(1.0, 1.0, 0.2)] { assert faces_out(m) }
+}
+
+priv fn square(x: f64, y: f64, r: f64, back: bool = false) -> Vec<P2> {
+    let out = [P2 { x: x - r, y: y - r }, P2 { x: x + r, y: y - r }, P2 { x: x + r, y: y + r }, P2 { x: x - r, y: y + r }]
+    if back { out.reverse() }
+    out
+}
+
+/// The area of clean outlines, and that of the triangles that fill them.
+priv fn filled(c: Vec<Vec<P2>>) -> (f64, f64) {
+    let whole: f64 = 0.0
+    for o in c { whole += area_of(o) }
+    let points: Vec<P2> = []
+    for o in c { for p in o { points.push(p) } }
+    let index: Vec<u32> = []
+    fill_outline(c, mut index)
+    let sum: f64 = 0.0
+    for i in 0..index.len() / 3 {
+        let part = area_of([points[index[i * 3].to_u64()], points[index[i * 3 + 1].to_u64()], points[index[i * 3 + 2].to_u64()]])
+        // None may lie the wrong way round.
+        assert part > -1e-6
+        sum += part
+    }
+    (whole, sum)
+}
+
+test "outlines that cross become clean ones, with holes" {
+    // Two squares that overlap, by both rules.
+    let two: Vec<Vec<P2>> = [square(0.0, 0.0, 1.0), square(1.0, 1.0, 1.0)]
+    let both = filled(clean_outline(two, true)?)
+    assert near(both.0, 7.0, 1e-4) && near(both.1, 7.0, 1e-4)
+    let odd = filled(clean_outline(two, false)?)
+    assert near(odd.0, 6.0, 1e-4) && near(odd.1, 6.0, 1e-4)
+    // Holes inside holes, whichever way they go by the even-odd rule.
+    let rings: Vec<Vec<P2>> = [square(0.0, 0.0, 4.0), square(0.0, 0.0, 3.0), square(0.0, 0.0, 2.0, true), square(-1.0, 0.0, 0.5), square(1.0, 0.0, 0.5)]
+    let clean = clean_outline(rings, false)?
+    let r = filled(clean)
+    assert clean.len() == 5 && near(r.0, 64.0 - 36.0 + 16.0 - 2.0, 1e-3) && near(r.1, r.0, 1e-3)
+    // A star drawn in one go.
+    let star: Vec<P2> = []
+    for i in 0..5u64 {
+        let a = i.to_f64() * 2.0 * std.f64.TAU / 5.0
+        star.push(P2 { x: a.sin(), y: a.cos() })
+    }
+    let solid = filled(clean_outline([star.clone()], true)?)
+    let open = filled(clean_outline([star], false)?)
+    assert near(solid.0, solid.1, 1e-4) && near(open.0, open.1, 1e-4) && solid.0 > open.0 + 0.3
+    // Nothing, a line, and points that are no numbers.
+    assert clean_outline([], true)?.is_empty()
+    assert clean_outline([[P2 { x: 0.0, y: 0.0 }, P2 { x: 1.0, y: 1.0 }, P2 { x: 2.0, y: 2.0 }]], true)?.is_empty()
+    assert (try clean_outline([[P2 { x: std.f64.NAN, y: 0.0 }, P2 { x: 1.0, y: 1.0 }, P2 { x: 2.0, y: 0.0 }]], true)).is_err()
+}
+
+test "outlines with depth are closed, with their holes" {
+    let ring = clean_outline([square(0.0, 0.0, 2.0), square(0.0, 0.0, 1.0)], false)?
+    assert near(volume(extruded(ring, 0.5, 0.0, 4)), 6.0, 1e-3)
+    let m = extruded(ring, 0.5, 0.05, 4)
+    assert faces_out(m)
+    assert volume(m) > 5.8 && volume(m) < 6.0
+    // A bevel larger than the shape has room for stays inside it.
+    let thin = extruded(clean_outline([square(0.0, 0.0, 0.05)], true)?, 0.5, 0.2, 4)
+    for p in thin.places { assert p.x.abs() < 0.0501 && p.y.abs() < 0.0501 && p.z.abs() < 0.2501 }
+}
+
+test "strokes get an outline with their caps and joins" {
+    let line: Vec<P2> = [P2 { x: 0.0, y: 0.0 }, P2 { x: 4.0, y: 0.0 }, P2 { x: 4.0, y: 3.0 }]
+    let areas: Vec<f64> = []
+    for way in [("butt", "miter"), ("butt", "bevel"), ("square", "miter"), ("round", "round")] {
+        let c: Vec<Vec<P2>> = []
+        stroke(line, false, 0.5, way.0, way.1, 4.0, mut c)
+        let r = filled(clean_outline(c, true)?)
+        assert near(r.0, r.1, 1e-4)
+        areas.push(r.0)
+    }
+    assert near(areas[0], 7.0, 1e-3) && near(areas[1], 7.0 - 0.125, 1e-3) && near(areas[2], 8.0, 1e-3)
+    assert areas[3] > 7.0 && areas[3] < 8.0
+    // A curve that is fine and bends more sharply than the line is wide.
+    let curve: Vec<P2> = []
+    for i in 0..200u64 { curve.push(P2 { x: i.to_f64() * 0.02, y: (i.to_f64() * 0.1).sin() }) }
+    let c: Vec<Vec<P2>> = []
+    stroke(curve, false, 0.4, "round", "round", 4.0, mut c)
+    let clean = clean_outline(c, true)?
+    let r = filled(clean)
+    assert r.0 > 3.0 && near(r.0, r.1, 1e-3)
+    // A ring has an inside.
+    let round: Vec<P2> = []
+    for i in 0..64u64 {
+        let a = i.to_f64() / 64.0 * std.f64.TAU
+        round.push(P2 { x: a.cos(), y: a.sin() })
+    }
+    let hoop: Vec<Vec<P2>> = []
+    stroke(round, true, 0.1, "butt", "miter", 4.0, mut hoop)
+    let h = filled(clean_outline(hoop, true)?)
+    assert near(h.0, 0.4 * std.f64.PI, 0.01) && near(h.1, h.0, 1e-4)
+}
+
+/// A space of 64 x 64 pixels, looked at from the front.
+priv fn simple(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
+    Space {
+        at: mf.render.Picture { media: 0, x: 32.0, y: 32.0, w: 64.0, h: 64.0 }
+        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
+        sky: .Studio, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .None, screens: []
+    }
+}
+priv fn at_place(x: f32, y: f32, z: f32) -> Map3 { Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) } }
+priv fn thing(form: Form, x: f32, y: f32, z: f32, face: u64) -> Item { Item { form: form.clone(), place: at_place(x, y, z), face, body: face } }
+priv fn plain(r: f32, g: f32, b: f32) -> Material { Material { color: v3(r, g, b), roughness: 0.9 } }
+priv fn pixel(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
+    let at = ((y * i.w + x) * 4).to_u64()
+    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
+}
+priv fn shot(space: Space, move screens: Vec<Texture>) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let fonts = mf.render.Fonts.new()
+    let store = SpaceStore.new()
+    let out = store.draw(space, mut fonts, screens, 64, 64)?
+    fonts.close()
+    out
+}
+
+test "a space is drawn with clear edges and the same each time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let s = simple([thing(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 0)], [plain(0.9, 0.9, 0.9)])
+        let a = shot(s, [])?
+        assert a == shot(s, [])?
+        assert pixel(a, 1, 1) == [0, 0, 0, 0]
+        let mid = pixel(a, 32, 32)
+        assert mid[3] == 255 && mid[0] > 200 && (mid[0] - mid[2]).abs() < 12
+        // Colors at the edge are multiplied by alpha, and there are many steps of it.
+        let steps: Vec<u8> = []
+        for i in 0..a.px.len() / 4 {
+            let alpha = a.px[i * 4 + 3]
+            for k in 0..3u64 { assert a.px[i * 4 + k] <= alpha }
+            if !steps.contains(alpha) { steps.push(alpha) }
+        }
+        assert steps.len() >= 8
+    }
+}
+
+test "what is nearer hides what is behind, and clear things let it through" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let red = plain(0.8, 0.0, 0.0)
+        let blue = plain(0.0, 0.0, 0.8)
+        let front = shot(simple([thing(.Plane { w: 1.0, h: 1.0, corner: 0.0 }, 0.0, 0.0, 1.0, 1), thing(.Plane { w: 2.0, h: 2.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [red, blue]), [])?
+        let mid = pixel(front, 32, 32)
+        assert mid[2] > 100 && mid[0] < 60
+        let glass = blue
+        glass.opacity = 0.5
+        glass.roughness = 1.0
+        let through = shot(simple([thing(.Plane { w: 1.0, h: 1.0, corner: 0.0 }, 0.0, 0.0, 1.0, 1), thing(.Plane { w: 2.0, h: 2.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [red, glass]), [])?
+        let both = pixel(through, 32, 32)
+        assert both[0] > 60 && both[2] > 60 && both[3] == 255
+        // With nothing behind, it is clear itself.
+        let alone = pixel(shot(simple([thing(.Plane { w: 1.0, h: 1.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [glass]), [])?, 32, 32)
+        assert alone[3] > 100 && alone[3] < 160
+    }
+}
+
+test "a screen shows its colors as they are, the right way up" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // Green above, orange below, and red on the left.
+        let px: Vec<u8> = []
+        for y in 0..64u64 { for x in 0..64u64 { for v in if x < 16 { [255u8, 0, 0, 255] } else if y < 32 { [0u8, 200, 80, 255] } else { [255u8, 140, 0, 255] } { px.push(v) } } }
+        let m = Material { color: v3(0.0, 0.0, 0.0), roughness: 1.0, screen: 1, glows: true }
+        let s = simple([thing(.Plane { w: 3.0, h: 3.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [m])
+        s.sky_strength = 0.0
+        let a = shot(s, [Texture.new(px, 64, 64, true)])?
+        for want in [(40i64, 12i64, [0i64, 200, 80, 255]), (40, 52, [255, 140, 0, 255]), (6, 30, [255, 0, 0, 255])] {
+            let got = pixel(a, want.0, want.1)
+            for k in 0..4u64 { assert (got[k] - want.2[k]).abs() <= 3 }
+        }
+    }
+}
+
+test "a floor shows only shadows, and lights throw them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let s = simple([thing(.Sphere { r: 0.5 }, 0.0, 0.0, 0.0, 0)], [plain(0.8, 0.8, 0.8)])
+        s.camera = Camera { eye: v3(0.0, 4.0, 4.0), target: v3(0.0, -0.3, 0.0), roll: 0.0, fov: 0.6 }
+        s.floor = .Some(Floor { y: .None, strength: 1.0, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+        let a = shot(s, [])?
+        let below = pixel(a, 42, 34)
+        let away = pixel(a, 4, 60)
+        assert below[3] > away[3] + 25 && below[0] == 0
+        // A sharp light from the right leaves its shadow on the left.
+        s.sky_strength = 0.0
+        s.lights = [Light { kind: .Sun, at: v3(1.0, 1.0, 0.0), to: v3(0.0, 0.0, 0.0), color: v3(3.0, 3.0, 3.0), soft: 0.0 }]
+        let b = shot(s, [])?
+        assert pixel(b, 18, 37)[3] > 200 && pixel(b, 50, 37)[3] < 20
+        // A light that throws none.
+        s.lights[0].shadow = false
+        assert pixel(shot(s, [])?, 18, 37)[3] < 20
+    }
+}
+
+test "shadows on a floor fade before the edges of a picture inside a scene" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // The shadow of a wide board goes out of the picture on both sides.
+        let s = simple([thing(.Box { w: 9.0, h: 0.2, d: 1.0, round: 0.0, corner: 0.0 }, 0.0, 0.3, 0.0, 0)], [plain(0.8, 0.8, 0.8)])
+        s.camera = Camera { eye: v3(0.0, 4.0, 4.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
+        let ground = Floor { y: .Some(-1.0), strength: 1.0, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+        s.floor = .Some(ground)
+        let whole = shot(s, [])?
+        ground.fades = true
+        s.floor = .Some(ground)
+        let part = shot(s, [])?
+        let row: i64 = 44
+        assert pixel(whole, 0, row)[3] > 40 && pixel(part, 0, row)[3] < 5 && pixel(part, 63, row)[3] < 5
+        assert pixel(whole, 32, row) == pixel(part, 32, row)
+    }
+}
+
+test "a space has limits that are told" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let many: Vec<Item> = []
+        for i in 0..300u64 { many.push(thing(.Torus { r: 1.0, thick: 0.2 }, i.to_f32(), 0.0, 0.0, 0)) }
+        let why = try shot(simple(many, [plain(0.5, 0.5, 0.5)]), [])
+        assert why is .Err(e) && e.message.contains("triangles")
+        // Numbers that make no picture leave it empty.
+        let odd = shot(simple([thing(.Sphere { r: std.f32.INFINITY }, 0.0, 0.0, 0.0, 0)], [plain(0.5, 0.5, 0.5)]), [])?
+        assert pixel(odd, 32, 32) == [0, 0, 0, 0]
+    }
+}
+
+test "solid letters are those of the text, also in other scripts" {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Mem } {
+        let fonts = mf.render.Fonts.new()
+        let font = (try fonts.find("Helvetica", 0, false)).ok() ?? 0
+        let dot = text_mesh(mut fonts, font, ".", 1.0, 0.2, 0.0, 0.5, 0.0)?.bounds()
+        let bar = text_mesh(mut fonts, font, "l", 1.0, 0.2, 0.0, 0.5, 0.0)?.bounds()
+        assert dot.hi.y - dot.lo.y < 0.2 && bar.hi.y - bar.lo.y > 0.65 && bar.hi.x - bar.lo.x < 0.2
+        // Joined Arabic is narrower than its letters one by one.
+        let word = text_mesh(mut fonts, font, "\u{628}\u{628}\u{628}", 1.0, 0.2, 0.0, 0.5, 0.0)?.bounds()
+        let alone = text_mesh(mut fonts, font, "\u{628} \u{628} \u{628}", 1.0, 0.2, 0.0, 0.5, 0.0)?.bounds()
+        assert word.hi.x > word.lo.x && word.hi.x - word.lo.x < alone.hi.x - alone.lo.x - 0.6
+        match (try text_mesh(mut fonts, font, "\u{1F389}", 1.0, 0.2, 0.0, 0.5, 0.0)) {
+            .Ok(_) => assert false
+            .Err(why) => assert why.message.contains("emoji")
+        }
+        fonts.close()
+    }
+}

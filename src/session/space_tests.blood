@@ -1,0 +1,47 @@
+/// `s:space` and `s:model` in scripts: what they take, what they refuse, and models from files.
+namespace mf.session
+
+/// A script with one scene, and what `build` says about it.
+priv fn problems(mut s: Session, line: str) -> str needs { mf.native.Machine } {
+    let r = build_text(mut s, "mf.project{width = 160, height = 90, fps = 10}\nlocal toy = mf.import('meshframe-toy.gltf')\nmf.scene({duration = 1}, function(s)\n$line\nend)")
+    if r.text_or("error", "") != "" { return r.text_or("error", "") }
+    own(own(r.get("result")).get("errors")).dump()
+}
+
+/// A square with places for a texture on one half, and an animation.
+priv const TOY: str = r#"{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+"meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_0": 1}, "material": 0}, {"attributes": {"POSITION": 0}, "material": 1}]}],
+"materials": [{"name": "Glass"}, {"name": "Back"}],
+"animations": [{"name": "Turn", "samplers": [{"input": 2, "output": 0}], "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]}],
+"accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}, {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC2"}, {"bufferView": 0, "byteOffset": 24, "componentType": 5126, "count": 2, "type": "SCALAR"}],
+"bufferViews": [{"buffer": 0, "byteLength": 36}], "buffers": [{"byteLength": 36, "uri": "data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]}"#
+
+test "scripts put models and shapes in a space, and are told what is wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.sys.Fs.write("/tmp/meshframe-toy.gltf", std.bytes.of_str(TOY))?
+        let s = Session.new()
+        for good in [
+            "s:model(toy, {turn = {0, function() return 40 * t end, 0}, camera = {distance = 4, fov = 25, orbit = 10}, light = {'soft', strength = 0.5}, floor = 0.3, materials = {Glass = {color = 'accent'}}})"
+            "s:model(toy, {materials = {Glass = {screen = {w = 100, h = 100, draw = function(g) g:clear('#fff') end}}}, material = 'gold', size = 'own', enter = 'up', shadow = true})"
+            "s:space({w = 80, h = 60, exposure = 1.2, light = false, lights = {{from = {1, 1, 1}}, {at = {0, 2, 0}, to = {0, 0, 0}, angle = 30}}}, function(v) v:model(toy, {at = {0, 1, 0}}) v:plane{} v:capsule{} v:cylinder{top = 0.2} v:light{at = {1, 1, 1}} v:floor() end)"
+            "s:space(function(v) v:phone{screen = function(g, u) g:text('Hi', 20, 60, 40, '#fff') end} v:laptop{open = function(u) return 90 * u end} end)"
+            "s:draw(function(g) g:space({w = 50, h = 50}, function(v) v:box{texture = nil, emission = {color = 'accent', strength = 2}, side = 'ink'} end) end)"
+        ] { assert problems(mut s, good) == "[]" }
+        for bad in [
+            ("s:model(toy, {light = 'moon'})", "use night, soft, studio, sunset"), ("s:model(toy, {materials = {Glas = {}}})", "it has 'Glass', 'Back'"), ("s:model(toy, {materials = {Back = {screen = {w = 9, h = 9, draw = function() end}}}})", "UVs")
+            ("s:model(toy, {animation = 'Jump'})", "use 'Turn'"), ("s:model(toy, {camera = {distance = 5, at = {0, 0, 5}}})", "not both"), ("s:model(toy, {turn = {0, 'x', 0}})", "turn must be a number"), ("s:image(toy)", "s:model")
+            ("s:space({floor = {hue = 1}}, function(v) v:box{} end)", "use color, shadow, y"), ("s:space(function(v) v:cube{} end)", "use box, capsule"), ("s:space(function(v) v:box{wide = 2} end)", "no option 'wide'"), ("s:space(function(v) v:box{w = 0} end)", "above 0")
+            ("s:space(function(v) v:box{material = 'wood'} end)", "use chrome, glass"), ("s:space(function(v) v:sphere{color = 'acent'} end)", "'acent' is not a color"), ("s:space(function(v) v:text('A', {screen = function() end}) end)", "needs its size")
+            ("s:space(function(v) v:sphere{r = function() return 'x' end} end)", "r must be a number"), ("s:space(function(v) for i = 1, 9 do v:light{at = {0, 1, 0}} end end)", "8 lights"), ("s:space(function(v) v:text(('a'):rep(500)) end)", "400 letters"), ("s:space({})", "write s:space")
+        ] {
+            let said = problems(mut s, bad.0)
+            assert said.contains(bad.1)
+        }
+        let _ = done(mut s, "media.import /tmp/meshframe-toy.gltf")
+        let info = own(done(mut s, "media.inspect meshframe-toy.gltf").get("model"))
+        assert info.int_or("triangles", 0) == 2 && own(info.get("materials")).len() == 2 && own(info.get("animations")).len() == 1
+        assert ask(mut s, "clip.media meshframe-toy.gltf").text_or("error", "").contains("s:model")
+        s.close()
+        std.sys.Fs.remove("/tmp/meshframe-toy.gltf")?
+    }
+}

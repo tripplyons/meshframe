@@ -1,0 +1,183 @@
+/// Light and reflections from all around: a gradient with a few soft boxes in it, as in a photo studio. A rough
+/// surface sees them blurred, which is worked out for each box instead of from an image, so reflections stay
+/// sharp at every size.
+namespace mf.space
+
+/// A rectangle of light far away.
+@derive(Copy)
+priv struct SoftBox {
+    to: V3
+    u: V3
+    v: V3
+    /// Half its width and height as seen from the middle.
+    w: f32
+    h: f32
+    color: V3
+}
+
+struct Sky {
+    up: V3
+    side: V3
+    down: V3
+    boxes: Vec<SoftBox>
+    /// The light that falls on a surface from all sides, by its direction, as 9 numbers for each color.
+    falls: [V3; 9]
+    /// The part of the light that comes from one place and throws shadows, and where it is.
+    sun: V3
+    sun_to: V3
+    sun_soft: f32
+    /// Reflections are this much brighter, as the light of the sun is not in the gradient.
+    shine: f32
+}
+
+priv fn soft_box(x: f32, y: f32, z: f32, w: f32, h: f32, color: V3, strength: f32) -> SoftBox {
+    let to = v3(x, y, z).unit()
+    let f = to.frame()
+    SoftBox { to, u: f.0, v: f.1, w, h, color: color.mul(strength) }
+}
+
+/// Built so that a white surface that faces the viewer is white.
+fn Sky.new(kind: SkyKind, strength: f32, turn: f32) -> Sky {
+    let white = v3(1.0, 1.0, 1.0)
+    let none = v3(0.0, 0.0, 0.0)
+    let s = Sky { up: none, side: none, down: none, boxes: [], falls: [none; 9], sun: white, sun_to: v3(0.0, 1.0, 0.0), sun_soft: 0.1, shine: 1.0 }
+    let share: f32 = 0.45
+    let level: f32 = 1.0
+    match kind {
+        .Studio => {
+            s.up = white.mul(0.95)
+            s.side = white.mul(0.8)
+            s.down = white.mul(0.5)
+            s.boxes = [
+                soft_box(-0.62, 0.62, 0.55, 0.5, 0.36, v3(1.0, 0.985, 0.96), 9.0)
+                soft_box(0.95, 0.15, 0.3, 0.16, 0.85, v3(0.94, 0.97, 1.0), 6.5)
+                soft_box(0.05, 1.0, -0.1, 0.75, 0.3, white, 4.0)
+                soft_box(-0.7, 0.2, -0.7, 0.14, 0.8, white, 7.0)
+                // A wide wall behind the viewer, so that faces turned to the camera are bright.
+                soft_box(0.25, 0.1, 1.0, 0.9, 0.6, white, 1.3)
+            ]
+            s.sun = v3(1.0, 0.985, 0.96)
+            s.sun_to = v3(-0.55, 0.9, 0.62).unit()
+            s.sun_soft = 0.16
+        }
+        .Soft => {
+            s.up = white
+            s.side = white.mul(0.8)
+            s.down = white.mul(0.55)
+            s.boxes = [soft_box(-0.1, 1.0, 0.35, 1.3, 1.0, white, 1.6), soft_box(-0.9, 0.1, 0.4, 0.5, 0.9, white, 1.2)]
+            share = 0.22
+            s.sun_to = v3(-0.25, 1.0, 0.45).unit()
+            s.sun_soft = 0.3
+        }
+        .Sunset => {
+            s.up = v3(0.2, 0.28, 0.6)
+            s.side = v3(1.0, 0.5, 0.3)
+            s.down = v3(0.26, 0.16, 0.15)
+            s.boxes = [
+                soft_box(-0.85, 0.24, 0.45, 0.2, 0.2, v3(1.0, 0.55, 0.22), 26.0)
+                soft_box(0.8, 0.5, 0.4, 0.5, 0.6, v3(0.4, 0.5, 1.0), 1.6)
+                soft_box(0.4, 0.12, -0.9, 0.9, 0.1, v3(1.0, 0.42, 0.25), 6.0)
+            ]
+            share = 0.55
+            s.sun = v3(1.0, 0.66, 0.4)
+            s.sun_to = v3(-0.8, 0.5, 0.5).unit()
+            s.sun_soft = 0.07
+        }
+        .Night => {
+            s.up = v3(0.05, 0.07, 0.15)
+            s.side = v3(0.08, 0.1, 0.2)
+            s.down = v3(0.03, 0.03, 0.05)
+            s.boxes = [
+                soft_box(-0.92, 0.2, 0.22, 0.13, 0.95, v3(0.2, 0.55, 1.0), 9.0)
+                soft_box(0.88, 0.25, -0.25, 0.16, 0.95, v3(1.0, 0.28, 0.66), 9.0)
+                soft_box(0.1, 1.0, 0.25, 0.5, 0.3, v3(0.8, 0.86, 1.0), 3.0)
+            ]
+            share = 0.35
+            level = 0.42
+            s.sun = v3(0.75, 0.85, 1.0)
+            s.sun_to = v3(-0.35, 0.85, 0.6).unit()
+            s.sun_soft = 0.2
+        }
+    }
+    let c = turn.cos()
+    let n = turn.sin()
+    let spin = Map3 { x: v3(c, 0.0, 0.0 - n), y: v3(0.0, 1.0, 0.0), z: v3(n, 0.0, c), at: none }
+    let facing = v3(-0.12, 0.2, 1.0).unit()
+    s.shine = 1.0 + 0.6 * share / (1.0 - share)
+    s.gather()
+    let now = s.falling(facing)
+    let k = level * strength * (1.0 - share) / std.f32.max(brightness(now), 1e-6)
+    s.up = s.up.mul(k)
+    s.side = s.side.mul(k)
+    s.down = s.down.mul(k)
+    for i in 0..s.boxes.len() {
+        s.boxes[i].color = s.boxes[i].color.mul(k)
+        s.boxes[i].to = spin.turned(s.boxes[i].to)
+        s.boxes[i].u = spin.turned(s.boxes[i].u)
+        s.boxes[i].v = spin.turned(s.boxes[i].v)
+    }
+    s.sun = s.sun.mul(level * strength * share / (brightness(s.sun) * std.f32.max(0.2, s.sun_to.dot(facing))))
+    s.sun_to = spin.turned(s.sun_to)
+    s.gather()
+    s
+}
+
+@inline
+fn brightness(c: V3) -> f32 { 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z }
+
+/// A step from 0 to 1 whose edge is `soft` wide, with long tails, as rough reflections have.
+@inline
+priv fn soft_step(x: f32, soft: f32) -> f32 { 0.5 + 0.5 * x / (x * x + soft * soft).sqrt() }
+
+/// What is seen in a direction by a surface that blurs by `blur`.
+fn Sky.seen(s: Sky, d: V3, blur: f32) -> V3 {
+    // The gradient is soft by itself.
+    let soft = 0.35 + blur
+    let k = soft_step(d.y, soft)
+    let high = clampf(d.y * 1.2, 0.0, 1.0) * (1.0 - 0.6 * std.f32.min(blur, 1.0))
+    let out = s.down.mix(s.side, clampf(k * 1.5, 0.0, 1.0)).mix(s.up, high)
+    let edge = 0.035 + blur
+    for b in s.boxes {
+        let z = d.dot(b.to)
+        if z < 0.05 { continue }
+        let x = d.dot(b.u) / z
+        let y = d.dot(b.v) / z
+        let across = soft_step(x + b.w, edge) - soft_step(x - b.w, edge)
+        let down = soft_step(y + b.h, edge) - soft_step(y - b.h, edge)
+        out = out.add(b.color.mul(across * down * clampf((z - 0.05) * 4.0, 0.0, 1.0)))
+    }
+    out
+}
+
+/// Sums up the light on a surface for each direction it may have (after Ramamoorthi and Hanrahan).
+priv fn Sky.gather(mut s: Sky) {
+    let sum: [V3; 9] = [v3(0.0, 0.0, 0.0); 9]
+    let rows: u64 = 32
+    for i in 0..rows {
+        let a = (i.to_f32() + 0.5) / rows.to_f32() * std.f32.PI
+        for j in 0..2 * rows {
+            let b = (j.to_f32() + 0.5) / rows.to_f32() * std.f32.PI
+            let d = v3(a.sin() * b.cos(), a.cos(), a.sin() * b.sin())
+            let area = a.sin() * (std.f32.PI / rows.to_f32()) * (std.f32.PI / rows.to_f32())
+            let c = s.seen(d, 0.1).mul(area)
+            let y = basis(d)
+            for k in 0..9u64 { sum[k] = sum[k].add(c.mul(y[k])) }
+        }
+    }
+    // Divided by pi, so that it is what a white surface shows.
+    let bands: [f32; 9] = [1.0, 0.6666667, 0.6666667, 0.6666667, 0.25, 0.25, 0.25, 0.25, 0.25]
+    for k in 0..9u64 { s.falls[k] = sum[k].mul(bands[k]) }
+}
+
+@inline
+priv fn basis(d: V3) -> [f32; 9] {
+    [0.282095, 0.488603 * d.y, 0.488603 * d.z, 0.488603 * d.x, 1.092548 * d.x * d.y, 1.092548 * d.y * d.z, 0.315392 * (3.0 * d.z * d.z - 1.0), 1.092548 * d.x * d.z, 0.546274 * (d.x * d.x - d.y * d.y)]
+}
+
+/// What a white surface with this direction shows of the light around it.
+fn Sky.falling(s: Sky, n: V3) -> V3 {
+    let y = basis(n)
+    let out = v3(0.0, 0.0, 0.0)
+    for k in 0..9u64 { out = out.add(s.falls[k].mul(y[k])) }
+    v3(std.f32.max(out.x, 0.0), std.f32.max(out.y, 0.0), std.f32.max(out.z, 0.0))
+}

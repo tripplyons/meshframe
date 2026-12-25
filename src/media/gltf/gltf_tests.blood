@@ -1,0 +1,142 @@
+/// Models that the tests write themselves, whole and damaged.
+namespace mf.gltf
+
+/// Numbers as the bytes of a buffer.
+priv fn numbers(floats: Vec<f32>, shorts: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for v in floats { b.push_u32_le(std.f32.to_bits(v)) }
+    for v in shorts {
+        b.push_byte((v % 256).to_u8())
+        b.push_byte((v / 256).to_u8())
+    }
+    b.view_of().to_vec()
+}
+
+priv const FLOATS: [f32; 21] = [0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 4.0, 2.0, 0.0]
+
+/// The same as a data URI, with its length.
+priv fn packed(floats: Vec<f32>, shorts: Vec<u32>) -> (str, u64) {
+    let from = numbers(floats, shorts)
+    ("data:application/octet-stream;base64,${std.enc.base64_str(from, .Standard)}", from.len())
+}
+
+/// A triangle with places, an animation of its node, and `more` in the document.
+priv fn triangle(more: str = "", material: str = "{\"name\": \"Paint\", \"pbrMetallicRoughness\": {\"baseColorFactor\": [1, 0.5, 0, 1], \"metallicFactor\": 0}}") -> str {
+    let data = packed(FLOATS.to_vec(), [0, 1, 2])
+    """
+{"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "scene": 0,
+ "nodes": [{"children": [1], "translation": [1, 0, 0]}, {"mesh": 0, "scale": [2, 2, 2]}],
+ "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "indices": 1, "material": 0}]}],
+ "materials": [$material],
+ "animations": [{"name": "Lift", "samplers": [{"input": 2, "output": 3}], "channels": [{"sampler": 0, "target": {"node": 1, "path": "translation"}}]}],
+ "accessors": [
+  {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [2, 1, 0]},
+  {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+  {"bufferView": 2, "componentType": 5126, "count": 3, "type": "SCALAR"},
+  {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC3"}],
+ "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 84, "byteLength": 6}, {"buffer": 0, "byteOffset": 36, "byteLength": 12}, {"buffer": 0, "byteOffset": 48, "byteLength": 36}],
+ "buffers": [{"byteLength": ${data.1}, "uri": "${data.0}"}] $more}
+"""
+}
+
+/// Loads a document, or tells why not.
+priv fn load(text: str) -> mf.space.Model needs { std.sys.Host, std.tasks.Tasks } fails { GltfError } { load_bytes(std.bytes.of_str(text), "gltf")? }
+
+priv fn load_bytes(bytes: [u8], ending: str) -> mf.space.Model needs { std.sys.Host, std.tasks.Tasks } fails { GltfError } {
+    let path = "/tmp/meshframe-gltf-${std.sys.Clock.now()}.$ending"
+    if (try std.sys.Fs.write(path, bytes.to_vec())).is_err() { fail bad("cannot write $path") }
+    let made = try load_model(path)
+    let _ = try std.sys.Fs.remove(path)
+    made?
+}
+
+priv fn why(text: str) -> str needs { std.sys.Host, std.tasks.Tasks } {
+    match (try load(text)) {
+        .Ok(_) => ""
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// The same document as one binary file, its buffer inside.
+priv fn glb(text: str) -> Vec<u8> {
+    let data = numbers(FLOATS.to_vec(), [0, 1, 2])
+    let head = text.replace(", \"uri\": \"${packed(FLOATS.to_vec(), [0, 1, 2]).0}\"", "")
+    while head.len() % 4 != 0 { head.push(" ") }
+    while data.len() % 4 != 0 { data.push(0) }
+    let b = std.bytes.Bytes.new()
+    for v in [0x46546C67u32, 2, (28 + head.len() + data.len()).to_u32(), head.len().to_u32(), 0x4E4F534A] { b.push_u32_le(v) }
+    b.push_str(head)
+    b.push_u32_le(data.len().to_u32())
+    b.push_u32_le(0x004E4942)
+    for v in data { b.push_byte(v) }
+    b.view_of().to_vec()
+}
+
+test "a model is read with its nodes, colors and animation, as text and as one binary file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for m in [load(triangle())?, load_bytes(glb(triangle()), "glb")?] {
+            assert m.triangles() == 1 && m.materials[0].name == "Paint" && m.materials[0].metal == 0.0
+            assert m.materials[0].color.y == 0.5
+            // Twice as large and one to the right.
+            assert m.bounds.lo.x == 1.0 && m.bounds.hi.x == 5.0 && m.bounds.hi.y == 2.0
+            assert m.animations.len() == 1 && m.animations[0].name == "Lift" && m.animations[0].length == 2.0
+            assert m.shows(0) && !m.has_places(0)
+            // A normal of its own, as the file has none.
+            assert m.meshes[0].mesh.normals[0].z == 1.0
+        }
+    }
+}
+
+test "materials keep what they say about light, holes and sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let m = load(triangle("", "{\"alphaMode\": \"MASK\", \"alphaCutoff\": 0.3, \"doubleSided\": true, \"emissiveFactor\": [0, 1, 0], \"extensions\": {\"KHR_materials_emissive_strength\": {\"emissiveStrength\": 4}, \"KHR_materials_clearcoat\": {\"clearcoatFactor\": 0.5}}}"))?
+        let a = m.materials[0]
+        assert a.cutoff == .Some(0.3f32) && a.two_sided && a.emission.y == 4.0 && a.coat == 0.5 && a.metal == 1.0 && !a.blend
+        assert load(triangle("", "{\"alphaMode\": \"BLEND\"}"))?.materials[0].blend
+        assert load(triangle("", "{\"extensions\": {\"KHR_materials_unlit\": {}}}"))?.materials[0].unlit
+    }
+}
+
+test "what cannot be read says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for packing in [("KHR_draco_mesh_compression", "Draco"), ("EXT_meshopt_compression", "meshopt"), ("KHR_texture_basisu", "PNG or JPEG"), ("VENDOR_odd_thing", "VENDOR_odd_thing")] {
+            assert why(triangle(", \"extensionsRequired\": [\"${packing.0}\"]")).contains(packing.1)
+        }
+        assert !why("{}").is_empty() && !why("[1]").is_empty() && !why("").is_empty()
+        let good = triangle()
+        for change in [
+            ("\"version\": \"2.0\"", "\"version\": \"1.0\""), ("\"count\": 3, \"type\": \"VEC3\", \"min\"", "\"count\": 4000000000, \"type\": \"VEC3\", \"min\""), ("\"byteOffset\": 84", "\"byteOffset\": 89")
+            ("\"byteOffset\": 84", "\"byteOffset\": -4"), ("\"byteOffset\": 84", "\"byteOffset\": 1e300"), ("\"indices\": 1", "\"indices\": 0"), ("\"indices\": 1", "\"indices\": 77"), ("\"children\": [1]", "\"children\": [0]")
+            ("\"children\": [1]", "\"children\": [9]"), ("\"mesh\": 0", "\"mesh\": 3"), ("\"componentType\": 5123", "\"componentType\": 1"), ("\"buffer\": 0, \"byteOffset\": 0", "\"buffer\": 5, \"byteOffset\": 0")
+            ("\"input\": 2", "\"input\": 3"), ("\"sampler\": 0", "\"sampler\": 4"), ("\"nodes\": [0]", "\"nodes\": []"), ("data:application/octet-stream;base64,", "missing.bin?"), ("base64,", "base64,*"), ("\"POSITION\": 0", "\"NORMAL\": 0")
+        ] {
+            let text = good.replace(change.0, change.1)
+            assert text != good
+            assert if why(text).is_empty() { change.1 } else { "" } == ""
+        }
+        // An index past the last point.
+        let far = packed(Vec.filled(21, 0.0), [0, 1, 9])
+        let near = packed(FLOATS.to_vec(), [0, 1, 2])
+        assert why(good.replace(near.0, far.0)).contains("point")
+    }
+}
+
+test "damaged files give an error or a model, and never more" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let whole = glb(triangle())
+        for i in 0..whole.len() / 7 { assert (try load_bytes(whole[0..i * 7], "glb")).is_err() }
+        // Bytes that are other than they were, by a sequence that is the same each time.
+        let seed: u64 = 7
+        for _ in 0..600u64 {
+            let b = whole.clone()
+            for _ in 0..3u64 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                b[seed / 256 % b.len()] = (seed / 65536 % 256).to_u8()
+            }
+            if (try load_bytes(b, "glb")) is .Ok(m) {
+                assert m.triangles() < 100
+                let _ = m.bounds
+            }
+        }
+    }
+}

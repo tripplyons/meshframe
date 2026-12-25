@@ -115,8 +115,10 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/render/path` | Paths: reading, morphing, drawing |
 | `src/render/svg` | SVG files: reading and drawing |
 | `src/render/lottie` | Lottie files: reading and drawing |
+| `src/render/space` | Things with depth: shapes, letters, light, shadows, and drawing them |
 | `src/audio` | Audio effects, loudness and silence analysis |
 | `src/media` | Decoding, caches, scene cuts, transcription |
+| `src/media/gltf` | 3D models: reading glTF files |
 | `src/engine` | Lua, the reactive graph, mixing, export |
 | `src/engine/evaluator` | Properties over time, and what scripts declare and draw |
 | `src/engine/frames` | Frames: what clips show, where, and the layers kept between frames |

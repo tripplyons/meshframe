@@ -1,0 +1,289 @@
+/// The raw parts of glTF files: the document, its buffers, and the lists of numbers in them. A file may come
+/// from anywhere, so every place and length in it is checked before it is used.
+namespace mf.gltf
+
+pub struct GltfError { pub message: str }
+
+fn bad(message: str) -> GltfError { GltfError { message: message.clone() } }
+
+/// Whether a file is a model, by its name.
+pub fn is_model(path: str) -> bool {
+    let low = std.text.lower(path)
+    low.ends_with(".glb") || low.ends_with(".gltf")
+}
+
+priv const MAX_FILE: u64 = 1 << 30
+/// Numbers in one list.
+priv const MAX_NUMBERS: u64 = 30000000
+
+struct GltfFile {
+    doc: mf.core.Json
+    buffers: Vec<Vec<u8>>
+    folder: str
+}
+
+/// Extensions that say how the file is packed, and what to do about them.
+priv const PACKED: [(str, str); 5] = [
+    ("KHR_draco_mesh_compression", "its meshes are compressed with Draco; export it without compression")
+    ("EXT_meshopt_compression", "its meshes are compressed with meshopt; export it without compression")
+    ("KHR_meshopt_compression", "its meshes are compressed with meshopt; export it without compression")
+    ("KHR_texture_basisu", "its textures are KTX2 files; export it with PNG or JPEG textures")
+    ("EXT_texture_avif", "its textures are AVIF files; export it with PNG or JPEG textures")
+]
+/// Extensions that a file may ask for. What of them is not drawn only makes a material plainer.
+priv const KNOWN: [str; 16] = [
+    "KHR_materials_unlit", "KHR_texture_transform", "KHR_materials_clearcoat", "KHR_materials_emissive_strength", "KHR_mesh_quantization", "KHR_materials_transmission"
+    "KHR_materials_ior", "KHR_materials_specular", "KHR_materials_volume", "KHR_materials_sheen", "KHR_materials_iridescence", "KHR_materials_anisotropy", "KHR_materials_dispersion"
+    "KHR_lights_punctual", "KHR_materials_variants", "EXT_texture_webp"
+]
+
+/// A whole number of at least 0 in an object, or `other` when it is not there.
+fn number(j: mf.core.Json, key: str, other: u64) -> u64 fails { GltfError } {
+    let .Some(v) = j.get(key) else { return other }
+    let n = match v {
+        .Int(i) => i
+        .Num(x) => if x == x.floor() && x.abs() < 1e15 { x.to_i64() } else { -1 }
+        _ => fail bad("'$key' is not a whole number")
+    }
+    if n < 0 || n > 1 << 40 { fail bad("'$key' is $n, which cannot be") }
+    n.to_u64()
+}
+
+/// The place that an object names in a list of the document, or None when it names none.
+fn GltfFile.link(f: GltfFile, j: mf.core.Json, key: str, list: str) -> Option<u64> fails { GltfError } {
+    if !j.has(key) { return .None }
+    let i = number(j, key, 0)?
+    let n = if f.doc.get(list) is .Some(l) { l.len() } else { 0 }
+    if i >= n { fail bad("'$key' is $i, and the file has $n $list") }
+    .Some(i)
+}
+
+fn GltfFile.entry(f: GltfFile, list: str, i: u64) -> view mf.core.Json fails { GltfError } {
+    if f.doc.get(list) is .Some(l) { if l.at(i) is .Some(e) { return e } }
+    fail bad("it has no $list $i")
+}
+
+fn GltfFile.count(f: GltfFile, list: str) -> u64 { if f.doc.get(list) is .Some(l) { if l.is_list() { l.len() } else { 0 } } else { 0 } }
+
+priv fn among(name: str, list: [str]) -> bool {
+    for n in list { if n == name { return true } }
+    false
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 { b[at].to_u64() | b[at + 1].to_u64() << 8 | b[at + 2].to_u64() << 16 | b[at + 3].to_u64() << 24 }
+
+fn open_gltf(path: str) -> GltfFile needs { std.sys.Fs } fails { GltfError } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail bad("the file cannot be opened") }
+    if bytes.len() > MAX_FILE { fail bad("it is larger than 1 GB") }
+    let folder = (std.path.parent(path) ?? "").clone()
+    let binary: Option<Vec<u8>> = .None
+    let text: str = ""
+    if bytes.len() >= 4 && bytes[0] == 'g' && bytes[1] == 'l' && bytes[2] == 'T' && bytes[3] == 'F' {
+        if bytes.len() < 20 { fail bad("it ends in its header") }
+        let version = u32_at(bytes, 4)
+        if version != 2 { fail bad("it is glTF $version; export it as glTF 2.0") }
+        let end = std.num.min(u32_at(bytes, 8), bytes.len())
+        if u32_at(bytes, 8) > bytes.len() { fail bad("it is cut off: it says it has ${u32_at(bytes, 8)} bytes, and there are ${bytes.len()}") }
+        let at: u64 = 12
+        while at + 8 <= end {
+            let size = u32_at(bytes, at)
+            let kind = u32_at(bytes, at + 4)
+            at += 8
+            if size > end - at { fail bad("a chunk goes past the end of the file") }
+            if kind == 0x4E4F534A && text.is_empty() { text = std.text.from_utf8_lossy(bytes[at..at + size]) }
+            if kind == 0x004E4942 && binary.is_none() { binary = .Some(bytes[at..at + size].to_vec()) }
+            // Chunks fill up to 4 bytes.
+            at += std.num.min(size + (4 - size % 4) % 4, end - at)
+        }
+        if text.is_empty() { fail bad("it has no document in it") }
+    } else {
+        text = std.text.from_utf8_lossy(bytes)
+    }
+    let doc = mf.core.Json.parse(text) catch { mf.core.BadJson { message } => fail bad(message) }
+    let version = if doc.get("asset") is .Some(a) { a.text_or("version", "") } else { "" }
+    if !version.starts_with("2") { fail bad(if version.is_empty() { "it is not a glTF file" } else { "it is glTF $version; export it as glTF 2.0" }) }
+    if doc.get("extensionsRequired") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(.Text(name)) = list.at(i) else { continue }
+            for p in PACKED { if p.0 == name { fail bad(p.1) } }
+            if !among(name, KNOWN) { fail bad("it needs the extension $name, which is not supported") }
+        }
+    }
+    let f = GltfFile { doc, buffers: [], folder }
+    for i in 0..f.count("buffers") {
+        let size = number(f.entry("buffers", i)?, "byteLength", 0)?
+        let uri = f.entry("buffers", i)?.text_or("uri", "")
+        let data = if uri.is_empty() {
+            let got = std.mem.replace(mut binary, .None)
+            if move got is .Some(b) { b } else { fail bad("buffer $i has no data") }
+        } else { load_uri(uri, f.folder)? }
+        if data.len() < size { fail bad("buffer $i has ${data.len()} bytes, and needs $size") }
+        f.buffers.push(data)
+    }
+    f
+}
+
+/// The bytes of a data link, or of a file beside the model.
+fn load_uri(uri: str, folder: str) -> Vec<u8> needs { std.sys.Fs } fails { GltfError } {
+    if uri.starts_with("data:") {
+        let comma = (try uri.find(",")).ok() ?? 0
+        if comma == 0 || !uri[0..comma].ends_with(";base64") { fail bad("a data link in it is not base64") }
+        let text: view str = uri[comma + 1..]
+        return try { std.enc.base64_decode_vec(text, .Standard)? } catch { std.Malformed { .. } => fail bad("a data link in it is damaged") }
+    }
+    if uri.contains("://") { fail bad("it needs $uri, and only files beside it are read") }
+    let name = unescaped(uri)
+    try { std.sys.Fs.read(std.path.join(folder, name))? } catch { std.sys.IoError { .. } => fail bad("it needs the file $name, which cannot be opened") }
+}
+
+/// A link without its %20 and the like.
+priv fn unescaped(uri: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < uri.len() {
+        let c = uri.byte(i)
+        if c == '%' && i + 2 < uri.len() {
+            let a = std.num.digit_value(uri.byte(i + 1))
+            let b = std.num.digit_value(uri.byte(i + 2))
+            if a < 16 && b < 16 {
+                out.push(a * 16 + b)
+                i += 3
+                continue
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Where a buffer view lies: its buffer, first byte, length and the step between items, or 0.
+@derive(Copy)
+struct Range { buffer: u64, at: u64, len: u64, step: u64 }
+
+fn GltfFile.range(f: GltfFile, i: u64) -> Range fails { GltfError } {
+    let v = f.entry("bufferViews", i)?
+    let .Some(buffer) = f.link(v, "buffer", "buffers")? else { fail bad("bufferView $i names no buffer") }
+    if v.get("extensions") is .Some(x) { if x.has("EXT_meshopt_compression") || x.has("KHR_meshopt_compression") { fail bad(PACKED[1].1) } }
+    let at = number(v, "byteOffset", 0)?
+    let len = number(v, "byteLength", 0)?
+    let step = number(v, "byteStride", 0)?
+    let have = f.buffers[buffer].len()
+    if at > have || len > have - at { fail bad("bufferView $i goes past the end of its buffer") }
+    if step > 252 { fail bad("bufferView $i has steps of $step bytes") }
+    Range { buffer, at, len, step }
+}
+
+/// A list of numbers in the file: `width` of them for each item.
+struct Numbers { values: Vec<f32>, width: u64 }
+
+fn Numbers.len(n: Numbers) -> u64 { n.values.len() / n.width }
+
+/// Bytes of a component, or 0 for a kind there is not.
+priv fn component_size(kind: u64) -> u64 {
+    match kind {
+        5120 | 5121 => 1
+        5122 | 5123 => 2
+        5125 | 5126 => 4
+        _ => 0
+    }
+}
+
+@overflow(wrap)
+priv fn component(b: [u8], at: u64, kind: u64, share: bool) -> f64 {
+    match kind {
+        5120 => {
+            let v = b[at].to_i8().to_f64()
+            if share { std.f64.max(v / 127.0, -1.0) } else { v }
+        }
+        5121 => if share { b[at].to_f64() / 255.0 } else { b[at].to_f64() }
+        5122 => {
+            let v = (b[at].to_u16() | b[at + 1].to_u16() << 8).to_i16().to_f64()
+            if share { std.f64.max(v / 32767.0, -1.0) } else { v }
+        }
+        5123 => {
+            let v = (b[at].to_u16() | b[at + 1].to_u16() << 8).to_f64()
+            if share { v / 65535.0 } else { v }
+        }
+        5125 => u32_at(b, at).to_f64()
+        _ => std.f32.from_bits(u32_at(b, at).to_u32()).to_f64()
+    }
+}
+
+/// Reads `count` items of `width` components that start at `at` in a buffer view.
+priv fn GltfFile.items(f: GltfFile, view_at: u64, at: u64, kind: u64, width: u64, count: u64, share: bool, matrix: bool, what: str) -> Vec<f64> fails { GltfError } {
+    let r = f.range(view_at)?
+    let one = component_size(kind)
+    // Columns of a matrix start at every fourth byte.
+    let rows = if matrix { if width == 16 { 4 } else if width == 9 { 3 } else { 2 } } else { width }
+    let column = if matrix { (rows * one + 3) / 4 * 4 } else { rows * one }
+    let size = column * (width / rows)
+    let step = if r.step > 0 { r.step } else { size }
+    if count == 0 { return [] }
+    if at > r.len || size > r.len - at || (count - 1) > (r.len - at - size) / step { fail bad("$what goes past the end of its bufferView") }
+    let b: [u8] = f.buffers[r.buffer]
+    let out: Vec<f64> = Vec.with_capacity<f64>(count * width)
+    for i in 0..count {
+        let from = r.at + at + i * step
+        for k in 0..width { out.push(component(b, from + k / rows * column + k % rows * one, kind, share)) }
+    }
+    out
+}
+
+/// Reads an accessor of a type such as "VEC3". `what` names it in errors.
+fn GltfFile.numbers(f: GltfFile, i: u64, types: Vec<str>, what: str) -> Numbers fails { GltfError } {
+    let a = f.entry("accessors", i)?
+    let kind = number(a, "componentType", 0)?
+    let shape = a.text_or("type", "")
+    if component_size(kind) == 0 { fail bad("$what has numbers of an unknown kind ($kind)") }
+    if !among(shape, types) { fail bad("$what is a list of '$shape', not of ${std.text.join(types, " or ")}") }
+    let width: u64 = match shape {
+        "SCALAR" => 1
+        "VEC2" => 2
+        "VEC3" => 3
+        "VEC4" | "MAT2" => 4
+        "MAT3" => 9
+        "MAT4" => 16
+        _ => fail bad("$what has the unknown type '$shape'")
+    }
+    let count = number(a, "count", 0)?
+    if count > MAX_NUMBERS / width { fail bad("$what has $count items, which is too many") }
+    let share = a.bool_or("normalized", false)
+    let out: Vec<f32> = Vec.filled(count * width, 0.0)
+    let matrix = shape.starts_with("MAT")
+    if f.link(a, "bufferView", "bufferViews")? is .Some(v) {
+        let all = f.items(v, number(a, "byteOffset", 0)?, kind, width, count, share, matrix, what)?
+        for n in 0..all.len() { out[n] = all[n].to_f32() }
+    }
+    if a.get("sparse") is .Some(s) {
+        // Some items in place of those above.
+        let some = number(s, "count", 0)?
+        if some > count { fail bad("$what replaces more items than it has") }
+        let .Some(where) = s.get("indices") else { fail bad("$what does not say which items it replaces") }
+        let .Some(values) = s.get("values") else { fail bad("$what does not say what it replaces items with") }
+        let .Some(wv) = f.link(where, "bufferView", "bufferViews")? else { fail bad("$what does not say which items it replaces") }
+        let .Some(vv) = f.link(values, "bufferView", "bufferViews")? else { fail bad("$what does not say what it replaces items with") }
+        let wk = number(where, "componentType", 0)?
+        if wk != 5121 && wk != 5123 && wk != 5125 { fail bad("$what has numbers of an unknown kind ($wk)") }
+        let which = f.items(wv, number(where, "byteOffset", 0)?, wk, 1, some, false, false, what)?
+        for w in which { if w >= count.to_f64() { fail bad("$what replaces item $w of $count") } }
+        let all = f.items(vv, number(values, "byteOffset", 0)?, kind, width, some, share, matrix, what)?
+        for n in 0..all.len() { out[which[n / width].to_u64() * width + n % width] = all[n].to_f32() }
+    }
+    for v in out { if !v.is_finite() { fail bad("$what has a value that is not a number") } }
+    Numbers { values: out, width }
+}
+
+/// Reads a list of places in another list, each below `limit`.
+fn GltfFile.indices(f: GltfFile, i: u64, limit: u64) -> Vec<u32> fails { GltfError } {
+    let a = f.entry("accessors", i)?
+    let kind = number(a, "componentType", 0)?
+    if kind != 5121 && kind != 5123 && kind != 5125 { fail bad("the triangles of a mesh have numbers of an unknown kind ($kind)") }
+    if a.text_or("type", "") != "SCALAR" { fail bad("the triangles of a mesh are not a list of numbers") }
+    let count = number(a, "count", 0)?
+    if count > MAX_NUMBERS { fail bad("a mesh has $count corners, which is too many") }
+    let .Some(v) = f.link(a, "bufferView", "bufferViews")? else { fail bad("the triangles of a mesh have no data") }
+    let all = f.items(v, number(a, "byteOffset", 0)?, kind, 1, count, false, false, "the triangles of a mesh")?
+    for k in all { if k >= limit.to_f64() { fail bad("a triangle uses point ${k.to_u64()} of a mesh with $limit points") } }
+    all.map { k => k.to_u32() }
+}

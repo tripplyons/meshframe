@@ -1,0 +1,529 @@
+/// Turns outlines, which may cross and overlap, into solid letters and logos.
+namespace mf.space
+
+@derive(Copy)
+pub struct P2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub struct SpaceError { pub message: str }
+
+fn space_error(message: str) -> SpaceError { SpaceError { message: message.clone() } }
+
+/// Points of an outline are put on a grid this many steps wide, so that places can be compared.
+priv const GRID: f64 = 16777216.0
+/// Finding where lines cross takes time that grows with the square of this.
+priv const MAX_POINTS: u64 = 16000
+
+@derive(Copy)
+priv struct Span { ax: i64, ay: i64, bx: i64, by: i64 }
+
+priv fn key_of(x: i64, y: i64) -> u64 { ((x + (1 << 30)).to_u64() << 32) | (y + (1 << 30)).to_u64() }
+
+/// Whether a place lies on a line between its ends, which is known to pass through it.
+priv fn Span.has(s: Span, x: i64, y: i64) -> bool {
+    x >= std.num.min(s.ax, s.bx) && x <= std.num.max(s.ax, s.bx) && y >= std.num.min(s.ay, s.by) && y <= std.num.max(s.ay, s.by)
+}
+
+/// Which side of a line a place is on.
+priv fn Span.side(s: Span, x: i64, y: i64) -> i64 { (s.bx - s.ax) * (y - s.ay) - (s.by - s.ay) * (x - s.ax) }
+
+/// Notes where two lines meet, for both.
+priv fn cross_spans(spans: Vec<Span>, i: u64, j: u64, mut cuts: Vec<(u64, i64, i64)>) {
+    let s = spans[i]
+    let t = spans[j]
+    let a = s.side(t.ax, t.ay)
+    let b = s.side(t.bx, t.by)
+    let c = t.side(s.ax, s.ay)
+    let d = t.side(s.bx, s.by)
+    if a == 0 && s.has(t.ax, t.ay) { cuts.push((i, t.ax, t.ay)) }
+    if b == 0 && s.has(t.bx, t.by) { cuts.push((i, t.bx, t.by)) }
+    if c == 0 && t.has(s.ax, s.ay) { cuts.push((j, s.ax, s.ay)) }
+    if d == 0 && t.has(s.bx, s.by) { cuts.push((j, s.bx, s.by)) }
+    if a == 0 || b == 0 || c == 0 || d == 0 || (a > 0) == (b > 0) || (c > 0) == (d > 0) { return }
+    let k = c.to_f64() / (c.to_f64() - d.to_f64())
+    let x = (s.ax.to_f64() + (s.bx - s.ax).to_f64() * k).round().to_i64()
+    let y = (s.ay.to_f64() + (s.by - s.ay).to_f64() * k).round().to_i64()
+    cuts.push((i, x, y))
+    cuts.push((j, x, y))
+}
+
+priv fn covered(wind: i64, nonzero: bool) -> bool { if nonzero { wind != 0 } else { wind % 2 != 0 } }
+
+/// Cuts lines where they cross. Each piece is there once, from its left end on, with how many more run that
+/// way than the other.
+priv fn split_spans(all: Vec<Span>, weights: Vec<i64>) -> (Vec<Span>, Vec<i64>) fails { SpaceError } {
+    // Sweeps from the left, so that only lines whose sides overlap are compared.
+    let order: Vec<u64> = Vec.from_fn(all.len(), |i| i)
+    order.sort_by({ a, b => std.num.min(all[a].ax, all[a].bx).cmp(std.num.min(all[b].ax, all[b].bx)) })
+    let spans = [all[i] for i in order]
+    let cuts: Vec<(u64, i64, i64)> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let right = std.num.max(s.ax, s.bx)
+        let low = std.num.min(s.ay, s.by)
+        let high = std.num.max(s.ay, s.by)
+        for j in i + 1..spans.len() {
+            let t = spans[j]
+            if std.num.min(t.ax, t.bx) > right { break }
+            if std.num.max(t.ay, t.by) < low || std.num.min(t.ay, t.by) > high { continue }
+            cross_spans(spans, i, j, mut cuts)
+        }
+        if cuts.len() > MAX_POINTS * 16 { fail space_error("an outline crosses itself too often to give it depth") }
+    }
+    let per: Vec<Vec<(i64, i64)>> = []
+    for _ in spans { per.push([]) }
+    for c in cuts { per[c.0].push((c.1, c.2)) }
+    let pieces: Vec<Span> = []
+    let net: Vec<i64> = []
+    let known: Map<(u64, u64), u64> = Map.new()
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let stops = std.mem.take(mut per[i])
+        stops.push((s.ax, s.ay))
+        stops.push((s.bx, s.by))
+        let dx = s.bx - s.ax
+        let dy = s.by - s.ay
+        stops.sort_by({ p, q => (p.0 * dx + p.1 * dy).cmp(q.0 * dx + q.1 * dy) })
+        for j in 1..stops.len() {
+            let a = stops[j - 1]
+            let b = stops[j]
+            if a == b { continue }
+            let forward = a < b
+            let from = if forward { a } else { b }
+            let to = if forward { b } else { a }
+            let weight = weights[order[i]]
+            let step = if forward { weight } else { 0 - weight }
+            let id = (key_of(from.0, from.1), key_of(to.0, to.1))
+            if known.get_view(id) is .Some(at) { net[at] += step } else {
+                known.insert(id, pieces.len())
+                pieces.push(Span { ax: from.0, ay: from.1, bx: to.0, by: to.1 })
+                net.push(step)
+            }
+        }
+    }
+    if pieces.len() > MAX_POINTS * 2 { fail space_error("an outline crosses itself too often to give it depth") }
+    (pieces, net)
+}
+
+/// The edge of what outlines cover together, by the nonzero or the even-odd rule. Outer edges go
+/// counterclockwise, with y up, and holes clockwise. No two cross.
+pub fn clean_outline(contours: Vec<Vec<P2>>, nonzero: bool) -> Vec<Vec<P2>> fails { SpaceError } {
+    let x0 = std.f64.INFINITY
+    let y0 = std.f64.INFINITY
+    let x1 = -std.f64.INFINITY
+    let y1 = -std.f64.INFINITY
+    let count: u64 = 0
+    for c in contours {
+        count += c.len()
+        for p in c {
+            if !p.x.is_finite() || !p.y.is_finite() { fail space_error("an outline has a point that is not a number") }
+            x0 = std.f64.min(x0, p.x)
+            y0 = std.f64.min(y0, p.y)
+            x1 = std.f64.max(x1, p.x)
+            y1 = std.f64.max(y1, p.y)
+        }
+    }
+    let size = std.f64.max(x1 - x0, y1 - y0)
+    if count < 3 || !(size > 0.0) || !size.is_finite() { return [] }
+    if count > MAX_POINTS { fail space_error("an outline of $count points is too fine to give depth; the limit is $MAX_POINTS") }
+    let k = GRID / size
+    let spans: Vec<Span> = []
+    for c in contours {
+        let pts: Vec<(i64, i64)> = []
+        for p in c {
+            let q = (((p.x - x0) * k).round().to_i64(), ((p.y - y0) * k).round().to_i64())
+            if pts.is_empty() || pts[pts.len() - 1] != q { pts.push(q) }
+        }
+        for i in 0..pts.len() {
+            let a = pts[i]
+            let b = pts[(i + 1) % pts.len()]
+            if a != b { spans.push(Span { ax: a.0, ay: a.1, bx: b.0, by: b.1 }) }
+        }
+    }
+    let net: Vec<i64> = Vec.filled(spans.len(), 1)
+    let pieces: Vec<Span> = []
+    // Crossings are put on the grid too, which bends lines a little, and then they may cross once more.
+    for _ in 0..6u64 {
+        let split = split_spans(spans, net)?
+        pieces = split.0
+        net = split.1
+        if pieces.len() == spans.len() { break }
+        spans = pieces.clone()
+    }
+    let next: Map<u64, u64> = Map.new()
+    let ways_on: Vec<Vec<u64>> = []
+    let edges: Vec<Span> = []
+    for i in 0..pieces.len() {
+        if net[i] == 0 { continue }
+        let p = pieces[i]
+        let mx = (p.ax + p.bx).to_f64() / 2.0
+        let my = (p.ay + p.by).to_f64() / 2.0
+        // How often the outlines wind around a place just right of the middle or, for a level piece, just above it.
+        let level = p.ay == p.by
+        let wind: i64 = 0
+        for j in 0..pieces.len() {
+            if net[j] == 0 || j == i { continue }
+            let q = pieces[j]
+            if level {
+                let ax = q.ax.to_f64()
+                let bx = q.bx.to_f64()
+                if (ax <= mx) == (bx <= mx) { continue }
+                let y = q.ay.to_f64() + (q.by - q.ay).to_f64() * (mx - ax) / (bx - ax)
+                if y > my { wind += if bx < ax { net[j] } else { 0 - net[j] } }
+            } else {
+                let ay = q.ay.to_f64()
+                let by = q.by.to_f64()
+                if (ay <= my) == (by <= my) { continue }
+                let x = q.ax.to_f64() + (q.bx - q.ax).to_f64() * (my - ay) / (by - ay)
+                if x > mx { wind += if by > ay { net[j] } else { 0 - net[j] } }
+            }
+        }
+        // The other side of the piece itself.
+        let other = wind + if level { if p.bx < p.ax { net[i] } else { 0 - net[i] } } else if p.by > p.ay { net[i] } else { 0 - net[i] }
+        let here = covered(wind, nonzero)
+        if here == covered(other, nonzero) { continue }
+        // Goes so that the inside is on the left.
+        let left_is_here = if level { p.bx > p.ax } else { p.by < p.ay }
+        let e = if left_is_here == here { p } else { Span { ax: p.bx, ay: p.by, bx: p.ax, by: p.ay } }
+        let from = key_of(e.ax, e.ay)
+        if next.get_view(from) is .Some(at) { ways_on[at].push(edges.len()) } else {
+            next.insert(from, ways_on.len())
+            ways_on.push([edges.len()])
+        }
+        edges.push(e)
+    }
+    let used: Vec<bool> = Vec.filled(edges.len(), false)
+    let out: Vec<Vec<P2>> = []
+    for i in 0..edges.len() {
+        if used[i] { continue }
+        let loop_points: Vec<P2> = []
+        let at = i
+        let closed = false
+        loop {
+            used[at] = true
+            let e = edges[at]
+            loop_points.push(P2 { x: x0 + e.ax.to_f64() / k, y: y0 + e.ay.to_f64() / k })
+            if e.bx == edges[i].ax && e.by == edges[i].ay {
+                closed = true
+                break
+            }
+            // Where outlines touch, the sharpest turn to the left stays on this one.
+            let best: Option<u64> = .None
+            let most: f64 = -10.0
+            if next.get_view(key_of(e.bx, e.by)) is .Some(list) {
+                for j in ways_on[list] {
+                    if used[j] { continue }
+                    let f = edges[j]
+                    let dx = (e.bx - e.ax).to_f64()
+                    let dy = (e.by - e.ay).to_f64()
+                    let fx = (f.bx - f.ax).to_f64()
+                    let fy = (f.by - f.ay).to_f64()
+                    let turn = (dx * fy - dy * fx).atan2(dx * fx + dy * fy)
+                    if best.is_none() || turn > most {
+                        best = .Some(j)
+                        most = turn
+                    }
+                }
+            }
+            let .Some(j) = best else { break }
+            at = j
+        }
+        if closed && loop_points.len() >= 3 && area_of(loop_points).abs() > size * size * 1e-9 { out.push(loop_points) }
+    }
+    out
+}
+
+fn area_of(c: Vec<P2>) -> f64 {
+    let a: f64 = 0.0
+    for i in 0..c.len() {
+        let p = c[i]
+        let q = c[(i + 1) % c.len()]
+        a += p.x * q.y - q.x * p.y
+    }
+    a / 2.0
+}
+
+@inline
+priv fn turn_of(a: P2, b: P2, c: P2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn holds(c: Vec<P2>, p: P2) -> bool {
+    let hit = false
+    for i in 0..c.len() {
+        let a = c[i]
+        let b = c[(i + 1) % c.len()]
+        if (a.y <= p.y) != (b.y <= p.y) && a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y) > p.x { hit = !hit }
+    }
+    hit
+}
+
+priv fn in_triangle(a: P2, b: P2, c: P2, p: P2) -> bool { turn_of(a, b, p) >= 0.0 && turn_of(b, c, p) >= 0.0 && turn_of(c, a, p) >= 0.0 }
+
+/// Fills clean outlines with triangles. Numbers count the points of all outlines, one after another.
+fn fill_outline(contours: Vec<Vec<P2>>, mut out: Vec<u32>) {
+    let points: Vec<P2> = []
+    let first: Vec<u64> = []
+    let areas: Vec<f64> = []
+    for c in contours {
+        first.push(points.len())
+        areas.push(area_of(c))
+        for p in c { points.push(p) }
+    }
+    let holes: Vec<Vec<u64>> = []
+    for _ in contours { holes.push([]) }
+    for i in 0..contours.len() {
+        if areas[i] >= 0.0 { continue }
+        let best: Option<u64> = .None
+        for j in 0..contours.len() {
+            if areas[j] <= 0.0 || !holds(contours[j], contours[i][0]) { continue }
+            if best is .Some(b) { if areas[b] <= areas[j] { continue } }
+            best = .Some(j)
+        }
+        if best is .Some(b) { holes[b].push(i) }
+    }
+    for i in 0..contours.len() {
+        if areas[i] <= 0.0 { continue }
+        let ring: Vec<u64> = []
+        for j in 0..contours[i].len() { ring.push(first[i] + j) }
+        // Holes join the ring over a bridge, from the rightmost one on.
+        let ends: Vec<(f64, u64, u64)> = []
+        for h in holes[i] {
+            let far: u64 = 0
+            for j in 1..contours[h].len() { if contours[h][j].x > contours[h][far].x { far = j } }
+            ends.push((contours[h][far].x, h, far))
+        }
+        ends.sort_by { a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } }
+        for e in ends {
+            let start = contours[e.1][e.2]
+            let at = bridge(points, ring, start)
+            let joined: Vec<u64> = []
+            for j in 0..at + 1 { joined.push(ring[j]) }
+            let n = contours[e.1].len()
+            for j in 0..n + 1 { joined.push(first[e.1] + (e.2 + j) % n) }
+            for j in at..ring.len() { joined.push(ring[j]) }
+            ring = joined
+        }
+        cut_ears(points, ring, mut out)
+    }
+}
+
+/// The place in a ring that a hole's rightmost point sees.
+priv fn bridge(points: Vec<P2>, ring: Vec<u64>, p: P2) -> u64 {
+    let best: u64 = 0
+    let near = std.f64.INFINITY
+    let hit = p
+    for i in 0..ring.len() {
+        let a = points[ring[i]]
+        let b = points[ring[(i + 1) % ring.len()]]
+        // Only edges that go up have the inside on their left, where the hole is.
+        if !(a.y <= p.y && b.y >= p.y) || a.y == b.y { continue }
+        let x = a.x + (b.x - a.x) * (p.y - a.y) / (b.y - a.y)
+        if x < p.x || x >= near { continue }
+        near = x
+        hit = P2 { x, y: p.y }
+        best = if a.x > b.x { i } else { (i + 1) % ring.len() }
+    }
+    if !near.is_finite() { return best }
+    // Another corner may be in the way. The one closest to the line of sight is then seen.
+    let q = points[ring[best]]
+    let slope = std.f64.INFINITY
+    let found = best
+    for i in 0..ring.len() {
+        let c = points[ring[i]]
+        if c.x < p.x || (c.x == q.x && c.y == q.y) { continue }
+        let inside = if q.y > p.y { in_triangle(p, hit, q, c) } else { in_triangle(p, q, hit, c) }
+        if !inside { continue }
+        let before = points[ring[(i + ring.len() - 1) % ring.len()]]
+        let after = points[ring[(i + 1) % ring.len()]]
+        if turn_of(before, c, after) > 0.0 { continue }
+        let k = (c.y - p.y).abs() / std.f64.max(c.x - p.x, 1e-300)
+        if k < slope {
+            slope = k
+            found = i
+        }
+    }
+    found
+}
+
+/// Cuts a ring into triangles, one corner at a time.
+priv fn cut_ears(points: Vec<P2>, ring: Vec<u64>, mut out: Vec<u32>) {
+    let n = ring.len()
+    if n < 3 { return }
+    let prev: Vec<u64> = []
+    let next: Vec<u64> = []
+    for i in 0..n {
+        prev.push((i + n - 1) % n)
+        next.push((i + 1) % n)
+    }
+    let left = n
+    let at: u64 = 0
+    let tried: u64 = 0
+    while left > 3 {
+        let a = points[ring[prev[at]]]
+        let b = points[ring[at]]
+        let c = points[ring[next[at]]]
+        let bend = turn_of(a, b, c)
+        let good = bend >= 0.0
+        if bend > 0.0 {
+            let j = next[next[at]]
+            while good && j != prev[at] {
+                let p = points[ring[j]]
+                let corner = (p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y) || (p.x == c.x && p.y == c.y)
+                if !corner && in_triangle(a, b, c, p) && turn_of(points[ring[prev[j]]], p, points[ring[next[j]]]) <= 0.0 { good = false }
+                j = next[j]
+            }
+        }
+        // An outline that is not clean may leave no good corner; any will do then.
+        if good || tried > left {
+            out.push(ring[prev[at]].to_u32())
+            out.push(ring[at].to_u32())
+            out.push(ring[next[at]].to_u32())
+            next[prev[at]] = next[at]
+            prev[next[at]] = prev[at]
+            left -= 1
+            tried = 0
+            at = next[next[at]]
+        } else {
+            at = next[at]
+            tried += 1
+        }
+    }
+    out.push(ring[prev[at]].to_u32())
+    out.push(ring[at].to_u32())
+    out.push(ring[next[at]].to_u32())
+}
+
+/// How far each corner of an outline may move inwards by up to `want` before it meets another side.
+priv fn room(contours: Vec<Vec<P2>>, at: u64, ways: Vec<P2>, want: f64) -> Vec<f64> {
+    let c = contours[at]
+    let n = c.len()
+    let out: Vec<f64> = Vec.filled(n, want)
+    for i in 0..n {
+        let p = c[i]
+        let d = ways[i]
+        for k in 0..contours.len() {
+            let o = contours[k]
+            for j in 0..o.len() {
+                if k == at && (j == i || (j + 1) % n == i) { continue }
+                let a = o[j]
+                let b = o[(j + 1) % o.len()]
+                // Where the way in crosses this side.
+                let ex = b.x - a.x
+                let ey = b.y - a.y
+                let det = d.x * ey - d.y * ex
+                if det.abs() < 1e-300 { continue }
+                let t = ((a.x - p.x) * ey - (a.y - p.y) * ex) / det
+                let s = ((a.x - p.x) * d.y - (a.y - p.y) * d.x) / det
+                if t > 1e-9 && t < 2.2 * out[i] && s >= 0.0 && s <= 1.0 { out[i] = std.f64.min(out[i], t / 2.2) }
+            }
+        }
+    }
+    // Neighbors keep to similar depths, so the edge stays even.
+    for _ in 0..2u64 {
+        let last = out.clone()
+        for i in 0..n { out[i] = std.f64.min(last[i], (last[(i + n - 1) % n] + last[i] + last[(i + 1) % n]) / 3.0) }
+    }
+    out
+}
+
+/// Gives clean outlines depth, half to the front and half to the back, with round edges `bevel` wide in
+/// `steps` steps.
+pub fn extruded(contours: Vec<Vec<P2>>, depth: f32, bevel: f32, steps: u64) -> Mesh {
+    let m = Mesh.new()
+    let half = depth / 2.0
+    let b = std.f32.max(0.0, std.f32.min(bevel, half * 0.999))
+    let round = b > depth * 1e-5
+    let caps: Vec<Vec<P2>> = []
+    // The front is the first part, so its points come first.
+    let insets: Vec<Vec<f64>> = []
+    let all_ways: Vec<Vec<P2>> = []
+    for k in 0..contours.len() {
+        let c = contours[k]
+        let n = c.len()
+        let ways: Vec<P2> = []
+        for i in 0..n {
+            let p = side_normal(c[(i + n - 1) % n], c[i])
+            let q = side_normal(c[i], c[(i + 1) % n])
+            let s = 1.0 + p.x * q.x + p.y * q.y
+            // Sharp corners would move far.
+            let f = 1.0 / std.f64.max(s, 0.35)
+            ways.push(P2 { x: 0.0 - (p.x + q.x) * f, y: 0.0 - (p.y + q.y) * f })
+        }
+        let far = if round { room(contours, k, ways, b.to_f64()) } else { Vec.filled(n, 0.0) }
+        let cap: Vec<P2> = []
+        for i in 0..n { cap.push(P2 { x: c[i].x + ways[i].x * far[i], y: c[i].y + ways[i].y * far[i] }) }
+        caps.push(cap)
+        insets.push(far)
+        all_ways.push(ways)
+    }
+    let faces: Vec<u32> = []
+    fill_outline(caps, mut faces)
+    for side in 0..2u64 {
+        let base = m.places.len().to_u32()
+        let z = if side == 0 { half } else { 0.0 - half }
+        for c in caps { for p in c { let _ = m.point(v3(p.x.to_f32(), p.y.to_f32(), z), v3(0.0, 0.0, if side == 0 { 1.0 } else { -1.0 }), 0.0, 0.0) } }
+        for i in 0..faces.len() / 3 {
+            if side == 0 { m.triangle(base + faces[i * 3], base + faces[i * 3 + 1], base + faces[i * 3 + 2]) } else { m.triangle(base + faces[i * 3], base + faces[i * 3 + 2], base + faces[i * 3 + 1]) }
+        }
+        if side == 0 { m.close(0) }
+    }
+    // Rings from the front to the back: how far in, how far back, and how much the normal points out.
+    let rings: Vec<[f32; 4]> = []
+    if round {
+        for back in 0..2u64 {
+            for i in 0..steps + 1 {
+                let a = (i + back * steps).to_f32() / steps.to_f32() * std.f32.HALF_PI
+                let z = if back == 0 { half - b + b * a.cos() } else { b - half + b * a.cos() }
+                rings.push([1.0 - a.sin(), z, a.sin(), a.cos()])
+            }
+        }
+    } else {
+        rings.push([0.0, half, 1.0, 0.0])
+        rings.push([0.0, 0.0 - half, 1.0, 0.0])
+    }
+    for k in 0..contours.len() {
+        let c = contours[k]
+        let n = c.len()
+        for i in 0..n {
+            // One side of the outline, with normals that go round where it is a curve.
+            let j = (i + 1) % n
+            let own = side_normal(c[i], c[j])
+            let before = side_normal(c[(i + n - 1) % n], c[i])
+            let after = side_normal(c[j], c[(j + 1) % n])
+            let from = smooth(own, before)
+            let to = smooth(own, after)
+            let base = m.places.len().to_u32()
+            for r in rings {
+                for e in 0..2u64 {
+                    let q = if e == 0 { i } else { j }
+                    let normal = if e == 0 { from } else { to }
+                    let f = insets[k][q] * r[0].to_f64()
+                    let _ = m.point(v3((c[q].x + all_ways[k][q].x * f).to_f32(), (c[q].y + all_ways[k][q].y * f).to_f32(), r[1]), v3(normal.x * r[2], normal.y * r[2], r[3]), 0.0, 0.0)
+                }
+            }
+            for r in 0..rings.len().to_u32() - 1 {
+                let a = base + r * 2
+                m.triangle(a, a + 2, a + 3)
+                m.triangle(a, a + 3, a + 1)
+            }
+        }
+    }
+    m.close(1)
+    m.spread()
+    m
+}
+
+/// The direction out of a side whose inside is on its left.
+priv fn side_normal(a: P2, b: P2) -> P2 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let n = std.f64.max((dx * dx + dy * dy).sqrt(), 1e-300)
+    P2 { x: dy / n, y: 0.0 - dx / n }
+}
+
+/// The normal where two sides meet: between theirs on a curve, and the side's own at a corner.
+priv fn smooth(own: P2, other: P2) -> V3 {
+    if own.x * other.x + own.y * other.y < 0.8 { return v3(own.x.to_f32(), own.y.to_f32(), 0.0) }
+    v3((own.x + other.x).to_f32(), (own.y + other.y).to_f32(), 0.0).unit()
+}

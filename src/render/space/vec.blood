@@ -1,0 +1,145 @@
+/// Places, directions and maps in three dimensions. x goes right, y up, and z towards the viewer.
+namespace mf.space
+
+@derive(Copy, Eq)
+pub struct V3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@inline
+fn v3(x: f32, y: f32, z: f32) -> V3 { V3 { x, y, z } }
+
+@inline
+fn V3.add(a: V3, b: V3) -> V3 { V3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline
+fn V3.sub(a: V3, b: V3) -> V3 { V3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline
+fn V3.mul(a: V3, k: f32) -> V3 { V3 { x: a.x * k, y: a.y * k, z: a.z * k } }
+@inline
+fn V3.times(a: V3, b: V3) -> V3 { V3 { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline
+fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline
+fn V3.cross(a: V3, b: V3) -> V3 { V3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline
+fn V3.length(a: V3) -> f32 { a.dot(a).sqrt() }
+@inline
+fn V3.mix(a: V3, b: V3, k: f32) -> V3 { V3 { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k, z: a.z + (b.z - a.z) * k } }
+@inline
+fn V3.top(a: V3) -> f32 { std.f32.max(a.x, std.f32.max(a.y, a.z)) }
+
+/// The direction, or `other` for a vector with no length.
+@inline
+fn V3.unit(a: V3, other: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }) -> V3 {
+    let n = a.dot(a)
+    if n > 1e-30 && n < 1e30 { a.mul(1.0 / n.sqrt()) } else { other }
+}
+
+fn V3.is_finite(a: V3) -> bool { a.x.is_finite() && a.y.is_finite() && a.z.is_finite() }
+
+/// Two directions square to `d` and to each other.
+fn V3.frame(d: V3) -> (V3, V3) {
+    let up = if d.y.abs() < 0.95 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let u = up.cross(d).unit()
+    (u, d.cross(u))
+}
+
+/// Three columns and a place to move to.
+@derive(Copy, Eq)
+pub struct Map3 {
+    pub x: V3
+    pub y: V3
+    pub z: V3
+    pub at: V3
+}
+
+const SAME: Map3 = Map3 { x: V3 { x: 1.0, y: 0.0, z: 0.0 }, y: V3 { x: 0.0, y: 1.0, z: 0.0 }, z: V3 { x: 0.0, y: 0.0, z: 1.0 }, at: V3 { x: 0.0, y: 0.0, z: 0.0 } }
+
+/// A direction: turned and scaled, not moved.
+@inline
+fn Map3.turned(m: Map3, v: V3) -> V3 { m.x.mul(v.x).add(m.y.mul(v.y)).add(m.z.mul(v.z)) }
+@inline
+fn Map3.map(m: Map3, v: V3) -> V3 { m.turned(v).add(m.at) }
+
+/// `n` first, then `m`.
+fn Map3.after(m: Map3, n: Map3) -> Map3 { Map3 { x: m.turned(n.x), y: m.turned(n.y), z: m.turned(n.z), at: m.map(n.at) } }
+
+fn Map3.size(m: Map3) -> f32 { m.x.cross(m.y).dot(m.z) }
+
+/// The map for normals, up to their length: it keeps them square to what `m` turns and stretches.
+fn Map3.for_normals(m: Map3) -> Map3 {
+    let k: f32 = if m.size() < 0.0 { -1.0 } else { 1.0 }
+    Map3 { x: m.y.cross(m.z).mul(k), y: m.z.cross(m.x).mul(k), z: m.x.cross(m.y).mul(k), at: v3(0.0, 0.0, 0.0) }
+}
+
+/// The way back, or None for a flat map.
+fn Map3.inverse(m: Map3) -> Option<Map3> {
+    let d = m.size()
+    if !(d.abs() > 1e-30) || !d.is_finite() { return .None }
+    let a = m.y.cross(m.z).mul(1.0 / d)
+    let b = m.z.cross(m.x).mul(1.0 / d)
+    let c = m.x.cross(m.y).mul(1.0 / d)
+    let out = Map3 { x: v3(a.x, b.x, c.x), y: v3(a.y, b.y, c.y), z: v3(a.z, b.z, c.z), at: v3(0.0, 0.0, 0.0) }
+    out.at = out.turned(m.at).mul(-1.0)
+    .Some(out)
+}
+
+/// A turn as glTF writes it.
+@derive(Copy)
+struct Quat { x: f32, y: f32, z: f32, w: f32 }
+
+fn Quat.unit(q: Quat) -> Quat {
+    let n = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+    if !(n > 1e-20) || !n.is_finite() { return Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 } }
+    let k = 1.0 / n.sqrt()
+    Quat { x: q.x * k, y: q.y * k, z: q.z * k, w: q.w * k }
+}
+
+/// The shorter way from one turn to another.
+fn Quat.towards(a: Quat, b: Quat, k: f32) -> Quat {
+    let c = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let s: f32 = if c < 0.0 { -1.0 } else { 1.0 }
+    c = std.f32.min(c.abs(), 1.0)
+    let p = 1.0 - k
+    let q = k
+    if c < 0.9995 {
+        let angle = c.acos()
+        let over = 1.0 / angle.sin()
+        p = (angle * (1.0 - k)).sin() * over
+        q = (angle * k).sin() * over
+    }
+    q *= s
+    Quat { x: a.x * p + b.x * q, y: a.y * p + b.y * q, z: a.z * p + b.z * q, w: a.w * p + b.w * q }.unit()
+}
+
+/// Scales, then turns, then moves.
+fn placed(at: V3, q: Quat, size: V3) -> Map3 {
+    let x = v3(1.0 - 2.0 * (q.y * q.y + q.z * q.z), 2.0 * (q.x * q.y + q.w * q.z), 2.0 * (q.x * q.z - q.w * q.y))
+    let y = v3(2.0 * (q.x * q.y - q.w * q.z), 1.0 - 2.0 * (q.x * q.x + q.z * q.z), 2.0 * (q.y * q.z + q.w * q.x))
+    let z = v3(2.0 * (q.x * q.z + q.w * q.y), 2.0 * (q.y * q.z - q.w * q.x), 1.0 - 2.0 * (q.x * q.x + q.y * q.y))
+    Map3 { x: x.mul(size.x), y: y.mul(size.y), z: z.mul(size.z), at }
+}
+
+/// A box around places.
+@derive(Copy)
+pub struct Box3 {
+    pub lo: V3
+    pub hi: V3
+}
+
+fn Box3.none() -> Box3 {
+    let far = std.f32.INFINITY
+    Box3 { lo: v3(far, far, far), hi: v3(-far, -far, -far) }
+}
+pub fn Box3.size(b: Box3) -> V3 { b.hi.sub(b.lo) }
+fn Box3.is_none(b: Box3) -> bool { !(b.lo.x <= b.hi.x) }
+@inline
+fn Box3.with(b: Box3, p: V3) -> Box3 {
+    Box3 {
+        lo: v3(std.f32.min(b.lo.x, p.x), std.f32.min(b.lo.y, p.y), std.f32.min(b.lo.z, p.z))
+        hi: v3(std.f32.max(b.hi.x, p.x), std.f32.max(b.hi.y, p.y), std.f32.max(b.hi.z, p.z))
+    }
+}
+fn Box3.middle(b: Box3) -> V3 { b.lo.add(b.hi).mul(0.5) }

@@ -78,5 +78,5 @@ end)
 
 mf.scene({duration = 3.5, name = 'cloth', transition = 'heat', background = 'twill'}, function(s)
   s:shader('twill', {w = 760, h = 760, gap = 9, warp = '#efe6d2', weft = '#e3d6ba', sway = 0, rotation = -6, shadow = true, at = 0.2})
-  s:hero('Woven', {size = 165, rotation = -6, color = 'accent2', at = 0.6, enter = 'fade', effects = {{type = 'bleed', wet = 0.12}}})
+  s:hero('Woven', {size = 165, rotation = -6, color = 'ink', at = 0.6, enter = 'fade', effects = {{type = 'bleed', wet = 0.12}}})
 end)
