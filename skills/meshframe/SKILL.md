@@ -123,6 +123,7 @@ What there is to combine, all in [Effect chains](references/scenes.md#effect-cha
 - **Maps and trails**: `displace` and `relief` take a `map` drawn with elements, for water, thick glass, or pressed type; `trail` shows where a thing was.
 - **Your own**: `mf.effect` names a chain with options, and `mf.transition` a transition. Make two or three for the
   video and bring them back with other settings. That is what makes it one piece and not a sampler.
+- **Your own pixels**: `mf.shader` writes an effect, a transition or a background as a few lines of shader code, for a material that no chain makes.
 - **Any level**: a shape in a drawing (`g:effects`, `g:blend`), an element, a group, a scene, the whole video.
 - **Transitions** beyond a cut: `ripple`, `glass`, `liquid`, `twist`, `torn`, `dots`, `blinds`, `clock`, and others.
 

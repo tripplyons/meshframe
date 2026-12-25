@@ -12,7 +12,7 @@ Unknown names and options are errors that list the valid ones.
 ## Contents
 
 [Project and theme](#project-and-theme) · [Scenes](#scenes) · [Options of every element](#options-of-every-element) ·
-[Mattes](#mattes) · [Effect chains](#effect-chains) · [Adjustments](#adjustments) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) · [Data](#data) ·
+[Mattes](#mattes) · [Effect chains](#effect-chains) · [Shaders](#shaders) · [Adjustments](#adjustments) · [Text](#text) · [Shapes and drawing](#shapes-and-drawing) · [Pictures](#pictures) · [Data](#data) ·
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
@@ -261,6 +261,98 @@ end)
 Things to know: `t` is the project's time, so add `s.start`. On a full frame, `outline`, `extrude`, and whatever goes
 `behind` have nothing to show, since they need clear space around the shape. In a drawing, wrap the shape
 alone. Put shadows last. Edges of a full frame are repeated when it bends.
+
+## Shaders
+
+When no chain makes what you want, write the effect. `mf.shader(name, settings, body)` declares one, and from then on
+its name works like a built-in one. What the body reads makes it one of three things:
+
+| It reads | It is | Use it as |
+| --- | --- | --- |
+| `src(p)` | an effect | `effects = {{type = 'name', ...}}` on elements, groups, scenes, `s:adjust`, `g:effects`, `mf.look` and `mf.clip`, in branches, with `mix` and `blend`, and in `mf.effect` |
+| `from(p)`, `to(p)` | a transition | `transition = {'name', ...}` of a scene |
+| neither | a picture | `background = {'name', ...}`, `s:shader('name', {w =, h =, ...})`, `g:shader('name', x, y, w, h, {...})`; as an effect it takes the place of the element |
+
+```lua
+-- An effect: the ink runs along noise. It draws past the letters, so it says how far.
+mf.shader('ink', {amount = 0.5, tint = 'accent', margin = function(o) return 60 * o.amount end}, [[
+  float4 pixel(float2 p) {
+    float2 pull = (float2(fbm(p / 40), fbm(p / 40 + 90)) - 0.5) * 120 * amount;
+    float4 c = src(p + pull);
+    return mix(c, tint * c.a, 0.5);
+  }
+]])
+-- A transition: u goes from 0 to 1. duration, ease, sound and gain here are what it has when a scene does not say.
+mf.shader('burn', {duration = 1, ease = 'linear', edge = '#ffb030'}, [[
+  float4 pixel(float2 p) {
+    float d = fbm(p / 160) - lerp01(u);
+    float4 c = d > 0 ? from(p) : to(p);
+    return over(edge * exp(-abs(d) * 60) * step(0.001, u), c);
+  }
+  float lerp01(float x) { return 0.1 + 0.8 * x; }
+]])
+-- A picture: woven bands.
+mf.shader('weave', {gap = 40, a = 'accent2', b = 'accent3'}, [[
+  float4 pixel(float2 p) {
+    float2 f = fract(p / gap) - 0.5, i = floor(p / gap);
+    bool up = mod(i.x + i.y, 2) < 1;
+    float4 c = up ? a : b;
+    return float4(c.rgb * (1 - 1.1 * pow(abs(up ? f.x : f.y), 2.0)), 1);
+  }
+]])
+mf.scene({duration = 3, background = {'weave', gap = 60}}, function(s)
+  s:hero('Tide', {effects = {{type = 'ink', amount = function() return 0.5 * exp(-2 * (t - s.start)) end}}})
+  s:shader('weave', {w = 300, h = 300, x = 600, gap = 12, rotation = 8, enter = 'pop'})
+end)
+mf.scene({duration = 3, transition = {'burn', edge = 'accent'}}, function(s)
+  s:draw(function(g) g:shader('weave', 60, 60, 400, 200, {gap = 20}) end)
+end)
+```
+
+**Settings** are numbers, colors (also names of the theme) and points `{x, y}`. The table says what each is when a use
+does not. In a use, each can be a function of the time that returns the same kind; a transition's settings can be
+functions of `u`. In the body they are a `float`, a `float4` and a `float2`. A name that is not there, or a value of
+another kind, is an error. When a setting has the name of an option of elements, such as `scale`, give it to `s:shader` in `settings = {scale = 2}`.
+
+**`margin`** is how many pixels a shader draws past the edges of its element, 0 unless given: a number, or a function of
+the settings. Without enough of it, what lies outside is cut off. A use can also give it.
+
+**Places** are pixels of the project from the top left of what the shader is on, so it looks the same at any
+size of export. `size` is the size of that: the element's box, or the frame for a group, a scene and `s:adjust`.
+
+**Colors** are multiplied by their alpha, those that come in and the one that goes out: half-clear white is
+`float4(0.5)`. `straight(c)` undoes that and `premul(c)` does it.
+
+| In the body | |
+| --- | --- |
+| `src(p)` | The picture at any point, smooth between pixels, and clear outside |
+| `srcEdge(p)` | The same, but the edge goes on outside |
+| `srcSoft(p, r)` | The mean of 32 points within `r`: a cheap blur |
+| `from(p)`, `to(p)`, `u` | Both scenes of a transition, and how far it is |
+| `map(p)` | What `map = function(m) ... end` of the effect draws, as for `displace`; not in `g:effects` and `mf.look` |
+| `time`, `since`, `size`, `px` | Seconds of the project, seconds since the clip came, the size, and one pixel of the output |
+| `hash(p)`, `hash2(p)` | Random numbers from 0 to 1, for a `float`, `float2` or `float3` (`hash2`: `float2`) |
+| `noise(p)`, `fbm(p, octaves = 5)` | Smooth noise from 0 to 1, one unit in size, and layers of it; `p` is a `float2` or `float3` |
+| `rotate(p, angle)` | Turns around `(0, 0)`, in radians |
+| `sdCircle(p, r)`, `sdBox(p, half, round = 0)`, `sdLine(p, a, b)` | Distance to a shape around `(0, 0)`, below 0 inside |
+| `smin(a, b, k)`, `fill(d)` | Joins two distances softly; turns a distance into 0 to 1 with a clean edge |
+| `luma(c)`, `over(top, under)`, `straight(c)`, `premul(c)` | Colors |
+| `palette(t, a, b, c, d)` | `a + b * cos(2 pi (c * t + d))` |
+| `PI`, `TAU` | |
+
+**Language.** The body is Metal's: `float2`, `float4`, `sin`, `mix`, `smoothstep`, and functions of your own in any order.
+GLSL works too: `vec2`, `mat2`, `fract`, `mod`, `atan(y, x)`, `const` and `#define`. So do Shadertoy's
+`mainImage` with `iTime`, `iResolution` and `texture(iChannel0, uv)` (`iChannel1` is the map), and `transition(vec2 uv)` with
+`getFromColor`, `getToColor` and `progress` from gl-transitions.com. As there, `y` then goes up, and `iTime` is `since`. What cannot work is an error that says
+what to do instead: `dFdx` and `fwidth` (use `px`), `discard`, `uniform`, buffers, and functions that call themselves.
+`==` between vectors needs `all(a == b)`.
+
+**Mistakes** come from `build` with the line of the script, also for shaders that nothing uses. A loop of more than 200000
+rounds, or a frame that takes over 15 seconds, stops the shader with an error, and its picture stays as it was. Shaders need a Mac's GPU,
+for `frame` and `build` too; without one there is an error and they change nothing.
+
+A shader looks random but must not be: with `hash` and `time`, a frame is the same each time it is drawn.
+`examples/shaders.lua` in the repository has ink that runs along fibres, a transition through heat, and a cloth.
 
 ## Adjustments
 
@@ -583,7 +675,7 @@ Icons: `check` `x` `plus` `minus` `play` `pause` `right` `left` `up` `down` `sta
 `background = 'halftone'`, a list to layer them, or `s:background('stripes', {colors = {'accent', 'bg'},
 speed = 0.5, strength = 0.8})`. Flat and graphic: `solid` (default), `halftone`, `stripes`, `dots`, `grid`,
 `waves`. Atmospheric, and quick to look generic: `gradient`, `aurora`, `spotlight`, `horizon`,
-`stars`, `rays`, `particles`, `tunnel`.
+`stars`, `rays`, `particles`, `tunnel`. Your own is a [shader](#shaders) that draws a picture.
 
 ## Music
 
