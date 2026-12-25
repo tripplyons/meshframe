@@ -1,0 +1,6 @@
+#include "config.h"
+#include "src/hb-face.cc"
+#include "src/hb-face-builder.cc"
+#include "src/hb-ot-face.cc"
+#include "src/hb-ot-var.cc"
+#include "src/hb-font.cc"
