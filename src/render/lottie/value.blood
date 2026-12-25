@@ -1,0 +1,192 @@
+/// Animated values of Lottie files.
+namespace mf.render
+
+/// The value from one time until the next key's, and how it gets there.
+struct LottieKey {
+    /// In frames.
+    t: f64
+    v: Vec<f64>
+    /// What it moves to, when the file says so instead of the next key. Empty otherwise.
+    end: Vec<f64> = []
+    hold: bool = false
+    /// The curve's control points, for each number or once for all.
+    ox: Vec<f64> = []
+    oy: Vec<f64> = []
+    ix: Vec<f64> = []
+    iy: Vec<f64> = []
+    /// For positions, where the way leaves this key and comes to the next, measured from each.
+    leave: Vec<f64> = []
+    come: Vec<f64> = []
+    /// For paths, whether it is closed.
+    closed: bool = false
+}
+
+/// Numbers that may change with time. One key stands for numbers that do not.
+struct LottieValue { keys: Vec<LottieKey> = [] }
+
+fn lottie_constant(v: Vec<f64>) -> LottieValue { LottieValue { keys: [LottieKey { t: 0.0, v: v.clone() }] } }
+
+/// The key that holds at a time: the last one that starts by then, or the first.
+fn LottieValue.key_at(p: LottieValue, t: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.keys.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if p.keys[mid].t <= t { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// How far a number is from one key to the next, after easing.
+priv fn LottieKey.eased(k: LottieKey, share: f64, i: u64) -> f64 {
+    if k.ox.is_empty() || k.oy.is_empty() || k.ix.is_empty() || k.iy.is_empty() { return share }
+    let ox = k.ox[std.num.min(i, k.ox.len() - 1)]
+    let oy = k.oy[std.num.min(i, k.oy.len() - 1)]
+    let ix = k.ix[std.num.min(i, k.ix.len() - 1)]
+    let iy = k.iy[std.num.min(i, k.iy.len() - 1)]
+    if ox == oy && ix == iy { return share }
+    mf.core.cubic_bezier(share, mf.core.clamp(ox, 0.0, 1.0).to_f32(), oy.to_f32(), mf.core.clamp(ix, 0.0, 1.0).to_f32(), iy.to_f32())
+}
+
+/// Pieces that the way between two positions is measured in.
+priv const WAY_STEPS: u64 = 150
+
+/// The point a share of the length along a curve from a to b.
+priv fn along_way(a: Vec<f64>, b: Vec<f64>, leave: Vec<f64>, come: Vec<f64>, share: f64) -> Vec<f64> {
+    let from = PathPoint { x: a[0], y: a[1] }
+    let to = PathPoint { x: b[0], y: b[1] }
+    let c1 = PathPoint { x: a[0] + leave[0], y: a[1] + leave[1] }
+    let c2 = PathPoint { x: b[0] + come[0], y: b[1] + come[1] }
+    let points: Vec<PathPoint> = Vec.with_capacity(WAY_STEPS + 1)
+    let total: f64 = 0.0
+    for i in 0..WAY_STEPS + 1 {
+        let q = cubic_point(from, c1, c2, to, i.to_f64() / WAY_STEPS.to_f64())
+        if i > 0 { total += dist(points[i - 1], q) }
+        points.push(q)
+    }
+    let left = total * share
+    let at = to
+    if left <= 0.0 || total <= 0.0 {
+        // An easing that overshoots goes straight on.
+        let d = dist(points[0], points[1])
+        at = if d > 0.0 { mix_points(points[0], points[1], left / d) } else { from }
+    } else {
+        for i in 0..WAY_STEPS {
+            let d = dist(points[i], points[i + 1])
+            if (left <= d || i + 1 == WAY_STEPS) && d > 0.0 {
+                at = mix_points(points[i], points[i + 1], left / d)
+                break
+            }
+            left -= d
+        }
+    }
+    let out: Vec<f64> = [at.x, at.y]
+    for i in 2..std.num.min(a.len(), b.len()) { out.push(a[i] + (b[i] - a[i]) * share) }
+    out
+}
+
+priv fn cubic_point(a: PathPoint, b: PathPoint, c: PathPoint, d: PathPoint, t: f64) -> PathPoint {
+    let u = 1.0 - t
+    PathPoint {
+        x: u * u * u * a.x + 3.0 * u * u * t * b.x + 3.0 * u * t * t * c.x + t * t * t * d.x
+        y: u * u * u * a.y + 3.0 * u * u * t * b.y + 3.0 * u * t * t * c.y + t * t * t * d.y
+    }
+}
+
+/// The numbers at a time, in frames.
+fn LottieValue.at(p: LottieValue, t: f64) -> Vec<f64> {
+    if p.keys.is_empty() { return [] }
+    let i = p.key_at(t)
+    let k = p.keys[i]
+    if i + 1 == p.keys.len() || t <= k.t || k.hold { return k.v.clone() }
+    let next = p.keys[i + 1]
+    let to: view Vec<f64> = if k.end.is_empty() { next.v } else { k.end }
+    // Paths with different numbers of points cannot be mixed, so the first one stays.
+    if to.len() != k.v.len() && (k.v.len() > 4 || to.is_empty()) { return k.v.clone() }
+    let share = (t - k.t) / (next.t - k.t)
+    if k.leave.len() >= 2 && k.come.len() >= 2 && k.v.len() >= 2 && to.len() >= 2 { return along_way(k.v, to, k.leave, k.come, k.eased(share, 0)) }
+    let same = k.ox.len() <= 1
+    let first = if same { k.eased(share, 0) } else { 0.0 }
+    let out: Vec<f64> = Vec.with_capacity(k.v.len())
+    for j in 0..std.num.min(k.v.len(), to.len()) {
+        let u = if same { first } else { k.eased(share, j) }
+        out.push(k.v[j] + (to[j] - k.v[j]) * u)
+    }
+    out
+}
+
+/// One number at a time, or `fallback` where the file has none.
+fn LottieValue.num(p: LottieValue, t: f64, fallback: f64) -> f64 {
+    let v = p.at(t)
+    if v.is_empty() { fallback } else { v[0] }
+}
+
+fn LottieValue.point(p: LottieValue, t: f64) -> PathPoint {
+    let v = p.at(t)
+    PathPoint { x: if v.len() > 0 { v[0] } else { 0.0 }, y: if v.len() > 1 { v[1] } else { 0.0 } }
+}
+
+fn LottieValue.color(p: LottieValue, t: f64) -> mf.core.Color { color_among(p.at(t), 0) }
+
+/// Three numbers as a color. Old files count to 255.
+priv fn color_among(v: Vec<f64>, i: u64) -> mf.core.Color {
+    if v.len() < i + 3 { return mf.core.Color.gray(0.0) }
+    let k = if v[i] > 2.0 || v[i + 1] > 2.0 || v[i + 2] > 2.0 { 255.0 } else { 1.0 }
+
+    mf.core.Color { r: mf.core.clamp(v[i] / k, 0.0, 1.0).to_f32(), g: mf.core.clamp(v[i + 1] / k, 0.0, 1.0).to_f32(), b: mf.core.clamp(v[i + 2] / k, 0.0, 1.0).to_f32(), a: 1.0 }
+}
+
+/// Whether anything but zeros is ever in it, from the number `from` on.
+fn LottieValue.moves_from_zero(p: LottieValue, from: u64) -> bool {
+    for k in p.keys { for i in from..k.v.len() { if k.v[i].abs() > 1e-9 { return true } } }
+    false
+}
+
+/// When something changes. Between two of these times that `moving` does not cover, a picture stays as it is.
+struct LottieTimes {
+    /// Times at which something may jump.
+    jumps: Vec<f64> = []
+    moving: Vec<(f64, f64)> = []
+}
+
+fn LottieTimes.add(mut m: LottieTimes, p: LottieValue) {
+    for i in 1..p.keys.len() {
+        let a = p.keys[i - 1]
+        let b = p.keys[i]
+        let still = a.end.is_empty() && a.v == b.v && a.leave.is_empty()
+        if a.hold || still { if a.v != b.v || a.closed != b.closed { m.jumps.push(b.t) } } else { m.moving.push((a.t, b.t)) }
+    }
+}
+
+/// Sorts the times and joins those that overlap.
+fn LottieTimes.settle(mut m: LottieTimes) {
+    m.jumps.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    m.jumps.dedup()
+    m.moving.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out: Vec<(f64, f64)> = []
+    for s in m.moving {
+        let n = out.len()
+        if n > 0 && s.0 <= out[n - 1].1 { out[n - 1].1 = std.f64.max(out[n - 1].1, s.1) } else { out.push(s) }
+    }
+    m.moving = out
+}
+
+/// The time around `t` in which nothing changes, from its start up to its end. Both are `t` while
+/// something moves.
+fn LottieTimes.still(m: LottieTimes, t: f64) -> (f64, f64) {
+    let from = -std.f64.INFINITY
+    let to = std.f64.INFINITY
+    for j in m.jumps { if j <= t { from = j } else {
+        to = j
+        break
+    } }
+    for s in m.moving {
+        if s.0 > t {
+            to = std.f64.min(to, s.0)
+            break
+        }
+        if t < s.1 { return (t, t) }
+        from = std.f64.max(from, s.1)
+    }
+    (from, to)
+}

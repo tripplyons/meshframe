@@ -1,0 +1,397 @@
+/// What the shapes of a Lottie layer are at one time: outlines, and the paints that fill and stroke them.
+namespace mf.render
+
+/// What a script changes in a layer or a shape, with what it takes over from those around it.
+@derive(Copy)
+struct LottieLook {
+    /// Of this one alone.
+    opacity: f64 = 1.0
+    fill: Option<mf.core.Color> = .None
+    stroke: Option<mf.core.Color> = .None
+    width: Option<f64> = .None
+    fill_opacity: f64 = 1.0
+}
+
+/// The look of a part inside one with this look.
+fn LottieLook.within(l: LottieLook, look: [f64], part: u64) -> LottieLook {
+    let out = LottieLook { opacity: 1.0, fill: l.fill, stroke: l.stroke, width: l.width, fill_opacity: l.fill_opacity }
+    if part == 0 || look.len() <= 4 { return out }
+    let own = look_of(look, part.to_i64())
+    out.opacity = own.opacity
+    out.fill_opacity *= own.fill_opacity
+    if own.fill.is_some() { out.fill = own.fill }
+    if own.stroke.is_some() { out.stroke = own.stroke }
+    if own.width.is_some() { out.width = own.width }
+    out
+}
+
+/// A fill or a stroke of the outlines from `first` up to `end`.
+struct LottiePaint {
+    first: u64
+    end: u64
+    stroke: bool
+    /// From the paint's own space, which its width and gradient are in, to that of the outlines.
+    map: Affine = Affine {}
+    paint: SvgPaint
+    width: f64 = 0.0
+    opacity: f64
+    rule: str = "nonzero"
+    cap: str = "butt"
+    join: str = "miter"
+    limit: f64 = 4.0
+    dash: Vec<f64> = []
+    dash_offset: f64 = 0.0
+    blend: Blend = .Normal
+    /// Groups that show through as one, from the innermost: the number and the opacity of each.
+    veils: Vec<(u64, f64)> = []
+}
+
+/// The outlines and paints of a layer. The first paint lies on top.
+struct LottieScene {
+    outlines: Vec<Vec<BendPath>> = []
+    paints: Vec<LottiePaint> = []
+    veils: u64 = 0
+    /// Points and paints made in all, which copies of copies let grow fast.
+    made: u64 = 0
+}
+
+/// The most of them in one layer.
+priv const SCENE_LIMIT: u64 = 1000000
+
+fn LottieScene.spend(mut s: LottieScene, n: u64) fails { PathError } {
+    s.made += n
+    if s.made > SCENE_LIMIT { fail path_error("a Lottie layer has too many shapes") }
+}
+
+/// The turn that a layer gets from the way it moves along, in degrees.
+fn LottieMove.heading(m: LottieMove, t: f64) -> f64 {
+    let n = m.place.keys.len()
+    if n < 2 || m.place_y.is_some() { return 0.0 }
+    let a = t
+    let b = t - 0.01
+    if t <= m.place.keys[0].t {
+        b = m.place.keys[0].t
+        a = b + 0.01
+    } else if t >= m.place.keys[n - 1].t {
+        a = m.place.keys[n - 1].t
+        b = a - 0.05
+    }
+    let p = m.place.point(a)
+    let q = m.place.point(b)
+    if dist(p, q) < 1e-9 { return 0.0 }
+    std.f64.atan2(p.y - q.y, p.x - q.x) * 180.0 / std.f64.PI
+}
+
+priv fn turn_map(degrees: f64) -> Affine {
+    let a = degrees * std.f64.PI / 180.0
+    Affine { a: a.cos(), b: a.sin(), c: 0.0 - a.sin(), d: a.cos() }
+}
+
+/// The map of a move, or of `copy` of them one after another, as a repeater has them.
+fn LottieMove.map(m: LottieMove, t: f64, follows: bool = false, copy: Option<f64> = .None) -> Affine {
+    let times = copy ?? 1.0
+    let middle = m.middle.point(t)
+    let place = m.place.point(t)
+    if m.place_y is .Some(y) { place.y = y.num(t, 0.0) }
+    let size = m.size.at(t)
+    let scale: [f64; 2] = [1.0, 1.0]
+    for i in 0..2u64 {
+        if i < size.len() { scale[i] = size[i] / 100.0 }
+        if times != 1.0 {
+            // A share of a mirroring has no meaning, so only whole copies turn over.
+            let odd = scale[i] < 0.0 && (times.round() % 2.0).abs() == 1.0
+            scale[i] = scale[i].abs().pow(times) * (if odd { -1.0 } else { 1.0 })
+        }
+    }
+    let turn = m.turn.num(t, 0.0)
+    let facing = m.facing.at(t)
+    if facing.len() > 2 { turn += facing[2] }
+    if follows { turn += m.heading(t) }
+    // Copies move away from where they are, and others to a place.
+    let from = if copy.is_some() { middle } else { PathPoint { x: 0.0, y: 0.0 } }
+    let out = affine_mul(Affine { e: place.x * times + from.x, f: place.y * times + from.y }, turn_map(turn * times))
+    let skew = m.skew.num(t, 0.0)
+    if skew != 0.0 {
+        let axis = m.skew_axis.num(t, 0.0)
+        let k = mf.core.clamp(skew, -89.9, 89.9) * std.f64.PI / 180.0
+        out = affine_mul(out, affine_mul(turn_map(0.0 - axis), affine_mul(Affine { c: 0.0 - k.tan() }, turn_map(axis))))
+    }
+    out = affine_mul(out, Affine { a: scale[0], d: scale[1] })
+    affine_mul(out, Affine { e: 0.0 - middle.x, f: 0.0 - middle.y })
+}
+
+priv fn percent(v: LottieValue, t: f64) -> f64 { mf.core.clamp(v.num(t, 100.0) / 100.0, 0.0, 1.0) }
+
+/// The shape that an entry draws, if it is one that does.
+priv fn LottieItem.outline(o: LottieItem, t: f64) -> Option<BendPath> {
+    let made = match o.kind {
+        .Rect => {
+            let size = o.v[1].point(t)
+            bend_rect(o.v[0].point(t), size.x, size.y, o.v[2].num(t, 0.0))
+        }
+        .Ellipse => {
+            let size = o.v[1].point(t)
+            bend_ellipse(o.v[0].point(t), size.x, size.y)
+        }
+        .Star => {
+            let inner: Option<(f64, f64)> = if o.mode == 2 { .None } else { .Some((o.v[5].num(t, 0.0), o.v[6].num(t, 0.0) / 100.0)) }
+            bend_star(o.v[1].point(t), o.v[0].num(t, 5.0), o.v[2].num(t, 0.0), (o.v[3].num(t, 0.0), o.v[4].num(t, 0.0) / 100.0), inner)
+        }
+        .Path => {
+            let p = o.v[0]
+            if p.keys.is_empty() { return .None }
+            bend_path(p.at(t), p.keys[p.key_at(t)].closed)
+        }
+        _ => return .None
+    }
+    .Some(if o.reversed { made.reversed() } else { made })
+}
+
+/// The gradient of an entry, in its own space. Without room to run in, it is its last color.
+priv fn LottieGradient.paint(g: LottieGradient, t: f64) -> SvgPaint {
+    let v = g.stops.at(t)
+    let colors: Vec<GradientStop> = []
+    let seen: Vec<(f64, f64)> = []
+    for i in 0..g.count {
+        if i * 4 + 3 >= v.len() { break }
+        colors.push(GradientStop { at: mf.core.clamp(v[i * 4], 0.0, 1.0), color: color_among(v, i * 4 + 1) })
+    }
+    let i = g.count * 4
+    while i + 1 < v.len() {
+        seen.push((mf.core.clamp(v[i], 0.0, 1.0), mf.core.clamp(v[i + 1], 0.0, 1.0)))
+        i += 2
+    }
+    if colors.is_empty() { return SvgPaint { color: mf.core.Color { a: 0.0 } } }
+    colors.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    let stops: Vec<GradientStop> = []
+    if seen.is_empty() { stops = colors } else {
+        seen.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        // Colors and opacities have places of their own, so there is a stop at each.
+        for c in colors { stops.push(GradientStop { at: c.at, color: with_alpha(c.color, share_at(seen, c.at)) }) }
+        for q in seen { stops.push(GradientStop { at: q.0, color: with_alpha(stop_at(colors, q.0), q.1) }) }
+        stops.sort_by { a, b => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { .Equal } }
+    }
+    let last = stops[stops.len() - 1].color
+    let a = g.from.point(t)
+    let b = g.to.point(t)
+    let r = dist(a, b)
+    if stops.len() < 2 || !(r > 1e-9) { return SvgPaint { color: last } }
+    let p: [f64; 5] = [a.x, a.y, b.x, b.y, 0.0]
+    if g.radial {
+        let off = mf.core.clamp(g.light.num(t, 0.0) / 100.0, -0.99, 0.99) * r
+        let angle = std.f64.atan2(b.y - a.y, b.x - a.x) + g.light_turn.num(t, 0.0) * std.f64.PI / 180.0
+        p = [a.x, a.y, r, a.x + off * angle.cos(), a.y + off * angle.sin()]
+    }
+    SvgPaint { color: white(), gradient: .Some(Gradient { radial: g.radial, map: Affine {}, p, spread: .Pad, stops }) }
+}
+
+priv fn with_alpha(c: mf.core.Color, a: f64) -> mf.core.Color { mf.core.Color { r: c.r, g: c.g, b: c.b, a: a.to_f32() } }
+
+priv fn share_at(list: Vec<(f64, f64)>, at: f64) -> f64 {
+    for i in 0..list.len() {
+        if at <= list[i].0 {
+            if i == 0 || list[i].0 <= list[i - 1].0 { return list[i].1 }
+            return list[i - 1].1 + (list[i].1 - list[i - 1].1) * (at - list[i - 1].0) / (list[i].0 - list[i - 1].0)
+        }
+    }
+    list[list.len() - 1].1
+}
+
+priv fn stop_at(list: Vec<GradientStop>, at: f64) -> mf.core.Color {
+    for i in 0..list.len() {
+        if at <= list[i].at {
+            if i == 0 || list[i].at <= list[i - 1].at { return list[i].color }
+            let k = ((at - list[i - 1].at) / (list[i].at - list[i - 1].at)).to_f32()
+            let a = list[i - 1].color
+            let b = list[i].color
+            return mf.core.Color { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: 1.0 }
+        }
+    }
+    list[list.len() - 1].color
+}
+
+/// Adds what a list of entries draws at a time. Outlines are smooth when drawn `detail` times larger.
+fn LottieScene.gather(mut s: LottieScene, items: Vec<LottieItem>, t: f64, around: LottieLook, look: [f64], detail: f64) fails { PathError } {
+    let first = s.outlines.len()
+    let first_paint = s.paints.len()
+    for o in items {
+        let own = around.within(look, o.part)
+        match o.kind {
+            .Group => {
+                let shapes = s.outlines.len()
+                let paints = s.paints.len()
+                let map = o.move_by.map(t)
+                s.gather(o.items, t, own, look, detail * mf.core.clamp(map.scale(), 1e-3, 1e3))?
+                for i in shapes..s.outlines.len() { for p in mut s.outlines[i] { for j in 0..p.points.len() { p.points[j] = p.points[j].mapped(map) } } }
+                for i in paints..s.paints.len() { s.paints[i].map = affine_mul(map, s.paints[i].map) }
+                s.veil(paints, percent(o.move_by.opacity, t) * own.opacity)
+            }
+            .Rect | .Ellipse | .Path | .Star => if o.outline(t) is .Some(p) {
+                s.spend(p.points.len() + 1)?
+                s.outlines.push([p])
+            }
+            .Fill | .Stroke => {
+                s.spend(8)?
+                s.paints.push(o.painted(t, own, first, s.outlines.len()))
+            }
+            .Trim => {
+                let from = o.v[0].num(t, 0.0) / 100.0
+                let to = o.v[1].num(t, 100.0) / 100.0
+                let turn = o.v[2].num(t, 0.0) / 360.0
+                s.trim(first, mf.core.clamp(from, 0.0, 1.0), mf.core.clamp(to, 0.0, 1.0), turn, o.mode == 2, detail)?
+            }
+            .Repeat => s.repeat(o, t, own.opacity, first, first_paint)?
+            .Round => {
+                let r = o.v[0].num(t, 0.0)
+                if r > 0.0 { for i in first..s.outlines.len() { for j in 0..s.outlines[i].len() { s.outlines[i][j] = s.outlines[i][j].rounded(r) } } }
+            }
+            .Pucker => {
+                let k = o.v[0].num(t, 0.0) / 100.0
+                if k != 0.0 { for i in first..s.outlines.len() { for j in 0..s.outlines[i].len() { s.outlines[i][j] = s.outlines[i][j].puckered(k) } } }
+            }
+            .Offset => {
+                let by = o.v[0].num(t, 0.0)
+                let limit = o.v[1].num(t, 4.0)
+                if by != 0.0 { for i in first..s.outlines.len() { for j in 0..s.outlines[i].len() { s.outlines[i][j] = bends(pushed_out(s.outlines[i][j].flat(detail), by, o.mode, limit, detail)) } } }
+            }
+            .Merge => {
+                s.merge(first, o.mode, detail)?
+                // The outlines are one now, so what was painted on them before is gone.
+                s.paints.truncate(first_paint)
+            }
+        }
+    }
+}
+
+/// Makes the paints from `from` on show through together.
+fn LottieScene.veil(mut s: LottieScene, from: u64, opacity: f64) {
+    if opacity >= 1.0 { return }
+    // One paint alone needs no layer of its own.
+    if s.paints.len() == from + 1 && s.paints[from].veils.is_empty() {
+        s.paints[from].opacity *= opacity
+        return
+    }
+    s.veils += 1
+    for i in from..s.paints.len() { s.paints[i].veils.push((s.veils, opacity)) }
+}
+
+priv fn LottieItem.painted(o: LottieItem, t: f64, own: LottieLook, first: u64, end: u64) -> LottiePaint {
+    let stroke = o.kind is .Stroke
+    let paint = if o.gradient is .Some(g) { g.paint(t) } else { SvgPaint { color: o.v[0].color(t) } }
+    if (if stroke { own.stroke } else { own.fill }) is .Some(c) { paint = SvgPaint { color: c } }
+    let out = LottiePaint { first, end, stroke, paint, opacity: percent(o.v[1], t) * own.opacity * (if stroke { 1.0 } else { mf.core.clamp(own.fill_opacity, 0.0, 1.0) }), rule: o.rule.clone(), blend: o.blend }
+    if stroke {
+        out.width = std.f64.max(0.0, own.width ?? o.v[2].num(t, 0.0))
+        out.cap = o.cap.clone()
+        out.join = o.join.clone()
+        out.limit = mf.core.clamp(o.v[3].num(t, 4.0), 1.0, 100.0)
+        for d in o.dash { out.dash.push(std.f64.max(0.0, d.num(t, 0.0))) }
+        // Dashes and gaps in turn need an even number.
+        if out.dash.len() % 2 == 1 { for i in 0..out.dash.len() { out.dash.push(out.dash[i]) } }
+        out.dash_offset = o.dash_offset.num(t, 0.0)
+        let long: f64 = 0.0
+        for d in out.dash { long += d }
+        if long <= 1e-6 { out.dash.clear() }
+    }
+    out
+}
+
+/// Cuts the outlines from `first` on, each by itself or all of them as one long line.
+priv fn LottieScene.trim(mut s: LottieScene, first: u64, start: f64, stop: f64, turn: f64, as_one: bool, detail: f64) fails { PathError } {
+    let from = std.f64.min(start, stop)
+    let to = std.f64.max(start, stop)
+    if to - from >= 1.0 { return }
+    let whole = turn + from
+    let shift = whole.floor()
+    from = whole - shift
+    to = turn + to - shift
+    let lines: Vec<Vec<Contour>> = []
+    let lengths: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in first..s.outlines.len() {
+        let list = [p.flat(detail) for p in s.outlines[i]]
+        let long: f64 = 0.0
+        for c in list {
+            long += contour_length(c)
+            s.spend(c.points.len())?
+        }
+        lengths.push(long)
+        total += long
+        lines.push(list)
+    }
+    let before: f64 = 0.0
+    for i in 0..lines.len() {
+        let left: Vec<Contour> = if to <= from { [] } else if as_one { trimmed(lines[i], from, to, before, total) } else { trimmed(lines[i], from, to, 0.0, lengths[i]) }
+        before += lengths[i]
+        s.outlines[first + i] = [bends(c) for c in left]
+    }
+}
+
+/// Copies what has been drawn from `first` on.
+priv fn LottieScene.repeat(mut s: LottieScene, o: LottieItem, t: f64, opacity: f64, first: u64, first_paint: u64) fails { PathError } {
+    let copies = o.v[0].num(t, 1.0)
+    if copies > 100000.0 { fail path_error("a Lottie repeater makes more than 100000 copies") }
+    let n = std.f64.max(0.0, copies.ceil()).to_u64()
+    let offset = o.v[1].num(t, 0.0)
+    let shapes = [p.clone() for p in s.outlines[first..s.outlines.len()]]
+    let paints = [p.clone() for p in s.paints[first_paint..s.paints.len()]]
+    s.outlines.truncate(first)
+    s.paints.truncate(first_paint)
+    let points: u64 = 1
+    for p in shapes { for q in p { points += q.points.len() } }
+    let from = percent(o.move_by.opacity, t)
+    let to = percent(o.move_by.last_opacity, t)
+    for step in 0..n {
+        s.spend(points + paints.len() * 8)?
+        // Paints go from the top down, and copies lie over or under the one before.
+        let k = if o.mode == 2 { step } else { n - 1 - step }
+        let map = o.move_by.map(t, false, .Some(k.to_f64() + offset))
+        let at = s.outlines.len()
+        for p in shapes { s.outlines.push([BendPath { points: [b.mapped(map) for b in q.points], closed: q.closed } for q in p]) }
+        let here = s.paints.len()
+        // Each copy's groups are its own.
+        let groups: Map<u64, u64> = Map.new()
+        for p in paints {
+            let one = p.clone()
+            one.first = p.first - first + at
+            one.end = p.end - first + at
+            one.map = affine_mul(map, p.map)
+            for i in 0..one.veils.len() {
+                let old = one.veils[i].0
+                if !groups.contains(old) {
+                    s.veils += 1
+                    groups.insert(old, s.veils)
+                }
+                one.veils[i].0 = groups.get_cloned(old) ?? 0
+            }
+            s.paints.push(one)
+        }
+        let share = if n > 1 { k.to_f64() / (n - 1).to_f64() } else { 0.0 }
+        s.veil(here, (from + (to - from) * share) * opacity)
+    }
+}
+
+/// Makes one outline of all from `first` on.
+priv fn LottieScene.merge(mut s: LottieScene, first: u64, mode: i64, detail: f64) fails { PathError } {
+    if s.outlines.len() <= first { return }
+    let all: Vec<Contour> = []
+    for i in first..s.outlines.len() {
+        let next = [p.flat(detail) for p in s.outlines[i]]
+        if mode < 2 || mode > 5 || i == first {
+            for c in move next { all.push(c) }
+            continue
+        }
+        let sides: [u64; 2] = [0, 0]
+        for c in all { sides[0] += c.points.len() }
+        for c in next { sides[1] += c.points.len() }
+        s.spend(sides[0] * sides[1] / 200 + 1)?
+        all = joined(all, next, match mode {
+            2 => .Either
+            3 => .First
+            4 => .Both
+            _ => .One
+        })
+    }
+    s.outlines.truncate(first)
+    s.outlines.push([bends(c) for c in all])
+}

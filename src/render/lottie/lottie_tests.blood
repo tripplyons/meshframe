@@ -1,0 +1,568 @@
+namespace mf.render
+
+/// An animation of 100 x 100 pixels and 60 frames at 30 a second, with these layers and further entries.
+priv fn animation(layers: str, more: str = "") -> str {
+    "{\"v\":\"5.7\",\"fr\":30,\"ip\":0,\"op\":60,\"w\":100,\"h\":100$more,\"layers\":[$layers]}"
+}
+
+/// A shape layer. `more` holds further entries that start with a comma.
+priv fn shape_layer(items: str, more: str = "", ks: str = "") -> str {
+    "{\"ty\":4,\"ip\":0,\"op\":60,\"st\":0,\"ks\":{$ks},\"shapes\":[$items]$more}"
+}
+
+priv fn still(v: str) -> str { "{\"a\":0,\"k\":$v}" }
+
+priv fn box_entry(x: i64, y: i64, w: i64, h: i64) -> str { "{\"ty\":\"rc\",\"p\":${still("[$x,$y]")},\"s\":${still("[$w,$h]")},\"r\":${still("0")}}" }
+
+priv fn fill_of(color: str, more: str = "") -> str { "{\"ty\":\"fl\",\"c\":${still("[$color]")},\"o\":${still("100")}$more}" }
+
+priv fn stroke_of(color: str, width: str, more: str = "") -> str { "{\"ty\":\"st\",\"c\":${still("[$color]")},\"o\":${still("100")},\"w\":${still(width)},\"lc\":1,\"lj\":1,\"ml\":4$more}" }
+
+priv fn group_entry(items: str, tr: str = "") -> str { "{\"ty\":\"gr\",\"it\":[$items,{\"ty\":\"tr\"$tr}]}" }
+
+priv fn lottie_of(text: str) -> LottiePicture needs { FontFiles } fails { PathError } {
+    let j = try { mf.core.Json.parse(text)? } catch { mf.core.BadJson { message } => fail path_error("test JSON: $message") }
+    let fonts = Fonts.new()
+    let files = LottieFiles { zip: .None, folder: "" }
+    let p = try read_lottie(j, mut fonts, mut files, true)
+    fonts.close()
+    p?
+}
+
+/// The picture of these layers after a time in frames.
+priv fn lottie_image(text: str, frame: f64 = 0.0, size: i64 = 100) -> Image needs { FontFiles, std.tasks.Tasks } fails { PathError } { draw_lottie(lottie_of(text)?, [], frame / 30.0, size, size)? }
+
+/// The colors at some points, each as the first letters of what is in it: r, g, b, or - where it is clear.
+priv fn inks_at(img: Image, points: Vec<(i64, i64)>) -> str {
+    let out: str = ""
+    for q in points {
+        let p = pixel(img, q.0, q.1)
+        let one: str = ""
+        if p[3] < 20 { one = "-" } else {
+            for c in 0..3u64 { if p[c] > 100 { one.push(["r", "g", "b"][c]) } }
+            if one.is_empty() { one = "0" }
+        }
+        out.push(one)
+        out.push(" ")
+    }
+    out.trim().clone()
+}
+
+/// How many pixels are covered, in whole ones.
+priv fn covering(img: Image) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..img.px.len() / 4 { sum += img.px[i * 4 + 3].to_f64() / 255.0 }
+    sum
+}
+
+priv fn is_near(a: f64, b: f64, slack: f64) -> bool { (a - b).abs() <= slack }
+
+test "Lottie shapes are filled and stroked where the file has them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // The first entry lies on top, and a fill takes the shapes before it.
+        let img = lottie_image(animation(shape_layer("${group_entry("${box_entry(30, 30, 20, 20)},${fill_of("1,0,0,1")}")},${group_entry("${box_entry(40, 40, 40, 40)},${fill_of("0,1,0,1")}")}")))?
+        assert inks_at(img, [(30, 30), (45, 45), (10, 10), (59, 59), (61, 61)]) == "r g - g -"
+        let round = lottie_image(animation(shape_layer("{\"ty\":\"el\",\"p\":${still("[50,50]")},\"s\":${still("[60,40]")}},${fill_of("0,0,1,1")}")))?
+        assert is_near(covering(round), std.f64.PI * 30.0 * 20.0, 8.0)
+        let star = "{\"ty\":\"sr\",\"sy\":1,\"p\":${still("[50,50]")},\"pt\":${still("4")},\"r\":${still("0")},\"or\":${still("40")},\"os\":${still("0")},\"ir\":${still("10")},\"is\":${still("0")}}"
+        let spikes = inks_at(lottie_image(animation(shape_layer("$star,${fill_of("1,0,0,1")}")))?, [(50, 15), (50, 85), (15, 50), (70, 70), (30, 30)])
+        assert spikes == "r r r - -"
+        let hexagon = "{\"ty\":\"sr\",\"sy\":2,\"p\":${still("[50,50]")},\"pt\":${still("6")},\"r\":${still("0")},\"or\":${still("40")},\"os\":${still("0")}}"
+        assert is_near(covering(lottie_image(animation(shape_layer("$hexagon,${fill_of("1,0,0,1")}")))?), 1.5 * std.f64.sqrt(3.0) * 1600.0, 8.0)
+        // A ring by the even-odd rule, a stroke, and a stroke that its group squeezes.
+        let ring = "${box_entry(50, 50, 60, 60)},${box_entry(50, 50, 20, 20)}"
+        assert inks_at(lottie_image(animation(shape_layer("$ring,${fill_of("1,0,0,1", ",\"r\":2")}")))?, [(50, 50), (25, 50)]) == "- r"
+        assert inks_at(lottie_image(animation(shape_layer("$ring,${fill_of("1,0,0,1", ",\"r\":1")}")))?, [(50, 50), (25, 50)]) == "r r"
+        assert is_near(covering(lottie_image(animation(shape_layer("${box_entry(50, 50, 40, 40)},${stroke_of("0,0,1,1", "4")}")))?), 640.0, 4.0)
+        let flat = group_entry("${box_entry(0, 0, 40, 40)},${stroke_of("0,0,1,1", "8")}", ",\"p\":${still("[50,50]")},\"s\":${still("[200,100]")}")
+        // Twice as wide at the sides, and as it was at the top.
+        assert inks_at(lottie_image(animation(shape_layer(flat)))?, [(3, 50), (17, 50), (21, 50), (50, 27), (50, 33), (50, 36)]) == "b b - b b -"
+    }
+}
+
+test "Lottie gradients run where their ends are, with opacities of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let ends = "\"s\":${still("[10,0]")},\"e\":${still("[90,0]")}"
+        let g = "\"g\":{\"p\":2,\"k\":${still("[0,1,0,0,1,0,0,1,0,1,0.5,1,1,0]")}}"
+        let img = lottie_image(animation(shape_layer("${box_entry(50, 50, 100, 100)},{\"ty\":\"gf\",\"t\":1,\"o\":${still("100")},$ends,$g}")))?
+        let mid = pixel(img, 50, 50)
+        assert pixel(img, 5, 50) == [255, 0, 0, 255] && mid[3] > 245 && is_near(mid[0].to_f64(), 126.0, 4.0) && is_near(mid[2].to_f64(), 126.0, 4.0)
+        assert is_near(pixel(img, 70, 50)[3].to_f64(), 126.0, 4.0) && pixel(img, 95, 50)[3] == 0
+        let out = lottie_image(animation(shape_layer("${box_entry(50, 50, 100, 100)},{\"ty\":\"gf\",\"t\":2,\"o\":${still("100")},\"s\":${still("[50,50]")},\"e\":${still("[50,90]")},\"g\":{\"p\":2,\"k\":${still("[0,1,0,0,1,0,0,1]")}}}")))?
+        assert pixel(out, 50, 50)[0] > 245 && is_near(pixel(out, 70, 50)[2].to_f64(), 128.0, 6.0) && pixel(out, 95, 50) == [0, 0, 255, 255]
+        let line = lottie_image(animation(shape_layer("${box_entry(50, 50, 80, 80)},{\"ty\":\"gs\",\"t\":1,\"o\":${still("100")},\"w\":${still("10")},$ends,\"g\":{\"p\":2,\"k\":${still("[0,1,0,0,1,0,0,1]")}}}")))?
+        assert inks_at(line, [(10, 50), (90, 50), (50, 50)]) == "r b -"
+    }
+}
+
+test "a Lottie moves by its keys, between frames too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let ease = "\"i\":{\"x\":[1],\"y\":[1]},\"o\":{\"x\":[0],\"y\":[0]}"
+        let moved = "\"p\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0,0,0],$ease},{\"t\":30,\"s\":[60,0,0]}]}"
+        let p = lottie_of(animation(shape_layer("${box_entry(10, 10, 4, 4)},${fill_of("1,0,0,1")}", "", moved)))?
+        for f in [0.0f64, 7.5, 15.0, 15.25, 30.0, 45.0] {
+            let img = draw_lottie(p, [], f / 30.0, 100, 100)?
+            // The middle of what is covered.
+            let sum: f64 = 0.0
+            for x in 0..100i64 { sum += (x.to_f64() + 0.5) * pixel(img, x, 10)[3].to_f64() / 255.0 }
+            assert is_near(sum / 4.0, 10.0 + 2.0 * std.f64.min(f, 30.0), 0.1)
+        }
+    }
+}
+
+/// The value of an animated number with these keys at a time.
+priv fn value_at(keys: str, t: f64) -> Vec<f64> fails { PathError } {
+    let j = try { mf.core.Json.parse("{\"v\":{\"a\":1,\"k\":[$keys]}}")? } catch { mf.core.BadJson { message } => fail path_error(message) }
+    let r = LottieReader { place: Map.new(), slots: mf.core.Json.object() }
+    r.value(j, "v")?.at(t)
+}
+
+test "Lottie keys ease each number, hold, and follow a way" {
+    let s = "\"i\":{\"x\":[0.58,1],\"y\":[1,1]},\"o\":{\"x\":[0.42,0],\"y\":[0,0]}"
+    let v = value_at("{\"t\":0,\"s\":[0,0],$s},{\"t\":10,\"s\":[100,100]}", 2.5)?
+    assert is_near(v[0], mf.core.cubic_bezier(0.25, 0.42, 0.0, 0.58, 1.0) * 100.0, 1e-3) && is_near(v[1], 25.0, 1e-3) && v[0] < 15.0
+    let held = "{\"t\":0,\"s\":[1],\"h\":1},{\"t\":10,\"s\":[2],\"h\":1},{\"t\":20,\"s\":[3]}"
+    assert value_at(held, -5.0)? == [1.0] && value_at(held, 9.999)? == [1.0] && value_at(held, 10.0)? == [2.0] && value_at(held, 99.0)? == [3.0]
+    // Files from before 2018 have the end in each key, and only a time in the last.
+    let old = "{\"t\":0,\"s\":[0],\"e\":[10]},{\"t\":10,\"s\":[50],\"e\":[70]},{\"t\":20}"
+    assert is_near(value_at(old, 5.0)?[0], 5.0, 1e-9) && is_near(value_at(old, 15.0)?[0], 60.0, 1e-9) && value_at(old, 30.0)? == [70.0]
+    // A quarter of a circle, run through at one speed.
+    let k: f64 = 55.2285
+    let way = "{\"t\":0,\"s\":[0,0],\"to\":[$k,0],\"ti\":[0,-$k]},{\"t\":10,\"s\":[100,100]}"
+    for i in 1..10u64 {
+        let q = value_at(way, i.to_f64())?
+        let a = i.to_f64() / 10.0 * std.f64.PI / 2.0
+        assert is_near(q[0], 100.0 * a.sin(), 0.1) && is_near(q[1], 100.0 - 100.0 * a.cos(), 0.1)
+    }
+}
+
+test "animated Lottie paths, colors and separate positions show at every time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let box = "\"i\":[[0,0],[0,0],[0,0],[0,0]],\"o\":[[0,0],[0,0],[0,0],[0,0]],\"c\":true"
+        let path = "{\"ty\":\"sh\",\"ks\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[{$box,\"v\":[[0,0],[20,0],[20,20],[0,20]]}]},{\"t\":10,\"s\":[{$box,\"v\":[[0,0],[60,0],[60,20],[0,20]]}]}]}}"
+        let color = "{\"ty\":\"fl\",\"o\":${still("100")},\"c\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[1,0,0,1]},{\"t\":10,\"s\":[0,0,1,1]}]}}"
+        let place = "\"p\":{\"s\":true,\"x\":${still("10")},\"y\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0]},{\"t\":10,\"s\":[40]}]}}"
+        let img = lottie_image(animation(shape_layer("$path,$color", "", place)), 5.0)?
+        assert is_near(covering(img), 800.0, 2.0) && is_near(pixel(img, 30, 30)[0].to_f64(), 127.5, 1.0) && inks_at(img, [(11, 21), (49, 39), (52, 30), (30, 18)]).ends_with("- -")
+    }
+}
+
+priv fn trim_entry(from: str, to: str, turn: str = "0", mode: i64 = 1) -> str { "{\"ty\":\"tm\",\"s\":${still(from)},\"e\":${still(to)},\"o\":${still(turn)},\"m\":$mode}" }
+
+test "Lottie trims cut lines by their length, across shapes and around the start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let red = stroke_of("1,0,0,1", "4")
+        let square = box_entry(50, 50, 60, 60)
+        // A rectangle starts at its top right corner and runs clockwise.
+        let sides: Vec<(i64, i64)> = [(80, 50), (50, 80), (20, 50), (50, 20)]
+        assert inks_at(lottie_image(animation(shape_layer("$square,$red,${trim_entry("0", "25")}")))?, sides) == "r - - -"
+        assert inks_at(lottie_image(animation(shape_layer("$square,$red,${trim_entry("25", "75")}")))?, sides) == "- r r -"
+        // Turned by half of it, and across the start.
+        assert inks_at(lottie_image(animation(shape_layer("$square,$red,${trim_entry("0", "25", "180")}")))?, sides) == "- - r -"
+        assert inks_at(lottie_image(animation(shape_layer("$square,$red,${trim_entry("0", "50", "-90")}")))?, sides) == "r - - r"
+        // The corner that it passes stays a corner: there is no gap in the outline.
+        assert inks_at(lottie_image(animation(shape_layer("$square,$red,${trim_entry("0", "50", "-90")}")))?, [(81, 18), (78, 21)]) == "r r"
+        let pair = "${box_entry(25, 50, 20, 20)},${box_entry(75, 50, 20, 20)}"
+        let both: Vec<(i64, i64)> = [(35, 50), (15, 50), (85, 50), (65, 50)]
+        assert inks_at(lottie_image(animation(shape_layer("$pair,${trim_entry("0", "50")},$red")))?, both) == "r - r -"
+        assert inks_at(lottie_image(animation(shape_layer("$pair,${trim_entry("0", "50", "0", 2)},$red")))?, both) == "r r - -"
+        // A trim reaches the shapes of groups before it, and not those after it.
+        assert inks_at(lottie_image(animation(shape_layer("${group_entry("${box_entry(25, 50, 20, 20)},$red")},${trim_entry("0", "50")},${group_entry("${box_entry(75, 50, 20, 20)},$red")}")))?, both) == "r - r r"
+        assert covering(lottie_image(animation(shape_layer("$square,$red,${trim_entry("30", "30")}")))?) == 0.0
+    }
+}
+
+test "Lottie repeaters, rounded corners, merges, offsets and puckers change shapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let red = fill_of("1,0,0,1")
+        let dot = box_entry(10, 50, 10, 10)
+        let row = "{\"ty\":\"rp\",\"c\":${still("4")},\"o\":${still("0")},\"m\":1,\"tr\":{\"p\":${still("[20,0]")},\"so\":${still("100")},\"eo\":${still("40")}}}"
+        let img = lottie_image(animation(shape_layer("$dot,$red,$row")))?
+        assert inks_at(img, [(10, 50), (20, 50), (30, 50), (50, 50), (70, 50), (90, 50)]) == "r - r r r -"
+        assert pixel(img, 10, 50)[3] == 255 && is_near(pixel(img, 30, 50)[3].to_f64(), 204.0, 1.0) && is_near(pixel(img, 70, 50)[3].to_f64(), 102.0, 1.0)
+        // Each copy turns further around the middle, and a fill after it paints them all.
+        let wheel = "{\"ty\":\"rp\",\"c\":${still("4")},\"o\":${still("0")},\"m\":2,\"tr\":{\"a\":${still("[50,50]")},\"r\":${still("90")}}}"
+        assert inks_at(lottie_image(animation(shape_layer("$dot,$wheel,$red")))?, [(10, 50), (50, 10), (90, 50), (50, 90), (50, 50)]) == "r r r r -"
+        // Later copies lie under or over the earlier ones.
+        for m in ["1", "2"] {
+            let step = "{\"ty\":\"rp\",\"c\":${still("2")},\"o\":${still("0")},\"m\":$m,\"tr\":{\"p\":${still("[10,0]")},\"eo\":${still("0")}}}"
+            let shown = lottie_image(animation(shape_layer("${box_entry(40, 50, 20, 20)},$red,$step")))?
+            assert is_near(covering(shown), 400.0, 1.0)
+        }
+        let soft = lottie_image(animation(shape_layer("${box_entry(50, 50, 60, 60)},{\"ty\":\"rd\",\"r\":${still("20")}},$red")))?
+        assert is_near(covering(soft), 3600.0 - (4.0 - std.f64.PI) * 400.0, 5.0)
+        let two = "${box_entry(40, 50, 40, 40)},${box_entry(60, 50, 40, 40)}"
+        let areas: Vec<(str, f64)> = [("1", 2400.0), ("2", 2400.0), ("3", 800.0), ("4", 800.0), ("5", 1600.0)]
+        for a in areas {
+            let made = lottie_image(animation(shape_layer("$two,{\"ty\":\"mm\",\"mm\":${a.0}},$red")))?
+            assert "${a.0} ${is_near(covering(made), a.1, 2.0)}" == "${a.0} true"
+        }
+        // Only the outline of both together is stroked.
+        let line = stroke_of("0,0,1,1", "4")
+        assert inks_at(lottie_image(animation(shape_layer("$two,{\"ty\":\"mm\",\"mm\":2},$line")))?, [(60, 50), (40, 50), (20, 50), (50, 30), (80, 50)]) == "- - b b b"
+        assert inks_at(lottie_image(animation(shape_layer("$two,{\"ty\":\"mm\",\"mm\":3},$line")))?, [(60, 50), (40, 50), (20, 50), (50, 30), (30, 30)]) == "- b b - b"
+        for by in [("10", 6400.0f64), ("-10", 1600.0)] {
+            let made = lottie_image(animation(shape_layer("${box_entry(50, 50, 60, 60)},{\"ty\":\"op\",\"a\":${still(by.0)},\"lj\":1,\"ml\":${still("4")}},$red")))?
+            assert is_near(covering(made), by.1, 2.0)
+        }
+        let bevel = lottie_image(animation(shape_layer("${box_entry(50, 50, 60, 60)},{\"ty\":\"op\",\"a\":${still("10")},\"lj\":2,\"ml\":${still("4")}},$red")))?
+        assert is_near(covering(bevel), 3600.0 + 2400.0 + std.f64.PI * 100.0, 5.0)
+        // A bloat pulls the corners in and pushes the sides out.
+        let pucker = inks_at(lottie_image(animation(shape_layer("${box_entry(50, 50, 40, 40)},{\"ty\":\"pb\",\"a\":${still("50")}},$red")))?, [(50, 50), (32, 32), (50, 33)])
+        assert pucker == "r - r"
+    }
+}
+
+test "Lottie dashes, dots and reversed shapes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let dash = ",\"d\":[{\"n\":\"d\",\"v\":${still("10")}},{\"n\":\"g\",\"v\":${still("20")}},{\"n\":\"o\",\"v\":${still("0")}}]"
+        let line = stroke_of("1,0,0,1", "4", dash)
+        // Down the right side from the top right corner.
+        assert inks_at(lottie_image(animation(shape_layer("${box_entry(50, 50, 60, 60)},$line")))?, [(80, 25), (80, 35), (80, 45), (80, 55), (80, 65)]) == "r - - r -"
+        let back = box_entry(50, 50, 60, 60).replace("\"ty\":\"rc\"", "\"ty\":\"rc\",\"d\":3")
+        assert inks_at(lottie_image(animation(shape_layer("$back,$line")))?, [(80, 25), (75, 20), (65, 20), (45, 20)]) == "- r - r"
+    }
+}
+
+/// A layer of one color, `w` x `h` large.
+priv fn solid_layer(color: str, w: i64, h: i64, more: str = "", ks: str = "") -> str { "{\"ty\":1,\"ip\":0,\"op\":60,\"st\":0,\"sw\":$w,\"sh\":$h,\"sc\":\"$color\",\"ks\":{$ks}$more}" }
+
+/// A closed path with straight sides.
+priv fn corner_path(points: str) -> str {
+    let list = "[[0,0],[0,0],[0,0],[0,0]]"
+    still("{\"i\":$list,\"o\":$list,\"v\":[$points],\"c\":true}")
+}
+
+priv fn mask_entry(mode: str, points: str, more: str = "") -> str { "{\"mode\":\"$mode\",\"inv\":false,\"pt\":${corner_path(points)},\"o\":${still("100")}$more}" }
+
+test "Lottie layers hang on each other, show in their time, and blend" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // The parent turns and scales; its own opacity is not passed on.
+        let carrier = "{\"ty\":3,\"ind\":1,\"ip\":0,\"op\":60,\"ks\":{\"o\":${still("0")},\"p\":${still("[50,50]")},\"r\":${still("90")},\"s\":${still("[200,200]")}}}"
+        let child = solid_layer("#ff0000", 10, 10, ",\"ind\":2,\"parent\":1", "\"p\":${still("[10,0]")}")
+        assert inks_at(lottie_image(animation("$carrier,$child"))?, [(40, 75), (31, 89), (40, 65), (55, 75)]) == "r r - -"
+        // From its first frame on, up to its last.
+        let brief = solid_layer("#ff0000", 100, 100).replace("\"ip\":0,\"op\":60", "\"ip\":10,\"op\":20")
+        let shows = ""
+        for f in [9.9f64, 10.0, 19.9, 20.0] { shows = "$shows${inks_at(lottie_image(animation(brief), f)?, [(50, 50)])}" }
+        assert shows == "-rr-"
+        assert inks_at(lottie_image(animation(solid_layer("#ff0000", 100, 100, ",\"hd\":true")))?, [(50, 50)]) == "-"
+        let below = solid_layer("#ff8000", 100, 100)
+        assert pixel(lottie_image(animation("${solid_layer("#8080ff", 100, 100, ",\"bm\":1")},$below"))?, 5, 5) == [128, 64, 0, 255]
+        assert pixel(lottie_image(animation("${solid_layer("#0000ff", 100, 100, ",\"bm\":16")},$below"))?, 5, 5) == [255, 128, 255, 255]
+        let faded = pixel(lottie_image(animation("${solid_layer("#0000ff", 100, 100, "", "\"o\":${still("50")}")},$below"))?, 5, 5)
+        assert is_near(faded[0].to_f64(), 128.0, 1.0) && is_near(faded[2].to_f64(), 128.0, 1.0)
+        // A layer whose shapes overlap fades as one.
+        let two = shape_layer("${box_entry(40, 50, 40, 40)},${fill_of("1,0,0,1")},${stroke_of("1,0,0,1", "10")}", "", "\"o\":${still("50")}")
+        let img = lottie_image(animation(two))?
+        assert pixel(img, 40, 50) == pixel(img, 21, 50) && is_near(pixel(img, 21, 50)[3].to_f64(), 128.0, 1.0)
+        // Along a way that goes down, what points right points down.
+        let way = "\"p\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[50,0]},{\"t\":60,\"s\":[50,100]}]}"
+        assert inks_at(lottie_image(animation(solid_layer("#ff0000", 30, 4, ",\"ao\":1", way)), 30.0)?, [(48, 70), (70, 52)]) == "r -"
+        // Skewed by 45 degrees, the top of a box lies further to the right.
+        let skewed = inks_at(lottie_image(animation(solid_layer("#ff0000", 20, 40, "", "\"a\":${still("[0,40]")},\"p\":${still("[20,80]")},\"sk\":${still("45")},\"sa\":${still("0")}")))?, [(25, 78), (55, 45), (25, 45)])
+        assert skewed == "r r -"
+    }
+}
+
+test "Lottie masks add up, take away, and grow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let a = "[10,10],[60,10],[60,60],[10,60]"
+        let b = "[40,40],[90,40],[90,90],[40,90]"
+        let at: Vec<(i64, i64)> = [(20, 20), (50, 50), (80, 80), (5, 95)]
+        let cases: Vec<(str, str)> = [
+            (mask_entry("a", a), "r r - -"), ("${mask_entry("a", a)},${mask_entry("a", b)}", "r r r -"), ("${mask_entry("a", a)},${mask_entry("s", b)}", "r - - -"), ("${mask_entry("a", a)},${mask_entry("i", b)}", "- r - -")
+            ("${mask_entry("a", a)},${mask_entry("f", b)}", "r - r -"), (mask_entry("s", a), "- - r r"), (mask_entry("a", a).replace("false,\"pt\"", "true,\"pt\""), "- - r r"), (mask_entry("n", a), "r r r r")
+        ]
+        for c in cases { assert inks_at(lottie_image(animation(solid_layer("#ff0000", 100, 100, ",\"hasMask\":true,\"masksProperties\":[${c.0}]")))?, at) == c.1 }
+        for grow in [("10", 4900.0f64), ("-10", 900.0)] {
+            let m = mask_entry("a", a, ",\"x\":${still(grow.0)}")
+            // Round where it grows around corners.
+            let want = grow.1 - if grow.0 == "10" { (4.0 - std.f64.PI) * 100.0 } else { 0.0 }
+            assert is_near(covering(lottie_image(animation(solid_layer("#ff0000", 100, 100, ",\"masksProperties\":[$m]")))?), want, 12.0)
+        }
+        let half = lottie_image(animation(solid_layer("#ff0000", 100, 100, ",\"masksProperties\":[${mask_entry("a", a).replace("\"k\":100", "\"k\":50")}]")))?
+        assert is_near(pixel(half, 20, 20)[3].to_f64(), 128.0, 1.0)
+    }
+}
+
+test "Lottie mattes cut by opacity and by light, from above or by number" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // White on the left and black in the middle, over nothing on the right.
+        let cutter = shape_layer("${group_entry("${box_entry(15, 50, 30, 100)},${fill_of("1,1,1,1")}")},${group_entry("${box_entry(45, 50, 30, 100)},${fill_of("0,0,0,1")}")}", ",\"td\":1,\"ind\":7")
+        let at: Vec<(i64, i64)> = [(15, 50), (45, 50), (80, 50)]
+        for c in [("1", "r r -"), ("2", "- - r"), ("3", "r - -"), ("4", "- r r")] {
+            assert inks_at(lottie_image(animation("$cutter,${solid_layer("#ff0000", 100, 100, ",\"tt\":${c.0}")}"))?, at) == c.1
+            // The newer files name the layer, which may be anywhere.
+            assert inks_at(lottie_image(animation("${solid_layer("#ff0000", 100, 100, ",\"tt\":${c.0},\"tp\":7")},$cutter"))?, at) == c.1
+        }
+        // One that is not there at the time cuts all, and nothing when it is turned around.
+        let late = cutter.replace("\"ip\":0", "\"ip\":30")
+        assert inks_at(lottie_image(animation("$late,${solid_layer("#ff0000", 100, 100, ",\"tt\":1")}"))?, at) == "- - -"
+        assert inks_at(lottie_image(animation("$late,${solid_layer("#ff0000", 100, 100, ",\"tt\":2")}"))?, at) == "r r r"
+    }
+}
+
+test "Lottie compositions have a time and an edge of their own" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // A bar that moves one pixel each frame, in a box 60 high.
+        let bar = solid_layer("#ff0000", 10, 100, "", "\"p\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0,0]},{\"t\":60,\"s\":[60,0]}]}")
+        let assets = ",\"assets\":[{\"id\":\"c\",\"layers\":[$bar]}]"
+        let layer = "{\"ty\":0,\"refId\":\"c\",\"ip\":0,\"op\":60,\"w\":100,\"h\":60,\"ks\":{}"
+        let left: Vec<(i64, i64)> = [(12, 5), (22, 5), (32, 5), (42, 5), (22, 80)]
+        assert inks_at(lottie_image(animation("$layer,\"st\":0}", assets), 20.0)?, left) == "- r - - -"
+        assert inks_at(lottie_image(animation("$layer,\"st\":10}", assets), 20.0)?, left) == "r - - - -"
+        assert inks_at(lottie_image(animation("$layer,\"st\":0,\"sr\":0.5}", assets), 20.0)?, left) == "- - - r -"
+        // The time is set in seconds, and runs backwards here.
+        let remap = "\"tm\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[2]},{\"t\":60,\"s\":[0]}]}"
+        assert inks_at(lottie_image(animation("$layer,\"st\":0,$remap}", assets), 30.0)?, left) == "- - r - -"
+        // Turned, its edges still cut.
+        let bent = "$layer,\"st\":0}".replace("\"ks\":{}", "\"ks\":{\"p\":${still("[100,0]")},\"r\":${still("90")}}")
+        assert inks_at(lottie_image(animation(bent, assets), 20.0)?, [(95, 22), (45, 22), (30, 22)]) == "r r -"
+    }
+}
+
+test "Lottie effects use those of meshframe" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let fill = ",\"ef\":[{\"ty\":21,\"ef\":[{},{},{\"v\":${still("[0,0,1,1]")}},{},{},{},{\"v\":${still("1")}}]}]"
+        assert pixel(lottie_image(animation(solid_layer("#ff0000", 50, 50, fill)))?, 20, 20) == [0, 0, 255, 255]
+        // Dark becomes green, and light becomes red.
+        let tint = ",\"ef\":[{\"ty\":20,\"ef\":[{\"v\":${still("[0,1,0,1]")}},{\"v\":${still("[1,0,0,1]")}},{\"v\":${still("100")}}]}]"
+        assert inks_at(lottie_image(animation("${solid_layer("#ffffff", 50, 50, tint)},${solid_layer("#000000", 100, 100, tint)}"))?, [(20, 20), (80, 80)]) == "r g"
+        // It falls to the right.
+        let shadow = ",\"ef\":[{\"ty\":25,\"ef\":[{\"v\":${still("[0,0,1,1]")}},{\"v\":${still("255")}},{\"v\":${still("90")}},{\"v\":${still("20")}},{\"v\":${still("0")}}]}]"
+        assert inks_at(lottie_image(animation(solid_layer("#ff0000", 40, 40, shadow)))?, [(20, 20), (50, 20), (20, 50), (65, 20)]) == "r b - -"
+        let box = "\"p\":${still("[30,30]")}"
+        for way in [("1", "rr"), ("2", "r-"), ("3", "-r")] {
+            let blur = ",\"ef\":[{\"ty\":29,\"ef\":[{\"v\":${still("20")}},{\"v\":${still(way.0)}},{\"v\":${still("0")}}]}]"
+            let img = lottie_image(animation(solid_layer("#ff0000", 40, 40, blur, box)))?
+            assert "${way.0} ${if pixel(img, 27, 50)[3] > 20 { "r" } else { "-" }}${if pixel(img, 50, 27)[3] > 20 { "r" } else { "-" }}" == "${way.0} ${way.1}"
+        }
+    }
+}
+
+test "Lottie pictures come from the file or from beside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let img = Image.new(2, 1)
+        fill(mut img, mf.core.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
+        img.px[4] = 0
+        img.px[6] = 255
+        let png = encode_png(img)?
+        let digits: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(png.len(), .Standard), 0)
+        let _ = std.enc.base64_encode_into(png, .Standard, mut digits)
+        let layer = "{\"ty\":2,\"refId\":\"i\",\"ip\":0,\"op\":60,\"ks\":{}}"
+        let inside = ",\"assets\":[{\"id\":\"i\",\"w\":100,\"h\":50,\"u\":\"\",\"p\":\"data:image/png;base64,${std.text.from_utf8_lossy(digits)}\",\"e\":1}]"
+        assert inks_at(lottie_image(animation(layer, inside))?, [(10, 25), (90, 25), (50, 75)]) == "r b -"
+        std.test.with_temp_dir("mf_lottie") { dir =>
+            std.sys.Fs.write("$dir/red.png", png)?
+            let fonts = Fonts.new()
+            for c in [("red.png", 0u64), ("none.png", 1), ("../red.png", 1), ("$dir/red.png", 1)] {
+                std.sys.Fs.write("$dir/a.json", std.bytes.of_str(animation(layer, ",\"assets\":[{\"id\":\"i\",\"w\":100,\"h\":50,\"u\":\"\",\"p\":\"${c.0}\"}]")))?
+                let p = load_lottie("$dir/a.json", "", mut fonts)?
+                assert "${c.0} ${p.notes.len()}" == "${c.0} ${c.1}"
+                if c.1 == 0 { assert inks_at(draw_lottie(p, [], 0.0, 100, 100)?, [(10, 25), (90, 25)]) == "r b" }
+            }
+            fonts.close()
+        }?
+    }
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(s)
+    out
+}
+
+/// A zip archive. Files come with whether they are packed.
+priv fn zipped(files: Vec<(str, Vec<u8>, bool)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let list: Vec<u8> = []
+    for f in files {
+        let data = if f.2 { std.compress.deflate.deflate(f.1) } else { f.1.clone() }
+        let at = out.len()
+        let method: u16 = if f.2 { 8 } else { 0 }
+        out.push_u32_le(0x04034b50)
+        list.push_u32_le(0x02014b50)
+        list.push_u16_le(20)
+        for head in 0..2u64 {
+            let b: Vec<u8> = []
+            b.push_u16_le(20)
+            b.push_u16_le(0)
+            b.push_u16_le(method)
+            b.push_u32_le(0)
+            b.push_u32_le(0)
+            b.push_u32_le(data.len().to_u32())
+            b.push_u32_le(f.1.len().to_u32())
+            b.push_u16_le(f.0.len().to_u16())
+            b.push_u16_le(0)
+            if head == 0 { out.append_copy(b) } else { list.append_copy(b) }
+        }
+        out.push_str(f.0)
+        out.append_copy(data)
+        for _ in 0..3u64 { list.push_u16_le(0) }
+        list.push_u32_le(0)
+        list.push_u32_le(at.to_u32())
+        list.push_str(f.0)
+    }
+    let start = out.len()
+    out.append_copy(list)
+    out.push_u32_le(0x06054b50)
+    out.push_u32_le(0)
+    out.push_u16_le(files.len().to_u16())
+    out.push_u16_le(files.len().to_u16())
+    out.push_u32_le(list.len().to_u32())
+    out.push_u32_le(start.to_u32())
+    out.push_u16_le(0)
+    out
+}
+
+test "a .lottie archive holds animations to choose from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        std.test.with_temp_dir("mf_dotlottie") { dir =>
+            let red = text_bytes(animation(solid_layer("#ff0000", 100, 100)))
+            let blue = text_bytes(animation(solid_layer("#0000ff", 100, 100)))
+            let list = text_bytes("{\"animations\":[{\"id\":\"red\"},{\"id\":\"blue\"}],\"activeAnimationId\":\"blue\"}")
+            let fonts = Fonts.new()
+            for folder in ["animations", "a"] {
+                for packed in [true, false] {
+                    std.sys.Fs.write("$dir/pack.lottie", zipped([("manifest.json", list.clone(), packed), ("$folder/red.json", red.clone(), packed), ("$folder/blue.json", blue.clone(), packed)]))?
+                    for c in [("", "b"), ("red", "r"), ("blue", "b")] { assert inks_at(draw_lottie(load_lottie("$dir/pack.lottie", c.0, mut fonts)?, [], 0.0, 10, 10)?, [(5, 5)]) == c.1 }
+                }
+            }
+            let why = ""
+            if (try load_lottie("$dir/pack.lottie", "green", mut fonts)) is .Err(e) { why = e.message.clone() }
+            assert why == "path: the archive has no animation 'green'; it has blue, red"
+            // One that claims another size, one that is cut off, and one that unpacks to far more than it says.
+            let whole = zipped([("a/x.json", red.clone(), true)])
+            let bomb = zipped([("a/x.json", Vec.zeroed_u8(1 << 20), true)])
+            let at = bomb.len() - 22 - 46 - 8 + 24
+            bomb.put_u32_le(at, 100)
+            let cut = whole.clone()
+            cut.truncate(whole.len() - 30)
+            let none = zipped([("readme.txt", red.clone(), true)])
+            for bad in [cut, bomb, none] {
+                std.sys.Fs.write("$dir/bad.lottie", bad)?
+                assert (try load_lottie("$dir/bad.lottie", "", mut fonts)).ok().is_none()
+            }
+            for n in 0..whole.len() {
+                // Any byte may be wrong; it is read or refused, and nothing else.
+                let odd = whole.clone()
+                odd[n] = 255 - odd[n]
+                std.sys.Fs.write("$dir/bad.lottie", odd)?
+                let _ = (try load_lottie("$dir/bad.lottie", "", mut fonts)).ok()
+            }
+            fonts.close()
+        }?
+    }
+}
+
+test "Lottie texts use the letters of the file, or installed fonts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // An A that is a box 50 wide and 100 high, on the baseline.
+        let box = "{\"ty\":\"sh\",\"ks\":${corner_path("[0,-100],[50,-100],[50,0],[0,0]")}}"
+        let chars = ",\"fonts\":{\"list\":[{\"fName\":\"F\",\"fFamily\":\"Fam\",\"fStyle\":\"Regular\",\"ascent\":75}]},\"chars\":[{\"ch\":\"A\",\"style\":\"Regular\",\"fFamily\":\"Fam\",\"size\":10,\"w\":60,\"data\":{\"shapes\":[${group_entry(box)}]}},{\"ch\":\" \",\"style\":\"Regular\",\"fFamily\":\"Fam\",\"w\":60,\"data\":{}}]"
+        let doc = "\"f\":\"F\",\"s\":20,\"fc\":[1,0,0],\"lh\":30,\"ls\":0"
+        let at = "\"p\":${still("[50,40]")}"
+        let row: Vec<(i64, i64)> = [(52, 30), (64, 30), (76, 30), (40, 30), (28, 30)]
+        for c in [("0", "r r - - -"), ("1", "- - - r r"), ("2", "r - - r -")] {
+            let layer = "{\"ty\":5,\"ip\":0,\"op\":60,\"ks\":{$at},\"t\":{\"d\":{\"k\":[{\"t\":0,\"s\":{$doc,\"tr\":0,\"t\":\"AA\",\"j\":${c.0}}}]}}}"
+            assert "${c.0} ${inks_at(lottie_image(animation(layer, chars))?, row)}" == "${c.0} ${c.1}"
+        }
+        // Tracking of half the size, a second line, and other words later on.
+        let two = "{\"ty\":5,\"ip\":0,\"op\":60,\"ks\":{$at},\"t\":{\"d\":{\"k\":[{\"t\":0,\"s\":{$doc,\"tr\":500,\"t\":\"AA\\rA\",\"j\":0}},{\"t\":30,\"s\":{$doc,\"tr\":0,\"t\":\"A\",\"j\":0}}]}}}"
+        let spots: Vec<(i64, i64)> = [(52, 30), (64, 30), (75, 30), (52, 60)]
+        assert inks_at(lottie_image(animation(two, chars), 10.0)?, spots) == "r - r r"
+        assert inks_at(lottie_image(animation(two, chars), 40.0)?, spots) == "r - - -"
+        // Words that do not fit into a box go on below.
+        let wrapped = "{\"ty\":5,\"ip\":0,\"op\":60,\"ks\":{},\"t\":{\"d\":{\"k\":[{\"t\":0,\"s\":{$doc,\"tr\":0,\"t\":\"AA AA\",\"j\":0,\"ps\":[10,10],\"sz\":[30,90]}}]}}}"
+        assert inks_at(lottie_image(animation(wrapped, chars))?, [(14, 20), (26, 20), (50, 20), (14, 50), (26, 50)]) == "r r - r r"
+        // An animator that moves letters down while its range passes them.
+        let range = "\"s\":{\"t\":0,\"b\":1,\"r\":1,\"sh\":1,\"s\":${still("0")},\"e\":{\"a\":1,\"k\":[{\"t\":0,\"s\":[0]},{\"t\":10,\"s\":[100]}]},\"o\":${still("0")},\"a\":${still("100")}}"
+        let moves = "{\"ty\":5,\"ip\":0,\"op\":60,\"ks\":{$at},\"t\":{\"d\":{\"k\":[{\"t\":0,\"s\":{$doc,\"tr\":0,\"t\":\"AA\",\"j\":0}}]},\"a\":[{$range,\"a\":{\"p\":${still("[0,40]")},\"fc\":${still("[0,0,1,1]")}}}]}}"
+        let both: Vec<(i64, i64)> = [(52, 30), (64, 30), (52, 70), (64, 70)]
+        assert inks_at(lottie_image(animation(moves, chars), 0.0)?, both) == "r r - -"
+        assert inks_at(lottie_image(animation(moves, chars), 5.0)?, both) == "- r b -"
+        assert inks_at(lottie_image(animation(moves, chars), 10.0)?, both) == "- - b b"
+        // Without letters in the file, a font is looked for, and one that is missing is told.
+        let plain = "{\"ty\":5,\"nm\":\"Line\",\"ip\":0,\"op\":60,\"ks\":{\"p\":${still("[5,80]")}},\"t\":{\"d\":{\"k\":[{\"t\":0,\"s\":{\"f\":\"G\",\"s\":90,\"fc\":[1,0,0],\"tr\":0,\"t\":\"H\",\"j\":0}}]}}}"
+        let p = lottie_of(animation(plain, ",\"fonts\":{\"list\":[{\"fName\":\"G\",\"fFamily\":\"No Such Family\",\"fStyle\":\"Bold\"}]}"))?
+        assert p.notes == ["layer 'Line': the font 'No Such Family' is not installed, so another one is used"]
+        assert covering(draw_lottie(p, [], 0.0, 100, 100)?) > 500.0
+    }
+}
+
+test "parts of a Lottie take other colors by name" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let hat = shape_layer("${group_entry("${box_entry(20, 50, 20, 20)},${fill_of("1,0,0,1")}", "").replace("\"ty\":\"gr\"", "\"ty\":\"gr\",\"nm\":\"Brim\"")},${box_entry(60, 50, 20, 20)},${fill_of("1,0,0,1")}", ",\"nm\":\"Hat\"")
+        let p = lottie_of(animation("$hat,${solid_layer("#ff0000", 100, 20, ",\"nm\":\"Bar\"")},{\"ty\":3,\"nm\":\"Nothing\",\"ip\":0,\"op\":60,\"ks\":{}}"))?
+        let place = p.names.find_index { n => n == "Hat" } ?? 0
+        let brim = p.names.find_index { n => n == "Brim" } ?? 0
+        let inks = p.inks()
+        assert place > 0 && brim > 0 && inks[place] == 1 && inks[brim] == 1 && inks[p.names.find_index { n => n == "Nothing" } ?? 0] == 0
+        let blue: Vec<f64> = [0.0, 0.0, 100.0, 100.0, place.to_f64(), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let at: Vec<(i64, i64)> = [(20, 50), (60, 50), (50, 10)]
+        assert inks_at(draw_lottie(p, blue, 0.0, 100, 100)?, at) == "b b r"
+        // What is named within keeps its own, here over the fill of the layer.
+        let both = blue.clone()
+        for v in [brim.to_f64(), 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] { both.push(v) }
+        let img = draw_lottie(p, both, 0.0, 100, 100)?
+        assert is_near(pixel(img, 20, 50)[1].to_f64(), 128.0, 1.0) && inks_at(img, at) == "gb b r"
+        // Only the right half, at twice the size.
+        let half = draw_lottie(p, [50.0, 0.0, 100.0, 100.0], 0.0, 100, 200)?
+        assert inks_at(half, [(20, 100), (45, 100), (5, 100)]) == "r - r"
+    }
+}
+
+test "a Lottie knows when its picture stays the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let slide = "\"p\":{\"a\":1,\"k\":[{\"t\":10,\"s\":[0,0]},{\"t\":20,\"s\":[50,0]},{\"t\":40,\"s\":[50,0]},{\"t\":50,\"s\":[0,0]}]}"
+        let p = lottie_of(animation(solid_layer("#ff0000", 10, 10, "", slide)))?
+        assert p.moment(0.0) == p.moment(0.3) && p.moment(0.4) != p.moment(0.41) && p.moment(0.7) == p.moment(1.3) && p.moment(0.3) != p.moment(0.7) && p.moment(1.4) != p.moment(1.41) && p.moment(1.7) == p.moment(99.0)
+        // Inside a composition that starts later and runs at half the speed.
+        let assets = ",\"assets\":[{\"id\":\"c\",\"layers\":[${solid_layer("#ff0000", 10, 10, "", slide)}]}]"
+        let q = lottie_of(animation("{\"ty\":0,\"refId\":\"c\",\"ip\":0,\"op\":60,\"w\":100,\"h\":100,\"st\":10,\"sr\":2,\"ks\":{}}", assets))?
+        for f in [(11.0f64, 29.9f64, true), (0.0, 9.9, true), (9.0, 11.0, false), (31.0, 32.0, false), (50.5, 59.0, true), (29.0, 55.0, false)] { assert "${f.0} ${q.moment(f.0 / 30.0) == q.moment(f.1 / 30.0)}" == "${f.0} ${f.2}" }
+    }
+}
+
+test "a Lottie says what of it is not drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let odd = shape_layer("${box_entry(50, 50, 20, 20)},${fill_of("1,0,0,1")},{\"ty\":\"tw\"}", ",\"nm\":\"Hat\",\"bm\":12,\"ef\":[{\"ty\":32,\"nm\":\"Bulge\",\"ef\":[]},{\"ty\":0,\"nm\":\"Slider\"}]", "\"r\":{\"a\":0,\"k\":0,\"x\":\"var a = 1;\"},\"rx\":${still("30")}")
+        let p = lottie_of(animation("$odd,{\"ty\":13,\"nm\":\"Cam\",\"ip\":0,\"op\":60}", ",\"markers\":[{\"tm\":30,\"cm\":\"half\",\"dr\":15},{\"tm\":0,\"cm\":\"{\\\"name\\\":\\\"start\\\"}\",\"dr\":0}]"))?
+        assert p.notes == [
+            "layer 'Hat': the blend mode hue is drawn as normal", "layer 'Hat': expressions are not run; its keyframes show instead", "layer 'Hat': its turns in 3D around x and y are left out"
+            "layer 'Hat': the effect 'Bulge' is left out", "layer 'Hat': a twist is left out", "layer 'Cam': a camera is left out, so the picture stays flat"
+        ]
+        // The rest of it is.
+        assert inks_at(draw_lottie(p, [], 0.0, 100, 100)?, [(50, 50)]) == "r"
+        assert p.markers.len() == 2 && p.markers[0].name == "half" && p.markers[0].time == 1.0 && p.markers[0].duration == 0.5 && p.markers[1].name == "start"
+        assert p.duration() == 2.0
+    }
+}
+
+test "broken and hostile Lottie files are errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let comp = "\"ip\":0,\"op\":60,\"w\":100,\"h\":100,\"ks\":{}}"
+        // Each composition shows the next one twenty times, thirty deep.
+        let doubled: str = "{\"id\":\"c0\",\"layers\":[${solid_layer("#ff0000", 9, 9)}]}"
+        for i in 1..30u64 { doubled.push(",{\"id\":\"c$i\",\"layers\":[${"{\"ty\":0,\"refId\":\"c${i - 1}\",$comp,".repeat(19)}{\"ty\":0,\"refId\":\"c${i - 1}\",$comp]}") }
+        let copies = "{\"ty\":\"rp\",\"c\":${still("9999")},\"o\":${still("0")},\"tr\":{\"p\":${still("[1,0]")}}}"
+        let cases: Vec<(str, str)> = [
+            ("a circle of compositions", animation("{\"ty\":0,\"refId\":\"a\",$comp", ",\"assets\":[{\"id\":\"a\",\"layers\":[{\"ty\":0,\"refId\":\"b\",$comp]},{\"id\":\"b\",\"layers\":[{\"ty\":0,\"refId\":\"a\",$comp]}]"))
+            ("compositions that double", animation("{\"ty\":0,\"refId\":\"c29\",$comp", ",\"assets\":[$doubled]"))
+            ("a circle of parents", animation("${solid_layer("#ff0000", 9, 9, ",\"ind\":1,\"parent\":2")},${solid_layer("#ff0000", 9, 9, ",\"ind\":2,\"parent\":1")}"))
+            ("a circle of mattes", animation("${solid_layer("#ff0000", 9, 9, ",\"ind\":1,\"tt\":1,\"tp\":2")},${solid_layer("#ff0000", 9, 9, ",\"ind\":2,\"tt\":1,\"tp\":1")}"))
+            ("copies of copies", animation(shape_layer("${box_entry(5, 5, 9, 9)},${fill_of("1,0,0,1")},$copies,$copies")))
+            ("too many copies", animation(shape_layer("${box_entry(5, 5, 9, 9)},${copies.replace("9999", "9999999")}")))
+            ("numbers past all limits", animation(shape_layer(box_entry(5, 5, 9, 9).replace("[9,9]", "[1e300,9]"))))
+            ("no size", animation(solid_layer("#ff0000", 9, 9)).replace("\"w\":100", "\"w\":0")), ("no end", animation(solid_layer("#ff0000", 9, 9)).replace("\"op\":60,\"w\"", "\"op\":0,\"w\""))
+            ("no speed", animation(solid_layer("#ff0000", 9, 9)).replace("\"fr\":30", "\"fr\":0")), ("no animation", "{\"layers\":[1,2],\"name\":\"x\"}")
+            ("groups in groups", animation(shape_layer("${"{\"ty\":\"gr\",\"it\":[".repeat(100)}${"]}".repeat(100)}")))
+        ]
+        for c in cases { assert "${c.0} ${(try lottie_image(c.1)).ok().is_none()}" == "${c.0} true" }
+        // What has the wrong kind is left out, and never stops the rest.
+        for part in ["{}", "{\"ty\":4}", "{\"ty\":4,\"ip\":0,\"op\":9,\"shapes\":[{\"ty\":\"rc\"},{\"ty\":\"sr\"},{\"ty\":\"sh\"},{\"ty\":\"gf\",\"g\":{}},{\"ty\":\"st\"},{\"ty\":\"tm\"},{\"ty\":\"rp\"},{\"ty\":\"fl\"},7]}", "{\"ty\":5,\"ip\":0,\"op\":9,\"t\":{\"d\":{\"k\":[{\"s\":{}}]}}}", "7", "{\"ty\":\"x\",\"ks\":[]}", "{\"ty\":1,\"ip\":0,\"op\":9,\"masksProperties\":[{}],\"ef\":[{\"ty\":25}],\"sw\":5,\"sh\":5}"] {
+            assert "$part ${inks_at(lottie_image(animation("$part,${solid_layer("#ff0000", 100, 100)}"))?, [(90, 90)])}" == "$part r"
+        }
+    }
+}

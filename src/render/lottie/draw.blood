@@ -1,0 +1,416 @@
+/// Draws Lottie animations. Every time is drawn from the file alone, so times may come in any order.
+namespace mf.render
+
+/// How deep layers, their mattes and compositions may lie in each other while they are drawn.
+priv const STAGE_DEPTH: u64 = 128
+
+priv struct LottieStage {
+    canvas: SvgCanvas
+    /// What a script changes, as numbers for each part; see `PartLook`.
+    look: Vec<f64>
+}
+
+fn LottieStage.w(s: LottieStage) -> i64 { s.canvas.layers[0].w }
+fn LottieStage.h(s: LottieStage) -> i64 { s.canvas.layers[0].h }
+
+/// Starts a layer over the topmost one.
+fn LottieStage.open(mut s: LottieStage) fails { PathError } {
+    let w = s.w()
+    let h = s.h()
+    s.canvas.spend((w * h * 8).to_u64())?
+    s.canvas.layers.push(Image.new(w, h))
+}
+
+fn LottieStage.take(mut s: LottieStage) -> Image { (try s.canvas.layers.pop()).ok() ?? Image.new(0, 0) }
+
+/// Puts the topmost layer on the one below it.
+fn LottieStage.close(mut s: LottieStage, opacity: f64, blend: Blend) needs { std.tasks.Tasks } {
+    let over = s.take()
+    let top = s.canvas.layers.len() - 1
+    let k = mf.core.clamp(opacity, 0.0, 1.0).to_f32()
+    if blend is .Normal { lay_over(mut s.canvas.layers[top], over, 0, 0, k) } else { merge_images(mut s.canvas.layers[top], over, Merge { mode: blend_word(blend), mix: k }) }
+}
+
+/// How much a map enlarges lengths where it does so most.
+priv fn Affine.reach(m: Affine) -> f64 { std.f64.max(std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d)) }
+
+/// Whether a map keeps circles round.
+priv fn Affine.is_even(m: Affine) -> bool {
+    let x = std.f64.hypot(m.a, m.b)
+    let y = std.f64.hypot(m.c, m.d)
+    (x - y).abs() <= 0.005 * std.f64.max(x, y) && (m.a * m.c + m.b * m.d).abs() <= 0.005 * x * y
+}
+
+priv fn mapped_path(p: VectorPath, m: Affine) -> VectorPath { VectorPath { contours: [Contour { points: [m.map(q) for q in c.points], closed: c.closed } for c in p.contours] } }
+
+/// Draws the outlines and paints of a layer, which `map` puts on the image.
+fn LottieStage.scene(mut s: LottieStage, scene: LottieScene, map: Affine) needs { std.tasks.Tasks } fails { PathError } {
+    let detail = map.reach()
+    let open: Vec<(u64, f64)> = []
+    let i = scene.paints.len()
+    while i > 0 {
+        i -= 1
+        let p = scene.paints[i]
+        let n = p.veils.len()
+        let same: u64 = 0
+        while same < open.len() && same < n && p.veils[n - 1 - same].0 == open[same].0 { same += 1 }
+        while open.len() > same { if (try open.pop()).ok() is .Some(v) { s.close(v.1, .Normal) } }
+        for k in same..n {
+            s.open()?
+            open.push(p.veils[n - 1 - k])
+        }
+        s.paint(scene, p, map, detail)?
+    }
+    while (try open.pop()).ok() is .Some(v) { s.close(v.1, .Normal) }
+}
+
+fn LottieStage.paint(mut s: LottieStage, scene: LottieScene, p: LottiePaint, map: Affine, detail: f64) needs { std.tasks.Tasks } fails { PathError } {
+    if p.opacity <= 0.0 || (p.stroke && p.width <= 0.0) { return }
+    let own = affine_mul(map, p.map)
+    let path = VectorPath { contours: [] }
+    let points: u64 = 0
+    for k in p.first..std.num.min(p.end, scene.outlines.len()) {
+        for b in scene.outlines[k] {
+            let c = b.flat(detail)
+            points += c.points.len()
+            path.contours.push(c)
+        }
+    }
+    s.canvas.spend(points * 16 + 1000)?
+    let one = plain_shape(VectorPath { contours: [] })
+    let none = SvgPaint { color: mf.core.Color { a: 0.0 } }
+    one.opacity = p.opacity
+    let paint = p.paint.clone()
+    if paint.gradient is .Some(g) {
+        // Nothing that has been squeezed to a line can be seen.
+        let .Some(back) = own.inverse() else { return }
+        paint.gradient = .Some(g.moved(back))
+    }
+    if !p.stroke {
+        one.path = mapped_path(path, map)
+        one.fill = paint
+        one.stroke = none
+        one.fill_rule = p.rule.clone()
+    } else if own.is_even() {
+        let k = own.scale()
+        one.path = mapped_path(path, map)
+        one.fill = none
+        one.stroke = paint
+        one.stroke_width = p.width * k
+        one.linecap = p.cap.clone()
+        one.linejoin = p.join.clone()
+        one.miter_limit = p.limit
+        one.dash = [d * k for d in p.dash]
+        one.dash_offset = p.dash_offset * k
+    } else {
+        // The stroke is squeezed together with its shape, so it is made before that.
+        let .Some(back) = p.map.inverse() else { return }
+        let line = mapped_path(path, back)
+        if !p.dash.is_empty() { line = dashed_path(line, p.dash, p.dash_offset, 0.0, 1.0)? }
+        one.path = mapped_path(stroke_shapes(line, p.width, p.cap, p.join, p.limit, own.reach()), own)
+        one.fill = paint
+        one.stroke = none
+        one.fill_rule = "nonzero"
+    }
+    if p.blend is .Normal { return s.canvas.draw(one, PartLook {})? }
+    s.open()?
+    s.canvas.draw(one, PartLook {})?
+    s.close(1.0, p.blend)
+}
+
+/// Draws an image from its own size to w x h, under a map.
+fn LottieStage.picture(mut s: LottieStage, from: LottieImage, map: Affine) needs { std.tasks.Tasks } fails { PathError } {
+    if from.image.is_empty() { return }
+    let m = affine_mul(map, Affine { a: from.w / from.image.w.to_f64(), d: from.h / from.image.h.to_f64() })
+    // Halved until no pixel is passed over.
+    let small: Option<Image> = .None
+    let k = std.f64.min(std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d))
+    while k > 0.0 && k <= 0.5 {
+        let old = if small is .Some(img) { (img.w, img.h) } else { (from.image.w, from.image.h) }
+        if old.0 < 2 || old.1 < 2 { break }
+        s.canvas.spend((old.0 * old.1 * 4).to_u64())?
+        let next = if small is .Some(img) { halved(img) } else { halved(from.image) }
+        m = affine_mul(m, Affine { a: old.0.to_f64() / next.w.to_f64(), d: old.1.to_f64() / next.h.to_f64() })
+        small = .Some(next)
+        k *= 2.0
+    }
+    let .Some(back) = m.inverse() else { return }
+    s.canvas.spend((s.w() * s.h() * 8).to_u64())?
+    let top = s.canvas.layers.len() - 1
+    if small is .Some(img) { sample_image(mut s.canvas.layers[top], img, back) } else { sample_image(mut s.canvas.layers[top], from.image, back) }
+}
+
+/// Draws an image over another one. `back` leads from a pixel of that to where it is in the image.
+priv fn sample_image(mut dst: Image, src: Image, back: Affine) needs { std.tasks.Tasks } {
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    let right = src.w.to_f64()
+    let bottom = src.h.to_f64()
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let i: u64 = 0
+        for r in 0..rows.len().to_i64() / (w * 4) {
+            let y = (ci.to_i64() * chunk_rows + r).to_f64() + 0.5
+            for x in 0..w {
+                let q = back.map(PathPoint { x: x.to_f64() + 0.5, y })
+                if q.x > -0.5 && q.y > -0.5 && q.x < right + 0.5 && q.y < bottom + 0.5 {
+                    let u = q.x - 0.5
+                    let v = q.y - 0.5
+                    let u0 = u.floor()
+                    let v0 = v.floor()
+                    let fu = (u - u0).to_f32()
+                    let fv = (v - v0).to_f32()
+                    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+                    for c in 0..4i64 {
+                        let sx = u0.to_i64() + c % 2
+                        let sy = v0.to_i64() + c / 2
+                        if sx < 0 || sy < 0 || sx >= src.w || sy >= src.h { continue }
+                        add_texel(mut sum, src.px, src.at(sx, sy), (if c % 2 == 1 { fu } else { 1.0 - fu }) * (if c >= 2 { fv } else { 1.0 - fv }))
+                    }
+                    if sum[3] > 0.0 { blend_pixel(mut rows, i, sum[0] / 255.0, sum[1] / 255.0, sum[2] / 255.0, sum[3] / 255.0, .Normal) }
+                }
+                i += 4
+            }
+        }
+    })
+}
+
+/// The image at half its size, rounded up.
+priv fn halved(img: Image) -> Image {
+    let out = Image.new((img.w + 1) / 2, (img.h + 1) / 2)
+    for y in 0..out.h {
+        for x in 0..out.w {
+            let x1 = std.num.min(x * 2 + 1, img.w - 1)
+            let y1 = std.num.min(y * 2 + 1, img.h - 1)
+            let at: [u64; 4] = [img.at(x * 2, y * 2), img.at(x1, y * 2), img.at(x * 2, y1), img.at(x1, y1)]
+            let to = out.at(x, y)
+            for c in 0..4u64 { out.px[to + c] = ((img.px[at[0] + c].to_u32() + img.px[at[1] + c].to_u32() + img.px[at[2] + c].to_u32() + img.px[at[3] + c].to_u32() + 2) / 4).to_u8() }
+        }
+    }
+    out
+}
+
+/// How much of each pixel a filled outline covers.
+fn LottieStage.cover(mut s: LottieStage, path: VectorPath, map: Affine, grow: f64) -> Image needs { std.tasks.Tasks } fails { PathError } {
+    s.open()?
+    let one = plain_shape(mapped_path(path, map))
+    one.fill = SvgPaint { color: white() }
+    one.stroke = SvgPaint { color: mf.core.Color { a: 0.0 } }
+    if grow > 0.0 {
+        one.stroke = SvgPaint { color: white() }
+        one.stroke_width = grow * 2.0 * map.scale()
+        one.linejoin = "round"
+        one.linecap = "round"
+    }
+    s.canvas.draw(one, PartLook {})?
+    let out = s.take()
+    if grow < 0.0 {
+        s.open()?
+        one.fill = SvgPaint { color: mf.core.Color { a: 0.0 } }
+        one.stroke = SvgPaint { color: white() }
+        one.stroke_width = 0.0 - grow * 2.0 * map.scale()
+        one.linejoin = "round"
+        s.canvas.draw(one, PartLook {})?
+        let edge = s.take()
+        for i in 0..out.px.len() { out.px[i] = ((out.px[i].to_u32() * (255 - edge.px[i / 4 * 4 + 3].to_u32()) + 127) / 255).to_u8() }
+    }
+    out
+}
+
+/// Cuts the topmost layer by the masks of a layer.
+fn LottieStage.cut_masks(mut s: LottieStage, masks: Vec<LottieMask>, t: f64, map: Affine) needs { std.tasks.Tasks } fails { PathError } {
+    let kept: Vec<f32> = []
+    for m in masks {
+        let detail = map.reach()
+        let flat = VectorPath { contours: [] }
+        if !m.path.keys.is_empty() { flat.contours.push(bend_path(m.path.at(t), true).flat(detail)) }
+        let img = s.cover(flat, map, m.grow.num(t, 0.0))?
+        let soft = m.feather.num(t, 0.0)
+        if soft > 0.0 { blur(mut img, box_radius(soft / 2.0 * map.scale())) }
+        let opacity = percent(m.opacity, t).to_f32()
+        // The first mask starts from nothing when it adds, and from everything when it takes away.
+        if kept.is_empty() { kept = Vec.filled(img.px.len() / 4, if m.mode == 's' || m.mode == 'i' || m.mode == 'd' { 1.0 } else { 0.0 }) }
+        for i in 0..kept.len() {
+            let v = img.px[i * 4 + 3].to_f32() / 255.0
+            let k = (if m.inverted { 1.0 - v } else { v }) * opacity
+            let c = kept[i]
+            kept[i] = match m.mode {
+                's' => c * (1.0 - k)
+                'i' => c * k
+                'l' => std.f32.max(c, k)
+                'd' => std.f32.min(c, k)
+                'f' => (c - k).abs()
+                _ => c + k - c * k
+            }
+        }
+    }
+    if kept.is_empty() { return }
+    let top = s.canvas.layers.len() - 1
+    for i in 0..kept.len() { if kept[i] < 1.0 { for c in 0..4u64 { s.canvas.layers[top].px[i * 4 + c] = to_byte(s.canvas.layers[top].px[i * 4 + c].to_f32() * kept[i]) } } }
+}
+
+/// Runs a layer's effects on the topmost layer.
+fn LottieStage.effects(mut s: LottieStage, list: Vec<LottieEffect>, t: f64, map: Affine) needs { std.tasks.Tasks } fails { PathError } {
+    let top = s.canvas.layers.len() - 1
+    for e in list {
+        s.canvas.spend((s.w() * s.h() * 32).to_u64())?
+        let p = mf.core.Params.new()
+        let kind = "gradient_map"
+        match e.kind {
+            "tint" => {
+                p.set("dark", .Color(e.v[0].color(t)))
+                p.set("light", .Color(if e.v[1].keys.is_empty() { white() } else { e.v[1].color(t) }))
+                p.set("amount", .Number(percent(e.v[2], t)))
+            }
+            "tritone" => {
+                p.set("light", .Color(e.v[0].color(t)))
+                p.set("mid", .Color(e.v[1].color(t)))
+                p.set("dark", .Color(e.v[2].color(t)))
+                p.set("amount", .Number(1.0 - mf.core.clamp(e.v[3].num(t, 0.0) / 100.0, 0.0, 1.0)))
+            }
+            "fill" => {
+                kind = "fill"
+                p.set("color", .Color(e.v[2].color(t)))
+                p.set("amount", .Number(mf.core.clamp(e.v[6].num(t, 1.0), 0.0, 1.0)))
+            }
+            "shadow" => {
+                kind = "drop_shadow"
+                // It falls the way it is told when the layer is not turned: 0 is up, and 90 to the right.
+                let a = (e.v[2].num(t, 0.0) - 90.0) * std.f64.PI / 180.0
+                let far = e.v[3].num(t, 0.0)
+                p.set("color", .Color(e.v[0].color(t)))
+                p.set("opacity", .Number(mf.core.clamp(e.v[1].num(t, 255.0) / 255.0, 0.0, 1.0)))
+                p.set("x", .Number((map.a * a.cos() + map.c * a.sin()) * far))
+                p.set("y", .Number((map.b * a.cos() + map.d * a.sin()) * far))
+                p.set("blur", .Number(std.f64.max(0.0, e.v[4].num(t, 0.0)) / 2.0 * map.scale()))
+            }
+            _ => {
+                // AE's blurriness is near 0.3 of the spread of a gaussian, of which `blur` takes the double.
+                let r = box_radius(std.f64.max(0.0, e.v[0].num(t, 0.0)) * 0.6 * map.scale())
+                let way = e.v[1].num(t, 1.0)
+                if way < 1.5 { blur(mut s.canvas.layers[top], r) } else if r >= 1 { blur_one_way(mut s.canvas.layers[top], r, way < 2.5) }
+                continue
+            }
+        }
+        apply_effect(mut s.canvas.layers[top], effect_step(kind, p, 1.0, PixelBox { x: 0.0, y: 0.0, w: s.w().to_f64(), h: s.h().to_f64() }))
+    }
+}
+
+/// Blurs only along rows, or only along columns.
+priv fn blur_one_way(mut img: Image, r: i64, rows: bool) needs { std.tasks.Tasks } {
+    let tmp = Image.new(img.w, img.h)
+    for _ in 0..3u64 {
+        if rows { blur_rows(img, mut tmp, r) } else { blur_cols(img, mut tmp, r) }
+        std.mem.swap(mut img, mut tmp)
+    }
+}
+
+/// The map of a layer in its composition, with those of the layers it hangs on.
+fn LottieComp.place(c: LottieComp, i: u64, t: f64) -> Affine {
+    let out = c.layers[i].move_by.map(t, c.layers[i].follows)
+    let up = c.layers[i].parent
+    while up is .Some(k) {
+        out = affine_mul(c.layers[k].move_by.map(t, c.layers[k].follows), out)
+        up = c.layers[k].parent
+    }
+    out
+}
+
+/// Draws a composition at a time, in frames.
+fn LottieStage.comp(mut s: LottieStage, p: LottiePicture, k: u64, t: f64, map: Affine, around: LottieLook, depth: u64) needs { std.tasks.Tasks } fails { PathError } {
+    let i = p.comps[k].layers.len()
+    while i > 0 {
+        i -= 1
+        let l = p.comps[k].layers[i]
+        if !l.aside && !l.hidden { s.layer(p, k, i, t, map, around, depth + 1)? }
+    }
+}
+
+/// Draws one layer of a composition, if it shows at that time.
+fn LottieStage.layer(mut s: LottieStage, p: LottiePicture, k: u64, i: u64, t: f64, base: Affine, around: LottieLook, depth: u64) needs { std.tasks.Tasks } fails { PathError } {
+    if depth > STAGE_DEPTH { fail path_error("Lottie layers nest too deep") }
+    s.canvas.spend(1000)?
+    let l = p.comps[k].layers[i]
+    if t < l.from || t >= l.to || l.kind is .Empty { return }
+    let own = around.within(s.look, l.part)
+    let opacity = percent(l.move_by.opacity, t) * own.opacity
+    if opacity <= 0.0 { return }
+    let map = affine_mul(base, p.comps[k].place(i, t))
+    if map.inverse().is_none() { return }
+    let scene = LottieScene {}
+    let clipped = false
+    match l.kind {
+        .Shape => scene.gather(l.items, t, own, s.look, map.reach())?
+        .Text => if l.text is .Some(text) { scene.write(text, t, own)? }
+        .Solid => {
+            scene.outlines.push([bend_rect(PathPoint { x: l.w / 2.0, y: l.h / 2.0 }, l.w, l.h, 0.0)])
+            scene.paints.push(LottiePaint { first: 0, end: 1, stroke: false, paint: SvgPaint { color: own.fill ?? l.color }, opacity: mf.core.clamp(own.fill_opacity, 0.0, 1.0) })
+        }
+        .Comp => clipped = !covers(map, l.w, l.h, s.w().to_f64(), s.h().to_f64())
+        _ => ()
+    }
+    if scene.paints.is_empty() && l.kind is .Shape | .Text { return }
+    let alone = l.blend is .Normal && l.masks.is_empty() && l.matte == 0 && l.effects.is_empty() && !clipped
+    // One paint alone can take on the layer's opacity itself.
+    if alone && opacity < 1.0 && scene.paints.len() == 1 {
+        scene.veil(0, opacity)
+        opacity = 1.0
+    }
+    alone = alone && opacity >= 1.0
+    if !alone { s.open()? }
+    match l.kind {
+        .Comp => {
+            let inner = if l.remap is .Some(m) { m.num(t, 0.0) * p.fps } else { (t - l.start) / l.stretch }
+            s.comp(p, l.shows, inner, map, own, depth + 1)?
+        }
+        .Picture => s.picture(p.images[l.shows], map)?
+        _ => s.scene(scene, map)?
+    }
+    if alone { return }
+    if clipped {
+        let edge = bend_rect(PathPoint { x: l.w / 2.0, y: l.h / 2.0 }, l.w, l.h, 0.0).flat(1.0)
+        let cut = s.cover(VectorPath { contours: [edge] }, map, 0.0)?
+        let top = s.canvas.layers.len() - 1
+        merge_images(mut s.canvas.layers[top], cut, Merge { mode: MASK })
+    }
+    if !l.masks.is_empty() { s.cut_masks(l.masks, t, map)? }
+    if !l.effects.is_empty() { s.effects(l.effects, t, map)? }
+    if l.matte > 0 {
+        s.open()?
+        s.layer(p, k, l.matte_at, t, base, around, depth + 1)?
+        let cut = s.take()
+        let top = s.canvas.layers.len() - 1
+        merge_images(mut s.canvas.layers[top], cut, Merge { mode: match l.matte {
+            1 => MASK
+            2 => CUT
+            3 => MASK_LIGHT
+            _ => CUT_LIGHT
+        } })
+    }
+    s.close(opacity, l.blend)
+}
+
+/// Whether a w x h box covers the whole image under a map.
+priv fn covers(map: Affine, w: f64, h: f64, across: f64, down: f64) -> bool {
+    let .Some(back) = map.inverse() else { return false }
+    for i in 0..4u64 {
+        let q = back.map(PathPoint { x: if i % 2 == 1 { across } else { 0.0 }, y: if i >= 2 { down } else { 0.0 } })
+        let slack = 0.01 / std.f64.max(1e-9, map.reach())
+        if q.x < 0.0 - slack || q.y < 0.0 - slack || q.x > w + slack || q.y > h + slack { return false }
+    }
+    true
+}
+
+/// Draws an animation `time` seconds after its start, w x h pixels large. `look` is empty or as for
+/// `draw_svg`, with the places of names among `names` for its parts.
+pub fn draw_lottie(p: LottiePicture, look: [f64], time: f64, w: i64, h: i64) -> Image needs { std.tasks.Tasks } fails { PathError } {
+    let box: [f64; 4] = [0.0, 0.0, p.w, p.h]
+    if look.len() >= 4 { for i in 0..4u64 { box[i] = look[i] } }
+    let sx = w.to_f64() / (box[2] - box[0])
+    let sy = h.to_f64() / (box[3] - box[1])
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 { fail path_error("Lottie drawn at no size") }
+    let s = LottieStage { canvas: SvgCanvas { map: Affine {}, what: "Lottie", layers: [Image.new(w, h)] }, look: look.to_vec() }
+    let map = Affine { a: sx, d: sy, e: 0.0 - box[0] * sx, f: 0.0 - box[1] * sy }
+    s.comp(p, 0, p.frame(time), map, LottieLook {}, 0)?
+    s.take()
+}
