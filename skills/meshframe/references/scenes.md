@@ -16,6 +16,8 @@ Unknown names and options are errors that list the valid ones.
 [Ready-made elements](#ready-made-elements) · [Backgrounds](#backgrounds) · [Music](#music) ·
 [Sounds](#sounds) · [Helpers](#helpers)
 
+Whole scenes that combine these are in [recipes.md](recipes.md).
+
 ## Project and theme
 
 ```lua
@@ -77,7 +79,7 @@ mf.scene({name = 'intro', bars = 2, color = 'accent', transition = 'push', camer
 | `transition` | How it takes over from the scene before. A cut unless given |
 | `camera` | `false` for still. By default it moves in by 4%. `{push = 0.1}`, `{from = {zoom = 1.3, x = 200}, to = {zoom = 1}}`, or keys `{{0, zoom = 1.2}, {0.5, zoom = 1, ease = 'ease-out-expo'}}`. Fields: `x`, `y`, `zoom`, `rotation`, `dolly` |
 | `check` | `false`, or a list such as `{'still'}`: what [`check`](commands.md#what-check-finds) would report in the scene is meant |
-| `focus` | `{z = 0, amount = 14}` blurs what is at other depths |
+| `focus` | `{z = 0, amount = 14}` blurs what is at other depths. `z` can be a function, to move the focus; `amount` is a fixed number. Elements without a `z`, or at 0, stay sharp, and with `camera = false` there is no depth |
 | `textures`, `look` | Settings for this scene over the video's; see [Overrides](#overrides) |
 | `effects` | A chain over the whole scene; see [Effect chains](#effect-chains) |
 
