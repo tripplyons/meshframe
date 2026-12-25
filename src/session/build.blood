@@ -27,10 +27,10 @@ priv fn lower(s: str) -> str {
 }
 
 /// Part of the timeline that gets a row of the sheet.
-priv struct Row { name: str, start: f64, duration: f64, line: i64 }
+struct Row { name: str, start: f64, duration: f64, line: i64 }
 
 /// The scenes of mf.scene, or else even parts of the video.
-priv fn rows_of(s: Session) -> Vec<Row> {
+fn rows_of(s: Session) -> Vec<Row> {
     let scenes = s.evaluator.script.scenes
     if !scenes.is_empty() { return [Row { name: x.name.clone(), start: x.start, duration: x.duration, line: x.line } for x in scenes] }
     let total = s.evaluator.project.duration()
@@ -88,8 +88,11 @@ fn Session.build(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json need
             sheet
         }
         let sheet = drawn?
-        report.push_str("sheet: $sheet\n")
-        j.put_text("sheet", sheet)
+        report.push_str("${sheet.word}: ${sheet.path}${sheet.note}\n")
+        j.put_text("sheet", sheet.path)
+        if sheet.word == "sheet" && rows.len() > 1 && !rows[0].name.is_empty() && !a.has("scene") {
+            report.push_str("cuts: add mode=cuts to see the ${rows.len() - 1} scene ${if rows.len() == 2 { "change" } else { "changes" }} up close\n")
+        }
     }
     if checks {
         if found.get("issues") is .Some(list) {
@@ -127,8 +130,29 @@ priv fn add_errors(mut out: Vec<str>, found: mf.core.Json) {
     }
 }
 
-/// A sheet with a row for each scene. Returns its path.
-priv fn Session.draw_rows(mut s: Session, a: mf.core.Json, script: str, rows: Vec<Row>, mut errors: Vec<str>) -> str needs { mf.native.Machine } fails { mf.model.EditError } {
+/// What `build` draws: its report's word for it, and the path.
+priv struct Drawn { word: str, path: str, note: str }
+
+/// The picture of a mode that `sheet` also has.
+priv fn Session.draw_mode(mut s: Session, a: mf.core.Json, script: str, mode: str, mut errors: Vec<str>) -> Drawn needs { mf.native.Machine } fails { mf.model.EditError } {
+    let path = if a.has("sheet") { absolute_path(arg_text(a, "sheet")) } else { "${without_extension(script)}-$mode.png" }
+    let ask = obj([("path", text(path)), ("mode", text(mode))])
+    for key in ["scene", "width"] { if a.get(key) is .Some(v) { ask.set(key, v.to_owned()) } }
+    if a.get("frames") is .Some(v) {
+        if mode == "cuts" { fail bad("frames does not go with mode=cuts, which draws five for each cut") }
+        ask.set("count", v.to_owned())
+    }
+    if mode == "onion" && !a.has("scene") { fail bad("mode=onion shows one scene; add scene=NAME") }
+    let r = s.sheet(ask)?
+    add_errors(mut errors, own(r.get("errors")))
+    let pages = r.int_or("pages", 1)
+    Drawn { word: mode.clone(), path, note: if pages > 1 { "  (page 1 of $pages; sheet PATH mode=$mode page=2 draws the next)" } else { "" } }
+}
+
+/// A sheet with a row for each scene, or what `mode` asks for.
+priv fn Session.draw_rows(mut s: Session, a: mf.core.Json, script: str, rows: Vec<Row>, mut errors: Vec<str>) -> Drawn needs { mf.native.Machine } fails { mf.model.EditError } {
+    let mode = a.text_or("mode", "grid")
+    if mode != "grid" { return s.draw_mode(a, script, mode, mut errors)? }
     let st = s.evaluator.project.settings
     let per = std.num.clamp(a.int_or("frames", 3), 1, 24)
     let w = a.int_or("width", 480)
@@ -136,9 +160,7 @@ priv fn Session.draw_rows(mut s: Session, a: mf.core.Json, script: str, rows: Ve
     let h = scaled(w, st.height, st.width)
     let only: Option<u64> = .None
     if a.get("scene") is .Some(v) {
-        let want = match v { .Text(n) => n.clone(), .Int(n) => "$n", .Num(n) => "${n.to_i64()}", _ => "" }
-        for i in 0..rows.len() { if rows[i].name == want || "${i + 1}" == want { only = .Some(i) } }
-        if only.is_none() { fail bad("no scene '$want'") }
+        only = .Some(find_scene(rows, v)?)
         if !a.has("frames") { per = 12 }
     }
     let columns = if only.is_some() { std.num.min(per, 4) } else { per }
@@ -157,7 +179,7 @@ priv fn Session.draw_rows(mut s: Session, a: mf.core.Json, script: str, rows: Ve
     let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
     let out = if a.has("sheet") { absolute_path(arg_text(a, "sheet")) } else { "${without_extension(script)}-sheet.png" }
     write_png(out, sheet.0)?
-    out
+    Drawn { word: "sheet", path: out, note: "" }
 }
 
 /// A path less its file extension.

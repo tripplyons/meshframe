@@ -1,0 +1,816 @@
+/// Pictures that explain a video to someone who sees only stills: onion skins, strips of the cuts,
+/// frames at the size of a phone, close-ups, and names on what a frame holds.
+namespace mf.session
+
+/// Viewers shrink larger pictures, and then small text looks worse than it is.
+priv const SHEET_SIDE: i64 = 1568
+/// How wide a phone shows a video that is held upright, in its own units.
+priv const PHONE_WIDTH: i64 = 360
+
+/// What each kind of sheet takes besides path and mode.
+priv const SHEET_TAKES: [(str, str); 4] = [
+    ("grid", "start end count every clip scene width columns"),
+    ("onion", "start end count every clip scene width camera"),
+    ("cuts", "start end clip scene count page width"),
+    ("phone", "scene count page"),
+]
+
+/// The mode that was asked for, after checking that it takes the other arguments.
+fn sheet_mode(a: mf.core.Json) -> str fails { mf.model.EditError } {
+    let mode = a.text_or("mode", "grid")
+    for m in SHEET_TAKES {
+        if m.0 != mode { continue }
+        let takes = split_words(m.1)
+        if a is .Object(o) {
+            for k in o.keys {
+                if k == "path" || k == "mode" || takes.contains(k) { continue }
+                if mode == "phone" && k == "width" { fail bad("mode=phone always draws frames $PHONE_WIDTH px wide; leave out width") }
+                fail bad("mode=$mode takes no $k; use ${std.text.join(takes, ", ")}")
+            }
+        }
+        return mode
+    }
+    fail bad("mode must be grid, onion, cuts, or phone")
+}
+
+/// The place in `rows` of the scene that `v` names, by name or number.
+fn find_scene(rows: Vec<Row>, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    let want = match v { .Text(n) => n.clone(), .Int(n) => "$n", .Num(n) => mf.core.shortest(n), _ => "" }
+    let found: Option<u64> = .None
+    for i in 0..rows.len() { if rows[i].name == want || "${i + 1}" == want { found = .Some(i) } }
+    if found is .Some(i) { return i }
+    let names = [r.name.clone() for r in rows if !r.name.is_empty()]
+    if names.is_empty() { fail bad("no scene '$want': the project has no scenes") }
+    fail bad("no scene '$want'; use a number or one of ${std.text.join(names, ", ")}")
+}
+
+/// Adds the errors at `t`, each with the time.
+fn Session.note_errors(mut s: Session, t: f64, mut errors: mf.core.Json) needs { mf.native.Machine } {
+    let .List(found) = s.errors_at(t) else { return }
+    for e in found {
+        let j = e.clone()
+        j.put_num("time", t)
+        errors.push(j)
+    }
+}
+
+priv fn checked_width(a: mf.core.Json, usual: i64) -> i64 fails { mf.model.EditError } {
+    let w = a.int_or("width", usual)
+    if w < 16 || w > 4096 { fail bad("width must be 16 to 4096") }
+    w
+}
+
+/// Part `page` of `total` things, `per` at a time: from, to and the number of pages.
+priv fn page_of(a: mf.core.Json, total: i64, per: i64) -> (i64, i64, i64) fails { mf.model.EditError } {
+    let pages = std.num.max(1, (total + per - 1) / per)
+    let page = a.int_or("page", 1)
+    if page < 1 || page > pages { fail bad(if pages == 1 { "there is only one page" } else { "page must be 1 to $pages" }) }
+    ((page - 1) * per, std.num.min(total, page * per), pages)
+}
+
+// ---- onion ----
+
+/// The moments of an onion skin. They need not lie on frames: equal steps keep the spacing true.
+priv fn onion_times(a: mf.core.Json, from: f64, to: f64) -> Vec<f64> fails { mf.model.EditError } {
+    if a.has("count") && a.has("every") { fail bad("give count or every, not both") }
+    if !(to > from) { fail bad("the range is empty; give start and end") }
+    let out: Vec<f64> = []
+    if a.has("every") {
+        let every = arg_num(a, "every")
+        if every < 0.001 { fail bad("every must be at least 0.001") }
+        let steps = ((to - from) / every + 1e-6).floor()
+        if steps > 23.0 { fail bad("an onion skin holds at most 24 moments; ${mf.core.fixed(steps + 1.0, 0)} fall in this range") }
+        for i in 0..steps.to_i64() + 1 { out.push(from + every * i.to_f64()) }
+        if out.len() < 2 { fail bad("every is longer than the range") }
+        return out
+    }
+    let count = a.int_or("count", 8)
+    if count < 2 || count > 24 { fail bad("mode=onion needs a count of 2 to 24") }
+    for i in 0..count { out.push(from + (to - from) * i.to_f64() / (count - 1).to_f64()) }
+    out
+}
+
+/// The part of the timeline that an onion skin shows: about the first second of what is named, unless
+/// start and end say more.
+priv fn Session.onion_range(s: Session, a: mf.core.Json, clip: Option<u64>) -> (f64, f64) fails { mf.model.EditError } {
+    let p = s.evaluator.project
+    let first: f64 = 0.0
+    let last = p.duration()
+    if clip is .Some(id) {
+        let c = p.clips[p.clip_index(id) ?? 0]
+        first = c.start
+        last = c.end()
+        // A transition shows what is in a scene before its time, still.
+        let scene = scene_of(s.evaluator, id)
+        for x in s.evaluator.script.scenes { if x.name == scene && x.start > first && x.start < last { first = x.start } }
+    }
+    if a.get("scene") is .Some(v) {
+        if clip.is_some() { fail bad("give clip or scene, not both") }
+        let rows = rows_of(s)
+        let r = rows[find_scene(rows, v)?]
+        first = r.start
+        last = r.start + r.duration
+        // Not the transition into it, which `cuts` shows.
+        for x in s.evaluator.script.scenes { if x.start == r.start { first += std.f64.min(x.transition_time / 2.0, r.duration / 2.0) } }
+    } else if clip.is_none() && !a.has("start") {
+        fail bad("mode=onion shows one short stretch; give start and end, scene, or clip")
+    }
+    // On a beat, the first frame of a scene comes a little after its start.
+    first = (first * p.settings.fps - 1e-4).ceil() / p.settings.fps
+    let from = std.f64.max(0.0, a.num_or("start", first))
+    // The last frame that still shows it.
+    let least = 1.0 / p.settings.fps
+    let to = if a.has("end") { std.f64.min(arg_num(a, "end"), p.duration() - least) } else { std.f64.min(from + 1.0, last - least) }
+    (from, to)
+}
+
+priv fn seconds(t: f64) -> str { "${mf.core.fixed(t, 2)} s" }
+
+fn Session.onion_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let st = s.evaluator.project.settings
+    let clip: Option<u64> = .None
+    if a.get("clip") is .Some(v) {
+        let id = resolve_clip(s.evaluator.project, v)?
+        let c = s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0]
+        let shown = if s.evaluator.project.track_index(c.track) is .Some(i) { s.evaluator.project.tracks[i].kind == .Video } else { false }
+        if !shown { fail bad("clip '${c.name}' is not on a video track") }
+        if c.kind is .Adjustment { fail bad("clip '${c.name}' is an adjustment, which shows nothing of its own") }
+        clip = .Some(id)
+    }
+    let range = s.onion_range(a, clip)?
+    let times = onion_times(a, range.0, range.1)?
+    let n = times.len()
+    let w = checked_width(a, std.num.min(st.width, 1920))?
+    let h = scaled(w, st.height, st.width)
+    let errors = mf.core.Json.list()
+    let held = !a.bool_or("camera", false) && s.frames.hold_cameras(mut s.evaluator, times)
+    let frames: Vec<mf.render.Image> = []
+    let measured: Vec<Moment> = []
+    let tried = try {
+        if clip is .Some(id) {
+            measured = s.moments_of(id, times, w, h, mut frames)?
+        } else {
+            for t in times { frames.push(s.render_frame(t, w, h)) }
+        }
+    }
+    let path: Vec<(f64, f64)> = if clip is .Some(id) { s.path_between(id, times, measured) } else { [] }
+    let last = if clip.is_some() { s.render_frame(times[n - 1], w, h) } else { mf.render.Image.new(0, 0) }
+    s.frames.free_cameras()
+    tried?
+    for t in times { s.note_errors(t, mut errors) }
+
+    let px = std.f32.clamp(w.to_f32() / 70.0, 11.0, 28.0)
+    let k = w.to_f64() / st.width.to_f64()
+    let share: f64 = 0.0
+    let layers: Vec<mf.render.Image> = []
+    let on = mf.render.Image.new(0, 0)
+    if clip.is_some() {
+        on = last
+        mf.render.quieten(mut on)
+        layers = frames
+    } else {
+        let found = mf.render.find_moving(frames)
+        share = found.share
+        on = found.back
+        layers = found.layers
+    }
+    mf.render.stack_layers(mut on, layers)
+    // Parts of a drawing or of a frame move on their own. An element is one thing.
+    let whole = false
+    if clip is .Some(id) { whole = !(s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0].kind is .Generator) }
+    let marks: Vec<mf.render.OnionMark> = []
+    for i in 0..n {
+        if share > 0.6 { break }
+        if whole {
+            if mf.render.layer_box(layers[i]) is .Some(box) { marks.push(mf.render.OnionMark { moment: i, box }) }
+        } else {
+            for box in mf.render.layer_parts(layers[i], 4) {
+                // A number says nothing about what reaches across the picture, such as a background.
+                if box.x1 - box.x0 < w.to_f32() * 0.7 { marks.push(mf.render.OnionMark { moment: i, box }) }
+            }
+        }
+    }
+    mf.render.number_moments(mut on, mut s.evaluator.fonts, marks, n, px)
+    for i in 1..path.len() {
+        mf.render.draw_segment(mut on, (path[i - 1].0 * k).to_f32(), (path[i - 1].1 * k).to_f32(), (path[i].0 * k).to_f32(), (path[i].1 * k).to_f32(), std.f32.max(1.5, px / 10.0), mf.core.Color.gray(1.0))
+    }
+    let list = mf.core.Json.list()
+    let labels: Vec<str> = []
+    let fades = false
+    let grows = false
+    for m in measured {
+        if (m.opacity - measured[0].opacity).abs() > 0.02 { fades = true }
+        if (m.scale - measured[0].scale).abs() > 0.02 { grows = true }
+    }
+    for i in 0..n {
+        let j = obj([("time", micros(times[i]))])
+        let label = seconds(times[i])
+        if i < measured.len() {
+            let m = measured[i]
+            if m.middle is .Some(at) {
+                mf.render.draw_dot(mut on, (at.0 * k).to_f32(), (at.1 * k).to_f32(), std.f32.max(2.5, px / 5.0), mf.render.moment_color(i, n))
+                j.put_num("x", round_to(at.0, 10.0))
+                j.put_num("y", round_to(at.1, 10.0))
+                if i > 0 { if measured[i - 1].middle is .Some(was) { j.put_num("moved", round_to(std.f64.hypot(at.0 - was.0, at.1 - was.1), 10.0)) } }
+            }
+            j.put_num("scale", round_to(m.scale, 1000.0))
+            j.put_num("rotation", round_to(m.rotation * 180.0 / std.f64.PI, 100.0))
+            j.put_num("opacity", round_to(m.opacity, 1000.0))
+            if fades { label.push(" ${mf.core.fixed(m.opacity * 100.0, 0)}%") }
+            if grows { label.push(" x${mf.core.fixed(m.scale, 2)}") }
+        }
+        list.push(j)
+        labels.push(label)
+    }
+    let note = "${mf.core.fixed((times[1] - times[0]) * 1000.0, 0)} ms apart. Even gaps are a steady speed; gaps that shrink slow down.${if held { " The camera is held still." } else { "" }}"
+    let busy = share > 0.6
+    if busy { note = "Most of the picture changes here, so little can be told apart; take a shorter stretch or one clip." }
+    let out = mf.render.add_legend(on, mut s.evaluator.fonts, labels, note, px)
+    let file = arg_text(a, "path")
+    write_png(file, out)?
+    let j = obj([("path", text(file)), ("mode", text("onion")), ("width", .Int(out.w)), ("height", .Int(out.h)), ("cameraHeld", .Bool(held)), ("moments", list), ("errors", errors)])
+    if clip is .Some(id) { j.put_id("clip", id) } else { j.put_num("changes", round_to(share, 1000.0)) }
+    if busy { j.put_text("note", note) }
+    j
+}
+
+/// An element at one moment.
+@derive(Copy)
+priv struct Moment {
+    /// In project pixels from the frame's top-left corner.
+    middle: Option<(f64, f64)>
+    scale: f64
+    rotation: f64
+    opacity: f64
+}
+
+/// Whether an element moves as one. What a drawing shows can move inside it, and so can what a group
+/// holds, unless the group itself moves.
+priv fn Session.moves_whole(s: Session, id: u64, spots: Vec<Option<mf.engine.ElementSpot>>) -> bool {
+    let .Some(i) = s.evaluator.project.clip_index(id) else { return false }
+    let kind = s.evaluator.project.clips[i].kind
+    if !(kind is .Group) { return !(kind is .Generator) }
+    let first: Option<mf.engine.ElementSpot> = .None
+    for x in spots {
+        let .Some(p) = x else { continue }
+        if first is .Some(f) { if (p.x - f.x).abs() + (p.y - f.y).abs() > 0.5 || (p.scale - f.scale).abs() > 0.002 || (p.rotation - f.rotation).abs() > 0.002 { return true } } else { first = x }
+    }
+    false
+}
+
+/// Draws an element alone at each time, and finds its middle.
+priv fn Session.moments_of(mut s: Session, id: u64, times: Vec<f64>, w: i64, h: i64, mut layers: Vec<mf.render.Image>) -> Vec<Moment> needs { mf.native.Machine } fails { mf.model.EditError } {
+    let unit = w.to_f64() / s.evaluator.project.settings.width.to_f64()
+    let spots: Vec<Option<mf.engine.ElementSpot>> = []
+    let boxes: Vec<Option<mf.render.Box4>> = []
+    for t in times {
+        let img = s.frames.render_element(mut s.evaluator, mut s.cache, id, t, w, h)
+        boxes.push(mf.render.layer_box(img))
+        layers.push(img)
+        spots.push(s.frames.spot_at(mut s.evaluator, id, t))
+    }
+    let some = false
+    for b in boxes { if b.is_some() { some = true } }
+    if !some { fail bad("clip '${s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0].name}' shows nothing from ${seconds(times[0])} to ${seconds(times[times.len() - 1])}") }
+    let out: Vec<Moment> = []
+    let whole = s.moves_whole(id, spots)
+    let off = if whole { middle_offset(spots, boxes, w, h, unit) } else { (0.0f64, 0.0f64) }
+    for i in 0..times.len() {
+        let m = Moment { middle: .None, scale: 1.0, rotation: 0.0, opacity: 0.0 }
+        if spots[i] is .Some(p) {
+            m = Moment { middle: if whole { .Some(carried(p, off)) } else { .None }, scale: p.scale, rotation: p.rotation, opacity: p.opacity }
+        }
+        if !whole { if boxes[i] is .Some(b) { m.middle = .Some(((b.x0 + b.x1).to_f64() / 2.0 / unit, (b.y0 + b.y1).to_f64() / 2.0 / unit)) } }
+        out.push(m)
+    }
+    out
+}
+
+priv fn carried(p: mf.engine.ElementSpot, off: (f64, f64)) -> (f64, f64) {
+    let cs = p.rotation.cos() * p.scale
+    let sn = p.rotation.sin() * p.scale
+    (p.x + off.0 * cs - off.1 * sn, p.y + off.0 * sn + off.1 * cs)
+}
+
+/// From an element's own origin to its middle, before scale and rotation. It comes from the moment that
+/// shows the most of it, so that text which appears letter by letter does not seem to move.
+priv fn middle_offset(spots: Vec<Option<mf.engine.ElementSpot>>, boxes: Vec<Option<mf.render.Box4>>, w: i64, h: i64, unit: f64) -> (f64, f64) {
+    let best = (0.0f64, 0.0f64)
+    let most: f64 = -1.0
+    for i in 0..boxes.len() {
+        let .Some(b) = boxes[i] else { continue }
+        let .Some(p) = spots[i] else { continue }
+        if p.scale.abs() < 1e-6 { continue }
+        let area = ((b.x1 - b.x0) * (b.y1 - b.y0)).to_f64() / (p.scale * p.scale)
+        // Part of it may be past the edge.
+        if b.x0 <= 0.0 || b.y0 <= 0.0 || b.x1 >= w.to_f32() || b.y1 >= h.to_f32() { area *= 0.001 }
+        // A little more than before is only blur or rounding; later moments are more at rest.
+        if area < most * 0.98 { continue }
+        most = std.f64.max(area, most)
+        let dx = ((b.x0 + b.x1).to_f64() / 2.0 / unit - p.x) / p.scale
+        let dy = ((b.y0 + b.y1).to_f64() / 2.0 / unit - p.y) / p.scale
+        let cs = p.rotation.cos()
+        let sn = p.rotation.sin()
+        best = (dx * cs + dy * sn, dy * cs - dx * sn)
+    }
+    best
+}
+
+/// The way an element's middle goes, with more points than there are moments when they cost nothing.
+priv fn Session.path_between(mut s: Session, id: u64, times: Vec<f64>, moments: Vec<Moment>) -> Vec<(f64, f64)> needs { mf.native.Machine } {
+    let out: Vec<(f64, f64)> = []
+    let off: Option<(f64, f64)> = .None
+    let spots = [s.frames.spot_at(mut s.evaluator, id, t) for t in times]
+    if s.moves_whole(id, spots) {
+        for i in 0..moments.len() {
+            let .Some(at) = moments[i].middle else { continue }
+            let .Some(p) = spots[i] else { continue }
+            if p.scale.abs() < 1e-6 { continue }
+            let dx = (at.0 - p.x) / p.scale
+            let dy = (at.1 - p.y) / p.scale
+            off = .Some((dx * p.rotation.cos() + dy * p.rotation.sin(), dy * p.rotation.cos() - dx * p.rotation.sin()))
+        }
+    }
+    for i in 0..moments.len() {
+        if moments[i].middle is .Some(at) { out.push(at) }
+        let .Some(o) = off else { continue }
+        if i + 1 == moments.len() { continue }
+        for k in 1..8i64 {
+            let t = times[i] + (times[i + 1] - times[i]) * k.to_f64() / 8.0
+            if s.frames.spot_at(mut s.evaluator, id, t) is .Some(p) { out.push(carried(p, o)) }
+        }
+    }
+    out
+}
+
+// ---- cuts ----
+
+/// Where one scene or clip gives way to the next.
+priv struct Cut {
+    time: f64
+    from: str
+    to: str
+    /// Empty for a plain cut.
+    transition: str
+    length: f64
+    line: i64
+    /// The scenes on both sides, when there are scenes, else the clips.
+    a: u64
+    b: u64
+}
+
+priv fn scene_cuts(scenes: Vec<mf.engine.ScriptScene>) -> Vec<Cut> {
+    let out: Vec<Cut> = []
+    for i in 1..scenes.len() {
+        let z = scenes[i]
+        out.push(Cut { time: z.start, from: scenes[i - 1].name.clone(), to: z.name.clone(), transition: z.transition.clone(), length: z.transition_time, line: z.line, a: i - 1, b: i })
+    }
+    out
+}
+
+/// Whether a clip's start or end can change the whole picture.
+priv fn fills_frame(c: mf.model.Clip) -> bool { c.kind is .Media || c.kind is .Solid || c.kind is .Generator }
+
+/// What shows at a time: the topmost clip that can fill the frame.
+priv fn clip_at(p: mf.model.Project, t: f64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for track in p.tracks {
+        if track.kind != .Video || track.hidden { continue }
+        for i in 0..p.clips.len() {
+            let c = p.clips[i]
+            if c.track == track.id && fills_frame(c) && t >= c.start && t < c.end() { found = .Some(i) }
+        }
+    }
+    found
+}
+
+/// The cuts between clips on the timeline: where one starts as another on its track ends, and where
+/// footage comes over what plays under it, or goes.
+priv fn clip_cuts(p: mf.model.Project) -> Vec<Cut> {
+    let half = 0.5 / p.settings.fps
+    let out: Vec<Cut> = []
+    for c in p.clips {
+        let shown = if p.track_index(c.track) is .Some(i) { p.tracks[i].kind == .Video && !p.tracks[i].hidden } else { false }
+        if !shown || !fills_frame(c) { continue }
+        let before: Option<u64> = .None
+        let followed = false
+        for i in 0..p.clips.len() {
+            let o = p.clips[i]
+            if o.id == c.id || o.track != c.track || !fills_frame(o) { continue }
+            if (o.end() - c.start).abs() < half { before = .Some(i) }
+            if (o.start - c.end()).abs() < half { followed = true }
+        }
+        let footage = c.kind is .Media
+        if c.start > half && (footage || before.is_some()) {
+            if before.is_none() { before = clip_at(p, c.start - half) }
+            let cut = Cut { time: c.start, from: "nothing", to: clip_label(p, c.id), transition: "", length: 0.0, line: 0, a: 0, b: c.id }
+            if before is .Some(i) {
+                cut.from = clip_label(p, p.clips[i].id)
+                cut.a = p.clips[i].id
+            }
+            for t in p.transitions {
+                if t.clip_b != c.id { continue }
+                cut.transition = t.kind.clone()
+                cut.length = t.duration
+            }
+            out.push(cut)
+        }
+        if footage && !followed && c.end() < p.duration() - half {
+            let cut = Cut { time: c.end(), from: clip_label(p, c.id), to: "nothing", transition: "", length: 0.0, line: 0, a: c.id, b: 0 }
+            if clip_at(p, c.end() + half) is .Some(i) {
+                cut.to = clip_label(p, p.clips[i].id)
+                cut.b = p.clips[i].id
+            }
+            out.push(cut)
+        }
+    }
+    out.sort_by { x, y => order(x.time, y.time) }
+    // Clips on several tracks can change together.
+    let kept: Vec<Cut> = []
+    for c in out {
+        if !kept.is_empty() && (kept[kept.len() - 1].time - c.time).abs() < half {
+            if kept[kept.len() - 1].transition.is_empty() && !c.transition.is_empty() { kept[kept.len() - 1] = c.clone() }
+            continue
+        }
+        kept.push(c.clone())
+    }
+    kept
+}
+
+fn Session.cut_list(s: Session) -> Vec<Cut> {
+    let scenes = s.evaluator.script.scenes
+    if !scenes.is_empty() { scene_cuts(scenes) } else { clip_cuts(s.evaluator.project) }
+}
+
+fn Session.cuts_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let p = s.evaluator.project.clone()
+    let fps = p.settings.fps
+    let cuts = s.cut_list()
+    if cuts.is_empty() { fail bad("there are no cuts: the video is one ${if s.evaluator.script.scenes.is_empty() { "clip" } else { "scene" }}") }
+    if a.get("scene") is .Some(v) {
+        if s.evaluator.script.scenes.is_empty() { fail bad("the project has no scenes; use clip, or start and end") }
+        let i = find_scene(rows_of(s), v)?
+        cuts = [c.clone() for c in cuts if c.a == i || c.b == i]
+    }
+    if a.get("clip") is .Some(v) {
+        let c = p.clips[p.clip_index(resolve_clip(p, v)?) ?? 0]
+        cuts = [x.clone() for x in cuts if (x.time - c.start).abs() < 0.5 / fps || (x.time - c.end()).abs() < 0.5 / fps]
+    }
+    let from = a.num_or("start", 0.0)
+    let to = a.num_or("end", p.duration())
+    cuts = [c.clone() for c in cuts if c.time >= from - 1e-6 && c.time <= to + 1e-6]
+    if cuts.is_empty() { fail bad("no cuts there; leave out scene, clip, start, and end to see all") }
+    let w = checked_width(a, 300)?
+    let h = scaled(w, p.settings.height, p.settings.width)
+    let fit: i64 = 1
+    while fit < 40 && mf.render.rows_size(5, fit + 1, w, h).1 <= SHEET_SIDE { fit += 1 }
+    let per = a.int_or("count", fit)
+    if per < 1 || per > 40 { fail bad("mode=cuts needs a count of 1 to 40 cuts to a page") }
+    let page = page_of(a, cuts.len().to_i64(), per)?
+    let errors = mf.core.Json.list()
+    let list = mf.core.Json.list()
+    let rows: Vec<mf.render.SheetRow> = []
+    let last = snap(p.duration() - 1.0 / fps, fps)
+    for i in page.0..page.1 {
+        let c = cuts[i.to_u64()]
+        let half = std.f64.max(0.2, c.length / 2.0 + 1.0 / fps)
+        // A plain cut shows the very last frame before it, where a flash or a jump hides.
+        let steps: [f64; 5] = if c.length > 0.0 { [-half, -half / 2.0, 0.0, half / 2.0, half] } else { [-half, -1.0 / fps, 0.0, half / 2.0, half] }
+        // A cut on a beat falls between two frames, and the later one is the first that shows it.
+        let first = (c.time * fps - 1e-4).ceil() / fps
+        let cells: Vec<mf.render.SheetCell> = []
+        let shown = mf.core.Json.list()
+        for d in steps {
+            let t = mf.core.clamp(snap(first + d, fps), 0.0, last)
+            let away = t - first
+            cells.push(mf.render.SheetCell { frame: s.render_frame(t, w, h), label: "${if away >= 0.0 { "+" } else { "-" }}${mf.core.fixed(away.abs(), 2)}    ${seconds(t)}" })
+            shown.push(micros(t))
+            s.note_errors(t, mut errors)
+        }
+        let how = if c.length > 0.0 { "${c.transition} ${seconds(c.length)}" } else { "cut" }
+        let line = if c.line > 0 { "  (line ${c.line})" } else { "" }
+        rows.push(mf.render.SheetRow { title: "${i + 1}.  ${c.from}  >  ${c.to}   $how   at ${seconds(c.time)}$line", cells })
+        let j = obj([("time", micros(c.time)), ("from", text(c.from)), ("to", text(c.to)), ("transition", text(if c.length > 0.0 { c.transition } else { "cut" })), ("duration", micros(c.length)), ("frames", shown)])
+        if c.line > 0 { j.put_int("line", c.line) }
+        list.push(j)
+    }
+    let sheet = mf.render.compose_rows(rows, w, h, mut s.evaluator.fonts)
+    let path = arg_text(a, "path")
+    write_png(path, sheet)?
+    obj([
+        ("path", text(path)), ("mode", text("cuts")), ("width", .Int(sheet.w)), ("height", .Int(sheet.h)), ("total", mf.core.Json.count(cuts.len()))
+        ("page", .Int(a.int_or("page", 1))), ("pages", .Int(page.2)), ("cuts", list), ("errors", errors),
+    ])
+}
+
+// ---- phone ----
+
+fn Session.phone_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let st = s.evaluator.project.settings
+    let rows = rows_of(s)
+    let per = a.int_or("count", 2)
+    if per < 1 || per > 24 { fail bad("mode=phone needs a count of 1 to 24 frames of each scene") }
+    if s.evaluator.project.duration() <= 0.0 { fail bad("there is nothing to show; add clips") }
+    let only: Option<u64> = .None
+    if a.get("scene") is .Some(v) { only = .Some(find_scene(rows, v)?) }
+    let wanted: Vec<(f64, str)> = []
+    for i in 0..rows.len() {
+        if only is .Some(k) && k != i { continue }
+        for k in 0..per {
+            // Late enough for text to have arrived.
+            let part = if per == 1 { 0.6 } else { 0.35 + 0.5 * k.to_f64() / (per - 1).to_f64() }
+            wanted.push((snap(rows[i].start + rows[i].duration * part, st.fps), rows[i].name.clone()))
+        }
+    }
+    let w = PHONE_WIDTH
+    let h = scaled(w, st.height, st.width)
+    let across: i64 = 4
+    let down = std.num.max(1, SHEET_SIDE / (h + 35))
+    let page = page_of(a, wanted.len().to_i64(), across * down)?
+    let cells: Vec<mf.render.SheetCell> = []
+    let info = mf.core.Json.list()
+    let errors = mf.core.Json.list()
+    for i in page.0..page.1 {
+        let x = wanted[i.to_u64()]
+        cells.push(mf.render.SheetCell { frame: s.render_frame(x.0, w, h), label: "${seconds(x.0)}  ${x.1}" })
+        info.push(obj([("time", micros(x.0)), ("scene", text(x.1))]))
+        s.note_errors(x.0, mut errors)
+    }
+    let made = mf.render.compose_sheet(cells, across, mut s.evaluator.fonts)
+    let path = arg_text(a, "path")
+    write_png(path, made.0)?
+    obj([
+        ("path", text(path)), ("mode", text("phone")), ("width", .Int(made.0.w)), ("height", .Int(made.0.h)), ("frameWidth", .Int(w)), ("frameHeight", .Int(h))
+        ("columns", .Int(made.1.columns)), ("rows", .Int(made.1.rows)), ("page", .Int(a.int_or("page", 1))), ("pages", .Int(page.2)), ("cells", info), ("errors", errors),
+    ])
+}
+
+// ---- close-ups ----
+
+/// Part of a frame, in project pixels from its top-left corner.
+@derive(Copy)
+struct Area { x: f64, y: f64, w: f64, h: f64 }
+
+/// The part that crop or clip asks for, or none.
+fn Session.crop_of(mut s: Session, a: mf.core.Json, t: f64) -> Option<Area> needs { mf.native.Machine } fails { mf.model.EditError } {
+    let st = s.evaluator.project.settings
+    let fw = st.width.to_f64()
+    let fh = st.height.to_f64()
+    if a.has("crop") && a.has("clip") { fail bad("give crop or clip, not both") }
+    if a.get("clip") is .Some(v) {
+        let id = resolve_clip(s.evaluator.project, v)?
+        let name = clip_label(s.evaluator.project, id)
+        let .Some(b) = s.element_box(id, t) else { fail bad("clip '$name' shows nothing at ${seconds(t)}") }
+        let room = std.f64.max(24.0, 0.12 * std.f64.max(b.right - b.left, b.bottom - b.top))
+        let x0 = std.f64.max(0.0, (b.left - room).floor())
+        let y0 = std.f64.max(0.0, (b.top - room).floor())
+        let x1 = std.f64.min(fw, (b.right + room).ceil())
+        let y1 = std.f64.min(fh, (b.bottom + room).ceil())
+        if b.right <= 0.0 || b.bottom <= 0.0 || b.left >= fw || b.top >= fh { fail bad("clip '$name' is outside the frame at ${seconds(t)}") }
+        return .Some(Area { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+    }
+    let .Some(v) = a.get("crop") else { return .None }
+    let n: Vec<f64> = []
+    // A list of numbers reads the same as the words once its brackets are off.
+    let words = plain(v).replace("[", "").replace("]", "")
+    for part in split_names(words) { if mf.core.parse_number(part.trim().clone()) is .Some(d) { n.push(d) } }
+    if n.len() != 4 { fail bad("crop is x,y,w,h in project pixels from the top left, such as crop=200,100,640,360") }
+    if !(n[2] >= 1.0) || !(n[3] >= 1.0) { fail bad("a crop needs a width and height of at least 1") }
+    if !(n[0] >= 0.0) || !(n[1] >= 0.0) || !(n[0] + n[2] <= fw) || !(n[1] + n[3] <= fh) {
+        fail bad("the crop reaches outside the frame, which is ${st.width}x${st.height}")
+    }
+    .Some(Area { x: n[0], y: n[1], w: n[2], h: n[3] })
+}
+
+/// How much larger than the project to draw a close-up.
+fn Session.zoom_of(s: Session, a: mf.core.Json, area: Area) -> f64 fails { mf.model.EditError } {
+    let st = s.evaluator.project.settings
+    let w = st.width.to_f64()
+    let h = st.height.to_f64()
+    // The whole frame is drawn at this scale, and then cut.
+    let most = std.f64.min(8.0, std.f64.min(std.f64.min(16384.0 / w, 16384.0 / h), std.f64.sqrt(64e6 / (w * h))))
+    most = (most * 100.0).floor() / 100.0
+    if a.has("zoom") {
+        let zoom = arg_num(a, "zoom")
+        if !(zoom >= 0.1) || zoom > most { fail bad("zoom must be 0.1 to ${mf.core.shortest(most)} for a ${st.width}x${st.height} project") }
+        return zoom
+    }
+    mf.core.clamp((1200.0 / std.f64.max(area.w, area.h) * 4.0).floor() / 4.0, std.f64.min(1.0, most), std.f64.min(4.0, most))
+}
+
+/// The box of what a clip shows, or a group's clips together.
+fn Session.element_box(mut s: Session, id: u64, t: f64) -> Option<ClipBounds> needs { mf.native.Machine } {
+    if !s.evaluator.clip_visible_at(id, t) { return .None }
+    if s.measure_clip(id, t, 0.5) is .Some(b) { return .Some(b) }
+    let i = s.evaluator.project.clip_index(id)?
+    if !(s.evaluator.project.clips[i].kind is .Group) { return .None }
+    let st = s.evaluator.project.settings
+    let w = std.num.max(2, st.width / 2)
+    let img = s.frames.render_element(mut s.evaluator, mut s.cache, id, t, w, scaled(w, st.height, st.width))
+    let b = mf.render.layer_box(img)?
+    let k = st.width.to_f64() / w.to_f64()
+    .Some(ClipBounds { left: b.x0.to_f64() * k, top: b.y0.to_f64() * k, right: b.x1.to_f64() * k, bottom: b.y1.to_f64() * k, in_frame: 1.0, truncated: false })
+}
+
+// ---- names ----
+
+/// Something that a frame shows, as `ids` lists it.
+priv struct Element {
+    id: u64
+    name: str
+    kind: str
+    text: str
+    scene: str
+    file: str
+    line: i64
+    left: f64
+    top: f64
+    right: f64
+    bottom: f64
+}
+
+priv fn Element.area(x: Element) -> f64 { (x.right - x.left) * (x.bottom - x.top) }
+
+/// How many boxes a picture shows, and how many elements a reply lists.
+priv const MOST_BOXES: u64 = 40
+priv const MOST_LISTED: u64 = 150
+
+/// The scene that holds a clip, by the group at the top of its parents.
+priv fn scene_of(e: mf.engine.Evaluator, id: u64) -> str {
+    let top = id
+    while e.parent_of(top) is .Some(up) { top = up }
+    let .Some(i) = e.project.clip_index(top) else { return "" }
+    let c = e.project.clips[i]
+    if !(c.kind is .Group) { return "" }
+    for x in e.script.scenes { if x.name == c.name { return x.name.clone() } }
+    ""
+}
+
+/// "part 3 of text 7" gives " of text 7".
+priv fn whole_of(name: str) -> str {
+    if !name.starts_with("part ") { return "" }
+    let .Some(at) = (try name.find(" of text ")).ok() else { return "" }
+    name[at..].clone()
+}
+
+/// Everything that shows at a time, lowest first, with the text that drawings hold.
+priv fn Session.elements_at(mut s: Session, t: f64) -> Vec<Element> needs { mf.native.Machine } {
+    let out: Vec<Element> = []
+    // The text that each entry is made of pieces of.
+    let wholes: Vec<str> = []
+    let ids: Vec<(u64, mf.model.ClipKind)> = []
+    for track in s.evaluator.project.tracks {
+        if track.kind != .Video || track.hidden { continue }
+        for c in s.evaluator.project.clips {
+            if c.track == track.id && !(c.kind is .Group) && !(c.kind is .Adjustment) && s.evaluator.clip_visible_at(c.id, t) && !s.evaluator.is_unseen(c.id) { ids.push((c.id, c.kind)) }
+        }
+    }
+    let w = s.evaluator.project.settings.width.to_f64()
+    let h = s.evaluator.project.settings.height.to_f64()
+    for pair in ids {
+        let id = pair.0
+        let .Some(spot) = s.frames.spot_at(mut s.evaluator, id, t) else { continue }
+        if spot.opacity < 0.02 { continue }
+        // Text comes out a little narrower at half the size, which does not show among many.
+        let .Some(b) = s.measure_clip(id, t, if ids.len() <= 40 { 1.0 } else { 0.5 }) else { continue }
+        if b.right <= 0.0 || b.bottom <= 0.0 || b.left >= w || b.top >= h { continue }
+        let x = Element { id, name: "", kind: "", text: "", scene: scene_of(s.evaluator, id), file: "", line: 0, left: b.left, top: b.top, right: b.right, bottom: b.bottom }
+        let c = s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0].clone()
+        x.name = c.name.clone()
+        for i in 0..s.evaluator.script_ids.len() {
+            if s.evaluator.script_ids[i] != id { continue }
+            let from = s.evaluator.script.clips[i]
+            // The name it was given, not the number it has without one.
+            x.name = from.name.clone()
+            x.line = from.line
+            if from.file != "script" { x.file = from.file.clone() }
+        }
+        match c.kind {
+            .Text => {
+                x.kind = "text"
+                x.text = s.evaluator.text(id, "text").replace("\n", " ")
+            }
+            .Path => {
+                let shape = s.evaluator.text(id, "shape")
+                x.kind = if shape.is_empty() || !s.evaluator.text(id, "path").is_empty() { "path" } else { shape }
+            }
+            .Media => {
+                x.kind = "media"
+                if s.evaluator.project.media_index(c.media) is .Some(m) {
+                    x.kind = mf.model.media_kind_name(s.evaluator.project.media[m].kind)
+                    x.text = s.evaluator.project.media[m].name.clone()
+                }
+            }
+            .Generator => x.kind = "drawing"
+            _ => x.kind = mf.model.clip_kind_name(c.kind)
+        }
+        let whole = whole_of(x.name)
+        if !whole.is_empty() {
+            let joined = false
+            for i in 0..out.len() {
+                if wholes[i] != whole { continue }
+                // Letters go together as they are, words with a space.
+                out[i].text = if [c for c in x.text.chars()].len() <= 1 || out[i].text.is_empty() { "${out[i].text}${x.text}" } else { "${out[i].text} ${x.text}" }
+                out[i].left = std.f64.min(out[i].left, x.left)
+                out[i].top = std.f64.min(out[i].top, x.top)
+                out[i].right = std.f64.max(out[i].right, x.right)
+                out[i].bottom = std.f64.max(out[i].bottom, x.bottom)
+                joined = true
+            }
+            if joined { continue }
+            x.name = ""
+        }
+        wholes.push(whole)
+        let drawing = c.kind is .Generator
+        let base = Element { id, name: "", kind: "drawn text", text: "", scene: x.scene.clone(), file: x.file.clone(), line: x.line, left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+        out.push(x)
+        if !drawing { continue }
+        for d in s.frames.drawn_text(mut s.evaluator, id, t) {
+            if d.right <= 0.0 || d.bottom <= 0.0 || d.left >= w || d.top >= h { continue }
+            let y = base.clone()
+            y.text = d.text.clone()
+            y.left = d.left
+            y.top = d.top
+            y.right = d.right
+            y.bottom = d.bottom
+            out.push(y)
+            wholes.push("")
+        }
+    }
+    out
+}
+
+/// Outlines and names what a frame shows, which `area` of the frame is drawn at `zoom` in `img`. Returns the
+/// list, whose numbers the labels have.
+fn Session.name_elements(mut s: Session, mut img: mf.render.Image, t: f64, area: Area, zoom: f64) -> mf.core.Json needs { mf.native.Machine } {
+    let w = s.evaluator.project.settings.width.to_f64()
+    let h = s.evaluator.project.settings.height.to_f64()
+    let all = s.elements_at(t)
+    let found = [x.clone() for x in all if x.right > area.x && x.bottom > area.y && x.left < area.x + area.w && x.top < area.y + area.h]
+    let list = mf.core.Json.list()
+    let px = std.f32.clamp(img.w.to_f32() / 105.0, 11.0, 20.0)
+    // The largest get a box when there are too many.
+    let boxed: Vec<u64> = []
+    for i in 0..found.len() {
+        let x = found[i]
+        let whole = x.left <= 1.0 && x.top <= 1.0 && x.right >= w - 1.0 && x.bottom >= h - 1.0
+        if !whole { boxed.push(i) }
+        if i.to_i64() >= MOST_LISTED.to_i64() { continue }
+        let j = obj([("n", mf.core.Json.count(i + 1)), ("kind", text(x.kind)), ("id", mf.core.Json.count(x.id))])
+        if !x.name.is_empty() { j.put_text("name", x.name) }
+        if !x.text.is_empty() { j.put_text("text", x.text) }
+        if !x.scene.is_empty() { j.put_text("scene", x.scene) }
+        if x.line > 0 { j.put_int("line", x.line) }
+        if !x.file.is_empty() { j.put_text("file", x.file) }
+        j.set("box", obj([("left", .Num(round_to(x.left, 10.0))), ("top", .Num(round_to(x.top, 10.0))), ("right", .Num(round_to(x.right, 10.0))), ("bottom", .Num(round_to(x.bottom, 10.0)))]))
+        if whole { j.put_bool("wholeFrame", true) }
+        list.push(j)
+    }
+    boxed.sort_by { p, q => order(found[q].area(), found[p].area()) }
+    boxed.truncate(MOST_BOXES)
+    let inks: [mf.core.Color; 6] = [
+        mf.core.Color { r: 0.85, g: 0.05, b: 0.42, a: 1.0 }, mf.core.Color { r: 0.0, g: 0.38, b: 0.90, a: 1.0 }, mf.core.Color { r: 0.0, g: 0.47, b: 0.25, a: 1.0 }
+        mf.core.Color { r: 0.70, g: 0.32, b: 0.0, a: 1.0 }, mf.core.Color { r: 0.45, g: 0.15, b: 0.85, a: 1.0 }, mf.core.Color { r: 0.0, g: 0.42, b: 0.50, a: 1.0 },
+    ]
+    let boxes: Vec<mf.render.Box4> = []
+    for i in boxed {
+        let x = found[i]
+        let b = mf.render.Box4 {
+            x0: std.f32.max(0.0, ((x.left - area.x) * zoom).to_f32()), y0: std.f32.max(0.0, ((x.top - area.y) * zoom).to_f32())
+            x1: std.f32.min(img.w.to_f32(), ((x.right - area.x) * zoom).to_f32()), y1: std.f32.min(img.h.to_f32(), ((x.bottom - area.y) * zoom).to_f32())
+        }
+        boxes.push(b)
+        mf.render.draw_box(mut img, b, std.f32.max(1.0, px / 9.0), inks[i % 6])
+    }
+    let words: Vec<mf.render.Box4> = []
+    for k in 0..boxed.len() { if found[boxed[k]].kind.ends_with("text") { words.push(boxes[k]) } }
+    let places = mf.render.Places.new(words)
+    // Small things first: they have the fewest places for a label.
+    for k in 0..boxed.len() {
+        let at = boxed.len() - 1 - k
+        let i = boxed[at]
+        let x = found[i]
+        let b = boxes[at]
+        let label = "${i + 1} ${if x.name.is_empty() { x.kind } else { x.name }}"
+        if !x.text.is_empty() { label.push(" \"${quote_short(x.text)}\"") }
+        if x.line > 0 { label.push(" :${x.line}") }
+        let size = mf.render.label_size(mut s.evaluator.fonts, label, px)
+        let above = b.y0 - size.1 - 2.0
+        let end = b.x1 - size.0
+        let spots: Vec<mf.render.Vec2> = [
+            mf.render.Vec2 { x: b.x0, y: above }, mf.render.Vec2 { x: b.x0, y: b.y1 + 2.0 }, mf.render.Vec2 { x: end, y: above }, mf.render.Vec2 { x: end, y: b.y1 + 2.0 }
+            mf.render.Vec2 { x: b.x1 + 3.0, y: b.y0 }, mf.render.Vec2 { x: b.x0 - size.0 - 3.0, y: b.y0 }, mf.render.Vec2 { x: b.x0, y: b.y0 }, mf.render.Vec2 { x: b.x0, y: b.y1 - size.1 }
+        ]
+        for step in 1..4i64 {
+            spots.push(mf.render.Vec2 { x: b.x0, y: above - step.to_f32() * (size.1 + 3.0) })
+            spots.push(mf.render.Vec2 { x: b.x0, y: b.y1 + 2.0 + step.to_f32() * (size.1 + 3.0) })
+        }
+        let to = places.put(spots, size.0, size.1, img.w.to_f32(), img.h.to_f32())
+        mf.render.draw_label(mut img, mut s.evaluator.fonts, label, to.x, to.y, px, inks[i % 6])
+    }
+    let j = obj([("elements", list), ("boxes", mf.core.Json.count(boxed.len()))])
+    if found.len() > MOST_LISTED { j.put_int("more", (found.len() - MOST_LISTED).to_i64()) }
+    j
+}
+
+priv fn quote_short(s: str) -> str { if s.len() <= 22 { s.clone() } else { "${s[0..s.floor_char_boundary(20)]}..." } }

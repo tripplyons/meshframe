@@ -1,0 +1,278 @@
+/// Onion skins, strips of cuts, phone sheets, close-ups, and names on a frame.
+namespace mf.session
+
+priv const MOVES: str = r#"
+mf.project{width = 640, height = 360, fps = 30, background = '#ffffff'}
+mf.sound(false)
+mf.theme('studio', {bg = '#ffffff', accent = '#ff0000'})
+mf.scene({name = 'one', duration = 2, camera = {from = {zoom = 1}, to = {zoom = 2}}}, function(s)
+  s:rect{name = 'even', w = 40, h = 40, y = -100, fill = '#ff0000', x = function() return -240 + 480 * clamp(t) end}
+  s:rect{name = 'slows', w = 40, h = 40, y = 0, fill = '#00aa00', x = function() return -240 + 480 * mf.ease('ease-out-expo', clamp(t)) end}
+  s:draw(function(g, u) g:text('Drawn words', 60, 280, 40, '#000') end)
+end)
+mf.scene({name = 'two', duration = 2, color = '#101010', camera = false, transition = {'push', duration = 0.6}}, function(s)
+  s:text('Title', {name = 'title', size = 60, enter = 'none'})
+  s:group({name = 'pair', x = function() return 100 * clamp(t - s.start) end}, function(g) g:rect{w = 20, h = 20, x = -100, y = 100} g:rect{w = 20, h = 20, x = -60, y = 100} end)
+end)
+mf.scene({name = 'three', duration = 2, color = '#2040ff', camera = false}, function(s) s:text('End', {enter = 'none'}) end)
+"#
+
+/// A session with the script.
+priv fn with_script(source: str) -> Session needs { mf.native.Machine } {
+    let s = Session.new()
+    assert (try s.use_script(source, "/tmp")).is_ok()
+    s
+}
+
+priv fn picture(path: str) -> mf.render.Image needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? []
+    let .Some(i) = (try image.decode(bytes, image.Caps {})).ok() else { return mf.render.Image.new(0, 0) }
+    mf.render.Image { w: i.w.to_i64(), h: i.h.to_i64(), px: i.pixels.clone() }
+}
+
+/// Whether a pixel is near a color.
+priv fn like(img: mf.render.Image, x: i64, y: i64, r: i64, g: i64, b: i64) -> bool {
+    let i = img.at(x, y)
+    (img.px[i].to_i64() - r).abs() < 24 && (img.px[i + 1].to_i64() - g).abs() < 24 && (img.px[i + 2].to_i64() - b).abs() < 24
+}
+
+/// A frame with a square at x over a sloping background.
+priv fn moment(x: i64, dark: bool) -> mf.render.Image {
+    let img = mf.render.Image.new(200, 80)
+    for py in 0..80i64 {
+        for px in 0..200i64 {
+            let i = img.at(px, py)
+            let base = if dark { 10 + px / 10 } else { 230 - px / 10 }
+            for c in 0..3u64 { img.px[i + c] = base.to_u8() }
+            img.px[i + 3] = 255
+            if px >= x && px < x + 20 && py >= 30 && py < 50 {
+                img.px[i] = 220
+                img.px[i + 1] = 60
+                img.px[i + 2] = 40
+            }
+        }
+    }
+    img
+}
+
+test "what moves is told from a light or dark background, wherever it rests" {
+    for dark in [false, true] {
+        // It arrives early and stays, so most frames have it in its last place. Then the other way round.
+        for places in [[10i64, 90, 150, 150, 150, 150], [150i64, 150, 150, 150, 90, 10]] {
+            let found = mf.render.find_moving([moment(x, dark) for x in places])
+            let plain = moment(400, dark)
+            for x in [15i64, 95, 155] { assert (found.back.px[found.back.at(x, 40)].to_i64() - plain.px[plain.at(x, 40)].to_i64()).abs() < 4 }
+            for k in 0..places.len() {
+                let b = mf.render.layer_box(found.layers[k]) ?? mf.render.Box4 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+                assert b.x0 == places[k].to_f32() && b.x1 == (places[k] + 20).to_f32() && b.y0 == 30.0 && b.y1 == 50.0
+                assert mf.render.layer_parts(found.layers[k], 4).len() == 1
+            }
+        }
+    }
+}
+
+test "an onion skin of a clip gives its places with the camera held" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let even = done(mut s, "sheet $out mode=onion clip=even start=0 end=1 count=5 width=320")
+        assert even.bool_or("cameraHeld", false) && own(even.get("errors")).len() == 0
+        let list = own(even.get("moments"))
+        assert list.len() == 5
+        for i in 0..5u64 {
+            let m = own(list.at(i))
+            assert (m.num_or("x", 0.0) - (80.0 + 120.0 * i.to_f64())).abs() < 2.0 && (m.num_or("y", 0.0) - 80.0).abs() < 2.0
+            if i > 0 { assert (m.num_or("moved", 0.0) - 120.0).abs() < 1.0 }
+        }
+        let slows = own(done(mut s, "sheet $out mode=onion clip=slows start=0 end=1 count=5 width=320").get("moments"))
+        assert own(slows.at(1)).num_or("moved", 0.0) > 350.0 && own(slows.at(4)).num_or("moved", 0.0) < 10.0
+        // Zooming in, the camera adds to the way that both go.
+        let free = done(mut s, "sheet $out mode=onion clip=even start=0 end=1 count=5 width=320 camera=true")
+        assert !free.bool_or("cameraHeld", true) && own(own(free.get("moments")).at(4)).num_or("x", 0.0) > 600.0
+        // A group moves as one, and its scene starts later than the transition shows it.
+        let pair = own(done(mut s, "sheet $out mode=onion clip=pair count=2 width=320").get("moments"))
+        assert own(pair.at(0)).num_or("time", 0.0) == 2.0
+        assert s.frames.render_element(mut s.evaluator, mut s.cache, 0, 1.0, 64, 36).px.len() == 64 * 36 * 4
+        s.close()
+    }
+}
+
+test "an onion skin of a stretch shows every moment" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let before = s.render_frame(1.0, 640, 360)
+        let r = done(mut s, "sheet $out mode=onion start=0 end=1 count=5")
+        assert own(r.get("moments")).len() == 5 && r.num_or("changes", 1.0) < 0.2
+        let img = picture(out)
+        assert img.w == 640 && img.h > 360
+        // The last is as it is, and the others are lighter on white.
+        assert like(img, 560, 80, 255, 0, 0)
+        for x in [80i64, 200, 320, 440] {
+            let i = img.at(x, 80)
+            assert img.px[i] > 240 && img.px[i + 1] > 40 && img.px[i + 1] < 190
+        }
+        assert like(img, 20, 20, 255, 255, 255)
+        // The camera moves again afterwards.
+        assert s.render_frame(1.0, 640, 360) == before
+        s.close()
+    }
+}
+
+test "cuts show the last frame before and the whole of a transition" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let r = done(mut s, "sheet $out mode=cuts width=160")
+        assert r.int_or("total", 0) == 2 && r.int_or("pages", 0) == 1
+        let list = own(r.get("cuts"))
+        let push = own(list.at(0))
+        assert push.text_or("from", "") == "one" && push.text_or("to", "") == "two" && push.text_or("transition", "") == "push" && push.num_or("duration", 0.0) == 0.6
+        assert own(push.get("frames")).dump() == "[1.666667,1.833333,2.0,2.166667,2.333333]"
+        let plain = own(list.at(1))
+        assert plain.text_or("transition", "") == "cut" && own(plain.get("frames")).dump() == "[3.8,3.966667,4.0,4.1,4.2]"
+        // The second row: dark, dark, then blue.
+        let img = picture(out)
+        let y = img.h * 3 / 4
+        assert like(img, 12 + 162, y - 20, 16, 16, 16) && like(img, 12 + 2 * 162, y - 20, 32, 64, 255)
+        assert own(done(mut s, "sheet $out mode=cuts scene=three width=100").get("cuts")).len() == 1
+        assert done(mut s, "sheet $out mode=cuts count=1 page=2 width=100").int_or("pages", 0) == 2
+        assert error_of(mut s, "sheet $out mode=cuts count=1 page=3") == "page must be 1 to 2"
+        s.close()
+    }
+}
+
+test "cuts of a timeline are where its clips meet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = Session.new()
+        let out = "${dir.path()}/a.png"
+        let _ = done(mut s, "clip.add solid V1 0 2 red")
+        assert error_of(mut s, "sheet $out mode=cuts") == "there are no cuts: the video is one clip"
+        let _ = done(mut s, "clip.add solid V1 2 2 green")
+        let _ = done(mut s, "clip.add solid V1 4 2 blue")
+        let _ = done(mut s, "clip.add text V2 1 2 words 'props={\"text\":\"Hi\"}'")
+        let _ = done(mut s, "transition.add green blue wipe 1")
+        let r = own(done(mut s, "sheet $out mode=cuts width=100").get("cuts"))
+        assert r.len() == 2
+        assert own(r.at(0)).text_or("from", "") == "red" && own(r.at(0)).text_or("transition", "") == "cut"
+        assert own(r.at(1)).text_or("to", "") == "blue" && own(r.at(1)).text_or("transition", "") == "wipe" && own(r.at(1)).num_or("duration", 0.0) == 1.0
+        assert own(done(mut s, "sheet $out mode=cuts clip=red width=100").get("cuts")).len() == 1
+        assert error_of(mut s, "sheet $out mode=cuts scene=one") == "the project has no scenes; use clip, or start and end"
+        s.close()
+    }
+}
+
+test "phone sheets have frames 360 px wide" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let r = done(mut s, "sheet $out mode=phone")
+        assert r.int_or("frameWidth", 0) == 360 && r.int_or("frameHeight", 0) == 203 && own(r.get("cells")).len() == 6
+        // The first cell is the frame itself.
+        let first = own(own(r.get("cells")).at(0)).num_or("time", -1.0)
+        let frame = s.render_frame(first, 360, 203)
+        let img = picture(out)
+        assert img.px[img.at(4, 40)..img.at(364, 40)] == frame.px[frame.at(0, 36)..frame.at(0, 37)]
+        let _ = done(mut s, "settings width=360 height=640")
+        assert done(mut s, "sheet $out mode=phone count=3").int_or("pages", 0) == 2
+        s.close()
+    }
+}
+
+test "a crop is drawn sharp, and stays in the frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let r = done(mut s, "frame $out 3 crop=240,140,160,80 zoom=3")
+        assert r.int_or("width", 0) == 480 && r.int_or("height", 0) == 240
+        assert picture(out).px == mf.render.cut_out(s.render_frame(3.0, 1920, 1080), mf.render.Bounds { x0: 720, y0: 420, x1: 1200, y1: 660 }).px
+        let near = own(done(mut s, "frame $out 3 clip=title zoom=2").get("crop"))
+        assert (own(near.at(0)).as_num() ?? 0.0f64) > 200.0
+        assert done(mut s, "frame $out 3 crop=[0,0,640,360]").num_or("zoom", 0.0) == 1.75
+        assert error_of(mut s, "frame $out 3 crop=600,0,100,100") == "the crop reaches outside the frame, which is 640x360"
+        assert error_of(mut s, "frame $out 3 crop=1,2,3") == "crop is x,y,w,h in project pixels from the top left, such as crop=200,100,640,360"
+        assert error_of(mut s, "frame $out 3 crop=0,0,10,10 zoom=9") == "zoom must be 0.1 to 8 for a 640x360 project"
+        assert error_of(mut s, "frame $out 3 zoom=2") == "zoom needs crop=x,y,w,h or clip=NAME"
+        assert error_of(mut s, "frame $out 3 crop=0,0,10,10 width=100") == "a close-up takes zoom, not width or height"
+        assert error_of(mut s, "frame $out 3 crop=0,0,10,10 clip=title") == "give crop or clip, not both"
+        assert error_of(mut s, "frame $out 0.5 clip=title") == "clip 'title' shows nothing at 0.50 s"
+        s.close()
+    }
+}
+
+test "ids lists what a frame shows, with drawn text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = with_script(MOVES)
+        let out = "${dir.path()}/a.png"
+        let r = done(mut s, "frame $out 0 ids=true")
+        let list = own(r.get("elements"))
+        let seen = ""
+        for i in 0..list.len() {
+            let x = own(list.at(i))
+            if x.bool_or("wholeFrame", false) { continue }
+            seen.push("${x.text_or("name", x.text_or("kind", ""))}/${x.text_or("text", "")}/${x.text_or("scene", "")}/${x.int_or("line", 0)} ")
+            if x.text_or("name", "") == "even" { assert own(x.get("box")).dump() == "{\"bottom\":100.0,\"left\":60.0,\"right\":100.0,\"top\":60.0}" }
+        }
+        assert seen == "even//one/6 slows//one/7 drawing//one/8 drawn text/Drawn words/one/8 "
+        // Thin boxes: most of the picture is as it was, and there is one around the square.
+        let img = picture(out)
+        let plain = s.render_frame(0.0, 640, 360)
+        assert like(img, 80, 80, 255, 0, 0) && !like(img, 60, 80, 255, 0, 0)
+        let changed: i64 = 0
+        for i in 0..640u64 * 360 { if img.px[i * 4..i * 4 + 3] != plain.px[i * 4..i * 4 + 3] { changed += 1 } }
+        assert changed > 0 && changed < 640 * 360 / 8
+        // In a crop, only what is there.
+        let part = own(done(mut s, "frame $out 0 ids=true crop=40,40,80,80").get("elements"))
+        let names = 0u64
+        for i in 0..part.len() { if own(part.at(i)).text_or("name", "") == "even" { names += 1 } else { assert own(part.at(i)).bool_or("wholeFrame", false) } }
+        assert names == 1
+        s.close()
+    }
+}
+
+test "sheet modes refuse what they do not take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let s = with_script(MOVES)
+        let out = "/tmp/meshframe-blood-never.png"
+        assert error_of(mut s, "sheet $out mode=onions") == "mode must be grid, onion, cuts, or phone"
+        assert error_of(mut s, "sheet $out mode=onion") == "mode=onion shows one short stretch; give start and end, scene, or clip"
+        assert error_of(mut s, "sheet $out mode=onion scene=four") == "no scene 'four'; use a number or one of one, two, three"
+        assert error_of(mut s, "sheet $out mode=onion start=0 end=1 count=40") == "mode=onion needs a count of 2 to 24"
+        assert error_of(mut s, "sheet $out mode=onion start=0 end=1 columns=2") == "mode=onion takes no columns; use start, end, count, every, clip, scene, width, camera"
+        assert error_of(mut s, "sheet $out mode=onion clip=title start=0 end=1") == "clip 'title' shows nothing from 0.00 s to 1.00 s"
+        assert error_of(mut s, "sheet $out mode=phone width=500") == "mode=phone always draws frames 360 px wide; leave out width"
+        assert error_of(mut s, "sheet $out page=2") == "mode=grid takes no page; use start, end, count, every, clip, scene, width, columns"
+        assert !exists(out)
+        s.close()
+    }
+}
+
+test "build draws the other sheets beside the script" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        std.sys.Fs.write("${dir.path()}/v.lua", std.bytes.of_str(MOVES))?
+        let s = Session.new()
+        let r = done(mut s, "build ${dir.path()}/v.lua mode=onion scene=one width=320 check=false")
+        assert r.text_or("sheet", "").ends_with("/v-onion.png") && exists(r.text_or("sheet", "")) && r.text_or("report", "").contains("\nonion: ")
+        let plain = done(mut s, "build ${dir.path()}/v.lua width=64 check=false").text_or("report", "")
+        assert plain.contains("/v-sheet.png\ncuts: add mode=cuts to see the 2 scene changes up close\n")
+        assert error_of(mut s, "build ${dir.path()}/v.lua mode=onion check=false") == "mode=onion shows one scene; add scene=NAME"
+        assert error_of(mut s, "build ${dir.path()}/v.lua mode=cuts frames=3 check=false") == "frames does not go with mode=cuts, which draws five for each cut"
+        s.close()
+    }
+}

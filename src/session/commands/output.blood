@@ -30,6 +30,16 @@ fn Session.frame(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
     let st = s.project.settings
     let w = a.int_or("width", 0)
     let h = a.int_or("height", 0)
+    let t = a.num_or("time", s.time())
+    s.sync()
+    let area = s.crop_of(a, t)?
+    let zoom: f64 = 1.0
+    if area is .Some(part) {
+        if w > 0 || h > 0 { fail bad("a close-up takes zoom, not width or height") }
+        zoom = s.zoom_of(a, part)?
+        w = mf.core.lround(st.width.to_f64() * zoom)
+        h = mf.core.lround(st.height.to_f64() * zoom)
+    } else if a.has("zoom") { fail bad("zoom needs crop=x,y,w,h or clip=NAME") }
     if w > 0 && h <= 0 { h = scaled(w, st.height, st.width) }
     if h > 0 && w <= 0 { w = scaled(h, st.width, st.height) }
     if w <= 0 {
@@ -37,11 +47,30 @@ fn Session.frame(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
         h = st.height
     }
     if w > 16384 || h > 16384 { fail bad("frame size too large") }
-    let t = a.num_or("time", s.time())
     let img = s.render_frame(t, w, h)
+    // Of a close-up too, whose errors a look at its clips would change.
+    let errors = s.errors_at(t)
+    if area is .Some(part) {
+        let x = mf.core.lround(part.x * zoom)
+        let y = mf.core.lround(part.y * zoom)
+        let x1 = std.num.max(x + 1, mf.core.lround((part.x + part.w) * zoom))
+        let y1 = std.num.max(y + 1, mf.core.lround((part.y + part.h) * zoom))
+        img = mf.render.cut_out(img, mf.render.Bounds { x0: x, y0: y, x1, y1 })
+    }
     let path = arg_text(a, "path")
+    let named = mf.core.Json.Null
+    if a.bool_or("ids", false) {
+        let whole = Area { x: 0.0, y: 0.0, w: st.width.to_f64(), h: st.height.to_f64() }
+        named = s.name_elements(mut img, t, area ?? whole, if area.is_some() { zoom } else { w.to_f64() / st.width.to_f64() })
+    }
     write_png(path, img)?
-    obj([("path", text(path)), ("time", .Num(t)), ("width", .Int(img.w)), ("height", .Int(img.h)), ("errors", s.errors_at(t))])
+    let j = obj([("path", text(path)), ("time", .Num(t)), ("width", .Int(img.w)), ("height", .Int(img.h)), ("errors", errors)])
+    if area is .Some(part) {
+        j.set("crop", .List([.Num(part.x), .Num(part.y), .Num(part.w), .Num(part.h)]))
+        j.put_num("zoom", zoom)
+    }
+    for key in ["elements", "boxes", "more"] { if named.get(key) is .Some(v) { j.set(key, v.to_owned()) } }
+    j
 }
 
 fn snap(t: f64, fps: f64) -> f64 { round_away(t * fps) / fps }
@@ -77,10 +106,21 @@ priv fn sheet_times(a: mf.core.Json, from: f64, to: f64, fps: f64) -> Vec<f64> f
 
 fn Session.sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     s.sync()
+    let mode = sheet_mode(a)?
+    if mode == "onion" { return s.onion_sheet(a)? }
+    if mode == "cuts" { return s.cuts_sheet(a)? }
+    if mode == "phone" { return s.phone_sheet(a)? }
     let p = s.evaluator.project
     let st = p.settings
     let start: f64 = 0.0
     let end = p.duration()
+    if a.get("scene") is .Some(v) {
+        if a.has("clip") { fail bad("give clip or scene, not both") }
+        let rows = rows_of(s)
+        let r = rows[find_scene(rows, v)?]
+        start = r.start
+        end = r.start + r.duration
+    }
     if a.get("clip") is .Some(v) {
         let c = p.clips[p.clip_index(resolve_clip(p, v)?) ?? 0]
         start = c.start
@@ -104,13 +144,7 @@ fn Session.sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
         }
         info.push(cell)
         cells.push(mf.render.SheetCell { frame: s.render_frame(t, w, h), label })
-        if s.errors_at(t) is .List(found) {
-            for e in found {
-                let j = e.clone()
-                j.put_num("time", t)
-                errors.push(j)
-            }
-        }
+        s.note_errors(t, mut errors)
     }
     let columns = a.int_or("columns", mf.render.square_columns(cells.len().to_i64(), w, h))
     let (sheet, layout) = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)

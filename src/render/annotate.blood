@@ -1,0 +1,93 @@
+/// Marks over pictures that explain them: boxes, lines, and small labels that keep out of each other's way.
+namespace mf.render
+
+/// The corners of a generator's line of text, in project pixels.
+pub fn run_box(mut fonts: Fonts, run: TextRun) -> Option<[Vec2; 4]> needs { mf.native.Ft } {
+    let face = (if run.face is .Some(_) { run.face } else { fonts.sans() })?
+    if !(run.size > 0.0) { return .None }
+    let w = fonts.measure(face, run.text, run.size, run.tracking)
+    let m = fonts.metrics(face, run.size)
+    let left = 0.0 - w * run.align
+    // Around the letters, without the room that a line has above its capitals.
+    let base = m.ascent + fonts.line_top(face, run.size, m.ascent, run.anchor)
+    let top = base - fonts.cap_height(face, run.size) * 1.08
+    let bottom = base + run.size * 0.2
+    let a = run.turn ?? 0.0
+    let co = a.cos()
+    let si = a.sin()
+    let at: [Vec2; 4] = [Vec2 { x: left, y: top }, Vec2 { x: left + w, y: top }, Vec2 { x: left + w, y: bottom }, Vec2 { x: left, y: bottom }]
+    for i in 0..4u64 { at[i] = Vec2 { x: run.x + at[i].x * co - at[i].y * si, y: run.y + at[i].x * si + at[i].y * co } }
+    .Some(at)
+}
+
+/// A dark line with a colored one inside, which shows on any background.
+pub fn draw_segment(mut dst: Image, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, c: mf.core.Color) {
+    fill_polygon(mut dst, line_points(x1, y1, x2, y2, width + 2.0), mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+    fill_polygon(mut dst, line_points(x1, y1, x2, y2, width), c)
+}
+
+pub fn draw_dot(mut dst: Image, x: f32, y: f32, r: f32, c: mf.core.Color) {
+    fill_polygon(mut dst, circle_points(x, y, r + 1.5), mf.core.Color.gray(1.0))
+    fill_polygon(mut dst, circle_points(x, y, r), c)
+}
+
+/// The outline of a box, inside its edges.
+pub fn draw_box(mut dst: Image, b: Box4, width: f32, c: mf.core.Color) {
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    fill_rect(mut dst, b.x0, b.y0, w, width, c)
+    fill_rect(mut dst, b.x0, b.y1 - width, w, width, c)
+    fill_rect(mut dst, b.x0, b.y0 + width, width, h - 2.0 * width, c)
+    fill_rect(mut dst, b.x1 - width, b.y0 + width, width, h - 2.0 * width, c)
+}
+
+/// How large a label is.
+pub fn label_size(mut fonts: Fonts, text: str, px: f32) -> (f32, f32) needs { mf.native.Ft } {
+    let w = if fonts.sans() is .Some(face) { fonts.measure(face, text, px) } else { 0.0 }
+    ((w + px * 0.7).ceil(), (px * 1.35).ceil())
+}
+
+/// White text on a rounded patch of one color, with a thin white edge.
+pub fn draw_label(mut dst: Image, mut fonts: Fonts, text: str, x: f32, y: f32, px: f32, back: mf.core.Color) needs { mf.native.Ft } {
+    let size = label_size(mut fonts, text, px)
+    let round = px * 0.3
+    fill_polygon(mut dst, round_points(x - 1.0, y - 1.0, size.0 + 2.0, size.1 + 2.0, round + 1.0), mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.85 })
+    fill_polygon(mut dst, round_points(x, y, size.0, size.1, round), back)
+    if fonts.sans() is .Some(face) { draw_text(mut dst, mut fonts, face, text, x + px * 0.35, y + px * 0.08, px, mf.core.Color.gray(1.0)) }
+}
+
+/// Labels placed so far, which later ones avoid, and boxes that they had better not cover.
+pub struct Places {
+    taken: Vec<Box4>
+    better_not: Vec<Box4>
+}
+
+pub fn Places.new(move better_not: Vec<Box4>) -> Places { Places { taken: [], better_not } }
+
+priv fn shared(a: Box4, b: Box4) -> f32 {
+    let w = std.f32.min(a.x1, b.x1) - std.f32.max(a.x0, b.x0)
+    let h = std.f32.min(a.y1, b.y1) - std.f32.max(a.y0, b.y0)
+    if w <= 0.0 || h <= 0.0 { 0.0 } else { w * h }
+}
+
+/// The first of some top-left corners where a w x h label is free of the others, or the one where it covers
+/// the least of them. Every corner is moved into the picture first.
+pub fn Places.put(mut p: Places, spots: Vec<Vec2>, w: f32, h: f32, across: f32, down: f32) -> Vec2 {
+    let best = Vec2 { x: 0.0, y: 0.0 }
+    let least: f32 = 1e30
+    for s in spots {
+        let x = clamp32(s.x, 1.0, std.f32.max(1.0, across - w - 1.0))
+        let y = clamp32(s.y, 1.0, std.f32.max(1.0, down - h - 1.0))
+        let mine = Box4 { x0: x - 2.0, y0: y - 2.0, x1: x + w + 2.0, y1: y + h + 2.0 }
+        let covered: f32 = 0.0
+        for t in p.taken { covered += shared(mine, t) }
+        for t in p.better_not { covered += shared(mine, t) * 0.25 }
+        if covered < least {
+            least = covered
+            best = Vec2 { x, y }
+        }
+        if covered == 0.0 { break }
+    }
+    p.taken.push(Box4 { x0: best.x, y0: best.y, x1: best.x + w, y1: best.y + h })
+    best
+}
