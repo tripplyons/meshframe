@@ -1,0 +1,152 @@
+/// Text as its reader sees it: which code points make one letter, and where a line may break.
+namespace mf.render
+
+/// A text's code points with what Unicode says of each (see native/unicode_tables.c).
+struct Characters {
+    cps: Vec<u32>
+    /// Where each starts in the text, and at the end its length.
+    at: Vec<u64>
+    props: Vec<u32>
+}
+
+fn read_characters(text: str) -> Characters needs { mf.native.Ft } {
+    let c = Characters { cps: [], at: [], props: [] }
+    let at: u64 = 0
+    for cp in text.chars() {
+        let code: u32 = cp
+        c.cps.push(code)
+        c.at.push(at)
+        c.props.push(mf.native.Ft.props(cp))
+        at += byte_count(code)
+    }
+    c.at.push(at)
+    c
+}
+
+@inline
+fn bidi_of(props: u32) -> u32 { props & 31 }
+@inline
+priv fn grapheme_of(props: u32) -> u32 { (props >> 5) & 15 }
+@inline
+priv fn conjunct_of(props: u32) -> u32 { (props >> 9) & 3 }
+@inline
+priv fn is_pictograph(props: u32) -> bool { (props >> 11) & 1 == 1 }
+@inline
+priv fn is_emoji(props: u32) -> bool { (props >> 12) & 1 == 1 }
+@inline
+priv fn break_of(props: u32) -> u32 { (props >> 13) & 7 }
+/// Characters that take no room and draw nothing, such as joiners and marks of direction.
+@inline
+fn is_ignorable(props: u32) -> bool { (props >> 17) & 1 == 1 }
+
+// Grapheme breaks, in the order of scripts/unicode-tables.py.
+priv const CONTROL: u32 = 3
+priv const EXTEND: u32 = 4
+priv const JOINER: u32 = 5
+priv const FLAG_LETTER: u32 = 6
+priv const PREPEND: u32 = 7
+priv const SPACING_MARK: u32 = 8
+priv const HANGUL_L: u32 = 9
+
+// How a character behaves where a line could break.
+priv const OPENING: u32 = 2
+priv const CLOSING: u32 = 3
+priv const PREFIX: u32 = 4
+priv const GLUE: u32 = 5
+priv const NO_SPACES: u32 = 6
+priv const BREAK_HERE: u32 = 7
+
+/// Bytes that a code point takes in a text.
+fn byte_count(cp: u32) -> u64 { if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 } }
+
+/// White space, also the kinds that never break a line.
+fn is_white(cp: u32) -> bool {
+    cp == 32 || (cp >= 9 && cp <= 13) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+/// Marks the code points that start a letter as its reader sees it (an extended grapheme cluster of
+/// Unicode's annex 29).
+fn letter_starts(c: Characters) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(c.cps.len(), true)
+    let flags: u64 = 0
+    // 1 after a consonant, and 2 when a sign that joins it to the next has followed.
+    let conjunct: u32 = 0
+    // Whether a pictograph came before, with only marks since then, and then a joiner.
+    let picture = false
+    let joined = false
+    for i in 0..c.cps.len() {
+        let p = c.props[i]
+        let b = grapheme_of(p)
+        if i > 0 {
+            let a = grapheme_of(c.props[i - 1])
+            let together = if a >= 1 && a <= CONTROL || b >= 1 && b <= CONTROL { a == 1 && b == 2 } else {
+                b == EXTEND || b == JOINER || b == SPACING_MARK || a == PREPEND || (a == HANGUL_L && (b == 9 || b == 10 || b == 12 || b == 13)) || ((a == 12 || a == 10) && (b == 10 || b == 11)) || ((a == 13 || a == 11) && b == 11) || (conjunct == 2 && conjunct_of(p) == 2) || (joined && is_pictograph(p)) || (a == FLAG_LETTER && b == FLAG_LETTER && flags % 2 == 1)
+            }
+            out[i] = !together
+        }
+        flags = if b == FLAG_LETTER { flags + 1 } else { 0 }
+        conjunct = match conjunct_of(p) {
+            2 => 1
+            1 => if conjunct > 0 { 2 } else { 0 }
+            3 => conjunct
+            _ => 0
+        }
+        joined = picture && b == JOINER
+        picture = is_pictograph(p) || (picture && b == EXTEND)
+    }
+    out
+}
+
+/// Marks where a line may break without a space, before the code point: around Chinese and Japanese
+/// characters and emoji, but not before closing marks or after opening ones, and between the words of
+/// Thai and other scripts that write no spaces. Korean breaks at its spaces only, as titles do.
+fn soft_breaks(c: Characters, starts: Vec<bool>) -> Vec<bool> needs { mf.native.Ft } {
+    let n = c.cps.len()
+    let out: Vec<bool> = Vec.filled(n, false)
+    // The first code point of the letter before.
+    let last: u64 = 0
+    for i in 1..n {
+        if !starts[i] { continue }
+        let a = c.props[last]
+        let b = c.props[i]
+        last = i
+        let before = break_of(a)
+        let after = break_of(b)
+        if before == BREAK_HERE {
+            out[i] = true
+            continue
+        }
+        if after == CLOSING || after == GLUE || after == BREAK_HERE || before == OPENING || before == PREFIX || before == GLUE { continue }
+        out[i] = stands_alone(a) || stands_alone(b)
+    }
+    let i: u64 = 0
+    while i < n {
+        if break_of(c.props[i]) != NO_SPACES {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < n && break_of(c.props[i]) == NO_SPACES { i += 1 }
+        let words: Vec<u8> = Vec.zeroed_u8(i - from)
+        mf.native.Ft.word_starts(c.cps[from..i], mut words)
+        for k in from + 1..i { out[k] = words[k - from] != 0 && starts[k] }
+    }
+    out
+}
+
+/// Whether a character is as wide as two Latin ones.
+fn is_wide(props: u32) -> bool { (props >> 16) & 1 == 1 }
+
+@inline
+priv fn stands_alone(props: u32) -> bool { is_wide(props) || break_of(props) == 1 || grapheme_of(props) == FLAG_LETTER }
+
+/// Whether a letter is to be shown as a picture with colors: an emoji unless a sign asks for text, or
+/// another character with the sign that asks for a picture.
+fn wants_picture(cps: [u32], props: [u32]) -> bool {
+    let picture = is_emoji(props[0]) || grapheme_of(props[0]) == FLAG_LETTER && cps.len() > 1
+    for i in 1..cps.len() {
+        if cps[i] == 0xFE0E { return false }
+        if cps[i] == 0xFE0F || (cps[i] >= 0x1F3FB && cps[i] <= 0x1F3FF) { picture = true }
+    }
+    picture
+}

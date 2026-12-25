@@ -4,23 +4,26 @@ namespace mf.render
 pub bundle FontFiles = { mf.native.Ft, std.sys.Fs, mf.native.Mem }
 
 /// A face in a font file.
-priv struct FaceInfo {
+struct FaceInfo {
     family: str
     count: i64
     weight: i64
     italic: bool
 }
 
-/// A face among the system's fonts, with the letters and digits of its family.
+/// A face among the system's fonts, with its family as it is and by its letters and digits.
 struct ListedFace {
     path: str
     index: i64
+    name: str
     family: str
     weight: i64
     italic: bool
+    /// Whether its glyphs are pictures.
+    color: bool
 }
 
-priv fn face_info(handle: u64) -> FaceInfo needs { mf.native.Ft } {
+fn face_info(handle: u64) -> FaceInfo needs { mf.native.Ft } {
     let out: [i64; 3] = [0, 0, 0]
     let name: Vec<u8> = Vec.zeroed_u8(256)
     mf.native.Ft.info(handle, mut out, mut name)
@@ -110,9 +113,22 @@ priv fn Fonts.match_family(mut f: Fonts, family: str, weight: i64, italic: bool)
         nearest(faces_of(path), family, want, italic, mut least, mut best)
     }
     if best.is_some() { return best }
-    if f.all.is_empty() { for path in f.files() { for x in faces_of(path) { f.all.push(x.clone()) } } }
-    nearest(f.all, family, want, italic, mut least, mut best)
+    f.list_installed()
+    nearest(f.installed, family, want, italic, mut least, mut best)
     best
+}
+
+/// Lists every face on the system, once.
+fn Fonts.list_installed(mut f: Fonts) needs { mf.native.Ft } {
+    if !f.installed.is_empty() { return }
+    let family: Vec<u8> = Vec.zeroed_u8(128)
+    let path: Vec<u8> = Vec.zeroed_u8(4096)
+    for i in 0..mf.native.Ft.installed_count() {
+        let out: [i64; 4] = [0, 0, 0, 0]
+        mf.native.Ft.installed_info(i, mut out, mut family, mut path)
+        let name = mf.native.from_c(family)
+        f.installed.push(ListedFace { path: mf.native.from_c(path), index: out[0], family: plain(name), name, weight: out[1], italic: out[2] != 0, color: out[3] != 0 })
+    }
 }
 
 /// The faces in a font file.
@@ -124,9 +140,9 @@ priv fn faces_of(path: str) -> Vec<ListedFace> needs { mf.native.Ft } {
         let handle = mf.native.Ft.open(mf.native.c_text(path), i)
         if handle == 0 { break }
         let info = face_info(handle)
-        mf.native.Ft.close(handle)
         count = info.count
-        out.push(ListedFace { path: path.clone(), index: i, family: plain(info.family), weight: info.weight, italic: info.italic })
+        out.push(ListedFace { path: path.clone(), index: i, name: info.family.clone(), family: plain(info.family), weight: info.weight, italic: info.italic, color: mf.native.Ft.color(handle) != 0 })
+        mf.native.Ft.close(handle)
         i += 1
     }
     out
@@ -155,15 +171,23 @@ pub fn Fonts.find(mut f: Fonts, name: str, weight: i64, italic: bool) -> u64 nee
 }
 
 priv fn Fonts.find_new(mut f: Fonts, name: str, weight: i64, italic: bool) -> u64 needs { FontFiles } fails { FontError } {
-    // "Futura Bold, Avenir Next, sans" takes the first that is installed.
-    if name.contains(",") {
-        let last = name.clone()
-        for part in name.split(",") {
-            last = part.trim().clone()
-            if (try f.find(last, weight, italic)).ok() is .Some(i) { return i }
+    // "Futura Bold, Avenir Next, sans" starts with the first that is installed. Those after it are for
+    // letters that it lacks.
+    let faces: Vec<u64> = []
+    let parts = name.split(",")
+    for i in 0..parts.len() {
+        let one = parts[i].trim().clone()
+        let found = try f.find_face(one, weight, italic)
+        match move found {
+            .Ok(face) => if !faces.contains(face) { faces.push(face) }
+            .Err(why) => if i + 1 == parts.len() && faces.is_empty() { fail why }
         }
-        return f.find(last, weight, italic)?
     }
+    f.stack_of(faces, weight, italic)
+}
+
+/// One name: a path, a family or a generic name.
+priv fn Fonts.find_face(mut f: Fonts, name: str, weight: i64, italic: bool) -> u64 needs { FontFiles } fails { FontError } {
     if name.contains("/") || is_font_file(name) {
         let path = std.path.normalize(std.path.join(f.folder, name))
         if !((try std.sys.Fs.exists(path)).ok() ?? false) {
@@ -179,7 +203,7 @@ priv fn Fonts.find_new(mut f: Fonts, name: str, weight: i64, italic: bool) -> u6
     if words.len() > 1 {
         let last = weight_word(words[words.len() - 1])
         let rest = name[0..name.len() - words[words.len() - 1].len()].trim().clone()
-        if last > 0 { return f.find(rest, if weight > 0 { weight } else { last }, italic)? }
+        if last > 0 { return f.find_face(rest, if weight > 0 { weight } else { last }, italic)? }
     }
     fail FontError { message: "no font named '$name'; run 'fonts' for the list, or give the path of a .ttf, .otf or .ttc file" }
 }

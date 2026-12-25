@@ -1,4 +1,5 @@
-/// Fonts through FreeType, with glyphs cached by code point and size.
+/// Fonts through FreeType, with glyphs cached by their place in the font and size. A text's fonts are a
+/// stack: those it names, in order, and then what is installed (see shape.blood).
 namespace mf.render
 
 pub struct Glyph {
@@ -7,8 +8,10 @@ pub struct Glyph {
     /// Bitmap offset from the pen; `top` is above the baseline.
     pub left: i64
     pub top: i64
-    pub advance: f32
+    /// Coverage, or none for a picture.
     pub alpha: Vec<u8>
+    /// The pixels of an emoji, in RGBA with the color multiplied by alpha.
+    pub rgba: Vec<u8> = []
 }
 
 @derive(Copy)
@@ -21,17 +24,31 @@ pub struct Face {
     pub path: str
     priv index: i64
     priv weight: i64
-    priv handle: u64
+    /// The weight that the file gives it.
+    own_weight: i64
+    /// Whether its glyphs are pictures with colors.
+    color: bool
+    handle: u64
     priv size: i64
     priv metrics: Map<i64, FontMetrics>
     /// Height of the capitals in parts of the size.
     priv cap: f32
     glyphs: Map<u64, Glyph>
+    /// Which of the first characters it has, once asked.
+    latin: Vec<bool>
 }
 
-/// Every font opened so far. A font is known by its index here and stays open.
+/// The fonts that a text names, those that there are. The first sets the height of lines.
+struct FontStack {
+    faces: Vec<u64>
+    weight: i64
+    italic: bool
+}
+
+/// Every font opened so far. A font is known by the index of its stack here and stays open.
 pub struct Fonts {
     pub faces: Vec<Face>
+    stacks: Vec<FontStack>
     /// Where the paths of font files start from.
     priv folder: str
     priv sans: Option<u64>
@@ -39,19 +56,35 @@ pub struct Fonts {
     /// What names were found to be, and the system's font files once listed.
     priv found: Map<str, u64>
     priv files: Option<Vec<str>>
-    /// Every face of those, once a name needed them all.
-    priv all: Vec<ListedFace>
+    /// Every face of those, once a name or a letter needed them all.
+    installed: Vec<ListedFace>
+    /// Lines that were shaped, and where each is.
+    lines: Vec<ShapedLine>
+    line_at: Map<Vec<u8>, u64>
+    /// The face that each letter gets in a stack, or none.
+    picked: Map<Vec<u32>, Option<u64>>
+    glyph_bytes: u64
+    /// Lines with letters that no font has (see missing.blood).
+    lost: Vec<Lost>
 }
 
 pub struct FontError { pub message: str }
 
-pub fn Fonts.new() -> Fonts { Fonts { faces: [], folder: "", sans: .None, looked: false, found: Map.new(), files: .None, all: [] } }
+pub fn Fonts.new() -> Fonts {
+    Fonts { faces: [], stacks: [], folder: "", sans: .None, looked: false, found: Map.new(), files: .None, installed: [], lines: [], line_at: Map.new(), picked: Map.new(), glyph_bytes: 0, lost: [] }
+}
 
 /// Lets go of every font.
 pub fn Fonts.close(mut f: Fonts) needs { mf.native.Ft } {
     for i in 0..f.faces.len() { mf.native.Ft.close(f.faces[i].handle) }
     f.faces.clear()
+    f.stacks.clear()
     f.found.clear()
+    f.lines.clear()
+    f.line_at.clear()
+    f.picked.clear()
+    f.lost.clear()
+    f.glyph_bytes = 0
     f.sans = .None
     f.looked = false
 }
@@ -62,7 +95,21 @@ pub fn Fonts.set_folder(mut f: Fonts, folder: str) {
     f.found.clear()
 }
 
-pub fn Fonts.load(mut f: Fonts, path: str) -> u64 needs { mf.native.Ft } fails { FontError } { f.open(path, 0, 0)? }
+pub fn Fonts.load(mut f: Fonts, path: str) -> u64 needs { mf.native.Ft } fails { FontError } { f.stack_of([f.open(path, 0, 0)?], 0, false) }
+
+/// The stack of these faces, with a weight for others.
+fn Fonts.stack_of(mut f: Fonts, faces: Vec<u64>, weight: i64, italic: bool) -> u64 {
+    for i in 0..f.stacks.len() {
+        let s = f.stacks[i]
+        if s.faces == faces && s.weight == weight && s.italic == italic { return i }
+    }
+    f.stacks.push(FontStack { faces: faces.clone(), weight, italic })
+    f.stacks.len() - 1
+}
+
+/// The first face of a stack.
+@inline
+fn Fonts.first(f: Fonts, stack: u64) -> u64 { f.stacks[stack].faces[0] }
 
 /// One face of a font file at a weight; 0 keeps the font's own weight, and so do fonts whose
 /// weight is fixed.
@@ -72,9 +119,12 @@ fn Fonts.open(mut f: Fonts, path: str, index: i64, weight: i64) -> u64 needs { m
     }
     let handle = mf.native.Ft.open(mf.native.c_text(path), index)
     if handle == 0 { fail FontError { message: "cannot read $path as a font" } }
+    let own_weight = face_info(handle).weight
     if weight > 0 { mf.native.Ft.weight(handle, weight) }
     let cap = mf.native.Ft.cap(handle).to_f32()
-    f.faces.push(Face { path: path.clone(), index, weight, handle, size: 0, metrics: Map.new(), cap: if cap > 0.0 { cap } else { 0.7 }, glyphs: Map.new() })
+    f.faces.push(Face {
+        path: path.clone(), index, weight, own_weight, color: mf.native.Ft.color(handle) != 0, handle, size: 0, metrics: Map.new(), cap: if cap > 0.0 { cap } else { 0.7 }, glyphs: Map.new(), latin: []
+    })
     f.faces.len() - 1
 }
 
@@ -94,7 +144,7 @@ pub fn Fonts.sans(mut f: Fonts) -> Option<u64> needs { mf.native.Ft } {
 /// Sizes are cached in quarter pixels.
 fn size_key(px: f32) -> i64 { mf.core.lround(px.to_f64() * 4.0) }
 
-priv fn Fonts.set_size(mut f: Fonts, face: u64, key: i64) needs { mf.native.Ft } {
+fn Fonts.set_size(mut f: Fonts, face: u64, key: i64) needs { mf.native.Ft } {
     if f.faces[face].size == key { return }
     let m: [i64; 3] = [0, 0, 0]
     mf.native.Ft.size(f.faces[face].handle, key * 16, mut m)
@@ -102,16 +152,17 @@ priv fn Fonts.set_size(mut f: Fonts, face: u64, key: i64) needs { mf.native.Ft }
     f.faces[face].metrics.insert(key, FontMetrics { ascent: m[0].to_f32() / 64.0, line_height: m[2].to_f32() / 64.0 })
 }
 
-pub fn Fonts.metrics(mut f: Fonts, face: u64, px: f32) -> FontMetrics needs { mf.native.Ft } {
+pub fn Fonts.metrics(mut f: Fonts, stack: u64, px: f32) -> FontMetrics needs { mf.native.Ft } {
     let key = size_key(px)
+    let face = f.first(stack)
     if f.faces[face].metrics.get_view(key) is .Some(m) { return FontMetrics { ascent: m.ascent, line_height: m.line_height } }
     f.set_size(face, key)
     if f.faces[face].metrics.get_view(key) is .Some(m) { return FontMetrics { ascent: m.ascent, line_height: m.line_height } }
     FontMetrics { ascent: 0.0, line_height: 0.0 }
 }
 
-/// Height of a face's capitals at a size.
-pub fn Fonts.cap_height(f: Fonts, face: u64, px: f32) -> f32 { f.faces[face].cap * px }
+/// Height of a font's capitals at a size.
+pub fn Fonts.cap_height(f: Fonts, stack: u64, px: f32) -> f32 { f.faces[f.first(stack)].cap * px }
 
 /// What of a line of text lies at the y it is drawn at.
 @derive(Copy, Eq)
@@ -124,25 +175,27 @@ pub enum TextAnchor {
 }
 
 /// How far below its anchor the top of a line lies, for a font whose ascent is `ascent` there.
-fn Fonts.line_top(f: Fonts, face: u64, px: f32, ascent: f32, anchor: TextAnchor) -> f32 {
+fn Fonts.line_top(f: Fonts, stack: u64, px: f32, ascent: f32, anchor: TextAnchor) -> f32 {
     match anchor {
         .Top => 0.0
-        .Cap => f.cap_height(face, px) / 2.0 - ascent
+        .Cap => f.cap_height(stack, px) / 2.0 - ascent
         .Baseline => 0.0 - ascent
     }
 }
 
 /// Makes sure a glyph is cached and returns its key.
-fn Fonts.glyph_key(mut f: Fonts, face: u64, cp: u32, size: i64) -> u64 needs { mf.native.Ft } {
-    let key = (size.to_u64() << 32) | cp.to_u64()
+fn Fonts.glyph_key(mut f: Fonts, face: u64, index: u32, size: i64) -> u64 needs { mf.native.Ft } {
+    let key = (size.to_u64() << 32) | index.to_u64()
     if f.faces[face].glyphs.contains(key) { return key }
     f.set_size(face, size)
-    let g = Glyph { w: 0, h: 0, left: 0, top: 0, advance: 0.0, alpha: [] }
-    let m: [i64; 5] = [0, 0, 0, 0, 0]
-    if mf.native.Ft.glyph(f.faces[face].handle, cp, mut m) != 0 {
-        let alpha: Vec<u8> = Vec.zeroed_u8((m[0] * m[1]).to_u64())
-        mf.native.Ft.bitmap(f.faces[face].handle, mut alpha)
-        g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], advance: m[4].to_f32() / 64.0, alpha }
+    let g = Glyph { w: 0, h: 0, left: 0, top: 0, alpha: [] }
+    let m: [i64; 4] = [0, 0, 0, 0]
+    let kind = mf.native.Ft.glyph(f.faces[face].handle, index, size * 16, mut m)
+    if kind != 0 {
+        let bytes: Vec<u8> = Vec.zeroed_u8((m[0] * m[1]).to_u64() * if kind == 2 { 4 } else { 1 })
+        mf.native.Ft.bitmap(f.faces[face].handle, mut bytes)
+        f.glyph_bytes += bytes.len()
+        g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], alpha: if kind == 2 { [] } else { bytes.clone() }, rgba: if kind == 2 { bytes } else { [] } }
     }
     f.faces[face].glyphs.insert(key, g)
     key
@@ -155,18 +208,12 @@ pub const HIGHLIGHT: u32 = 0xE000
 /// `text` with each *phrase* between highlight marks instead of asterisks.
 pub fn mark_highlights(text: str) -> str { text.replace("*", "\u{E000}") }
 
+/// A text without highlight marks.
+fn without_marks(text: str) -> str { if text.contains("\u{E000}") { text.replace("\u{E000}", "") } else { text.clone() } }
+
 /// Width of one line of text, with `tracking` more pixels between letters.
-pub fn Fonts.measure(mut f: Fonts, face: u64, text: str, px: f32, tracking: f32 = 0.0) -> f32 needs { mf.native.Ft } {
-    let size = size_key(px)
-    let w: f32 = 0.0
-    let count: u64 = 0
-    for cp in text.chars() {
-        if cp == HIGHLIGHT { continue }
-        let key = f.glyph_key(face, cp, size)
-        if f.faces[face].glyphs.get_view(key) is .Some(g) { w += g.advance }
-        count += 1
-    }
-    if count > 1 { std.f32.max(0.0, w + tracking * (count - 1).to_f32()) } else { w }
+pub fn Fonts.measure(mut f: Fonts, stack: u64, text: str, px: f32, tracking: f32 = 0.0) -> f32 needs { mf.native.Ft } {
+    f.lines[f.line(stack, without_marks(text), size_key(px), tracking)].width
 }
 
 /// Adds coverage of a straight-alpha color to one pixel.
@@ -181,29 +228,49 @@ fn cover_pixel(mut d: [u8], i: u64, c: mf.core.Color, cov: f32) {
     d[i + 3] = to_byte(k + d[i + 3].to_f32() * inv)
 }
 
-/// Draws one line of text with its top-left corner at (x, y), and `tracking` more pixels between letters.
-pub fn draw_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, c: mf.core.Color, tracking: f32 = 0.0) needs { mf.native.Ft } {
-    let base = mf.core.lround((y + f.metrics(face, px).ascent).to_f64())
-    let size = size_key(px)
-    let pen = x
-    let w = dst.w
-    let h = dst.h
-    for cp in text.chars() {
-        let key = f.glyph_key(face, cp, size)
-        let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
-        let gx = mf.core.lround(pen.to_f64()) + g.left
-        let gy = base - g.top
-        for row in 0..g.h {
-            let dy = gy + row
-            if dy < 0 || dy >= h { continue }
-            for col in 0..g.w {
-                let dx = gx + col
-                if dx < 0 || dx >= w { continue }
-                let a = g.alpha[(row * g.w + col).to_u64()]
-                if a > 0 { cover_pixel(mut dst.px, ((dy * w + dx) * 4).to_u64(), c, a.to_f32() / 255.0) }
+/// Lays a pixel of a picture over one, `k` of it.
+@inline
+fn cover_picture(mut d: [u8], i: u64, p: [f32; 4], k: f32) {
+    let inv = 1.0 - p[3] * k / 255.0
+    for c in 0..4u64 { d[i + c] = to_byte(p[c] * k + d[i + c].to_f32() * inv) }
+}
+
+/// Draws a glyph with its corner at (gx, gy). Of the paint, a picture only takes how much is seen.
+@overflow(wrap)
+fn stamp_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32) {
+    let picture = !g.rgba.is_empty()
+    for row in 0..g.h {
+        let y = gy + row
+        if y < 0 || y >= dst.h { continue }
+        for col in 0..g.w {
+            let x = gx + col
+            if x < 0 || x >= dst.w { continue }
+            let i = (row * g.w + col).to_u64()
+            let at = ((y * dst.w + x) * 4).to_u64()
+            if picture {
+                if g.rgba[i * 4 + 3] == 0 { continue }
+                let p: [f32; 4] = [g.rgba[i * 4].to_f32(), g.rgba[i * 4 + 1].to_f32(), g.rgba[i * 4 + 2].to_f32(), g.rgba[i * 4 + 3].to_f32()]
+                cover_picture(mut dst.px, at, p, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5).a * alpha)
+                continue
             }
+            let a = g.alpha[i]
+            if a > 0 { cover_pixel(mut dst.px, at, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a.to_f32() / 255.0 * alpha) }
         }
-        pen += g.advance + tracking
+    }
+}
+
+/// Draws one line of text with its top-left corner at (x, y), and `tracking` more pixels between letters.
+pub fn draw_text(mut dst: Image, mut f: Fonts, stack: u64, text: str, x: f32, y: f32, px: f32, c: mf.core.Color, tracking: f32 = 0.0) needs { mf.native.Ft } {
+    let base = mf.core.lround((y + f.metrics(stack, px).ascent).to_f64())
+    let size = size_key(px)
+    f.make_room()
+    let line = f.line(stack, text, size, tracking)
+    let paint = flat(c)
+    for i in 0..f.lines[line].glyphs.len() {
+        let p = f.lines[line].glyphs[i]
+        let key = f.glyph_key(p.face, p.index, size)
+        let .Some(g) = f.faces[p.face].glyphs.get_view(key) else { continue }
+        stamp_glyph(mut dst, g, mf.core.lround((x + p.x).to_f64()) + g.left, base - g.top - mf.core.lround(p.y.to_f64()), paint, 1.0)
     }
 }
 
@@ -225,6 +292,10 @@ pub struct TextLayout {
 pub struct TextBlock {
     pub lines: Vec<str>
     pub widths: Vec<f32>
+    /// The levels of each line in its paragraph (see bidi.blood), or none, and the paragraph's own.
+    levels: Vec<Vec<u8>> = []
+    base: Vec<u8> = []
+    near: Option<Region> = .None
     /// Distance between baselines.
     pub line_height: f32 = 0.0
     /// Around the text: 1 px plus the outline.
@@ -247,37 +318,115 @@ priv fn split_words(s: str) -> Vec<str> {
 
 pub fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
 
-pub fn layout_text(mut f: Fonts, face: u64, text: str, layout: TextLayout) -> TextBlock needs { mf.native.Ft } {
+/// A paragraph with one space between words and none around them. Highlight marks stay.
+priv fn single_spaces(s: str) -> str {
+    let out: str = ""
+    let gap = false
+    let any = false
+    for cp in s.chars() {
+        let code: u32 = cp
+        if code == 32 || (code >= 9 && code <= 13) {
+            gap = any
+            continue
+        }
+        if code != HIGHLIGHT {
+            if gap { out.push(" ") }
+            gap = false
+            any = true
+        }
+        out.push_char(cp)
+    }
+    out
+}
+
+/// Adds the lines of a paragraph to a block, broken to fit `wrap` when that is not 0. Greedy: a word
+/// wider than the limit keeps its own line.
+priv fn Fonts.add_paragraph(mut f: Fonts, stack: u64, given: str, layout: TextLayout, mut b: TextBlock) needs { mf.native.Ft } {
+    let text = if layout.wrap > 0.0 { single_spaces(given) } else { given.clone() }
+    let clean = without_marks(text)
+    let c = read_characters(clean)
+    let n = c.cps.len()
+    let levels: Vec<u8> = []
+    let base: u8 = 0
+    if has_right_to_left(c) {
+        base = own_direction(c)
+        levels = bidi_levels(c, base)
+    }
+    // Lines as code points from one to another.
+    let spans: Vec<(u64, u64)> = []
+    if layout.wrap <= 0.0 || n == 0 { spans.push((0, n)) } else {
+        let whole = f.line(stack, clean, size_key(layout.px), layout.tracking, true, [], b.near)
+        // The code point that each cluster starts with.
+        let start: Vec<u64> = []
+        let k: u64 = 0
+        for x in f.lines[whole].clusters {
+            while c.at[k] < x.from { k += 1 }
+            start.push(k)
+        }
+        start.push(n)
+        let last = start.len() - 1
+        let from: u64 = 0
+        let i: u64 = 0
+        while i < last {
+            // The next word, up to where the one after it starts.
+            let end = i + 1
+            while end < last && !(f.lines[whole].clusters[end].word && !holds_together(c.cps[start[end] - 1])) { end += 1 }
+            let seen = if c.cps[start[end] - 1] == 32 { end - 1 } else { end }
+            if i > from && clusters_width(f.lines[whole].clusters[from..seen]) > layout.wrap {
+                spans.push((start[from], if c.cps[start[i] - 1] == 32 { start[i] - 1 } else { start[i] }))
+                from = i
+            }
+            i = end
+        }
+        spans.push((start[from], n))
+    }
+    // Where each code point is in the text with its marks: a mark goes with what follows.
+    let marked: Vec<u64> = []
+    let at: u64 = 0
+    let next: u64 = 0
+    for cp in text.chars() {
+        let code: u32 = cp
+        at += byte_count(code)
+        if code == HIGHLIGHT { continue }
+        marked.push(next)
+        next = at
+    }
+    marked.push(next)
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let to = if i + 1 == spans.len() { text.len() } else { marked[s.1] }
+        b.lines.push(text[marked[s.0]..to].clone())
+        if !levels.is_empty() { settle_line_end(c, s.0, s.1, base, mut levels) }
+        b.levels.push(if levels.is_empty() { [] } else { levels[s.0..s.1].to_vec() })
+        b.base.push(base)
+    }
+}
+
+/// Spaces that keep a line from breaking.
+priv fn holds_together(cp: u32) -> bool { cp == 0xA0 || cp == 0x202F || cp == 0x2007 }
+
+/// The width of letters that follow each other.
+priv fn clusters_width(all: [Cluster]) -> f32 {
+    let w: f32 = 0.0
+    for i in 0..all.len() { w += all[i].w + if i > 0 { all[i].gap } else { 0.0 } }
+    w
+}
+
+pub fn layout_text(mut f: Fonts, stack: u64, text: str, layout: TextLayout) -> TextBlock needs { mf.native.Ft } {
     let b = TextBlock { lines: [], widths: [] }
+    b.near = .Some(place_of(read_characters(text)))
     let px = layout.px
     let paras = text.split("\n")
     // A final newline ends the last line rather than starting another.
     let count = if text.is_empty() { 0 } else if text.ends_with("\n") { paras.len() - 1 } else { paras.len() }
-    for i in 0..count {
-        if layout.wrap <= 0.0 {
-            b.lines.push(paras[i].clone())
-            continue
-        }
-        // Greedy: a word wider than the limit keeps its own line.
-        let line: str = ""
-        for word in split_words(paras[i]) {
-            let next = if line.is_empty() { word.clone() } else { "$line $word" }
-            if !line.is_empty() && f.measure(face, next, px, layout.tracking) > layout.wrap {
-                b.lines.push(line)
-                line = word.clone()
-            } else {
-                line = next
-            }
-        }
-        b.lines.push(line)
-    }
+    for i in 0..count { f.add_paragraph(stack, paras[i], layout, mut b) }
     if b.lines.is_empty() { return b }
-    let base = f.metrics(face, px).line_height
+    let base = f.metrics(stack, px).line_height
     b.line_height = base * std.f32.max(0.0, layout.line_spacing)
     b.margin = 1.0 + std.f32.max(0.0, layout.outline)
     let width: f32 = 0.0
-    for l in b.lines {
-        let w = f.measure(face, l, px, layout.tracking)
+    for i in 0..b.lines.len() {
+        let w = f.lines[f.block_line(stack, b, i, layout)].width
         b.widths.push(w)
         width = std.f32.max(width, w)
     }
@@ -286,4 +435,16 @@ pub fn layout_text(mut f: Fonts, face: u64, text: str, layout: TextLayout) -> Te
     b.w = if w < 2 { 2 } else { w }
     b.h = if h < 2 { 2 } else { h }
     b
+}
+
+/// The glyphs of a line of a block, by its place among the lines kept.
+fn Fonts.block_line(mut f: Fonts, stack: u64, b: TextBlock, i: u64, layout: TextLayout) -> u64 needs { mf.native.Ft } {
+    f.line(stack, without_marks(b.lines[i]), size_key(layout.px), layout.tracking, false, b.levels[i], b.near)
+}
+
+/// A line of a block that reads the same by itself: one that would run the other way than its paragraph
+/// gets a mark of direction, which is not seen.
+pub fn TextBlock.line_alone(b: TextBlock, i: u64) -> str needs { mf.native.Ft } {
+    if b.levels[i].is_empty() || own_direction(read_characters(b.lines[i])) == b.base[i] { return b.lines[i].clone() }
+    if b.base[i] == 1 { "\u{200F}${b.lines[i]}" } else { "\u{200E}${b.lines[i]}" }
 }

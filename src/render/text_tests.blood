@@ -1,0 +1,178 @@
+namespace mf.render
+
+/// The clusters of a line, as `text@x` in the order of reading, with + before those joined to the last.
+priv fn letters_of(mut f: Fonts, stack: u64, s: str, tracking: f32 = 0.0) -> Vec<str> needs { mf.native.Ft } {
+    let line = f.line(stack, s, size_key(100.0), tracking)
+    [if x.joined { "+${s[x.from..x.to]}" } else { s[x.from..x.to].clone() } for x in f.lines[line].clusters]
+}
+
+/// The letters of a line from left to right.
+priv fn seen_order(mut f: Fonts, stack: u64, s: str) -> str needs { mf.native.Ft } {
+    let line = f.line(stack, s, size_key(100.0), 0.0)
+    let all = f.lines[line].clusters.clone()
+    all.sort_by { a, b => if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal } }
+    let out: str = ""
+    for x in all { out.push(s[x.from..x.to]) }
+    out
+}
+
+test "letters are taken together as Unicode says" {
+    provide { mf.native.Ft } {
+        // A family, a flag and half of one, a skin tone, a letter with marks, Hindi and Korean.
+        let s = "👨‍👩‍👧🇩🇪🇫👍🏽e\u{301}\u{327}क्षि\u{1100}\u{1161}\u{11A8}\r\n"
+        let c = read_characters(s)
+        let starts = letter_starts(c)
+        let out: Vec<u64> = []
+        for i in 0..starts.len() { if starts[i] { out.push(c.at[i]) } }
+        assert out == [0, 18, 26, 30, 38, 43, 55, 64]
+    }
+}
+
+test "lines of both directions follow the Unicode bidi algorithm" {
+    provide { mf.native.Ft } {
+        // From Unicode's BidiCharacterTest.txt: brackets, isolates, numbers, and an embedding in a sentence.
+        let cases: Vec<(str, u8, str)> = [
+            ("א(ב)c", 0, "11110"), ("a (b) א", 1, "2222211"), ("א 12, 3", 0, "1122112"), ("ab\u{2067}גד 1\u{2069}c", 0, "000111200"), ("١\u{202E}\u{300}", 0, "221")
+        ]
+        for x in cases {
+            let c = read_characters(x.0)
+            let digits: str = ""
+            for l in bidi_levels(c, x.1) { digits.push("$l") }
+            assert "${x.0} $digits" == "${x.0} ${x.2}"
+        }
+        assert visual_order([0, 1, 1, 2, 2, 1, 0]) == [0, 5, 3, 4, 2, 1, 6]
+        assert own_direction(read_characters("12 שלום abc")) == 1 && own_direction(read_characters("12 abc שלום")) == 0
+    }
+}
+
+test "every script is drawn by a font that has it, joined and in order" {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let .Some(face) = f.sans() else { return }
+        assert letters_of(mut f, face, "नमस्ते") == ["न", "म", "स्ते"]
+        assert letters_of(mut f, face, "با ب") == ["ب", "+ا", " ", "ب"]
+        assert seen_order(mut f, face, "abc אבג 12") == "abc 12 גבא"
+        assert seen_order(mut f, face, "אב ab") == "ab בא"
+        // Letters that are joined have other shapes than alone, so the word is not as wide as they are.
+        assert (f.measure(face, "ببب", 100.0) - 3.0 * f.measure(face, "ب", 100.0)).abs() > 10.0
+        for s in ["Grüße", "Привет", "שלום", "مرحبا", "नमस्ते", "สวัสดี", "你好", "こんにちは", "안녕", "👍🏽🇩🇪👨‍👩‍👧", "∑→✓"] {
+            let _ = f.measure(face, s, 50.0)
+            assert "$s ${f.take_lost().len()}" == "$s 0"
+        }
+        // The same characters look Japanese beside kana and Chinese without.
+        let a = f.line(face, "漢", size_key(50.0), 0.0)
+        let b = f.line(face, "漢か", size_key(50.0), 0.0)
+        assert f.lines[a].glyphs[0].face != f.lines[b].glyphs[0].face
+        // Kerning, and a font of the list that has a letter goes before others.
+        assert f.measure(face, "AV", 200.0) < f.measure(face, "A", 200.0) + f.measure(face, "V", 200.0) - 2.0
+        let own = f.find("Helvetica, Songti SC", 0, false)?
+        let line = f.line(own, "a漢", size_key(50.0), 0.0)
+        assert f.faces[f.lines[line].glyphs[1].face].path.contains("Songti")
+    }
+}
+
+test "what no font has is drawn as a box and remembered" {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let .Some(face) = f.sans() else { return }
+        assert f.measure(face, "a\u{378}b\u{378}", 50.0) > f.measure(face, "ab", 50.0) + 20.0
+        let lost = f.take_lost()
+        assert lost.len() == 1 && lost[0].letters == ["\u{378}"]
+        assert f.lost_message(lost[0]) == "no installed font has \"\u{378}\" (U+0378)"
+        // A line that was kept tells again, and one without tells nothing.
+        let _ = f.measure(face, "ab", 50.0)
+        assert f.take_lost().is_empty()
+        let _ = f.measure(face, "a\u{378}b\u{378}", 50.0)
+        assert f.take_lost().len() == 1
+    }
+}
+
+test "tracking keeps joined letters together, and lines break where a script allows" {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let .Some(face) = f.sans() else { return }
+        for s in ["مرحبا", "नमस्ते"] { assert (f.measure(face, s, 50.0, 20.0) - f.measure(face, s, 50.0)).abs() < 0.01 }
+        assert (f.measure(face, "abc", 50.0, 20.0) - f.measure(face, "abc", 50.0) - 40.0).abs() < 0.01
+        let narrow = TextLayout { px: 50.0, wrap: 210.0 }
+        // No line starts with a closing mark or ends with an opening one, and Korean breaks at spaces.
+        assert layout_text(mut f, face, "日本語「文字」です。", narrow).lines == ["日本語", "「文字」", "です。"]
+        assert layout_text(mut f, face, "안녕하세요 세계", narrow).lines == ["안녕하세요", "세계"]
+        assert layout_text(mut f, face, "10\u{a0}000 km\u{a0}more", narrow).lines == ["10\u{a0}000", "km\u{a0}more"]
+        // Thai words come whole.
+        let thai = layout_text(mut f, face, "ภาษาไทยง่าย", narrow)
+        assert thai.lines.len() > 1 && std.text.join(thai.lines, "") == "ภาษาไทยง่าย"
+        for l in thai.lines { for part in ["ภาษา", "ไทย", "ง่าย"] { if l.contains(part[0..3]) { assert l.contains(part) } } }
+        // The levels are those of the whole paragraph, and a line alone reads the same.
+        let mixed = layout_text(mut f, face, "שלום abc defg", narrow)
+        assert mixed.base == [1, 1] && mixed.line_alone(1) == "\u{200F}${mixed.lines[1]}" && mixed.line_alone(0) == mixed.lines[0]
+    }
+}
+
+test "a text comes apart by letters, words and lines as it is drawn" {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let .Some(face) = f.sans() else { return }
+        let layout = TextLayout { px: 50.0 }
+        let b = layout_text(mut f, face, mark_highlights("مرحبا *ab* 漢字"), layout)
+        let by: Vec<(RevealBy, str)> = [(.Letter, "مرحبا|a|b|漢|字"), (.Word, "مرحبا|ab|漢|字"), (.Line, "مرحبا ab 漢字")]
+        for x in by {
+            let pieces = text_pieces(mut f, face, b, layout, x.0)
+            assert std.text.join([p.text.clone() for p in pieces], "|") == x.1
+            for p in pieces { assert p.w > 5.0 && p.x >= 0.0 && p.x + p.w <= b.widths[0] + 0.01 && p.bright == (p.text.starts_with("a") || p.text == "b") }
+        }
+        // The first word stands at the right, and what is alone runs as it does in the whole.
+        let words = text_pieces(mut f, face, b, layout, .Word)
+        assert words[0].x > words[2].x && words[2].x > words[1].x && words[0].mark == "" && words[1].mark == "\u{200F}"
+        assert count_pieces(mut f, face, b, layout) == (7, 4)
+        assert text_cells("a漢e\u{301}👍🏽") == [("a", false), ("漢", true), ("e\u{301}", false), ("👍🏽", true)]
+    }
+}
+
+test "emoji keep their colors, and fade and move with their text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let .Some(face) = f.sans() else { return }
+        let layout = TextLayout { px: 200.0 }
+        let b = layout_text(mut f, face, "🔴", layout)
+        let center = (b.w / 2, (b.h.to_f64() * 0.5).to_i64())
+        let blue = mf.core.Color { r: 0.0, g: 0.0, b: 1.0 }
+        let whole = Image.new(b.w, b.h)
+        draw_block(mut whole, mut f, face, b, layout, BlockStyle { paint: flat(blue), highlight: flat(blue) }, 0, 0)
+        let seen = pixel(whole, center.0, center.1)
+        assert seen[0] > 180 && seen[2] < 100 && seen[3] == 255
+        // The color of the text only says how much is seen. The picture is multiplied by its alpha.
+        blue.a = 0.5
+        let half = Image.new(b.w, b.h)
+        draw_block(mut half, mut f, face, b, layout, BlockStyle { paint: flat(blue), highlight: flat(blue) }, 0, 0)
+        let faded = pixel(half, center.0, center.1)
+        assert (faded[0].to_i64() - seen[0].to_i64() / 2).abs() <= 1 && faded[3] == 128
+        // Turned and scaled, as a canvas draws it.
+        let turned = Image.new(200, 200)
+        draw_turned_text(mut turned, mut f, face, "🔴", 100.0, 100.0, 150.0, 0.5, 0.0, .Cap, 0.7, mf.core.Color.gray(1.0))
+        let mid = pixel(turned, 100, 100)
+        assert mid[0] > 180 && mid[2] < 100 && mid[3] == 255
+    }
+}
+
+test "text in an SVG is shaped, runs both ways and has emoji" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let f = Fonts.new()
+        let svg = "<svg viewBox=\"0 0 400 100\"><text x=\"400\" y=\"60\" font-size=\"40\" direction=\"rtl\">אב <tspan fill=\"red\">גד</tspan></text><text x=\"10\" y=\"60\" font-size=\"60\">🔴<tspan fill=\"lime\" letter-spacing=\"9\">نص</tspan></text></svg>"
+        let p = read_svg_picture(svg, mut f)?
+        assert p.shapes.len() == 4 && p.lost.is_empty()
+        // The second word stands left of the first, which ends at the anchor.
+        let first = p.shapes[0].bounds()
+        let second = p.shapes[1].bounds()
+        assert first.2 <= 400.0 && first.2 > 390.0 && second.2 < first.0
+        let img = draw_svg(p, [], 400, 100)?
+        let red = pixel(img, 40, 40)
+        assert red[0] > 180 && red[1] < 90 && red[3] == 255
+        // Joined letters stay so, whatever room is asked for.
+        let wide = read_svg_picture(svg.replace("letter-spacing=\"9\"", ""), mut f)?
+        let a = p.shapes[3].bounds()
+        let b = wide.shapes[3].bounds()
+        assert (a.2 - a.0 - b.2 + b.0).abs() < 0.01
+        assert read_svg_picture("<svg viewBox=\"0 0 9 9\"><text>a\u{378}</text></svg>", mut f)?.lost[0].letters == ["\u{378}"]
+        assert (try read_svg(svg, mut f)) is .Err(e) && e.message.contains("emoji")
+    }
+}

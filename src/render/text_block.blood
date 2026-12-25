@@ -67,9 +67,11 @@ pub fn reveal_bleed(r: Reveal, px: f32) -> i64 {
 
 @derive(Copy)
 priv struct Placed {
+    face: u64
     key: u64
-    pen: f32
-    advance: f32
+    /// Where its bitmap goes.
+    gx: i64
+    gy: i64
     base: i64
     /// The bottom of its line.
     floor: f32
@@ -152,94 +154,168 @@ priv fn glyph_sample(g: Glyph, u: f32, v: f32) -> f32 {
     (upper * (1.0 - b) + lower * b) / 255.0
 }
 
-/// Draws a block with its top-left corner, margin included, at (left, top).
-pub fn draw_block(mut dst: Image, mut f: Fonts, face: u64, b: TextBlock, layout: TextLayout, style: BlockStyle, left: i64, top: i64) needs { mf.native.Ft } {
+/// The color of a picture at a point of its bitmap, blending the four nearest pixels.
+@inline
+fn picture_sample(g: Glyph, u: f32, v: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let fu = u.floor()
+    let fv = v.floor()
+    let x = fu.to_i64()
+    let y = fv.to_i64()
+    if x < -1 || y < -1 || x >= g.w || y >= g.h { return out }
+    let a = u - fu
+    let b = v - fv
+    for k in 0..4i64 {
+        let px = x + (k & 1)
+        let py = y + (k >> 1)
+        if px < 0 || py < 0 || px >= g.w || py >= g.h { continue }
+        let share = (if k & 1 == 1 { a } else { 1.0 - a }) * (if k >> 1 == 1 { b } else { 1.0 - b })
+        let i = ((py * g.w + px) * 4).to_u64()
+        for c in 0..4u64 { out[c] += g.rgba[i + c].to_f32() * share }
+    }
+    out
+}
+
+/// A picture at half its size. What is past its edge is clear.
+fn Glyph.halved(g: Glyph) -> Glyph {
+    let w = (g.w + 1) / 2
+    let h = (g.h + 1) / 2
+    let out: Vec<u8> = Vec.zeroed_u8((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            for c in 0..4i64 {
+                let sum: u32 = 2
+                for k in 0..4i64 {
+                    let px = x * 2 + (k & 1)
+                    let py = y * 2 + (k >> 1)
+                    if px < g.w && py < g.h { sum += g.rgba[((py * g.w + px) * 4 + c).to_u64()].to_u32() }
+                }
+                out[((y * w + x) * 4 + c).to_u64()] = (sum / 4).to_u8()
+            }
+        }
+    }
+    Glyph { w, h, left: g.left / 2, top: g.top / 2, alpha: [], rgba: out }
+}
+
+/// The glyphs of a block whose top-left corner, margin included, is at (left, top), and the edges of the
+/// parts it arrives in.
+priv fn Fonts.place_block(mut f: Fonts, stack: u64, b: TextBlock, layout: TextLayout, align: str, reveal: Reveal, left: i64, top: i64, mut edges: Vec<(f32, f32)>) -> Vec<Placed> needs { mf.native.Ft } {
     let size = size_key(layout.px)
-    let ascent = f.metrics(face, layout.px).ascent
+    let ascent = f.metrics(stack, layout.px).ascent
     let placed: Vec<Placed> = []
-    // The middle of each part, which it grows from.
-    let edges: Vec<(f32, f32)> = []
-    let by = style.reveal.by
     let lit = false
     for i in 0..b.lines.len() {
         let room = b.w.to_f32() - 2.0 * b.margin - b.widths[i]
-        let pen = left.to_f32() + b.margin + (if style.align == "left" { 0.0 } else if style.align == "right" { room } else { room / 2.0 })
+        let pen = left.to_f32() + b.margin + (if align == "left" { 0.0 } else if align == "right" { room } else { room / 2.0 })
         let y = top.to_f32() + b.margin + b.line_height * i.to_f32()
         let base = mf.core.lround((y + ascent).to_f64())
+        let line = f.block_line(stack, b, i, layout)
+        // The part of each cluster, in the order of reading. Joined letters arrive as one, unless they
+        // appear as if typed.
+        let parts: Vec<u64> = []
+        let bright: Vec<bool> = []
         let fresh = true
+        let at: u64 = 0
+        let count = f.lines[line].clusters.len()
+        let k: u64 = 0
         for cp in b.lines[i].chars() {
-            if cp == HIGHLIGHT {
+            let code: u32 = cp
+            if code == HIGHLIGHT {
                 lit = !lit
                 continue
             }
-            let key = f.glyph_key(face, cp, size)
-            let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
-            let blank = g.w == 0
-            if !blank {
-                if fresh || by is .Letter { edges.push((pen, pen)) }
-                fresh = false
-                let part = edges.len() - 1
-                edges[part].1 = pen + g.advance
-                placed.push(Placed { key, pen, advance: g.advance, base, floor: y + ascent * 1.28, part, lit })
-            } else if by is .Word {
-                fresh = true
+            if k < count && f.lines[line].clusters[k].from == at {
+                let x = f.lines[line].clusters[k]
+                if !x.blank {
+                    let whole = x.joined && !(reveal.style is .Type)
+                    let starts = match reveal.by {
+                        .Letter => !whole
+                        .Word => x.word
+                        .Line => false
+                    }
+                    if fresh || starts { edges.push((pen + x.x, pen + x.x + x.w)) }
+                    fresh = false
+                    let e = edges.len() - 1
+                    edges[e] = (std.f32.min(edges[e].0, pen + x.x), std.f32.max(edges[e].1, pen + x.x + x.w))
+                }
+                parts.push(if edges.is_empty() { 0 } else { edges.len() - 1 })
+                bright.push(lit)
+                k += 1
             }
-            pen += g.advance + layout.tracking
+            at += byte_count(code)
+        }
+        for g in 0..f.lines[line].glyphs.len() {
+            let p = f.lines[line].glyphs[g]
+            if f.lines[line].clusters[p.cluster].blank { continue }
+            let key = f.glyph_key(p.face, p.index, size)
+            let .Some(shape) = f.faces[p.face].glyphs.get_view(key) else { continue }
+            if shape.w == 0 { continue }
+            placed.push(Placed {
+                face: p.face, key, gx: mf.core.lround((pen + p.x).to_f64()) + shape.left, gy: base - shape.top - mf.core.lround(p.y.to_f64()), base, floor: y + ascent * 1.28
+                part: parts[p.cluster], lit: bright[p.cluster]
+            })
         }
     }
+    placed
+}
+
+/// How far the letters of a block reach past its edges, in pixels: some fonts have letters that pass
+/// their own height, and a letter of another font may be taller.
+pub fn block_overhang(mut f: Fonts, stack: u64, b: TextBlock, layout: TextLayout, align: str) -> i64 needs { mf.native.Ft } {
+    f.make_room()
+    let edges: Vec<(f32, f32)> = []
+    let far: i64 = 0
+    for p in f.place_block(stack, b, layout, align, Reveal {}, 0, 0, mut edges) {
+        let .Some(g) = f.faces[p.face].glyphs.get_view(p.key) else { continue }
+        far = std.num.max(far, std.num.max(std.num.max(0 - p.gx, 0 - p.gy), std.num.max(p.gx + g.w - b.w, p.gy + g.h - b.h)))
+    }
+    far
+}
+
+/// Draws a block with its top-left corner, margin included, at (left, top).
+pub fn draw_block(mut dst: Image, mut f: Fonts, stack: u64, b: TextBlock, layout: TextLayout, style: BlockStyle, left: i64, top: i64) needs { mf.native.Ft } {
+    f.make_room()
+    // The middle of each part, which it grows from.
+    let edges: Vec<(f32, f32)> = []
+    let placed = f.place_block(stack, b, layout, style.align, style.reveal, left, top, mut edges)
     let count = edges.len()
     for p in placed {
         let pose = arrival(style.reveal, p.part, count, layout.px)
         if pose.alpha <= 0.0 || pose.sx <= 0.0 || pose.sy <= 0.0 { continue }
-        let .Some(g) = f.faces[face].glyphs.get_view(p.key) else { continue }
+        let .Some(g) = f.faces[p.face].glyphs.get_view(p.key) else { continue }
         let paint = if p.lit { style.highlight } else { style.paint }
-        let gx = mf.core.lround(p.pen.to_f64()) + g.left
-        let gy = p.base - g.top
         let still = pose.dx == 0.0 && pose.dy == 0.0 && pose.sx == 1.0 && pose.sy == 1.0
         if still {
-            stamp_glyph(mut dst, g, gx, gy, paint, pose.alpha)
+            stamp_glyph(mut dst, g, p.gx, p.gy, paint, pose.alpha)
             continue
         }
         let cx = (edges[p.part].0 + edges[p.part].1) / 2.0
         let cy = p.base.to_f32() - 0.36 * layout.px
         let floor = if style.reveal.style is .Mask { p.floor } else { std.f32.INFINITY }
-        move_glyph(mut dst, g, gx, gy, paint, pose, cx, cy, floor)
-    }
-}
-
-@overflow(wrap)
-priv fn stamp_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32) {
-    for row in 0..g.h {
-        let y = gy + row
-        if y < 0 || y >= dst.h { continue }
-        for col in 0..g.w {
-            let x = gx + col
-            if x < 0 || x >= dst.w { continue }
-            let a = g.alpha[(row * g.w + col).to_u64()]
-            if a == 0 { continue }
-            cover_pixel(mut dst.px, ((y * dst.w + x) * 4).to_u64(), paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a.to_f32() / 255.0 * alpha)
-        }
+        move_glyph(mut dst, g, p.gx, p.gy, paint, pose, cx, cy, floor)
     }
 }
 
 /// Draws one line of text turned around (x, y): its left end at the anchor, unless `align` moves it left.
-fn draw_turned_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, y: f32, px: f32, align: f32, tracking: f32, anchor: TextAnchor, turn: f32, c: mf.core.Color) needs { mf.native.Ft } {
+fn draw_turned_text(mut dst: Image, mut f: Fonts, stack: u64, text: str, x: f32, y: f32, px: f32, align: f32, tracking: f32, anchor: TextAnchor, turn: f32, c: mf.core.Color) needs { mf.native.Ft } {
     if !(px > 0.0) || !(c.a > 0.0) { return }
     // Glyphs come in sizes of quarter pixels. The rest is a scale, so that text grows smoothly.
     let size = std.num.max(1, size_key(px))
     let exact = size.to_f32() / 4.0
     let k = px / exact
-    let ascent = f.metrics(face, exact).ascent
-    let base = ascent + f.line_top(face, exact, ascent, anchor)
+    let ascent = f.metrics(stack, exact).ascent
+    let base = ascent + f.line_top(stack, exact, ascent, anchor)
     let co = turn.cos()
     let si = turn.sin()
-    let pen = if align > 0.0 { 0.0 - f.measure(face, text, exact, tracking / k) * align } else { 0.0 }
-    for cp in text.chars() {
-        let key = f.glyph_key(face, cp, size)
-        let .Some(g) = f.faces[face].glyphs.get_view(key) else { continue }
-        let gx = pen + g.left.to_f32()
-        let gy = base - g.top.to_f32()
-        pen += g.advance + tracking / k
+    f.make_room()
+    let line = f.line(stack, text, size, tracking / k)
+    let start = if align > 0.0 { 0.0 - f.lines[line].width * align } else { 0.0 }
+    for i in 0..f.lines[line].glyphs.len() {
+        let p = f.lines[line].glyphs[i]
+        let key = f.glyph_key(p.face, p.index, size)
+        let .Some(g) = f.faces[p.face].glyphs.get_view(key) else { continue }
+        let gx = start + p.x + g.left.to_f32()
+        let gy = base - p.y - g.top.to_f32()
         let hw = g.w.to_f32() * k / 2.0
         let hh = g.h.to_f32() * k / 2.0
         let mx = (gx * k + hw) * co - (gy * k + hh) * si + x
@@ -247,12 +323,21 @@ fn draw_turned_text(mut dst: Image, mut f: Fonts, face: u64, text: str, x: f32, 
         let rx = co.abs() * hw + si.abs() * hh + 1.0
         let ry = si.abs() * hw + co.abs() * hh + 1.0
         let .Some(b) = touched(mx - rx, my - ry, mx + rx, my + ry, dst.w, dst.h) else { continue }
+        let picture = !g.rgba.is_empty()
         for py in b.y0..b.y1 {
             for qx in b.x0..b.x1 {
                 let dx = qx.to_f32() + 0.5 - x
                 let dy = py.to_f32() + 0.5 - y
-                let a = glyph_sample(g, (dx * co + dy * si) / k - gx - 0.5, (dy * co - dx * si) / k - gy - 0.5)
-                if a > 0.002 { cover_pixel(mut dst.px, ((py * dst.w + qx) * 4).to_u64(), c, a) }
+                let u = (dx * co + dy * si) / k - gx - 0.5
+                let v = (dy * co - dx * si) / k - gy - 0.5
+                let at = ((py * dst.w + qx) * 4).to_u64()
+                if picture {
+                    let seen = picture_sample(g, u, v)
+                    if seen[3] > 0.5 { cover_picture(mut dst.px, at, seen, c.a) }
+                    continue
+                }
+                let a = glyph_sample(g, u, v)
+                if a > 0.002 { cover_pixel(mut dst.px, at, c, a) }
             }
         }
     }
@@ -264,13 +349,115 @@ priv fn move_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, pos
     let y0 = cy + (gy.to_f32() - cy) * pose.sy + pose.dy
     let bounds = touched(x0 - 1.0, y0 - 1.0, x0 + g.w.to_f32() * pose.sx + 1.0, std.f32.min(floor, y0 + g.h.to_f32() * pose.sy + 1.0), dst.w, dst.h)
     let .Some(b) = bounds else { return }
+    let picture = !g.rgba.is_empty()
     for y in b.y0..b.y1 {
         let cut = unit32(floor - y.to_f32())
         for x in b.x0..b.x1 {
             let u = (x.to_f32() + 0.5 - x0) / pose.sx - 0.5
             let v = (y.to_f32() + 0.5 - y0) / pose.sy - 0.5
+            let at = ((y * dst.w + x) * 4).to_u64()
+            let color = paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            if picture {
+                let seen = picture_sample(g, u, v)
+                if seen[3] > 0.5 { cover_picture(mut dst.px, at, seen, color.a * pose.alpha * cut) }
+                continue
+            }
             let a = glyph_sample(g, u, v) * pose.alpha * cut
-            if a > 0.002 { cover_pixel(mut dst.px, ((y * dst.w + x) * 4).to_u64(), paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a) }
+            if a > 0.002 { cover_pixel(mut dst.px, at, color, a) }
         }
     }
+}
+
+/// A letter, word or line of a block, for scripts that move each by itself.
+pub struct TextPiece {
+    pub text: str
+    /// The text with stars around what is highlighted.
+    pub marked: str
+    /// A mark of direction to put before it, if it would run the other way when it is alone.
+    pub mark: str
+    /// Its left edge from the start of the line, and its width.
+    pub x: f32
+    pub w: f32
+    pub line: u64
+    pub bright: bool
+    /// Whether only some of it is highlighted.
+    pub mixed: bool
+}
+
+/// The pieces of a block that has highlight marks, in the order of reading. Joined letters are one.
+pub fn text_pieces(mut f: Fonts, stack: u64, b: TextBlock, layout: TextLayout, by: RevealBy) -> Vec<TextPiece> needs { mf.native.Ft } {
+    let out: Vec<TextPiece> = []
+    // The way in which each runs.
+    let ways: Vec<u8> = []
+    let lit = false
+    for i in 0..b.lines.len() {
+        let clusters = f.lines[f.block_line(stack, b, i, layout)].clusters.clone()
+        let clean = without_marks(b.lines[i])
+        // The highlight at each place in the clean text.
+        let bright: Vec<bool> = []
+        for cp in b.lines[i].chars() {
+            let code: u32 = cp
+            if code == HIGHLIGHT { lit = !lit } else { for _ in 0..byte_count(code) { bright.push(lit) } }
+        }
+        let open = false
+        for x in clusters {
+            if x.blank && by != .Line {
+                open = false
+                continue
+            }
+            if x.blank && !open { continue }
+            let letter = clean[x.from..x.to].clone()
+            let on = bright[x.from] && !x.blank
+            let starts = !open || match by {
+                .Letter => !x.joined
+                .Word => x.word
+                .Line => false
+            }
+            if starts {
+                out.push(TextPiece { text: "", marked: "", mark: "", x: x.x, w: 0.0, line: i, bright: on, mixed: false })
+                ways.push(if by != .Letter { b.base[i] } else if x.right_to_left { 1 } else { 0 })
+            }
+            open = true
+            let at = out.len() - 1
+            let right = std.f32.max(out[at].x + out[at].w, x.x + x.w)
+            out[at].x = std.f32.min(out[at].x, x.x)
+            out[at].w = right - out[at].x
+            out[at].text.push(letter)
+            out[at].marked.push(if on { "*$letter*" } else { letter })
+            if !x.blank && on != out[at].bright { out[at].mixed = true }
+        }
+    }
+    for i in 0..out.len() {
+        if own_direction(read_characters(out[i].text)) != ways[i] { out[i].mark = if ways[i] == 1 { "\u{200F}" } else { "\u{200E}" } }
+    }
+    out
+}
+
+/// How many letters and words a block has, where joined letters are one and each line break is one too.
+pub fn count_pieces(mut f: Fonts, stack: u64, b: TextBlock, layout: TextLayout) -> (u64, u64) needs { mf.native.Ft } {
+    let letters = std.num.max(b.lines.len(), 1) - 1
+    let words: u64 = 0
+    for i in 0..b.lines.len() {
+        for x in f.lines[f.block_line(stack, b, i, layout)].clusters {
+            if !x.joined { letters += 1 }
+            if x.word { words += 1 }
+        }
+    }
+    (letters, words)
+}
+
+/// The letters of a text for a grid of cells, as programs show code: each as its reader sees it, and
+/// whether it takes two cells.
+pub fn text_cells(text: str) -> Vec<(str, bool)> needs { mf.native.Ft } {
+    let c = read_characters(text)
+    let starts = letter_starts(c)
+    let out: Vec<(str, bool)> = []
+    let i: u64 = 0
+    while i < c.cps.len() {
+        let end = i + 1
+        while end < c.cps.len() && !starts[end] { end += 1 }
+        out.push((text[c.at[i]..c.at[end]].clone(), is_wide(c.props[i]) || wants_picture(c.cps[i..end], c.props[i..end])))
+        i = end
+    }
+    out
 }

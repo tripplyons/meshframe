@@ -1,0 +1,411 @@
+/// Lines of text as glyphs in their places: each letter with a font that has it, shaped by HarfBuzz, in
+/// the order in which it stands.
+namespace mf.render
+
+@derive(Copy)
+struct PlacedGlyph {
+    face: u64
+    /// Its place in the font.
+    index: u32
+    /// From the start of the line and up from the baseline.
+    x: f32
+    y: f32
+    cluster: u64
+}
+
+/// The least of a line that can stand by itself: a letter with its marks, a ligature, or an emoji.
+@derive(Copy)
+struct Cluster {
+    /// Its place in the text.
+    from: u64
+    to: u64
+    /// Its left edge from the start of the line, and its width without tracking.
+    x: f32
+    w: f32
+    /// Tracking to the left of it.
+    gap: f32
+    /// White space, which takes room and draws nothing.
+    blank: bool
+    /// Whether it is written together with the one before, as in Arabic.
+    joined: bool
+    /// Whether a word starts here.
+    word: bool
+    right_to_left: bool
+}
+
+/// A line of text ready to draw. Clusters are in the order of reading, glyphs from left to right.
+struct ShapedLine {
+    glyphs: Vec<PlacedGlyph>
+    clusters: Vec<Cluster>
+    width: f32
+    /// The letters that no font has, each once.
+    missing: Vec<str> = []
+}
+
+/// Lines kept before all of them are dropped.
+priv const MOST_LINES: u64 = 4000
+/// Bytes of glyphs kept before all of them are dropped.
+priv const MOST_GLYPH_BYTES: u64 = 256 << 20
+
+/// Four letters as the number that stands for a script.
+priv fn tag(s: str) -> u32 { (s.byte(0).to_u32() << 24) | (s.byte(1).to_u32() << 16) | (s.byte(2).to_u32() << 8) | s.byte(3).to_u32() }
+
+priv fn is_one_of(script: u32, names: str) -> bool {
+    for i in 0..names.len() / 4 { if tag(names[i * 4..i * 4 + 4]) == script { return true } }
+    false
+}
+
+/// Scripts whose letters are joined, so that a letter alone looks different.
+priv fn is_cursive(script: u32) -> bool { is_one_of(script, "ArabSyrcMongNkooMandPhagAdlmRohgManiPsalSogd") }
+/// Scripts that tracking would tear: those and the ones that hang from a line.
+priv fn is_closed(script: u32) -> bool { is_cursive(script) || is_one_of(script, "DevaBengGuru") }
+
+/// A stretch of letters in one font, script and direction.
+@derive(Copy)
+priv struct Run { from: u64, to: u64, face: u64, script: u32, level: u8, missing: bool }
+
+/// The glyphs of a line without highlight marks, by its place among the lines kept. The place is good
+/// until the next call. `levels` are those of its paragraph, none when all of it runs from left to
+/// right, or `own` when the line is a paragraph by itself. `near` is that of the text around it.
+fn Fonts.line(mut f: Fonts, stack: u64, text: str, size: i64, tracking: f32, own: bool = true, levels: Vec<u8> = [], near: Option<Region> = .None) -> u64 needs { mf.native.Ft } {
+    let key = std.bytes.Bytes.with_capacity(text.len() + 24 + levels.len())
+    key.push_u32_le(stack.to_u32())
+    key.push_u32_le(size.to_u32())
+    key.push_u32_le(std.f32.to_bits(tracking))
+    key.push_byte((if own { 1 } else { 0 }) + if near is .Some(r) { 2 + r.number() * 2 } else { 0 })
+    key.push_u32_le(levels.len().to_u32())
+    key.push_bytes(levels)
+    key.push_str(text)
+    let at = std.bytes.Bytes.into_vec(move key)
+    if (try f.line_at.get(at)) is .Ok(i) {
+        f.note_lost(i, text)
+        return i
+    }
+    if f.lines.len() >= MOST_LINES {
+        f.lines.clear()
+        f.line_at.clear()
+    }
+    let made = f.shape_line(stack, text, size, tracking, own, levels, near)
+    f.lines.push(made)
+    f.line_at.insert(at, f.lines.len() - 1)
+    f.note_lost(f.lines.len() - 1, text)
+    f.lines.len() - 1
+}
+
+priv fn Fonts.shape_line(mut f: Fonts, stack: u64, text: str, size: i64, tracking: f32, own: bool, levels: Vec<u8>, near: Option<Region>) -> ShapedLine needs { mf.native.Ft } {
+    let out = ShapedLine { glyphs: [], clusters: [], width: 0.0 }
+    let c = read_characters(text)
+    let n = c.cps.len()
+    if n == 0 { return out }
+    let starts = letter_starts(c)
+    let soft = soft_breaks(c, starts)
+    let level: Vec<u8> = levels.clone()
+    if own && has_right_to_left(c) {
+        let base = own_direction(c)
+        level = bidi_levels(c, base)
+        settle_line_end(c, 0, n, base, mut level)
+    }
+    if level.len() != n { level = Vec.filled(n, 0) }
+
+    // Runs, by letters.
+    let shown = c.cps.clone()
+    let scripts = scripts_of(c)
+    let runs: Vec<Run> = []
+    let place = near ?? place_of(c)
+    let i: u64 = 0
+    while i < n {
+        let end = i + 1
+        while end < n && !starts[end] { end += 1 }
+        let picked = f.pick(stack, c.cps[i..end], c.props[i..end], scripts[i], place)
+        if picked.is_none() {
+            let letter = text[c.at[i]..c.at[end]].clone()
+            if !out.missing.contains(letter) { out.missing.push(letter) }
+        }
+        let face = picked ?? f.stacks[stack].faces[0]
+        if picked.is_none() && mf.native.Ft.index(f.faces[face].handle, 0xFFFD) != 0 {
+            shown[i] = 0xFFFD
+            for k in i + 1..end { shown[k] = 0x200B }
+        }
+        // Tabs are spaces, and other signs for machines are nothing.
+        for k in i..end { if c.cps[k] == 9 { shown[k] = 32 } else if c.cps[k] < 32 || (c.cps[k] >= 127 && c.cps[k] < 160) { shown[k] = 0x200B } }
+        let more = !runs.is_empty() && runs[runs.len() - 1].face == face && runs[runs.len() - 1].script == scripts[i] && runs[runs.len() - 1].level == level[i] && runs[runs.len() - 1].missing == picked.is_none()
+        if more { runs[runs.len() - 1].to = end } else { runs.push(Run { from: i, to: end, face, script: scripts[i], level: level[i], missing: picked.is_none() }) }
+        i = end
+    }
+
+    // Shaped one by one in the order of reading. A cluster starts where both Unicode and the font say so.
+    let shaped: Vec<Vec<i32>> = []
+    let first: Vec<bool> = Vec.filled(n, false)
+    for r in runs {
+        f.set_size(r.face, size)
+        let flags: u32 = (r.level & 1).to_u32() | (if tracking != 0.0 { 2 } else { 0 }) | (if is_one_of(r.script, "ZyyyZinhLatnGrekCyrlHaniHiraKana") { 4 } else { 0 })
+        let room: Vec<i32> = Vec.filled(((r.to - r.from) * 3 + 8) * 5, 0)
+        let count = mf.native.Ft.shape(f.faces[r.face].handle, size * 16, shown, r.from, r.to, r.script, flags, mut room).to_u64()
+        if count * 5 > room.len() {
+            room = Vec.filled(count * 5, 0)
+            count = mf.native.Ft.shape(f.faces[r.face].handle, size * 16, shown, r.from, r.to, r.script, flags, mut room).to_u64()
+        }
+        room.truncate(count * 5)
+        for g in 0..count {
+            let at = room[g * 5 + 1].to_u64()
+            if at < n { first[at] = starts[at] }
+        }
+        first[r.from] = true
+        shaped.push(room)
+    }
+    let cluster_of: Vec<u64> = Vec.filled(n, 0)
+    let before: Option<u64> = .None
+    for k in 0..n {
+        if first[k] {
+            if out.clusters.len() > 0 { out.clusters[out.clusters.len() - 1].to = c.at[k] }
+            let blank = is_white(c.cps[k]) || nothing_to_see(c, starts, k)
+            let cursive = is_cursive(scripts[k])
+            let joined = if before is .Some(b) { !blank && !out.clusters[out.clusters.len() - 1].blank && !soft[k] && cursive && scripts[b] == scripts[k] } else { false }
+            let word = if before is .Some(_) { !blank && (soft[k] || out.clusters[out.clusters.len() - 1].blank) } else { !blank }
+            out.clusters.push(Cluster { from: c.at[k], to: text.len(), x: 0.0, w: 0.0, gap: 0.0, blank, joined, word, right_to_left: level[k] & 1 == 1 })
+            before = .Some(k)
+        }
+        cluster_of[k] = out.clusters.len() - 1
+    }
+
+    // Placed from left to right.
+    let run_levels: Vec<u8> = []
+    for r in runs { run_levels.push(r.level) }
+    let pen: f32 = 0.0
+    // The cluster before, unless it takes no room: whether tracking may follow it.
+    let last: Option<(bool, bool)> = .None
+    let now: Option<u64> = .None
+    for order in visual_order(run_levels) {
+        let r = runs[order]
+        let closed = is_closed(r.script)
+        for g in 0..shaped[order].len() / 5 {
+            let at = cluster_of[std.num.min(shaped[order][g * 5 + 1].to_u64(), n - 1)]
+            if now != .Some(at) {
+                now = .Some(at)
+                let blank = out.clusters[at].blank
+                if !(blank && nothing_at(c, out.clusters[at].from)) {
+                    if last is .Some(p) { if !(p.0 && closed && !p.1 && !blank) { out.clusters[at].gap = tracking } }
+                    last = .Some((closed, blank))
+                }
+                pen += out.clusters[at].gap
+                out.clusters[at].x = pen
+            }
+            let advance = shaped[order][g * 5 + 2].to_f32() / 64.0
+            out.glyphs.push(PlacedGlyph {
+                face: r.face, index: shaped[order][g * 5].to_u32(), x: pen + shaped[order][g * 5 + 3].to_f32() / 64.0, y: shaped[order][g * 5 + 4].to_f32() / 64.0, cluster: at
+            })
+            pen += advance
+            out.clusters[at].w += advance
+        }
+    }
+    out.width = std.f32.max(0.0, pen)
+    out
+}
+
+/// Whether the letter that starts at a code point takes no room and draws nothing.
+priv fn nothing_to_see(c: Characters, starts: Vec<bool>, at: u64) -> bool {
+    let i = at
+    while i < c.cps.len() && (i == at || !starts[i]) {
+        if !is_ignorable(c.props[i]) && !(c.cps[i] < 32 && c.cps[i] != 9) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The same for a cluster of white space or nothing, by its place in the text.
+priv fn nothing_at(c: Characters, from: u64) -> bool {
+    let lo: u64 = 0
+    let hi = c.cps.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.at[mid] <= from { lo = mid } else { hi = mid }
+    }
+    !is_white(c.cps[lo])
+}
+
+/// The script of each code point. Signs and marks that all scripts share go with the letters before
+/// them, or else after.
+priv fn scripts_of(c: Characters) -> Vec<u32> needs { mf.native.Ft } {
+    let common = tag("Zyyy")
+    let inherited = tag("Zinh")
+    let latin = tag("Latn")
+    let out: Vec<u32> = Vec.filled(c.cps.len(), common)
+    let last = common
+    for i in 0..c.cps.len() {
+        let cp = c.cps[i]
+        let s = if cp < 128 { if (cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') { latin } else { common } } else { mf.native.Ft.script(cp) }
+        if s != common && s != inherited { last = s }
+        out[i] = last
+    }
+    let i = c.cps.len()
+    let next = common
+    while i > 0 {
+        i -= 1
+        if out[i] == common { out[i] = next } else { next = out[i] }
+    }
+    out
+}
+
+/// Chinese, Japanese and Korean share characters that each write a little differently.
+@derive(Copy, Eq)
+enum Region { Chinese, Japanese, Korean }
+
+priv fn Region.number(r: Region) -> u8 { match r { .Chinese => 0, .Japanese => 1, .Korean => 2 } }
+
+fn place_of(c: Characters) -> Region {
+    for cp in c.cps {
+        if cp >= 0x3040 && cp <= 0x30FF { return .Japanese }
+        if (cp >= 0xAC00 && cp <= 0xD7A3) || (cp >= 0x1100 && cp <= 0x11FF) { return .Korean }
+    }
+    .Chinese
+}
+
+/// The fonts to try for a script before all others, by family: macOS's, and then what Linux has.
+priv fn fonts_for(script: u32, place: Region) -> str {
+    let cjk = match place {
+        .Japanese => "Hiragino Sans|Noto Sans CJK JP|Noto Sans JP"
+        .Korean => "Apple SD Gothic Neo|Noto Sans CJK KR|Noto Sans KR"
+        .Chinese => "PingFang SC|Hiragino Sans GB|Heiti SC|Noto Sans CJK SC|Noto Sans SC"
+    }
+    let kinds: [(str, str); 24] = [
+        ("Arab", ".SF Arabic|Geeza Pro|Noto Sans Arabic"), ("Hebr", ".SF Hebrew|Arial Hebrew|Noto Sans Hebrew"), ("Deva", "Kohinoor Devanagari|Noto Sans Devanagari")
+        ("Beng", "Kohinoor Bangla|Noto Sans Bengali"), ("Gujr", "Kohinoor Gujarati|Noto Sans Gujarati"), ("Telu", "Kohinoor Telugu|Noto Sans Telugu"), ("Guru", "Mukta Mahee|Gurmukhi Sangam MN|Noto Sans Gurmukhi")
+        ("Taml", "Tamil Sangam MN|Noto Sans Tamil"), ("Knda", "Noto Sans Kannada|Kannada Sangam MN"), ("Mlym", "Malayalam Sangam MN|Noto Sans Malayalam"), ("Orya", "Noto Sans Oriya|Oriya Sangam MN")
+        ("Sinh", "Sinhala Sangam MN|Noto Sans Sinhala"), ("Mymr", "Noto Sans Myanmar|Myanmar Sangam MN"), ("Khmr", "Khmer Sangam MN|Noto Sans Khmer"), ("Laoo", "Lao Sangam MN|Noto Sans Lao")
+        ("Thai", "Thonburi|Noto Sans Thai"), ("Armn", ".SF Armenian|Noto Sans Armenian"), ("Geor", ".SF Georgian|Noto Sans Georgian"), ("Hani", cjk.clone()), ("Hira", "Hiragino Sans|Noto Sans CJK JP|Noto Sans JP")
+        ("Kana", "Hiragino Sans|Noto Sans CJK JP|Noto Sans JP"), ("Hang", "Apple SD Gothic Neo|Noto Sans CJK KR|Noto Sans KR"), ("Bopo", "Hiragino Sans GB|Heiti TC|Noto Sans CJK TC"), ("Yiii", "Noto Sans Yi")
+    ]
+    for k in kinds { if tag(k.0) == script { return k.1.clone() } }
+    ".SF NS|Helvetica Neue|Apple Symbols|Zapf Dingbats|Menlo|$cjk|DejaVu Sans|Noto Sans|Noto Sans Symbols|Noto Sans Symbols 2|Noto Sans Math"
+}
+
+/// The font list for a piece of a text that is drawn by itself, so that the characters that Chinese,
+/// Japanese and Korean share look as they do in the whole.
+pub fn font_of_piece(font: str, text: str) -> str needs { mf.native.Ft } {
+    let c = read_characters(text)
+    let place = place_of(c)
+    if place == .Chinese { return font.clone() }
+    let shared = false
+    for cp in c.cps { shared = shared || (cp >= 0x2E80 && cp <= 0x2FDF) || (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0x20000 && cp <= 0x3FFFF) }
+    if !shared { return font.clone() }
+    "${if font.trim().is_empty() { "sans" } else { font }}, ${fonts_for(tag("Hani"), place).replace("|", ", ")}"
+}
+
+priv const EMOJI_FONTS: str = "Apple Color Emoji|Noto Color Emoji|Twemoji Mozilla"
+
+/// The font for a letter: the first of the text's own that has it, or else an installed one, always the
+/// same. None when no font has it, or when it is a code point for private use, which each font fills
+/// with something else.
+fn Fonts.pick(mut f: Fonts, stack: u64, cps: [u32], props: [u32], script: u32, place: Region) -> Option<u64> needs { mf.native.Ft } {
+    if is_white(cps[0]) || cps[0] < 32 || is_ignorable(props[0]) { return .Some(f.stacks[stack].faces[0]) }
+    let picture = wants_picture(cps, props)
+    // Most letters are of the first font.
+    if cps.len() == 1 && !picture && cps[0] < 0x250 && !f.faces[f.stacks[stack].faces[0]].color && f.has(f.stacks[stack].faces[0], cps[0]) { return .Some(f.stacks[stack].faces[0]) }
+    let key: Vec<u32> = [stack.to_u32(), place.number().to_u32()]
+    for cp in cps { key.push(cp) }
+    if (try f.picked.get(key)) is .Ok(known) { return known }
+    let found = f.pick_new(stack, cps, picture, script, place)
+    f.picked.insert(key, found)
+    found
+}
+
+priv fn Fonts.has(mut f: Fonts, face: u64, cp: u32) -> bool needs { mf.native.Ft } {
+    if f.faces[face].latin.is_empty() {
+        let known: Vec<bool> = Vec.filled(0x250, false)
+        for i in 0..0x250u64 { known[i] = mf.native.Ft.index(f.faces[face].handle, i.to_u32()) != 0 }
+        f.faces[face].latin = known
+    }
+    f.faces[face].latin[cp.to_u64()]
+}
+
+priv fn Fonts.pick_new(mut f: Fonts, stack: u64, cps: [u32], picture: bool, script: u32, place: Region) -> Option<u64> needs { mf.native.Ft } {
+    if picture {
+        if f.pick_own(stack, cps, true) is .Some(i) { return .Some(i) }
+        if f.pick_installed(stack, cps, EMOJI_FONTS, true) is .Some(i) { return .Some(i) }
+    }
+    if f.pick_own(stack, cps, false) is .Some(i) { return .Some(i) }
+    if !is_private(cps[0]) {
+        let names = fonts_for(script, place)
+        if f.pick_installed(stack, cps, names, false) is .Some(i) { return .Some(i) }
+    }
+    if !picture && f.pick_own(stack, cps, true) is .Some(i) { return .Some(i) }
+    if !picture && !is_private(cps[0]) { return f.pick_installed(stack, cps, EMOJI_FONTS, true) }
+    .None
+}
+
+priv fn is_private(cp: u32) -> bool { (cp >= 0xE000 && cp <= 0xF8FF) || cp >= 0xF0000 }
+
+/// Looks among the fonts that a text names, those with colors or those without.
+priv fn Fonts.pick_own(f: Fonts, stack: u64, cps: [u32], color: bool) -> Option<u64> needs { mf.native.Ft } {
+    for face in f.stacks[stack].faces { if f.faces[face].color == color && mf.native.Ft.has(f.faces[face].handle, cps) != 0 { return .Some(face) } }
+    .None
+}
+
+/// Looks among the installed fonts: first the families in `names`, then all.
+priv fn Fonts.pick_installed(mut f: Fonts, stack: u64, cps: [u32], names: str, color: bool) -> Option<u64> needs { mf.native.Ft } {
+    f.list_installed()
+    let weight = f.stacks[stack].weight
+    if weight <= 0 { weight = f.faces[f.stacks[stack].faces[0]].own_weight }
+    let italic = f.stacks[stack].italic
+    let family: Option<str> = .None
+    for name in names.split("|") {
+        for i in 0..f.installed.len() {
+            if f.installed[i].name == name && f.installed[i].color == color && mf.native.Ft.installed_has(i.to_i64(), cps) != 0 {
+                family = .Some(name.clone())
+                break
+            }
+        }
+        if family.is_some() { break }
+    }
+    if family.is_none() {
+        // Families that systems keep for themselves come last.
+        for hidden in [false, true] {
+            for i in 0..f.installed.len() {
+                let x = f.installed[i]
+                if x.color != color || x.name.starts_with(".") != hidden || is_no_letter_font(x.name) { continue }
+                if mf.native.Ft.installed_has(i.to_i64(), cps) != 0 {
+                    family = .Some(x.name.clone())
+                    break
+                }
+            }
+            if family.is_some() { break }
+        }
+    }
+    let .Some(name) = family else { return .None }
+    let best: Option<u64> = .None
+    let least: i64 = 1000000
+    for i in 0..f.installed.len() {
+        if f.installed[i].name != name { continue }
+        let off = (f.installed[i].weight - weight).abs() + (if f.installed[i].italic == italic { 0 } else { 10000 })
+        if off < least && mf.native.Ft.installed_has(i.to_i64(), cps) != 0 {
+            least = off
+            best = .Some(i)
+        }
+    }
+    let i = best?
+    (try f.open(f.installed[i].path.clone(), f.installed[i].index, weight)).ok()
+}
+
+/// Fonts that have every character as a box, a key or a pattern of dots.
+priv fn is_no_letter_font(name: str) -> bool { name == ".LastResort" || name == ".Keyboard" || name.starts_with("Adobe Blank") || name.contains("Braille") || name.contains("Bitmap") }
+
+/// An installed font that has a letter, by name; none when there is none.
+pub fn Fonts.owner_of(mut f: Fonts, letter: str) -> Option<str> needs { mf.native.Ft } {
+    f.list_installed()
+    let c = read_characters(letter)
+    if c.cps.is_empty() { return .None }
+    for i in 0..f.installed.len() {
+        let x = f.installed[i]
+        if x.name.starts_with(".") || is_no_letter_font(x.name) { continue }
+        if mf.native.Ft.installed_has(i.to_i64(), c.cps) != 0 { return .Some(x.name.clone()) }
+    }
+    .None
+}
+
+/// Drops the glyphs kept when they take too much memory. Called before a text is drawn, never between
+/// its glyphs.
+fn Fonts.make_room(mut f: Fonts) {
+    if f.glyph_bytes <= MOST_GLYPH_BYTES { return }
+    for i in 0..f.faces.len() { f.faces[i].glyphs.clear() }
+    f.glyph_bytes = 0
+}

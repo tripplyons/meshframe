@@ -17,9 +17,14 @@ struct SvgTextRun {
     opacity: f64
 }
 
-@derive(Copy)
+/// A letter, or letters that the font draws as one.
 priv struct Letter {
-    key: u64
+    /// Its outlines, and where each is from the pen in parts of the font size, up from the baseline.
+    glyphs: Vec<(u64, f64, f64)>
+    /// The emoji that it is.
+    picture: Option<SvgPixels>
+    /// Odd when it is read from right to left.
+    level: u8
     size: f64
     x: f64
     y: f64
@@ -55,10 +60,26 @@ struct TextLayoutState {
     places: Vec<LetterPlaces> = []
     /// Whether the last letter was white space, which takes in what follows of it.
     spaced: bool = true
+    /// All that was read, and how many code points that is.
+    text: str = ""
+    read: u64 = 0
+    /// The level of each code point (see bidi.blood), when some are read from right to left.
+    levels: Vec<u8> = []
 }
 
-/// A letter's outline in parts of the font's size, as FreeType gives it.
-struct LetterOutline { advance: f64, ops: Vec<f64> }
+/// The pixels of an emoji, and the map from those to the picture.
+struct SvgPixels { glyph: Glyph, map: Affine }
+
+/// The corners of a box of one by one.
+const CORNERS: [(f64, f64); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+/// The size that letters are shaped at, in pixels, so that what a font rounds to pixels is not seen.
+priv const SHAPED: f64 = 2048.0
+/// The size of the pixels of an emoji.
+priv const PICTURE_SIZE: f64 = 160.0
+
+/// A glyph's outline in parts of the font's size, as FreeType gives it. The first number is how far the
+/// next letter is.
+struct LetterOutline { ops: Vec<f64> }
 
 /// The font size among inherited attributes.
 priv fn size_among(above: Attrs) -> f64 {
@@ -171,32 +192,28 @@ fn SvgReader.text_font(mut r: SvgReader, all: Attrs) -> u64 needs { FontFiles } 
     fail path_error("SVG text needs the font '$first', which is not installed; add sans-serif to its font-family, or name another one")
 }
 
-/// Reads a letter's outline once.
-fn SvgReader.outline(mut r: SvgReader, face: u64, cp: u32) -> u64 needs { mf.native.Ft } fails { PathError } {
-    let key = (face << 32) | cp.to_u64()
-    if r.outlines.contains(key) { return key }
+/// Reads the outline of a glyph once.
+fn SvgReader.outline(mut r: SvgReader, face: u64, index: u32) -> Option<u64> needs { mf.native.Ft } {
+    let key = (face << 32) | index.to_u64()
+    if r.outlines.contains(key) { return .Some(key) }
     let handle = r.fonts.faces[face].handle
     let ops: Vec<f64> = Vec.filled(1024, 0.0)
-    let n = mf.native.Ft.outline(handle, cp, mut ops)
+    let n = mf.native.Ft.outline(handle, index, mut ops)
     if n > ops.len().to_i64() {
         ops = Vec.filled(n.to_u64(), 0.0)
-        n = mf.native.Ft.outline(handle, cp, mut ops)
+        n = mf.native.Ft.outline(handle, index, mut ops)
     }
-    if n < 1 || n > ops.len().to_i64() {
-        let letter: str = ""
-        if std.text.Char.check(cp) is .Some(ch) { letter.push_char(ch) }
-        fail path_error("the font of an SVG text has no outline for '$letter'")
-    }
+    if n < 1 || n > ops.len().to_i64() { return .None }
     ops.truncate(n.to_u64())
-    r.outlines.insert(key, LetterOutline { advance: ops[0], ops })
-    key
+    r.outlines.insert(key, LetterOutline { ops })
+    .Some(key)
 }
 
 /// How far below the point that a text is placed at its baseline lies.
-fn SvgReader.baseline(r: SvgReader, face: u64, all: Attrs, own: Attrs, size: f64) -> f64 needs { mf.native.Ft } fails { PathError } {
+fn SvgReader.baseline(r: SvgReader, stack: u64, all: Attrs, own: Attrs, size: f64) -> f64 needs { mf.native.Ft } fails { PathError } {
     let name = own.get("alignment-baseline") ?? (all.get("dominant-baseline") ?? "auto")
     let m: [f64; 3] = [0.0, 0.0, 0.0]
-    mf.native.Ft.extents(r.fonts.faces[face].handle, mut m)
+    mf.native.Ft.extents(r.fonts.faces[r.fonts.first(stack)].handle, mut m)
     size * match name.trim() {
         "auto" | "alphabetic" | "baseline" | "inherit" | "use-script" | "no-change" | "reset-size" => 0.0
         "middle" => m[2] / 2.0
@@ -218,7 +235,7 @@ fn SvgReader.lay_text(mut r: SvgReader, node: SvgNode, a: Attrs, all: Attrs, mut
     let mode = a.get("writing-mode") ?? "lr"
     if !mode.starts_with("lr") && !mode.starts_with("horizontal") { fail path_error("unsupported SVG text attribute: writing-mode") }
     let em = size_among(all)
-    let face = r.text_font(all)?
+    let stack = r.text_font(all)?
     let raise = shift
     if a.get("baseline-shift") is .Some(v) {
         raise += match v.trim() {
@@ -228,7 +245,7 @@ fn SvgReader.lay_text(mut r: SvgReader, node: SvgNode, a: Attrs, all: Attrs, mut
             _ => text_length(v, em, outer)?
         }
     }
-    let down = r.baseline(face, all, a, em)? - raise
+    let down = r.baseline(stack, all, a, em)? - raise
     let spacing: [f64; 2] = [0.0, 0.0]
     if all.get("letter-spacing") is .Some(v) { if v.trim() != "normal" { spacing[0] = text_length(v, em, em)? } }
     if all.get("word-spacing") is .Some(v) { if v.trim() != "normal" { spacing[1] = text_length(v, em, em)? } }
@@ -258,6 +275,7 @@ fn SvgReader.lay_text(mut r: SvgReader, node: SvgNode, a: Attrs, all: Attrs, mut
             if one_of(SILENT, c.tag) { continue }
             fail path_error("unsupported SVG element in text: ${c.tag}")
         }
+        let text: str = ""
         for cp in c.text.chars() {
             let white = cp == 32 || (cp >= 9 && cp <= 13)
             if white && !keep && s.spaced { continue }
@@ -265,32 +283,104 @@ fn SvgReader.lay_text(mut r: SvgReader, node: SvgNode, a: Attrs, all: Attrs, mut
             // Letters count as points, so that copies of a long text end somewhere.
             r.points += 1
             if r.points > r.limit { fail path_error("SVG has too many points") }
-            let key = r.outline(face, if white { 32 } else { cp })?
-            let turn: f64 = 0.0
-            let placed = false
-            let moved: [f64; 2] = [0.0, 0.0]
-            for i in 0..s.places.len() {
-                let p = s.places[i]
-                let k = p.count
-                if k < p.x.len() { s.x = p.x[k] }
-                if k < p.y.len() { s.y = p.y[k] }
-                placed = placed || k < p.x.len() || k < p.y.len()
-                if k < p.dx.len() { moved[0] = p.dx[k] }
-                if k < p.dy.len() { moved[1] = p.dy[k] }
-                if !p.turn.is_empty() { turn = p.turn[std.num.min(k, p.turn.len() - 1)] }
-                s.places[i].count += 1
-            }
-            s.x += moved[0]
-            s.y += moved[1]
-            if placed || s.lines.is_empty() { s.lines.push(SvgTextLine { first: s.letters.len(), anchor: all.get("text-anchor") ?? "start" }) }
-            let advance: f64 = 0.0
-            if r.outlines.get_view(key) is .Some(o) { advance = o.advance * em + spacing[0] + if white { spacing[1] } else { 0.0 } }
-            s.letters.push(Letter { key, size: if hidden { 0.0 } else { em }, x: s.x, y: s.y + down, turn, stretch: 1.0, advance, run, blank: white && !keep })
-            s.x += advance
+            if white { text.push(" ") } else { text.push_char(cp) }
         }
+        if !text.is_empty() { r.lay_letters(stack, text, em, spacing, TextPlace { down, keep, hidden, run, anchor: all.get("text-anchor") ?? "start" }, mut s) }
     }
     let _ = try s.places.pop()
     if a.get("textLength") is .Some(v) { fit_letters(mut s, first, from, text_length(v, em, r.view.w)?, (a.get("lengthAdjust") ?? "spacing") == "spacingAndGlyphs")? }
+}
+
+/// What the letters of one piece of text have in common.
+priv struct TextPlace { down: f64, keep: bool, hidden: bool, run: u64, anchor: str }
+
+/// Adds the letters of a piece of text in the order in which they stand.
+priv fn SvgReader.lay_letters(mut r: SvgReader, stack: u64, text: str, em: f64, spacing: [f64; 2], at: TextPlace, mut s: TextLayoutState) needs { mf.native.Ft } {
+    let c = read_characters(text)
+    let n = c.cps.len()
+    let levels: Vec<u8> = if s.read + n <= s.levels.len() { s.levels[s.read..s.read + n].to_vec() } else { [] }
+    s.text.push(text)
+    s.read += n
+    let tracking = (spacing[0] / std.f64.max(em, 1e-6) * SHAPED).to_f32()
+    let line = r.fonts.line(stack, text, size_key(SHAPED.to_f32()), tracking, false, levels)
+    let clusters = r.fonts.lines[line].clusters.clone()
+    let glyphs = r.fonts.lines[line].glyphs.clone()
+    // What the element says of each letter, in the order of reading.
+    let moves: Vec<LetterMove> = []
+    let k: u64 = 0
+    for i in 0..n {
+        let starts = k < clusters.len() && clusters[k].from == c.at[i]
+        let m = LetterMove {}
+        for j in 0..s.places.len() {
+            let p = s.places[j]
+            let q = p.count
+            if q < p.x.len() { m.x = .Some(p.x[q]) }
+            if q < p.y.len() { m.y = .Some(p.y[q]) }
+            if q < p.dx.len() { m.dx = p.dx[q] }
+            if q < p.dy.len() { m.dy = p.dy[q] }
+            if !p.turn.is_empty() { m.turn = p.turn[std.num.min(q, p.turn.len() - 1)] }
+            s.places[j].count += 1
+        }
+        if starts {
+            m.level = if levels.is_empty() { 0 } else { levels[i] }
+            moves.push(m)
+            k += 1
+        }
+    }
+    // Letters that are joined stay so: whether there is room to the right of each.
+    let apart: Vec<bool> = Vec.filled(clusters.len(), true)
+    for g in 1..glyphs.len() {
+        let left = glyphs[g - 1].cluster
+        if glyphs[g].cluster != left { apart[left] = clusters[glyphs[g].cluster].gap != 0.0 }
+    }
+    for i in 0..clusters.len() {
+        let x = clusters[i]
+        let m = moves[i]
+        if m.x is .Some(v) { s.x = v }
+        if m.y is .Some(v) { s.y = v }
+        s.x += m.dx
+        s.y += m.dy
+        if m.x.is_some() || m.y.is_some() || s.lines.is_empty() { s.lines.push(SvgTextLine { first: s.letters.len(), anchor: at.anchor.clone() }) }
+        let advance = x.w.to_f64() / SHAPED * em + (if apart[i] { spacing[0] } else { 0.0 }) + if x.blank { spacing[1] } else { 0.0 }
+        let letter = Letter { glyphs: [], picture: .None, level: m.level, size: if at.hidden { 0.0 } else { em }, x: s.x, y: s.y + at.down, turn: m.turn, stretch: 1.0, advance, run: at.run, blank: x.blank && !at.keep }
+        if !x.blank {
+            for g in glyphs {
+                if g.cluster != i { continue }
+                if r.fonts.faces[g.face].color {
+                    let key = r.fonts.glyph_key(g.face, g.index, size_key(PICTURE_SIZE.to_f32()))
+                    if r.fonts.faces[g.face].glyphs.get_view(key) is .Some(seen) { if !seen.rgba.is_empty() { letter.picture = .Some(SvgPixels { glyph: seen.to_owned(), map: Affine {} }) } }
+                }
+                if letter.picture.is_none() { if r.outline(g.face, g.index) is .Some(key) { letter.glyphs.push((key, (g.x - x.x).to_f64() / SHAPED, g.y.to_f64() / SHAPED)) } }
+            }
+        }
+        s.letters.push(letter)
+        s.x += advance
+    }
+}
+
+/// What the attributes of an element say of one letter.
+@derive(Copy)
+priv struct LetterMove { x: Option<f64> = .None, y: Option<f64> = .None, dx: f64 = 0.0, dy: f64 = 0.0, turn: f64 = 0.0, level: u8 = 0 }
+
+/// Puts the letters of each line, which stand in the order of reading, in the order in which they are seen.
+priv fn turn_lines(mut s: TextLayoutState) {
+    for i in 0..s.lines.len() {
+        let first = s.lines[i].first
+        let end = if i + 1 < s.lines.len() { s.lines[i + 1].first } else { s.letters.len() }
+        // White space at the end belongs to no letters.
+        while end > first && s.letters[end - 1].blank { end -= 1 }
+        let levels: Vec<u8> = []
+        for k in first..end { levels.push(s.letters[k].level) }
+        if !levels.contains(1) && !levels.contains(2) { continue }
+        // The room that is before each letter goes with it.
+        let room: Vec<f64> = []
+        for k in first..end { room.push(if k == first { 0.0 } else { s.letters[k].x - s.letters[k - 1].x - s.letters[k - 1].advance }) }
+        let x = s.letters[first].x
+        for k in visual_order(levels) {
+            s.letters[first + k].x = x + room[k]
+            x += room[k] + s.letters[first + k].advance
+        }
+    }
 }
 
 /// Makes the letters from `first` on `long` in all, when they stand in one line.
@@ -318,28 +408,38 @@ priv fn fit_letters(mut s: TextLayoutState, first: u64, lines: u64, long: f64, s
 }
 
 /// Moves each line to its anchor.
-priv fn anchor_lines(mut s: TextLayoutState) fails { PathError } {
+priv fn anchor_lines(mut s: TextLayoutState, right_to_left: bool) fails { PathError } {
     for i in 0..s.lines.len() {
         let first = s.lines[i].first
         let end = if i + 1 < s.lines.len() { s.lines[i + 1].first } else { s.letters.len() }
         let share = match s.lines[i].anchor.trim() {
-            "start" => 0.0
+            "start" => if right_to_left { 1.0 } else { 0.0 }
             "middle" => 0.5
-            "end" => 1.0
+            "end" => if right_to_left { 0.0 } else { 1.0 }
             _ => fail path_error("unsupported SVG text-anchor: ${s.lines[i].anchor}")
         }
         let last = end
         while last > first && s.letters[last - 1].blank { last -= 1 }
         if last == first { continue }
-        let wide = s.letters[last - 1].x + s.letters[last - 1].advance - s.letters[first].x
+        let left = s.letters[first].x
+        let right = left
+        for k in first..last {
+            left = std.f64.min(left, s.letters[k].x)
+            right = std.f64.max(right, s.letters[k].x + s.letters[k].advance)
+        }
+        let wide = if s.levels.is_empty() { s.letters[last - 1].x + s.letters[last - 1].advance - s.letters[first].x } else { right - left }
         for k in first..end { s.letters[k].x -= wide * share }
     }
 }
 
-/// The outline of a letter where it stands, in the text's own units.
-priv fn letter_contours(o: LetterOutline, l: Letter, detail: f64, mut out: VectorPath) {
+/// From parts of the font size, up from the baseline, to the text's own units.
+priv fn Letter.map(l: Letter) -> Affine {
     let a = l.turn * std.f64.PI / 180.0
-    let place = Affine { a: a.cos() * l.size * l.stretch, b: a.sin() * l.size * l.stretch, c: a.sin() * l.size, d: 0.0 - a.cos() * l.size, e: l.x, f: l.y }
+    Affine { a: a.cos() * l.size * l.stretch, b: a.sin() * l.size * l.stretch, c: a.sin() * l.size, d: 0.0 - a.cos() * l.size, e: l.x, f: l.y }
+}
+
+/// The outline of a glyph where it stands, in the text's own units.
+priv fn letter_contours(o: LetterOutline, place: Affine, detail: f64, mut out: VectorPath) {
     let i: u64 = 1
     let points: Vec<PathPoint> = []
     while i < o.ops.len() {
@@ -380,18 +480,40 @@ priv fn letter_contours(o: LetterOutline, l: Letter, detail: f64, mut out: Vecto
 fn SvgReader.text(mut r: SvgReader, doc: SvgNode, node: SvgNode, a: Attrs, all: Attrs, m: Affine, move groups: Vec<u64>, opacity: f64, id: str, depth: u64) needs { FontFiles } fails { PathError } {
     let s = TextLayoutState {}
     r.lay_text(node, a, all, mut s, 1.0, 0.0, size_among(all), depth)?
-    anchor_lines(mut s)?
-    let pieces: Vec<(u64, VectorPath)> = []
+    // As in browsers, only the attribute turns the text around.
+    let base: u8 = if (all.get("direction") ?? "ltr").trim() == "rtl" { 1 } else { 0 }
+    let c = read_characters(s.text)
+    if base == 1 || has_right_to_left(c) {
+        // Now that all of the text is known, so is the way in which each letter runs.
+        s = TextLayoutState { levels: bidi_levels(c, base) }
+        r.lay_text(node, a, all, mut s, 1.0, 0.0, size_among(all), depth)?
+        turn_lines(mut s)
+    }
+    anchor_lines(mut s, base == 1)?
+    let pieces: Vec<(u64, VectorPath, Option<SvgPixels>)> = []
     let whole = VectorPath { contours: [] }
     let count: u64 = 0
     let last: u64 = 0
     for l in s.letters {
         if l.size <= 0.0 { continue }
+        let map = l.map()
+        if l.picture is .Some(p) {
+            // A box, which the emoji fills.
+            let g = p.glyph
+            let k = 1.0 / PICTURE_SIZE
+            let place = affine_mul(m, affine_mul(map, Affine { a: k, d: 0.0 - k, e: g.left.to_f64() * k, f: g.top.to_f64() * k }))
+            let corners: Vec<PathPoint> = []
+            for q in CORNERS { corners.push(map.map(PathPoint { x: (g.left.to_f64() + q.0 * g.w.to_f64()) * k, y: (g.top.to_f64() - q.1 * g.h.to_f64()) * k })) }
+            pieces.push((l.run, VectorPath { contours: [Contour { points: corners, closed: true }] }, .Some(SvgPixels { glyph: g.clone(), map: place })))
+            count = RUN_LETTERS
+            last = l.run
+            continue
+        }
         let part = VectorPath { contours: [] }
-        if r.outlines.get_view(l.key) is .Some(o) { letter_contours(o, l, m.scale() * r.detail, mut part) }
+        for g in l.glyphs { if r.outlines.get_view(g.0) is .Some(o) { letter_contours(o, affine_mul(map, Affine { e: g.1, f: g.2 }), m.scale() * r.detail, mut part) } }
         if part.contours.is_empty() { continue }
         if pieces.is_empty() || last != l.run || count == RUN_LETTERS {
-            pieces.push((l.run, VectorPath { contours: [] }))
+            pieces.push((l.run, VectorPath { contours: [] }, .None))
             count = 0
         }
         last = l.run
@@ -414,8 +536,10 @@ fn SvgReader.text(mut r: SvgReader, doc: SvgNode, node: SvgNode, a: Attrs, all: 
     let grouped: Option<(u64, u64)> = .None
     for i in 0..pieces.len() {
         let run = s.runs[pieces[i].0]
-        let .Some(made) = r.painted(doc, "text", run.own, run.all, m, pieces[i].1.clone(), whole)? else { continue }
+        let all_of_it = if whole.contours.is_empty() { pieces[i].1.clone() } else { whole.clone() }
+        let .Some(made) = r.painted(doc, "text", run.own, run.all, m, pieces[i].1.clone(), all_of_it)? else { continue }
         let shape = made
+        shape.pixels = pieces[i].2.clone()
         // Font files count on this rule.
         shape.fill_rule = "nonzero"
         shape.groups = groups.clone()

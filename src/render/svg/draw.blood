@@ -213,6 +213,7 @@ priv fn SvgCanvas.draw(mut c: SvgCanvas, s: SvgShape, look: PartLook) needs { st
     // During a stroke reveal, the fill waits until the whole contour is visible.
     let filled = fill.a > 0.0 && look.from <= 0.0 && look.to >= 1.0
     if !(opacity > 0.0) || (!stroked && !filled) { return }
+    if s.pixels is .Some(p) { return c.draw_pixels(p, map, opacity * fill.a)? }
     let p = s.path.clone()
     let count: u64 = 0
     for i in 0..p.contours.len() {
@@ -262,6 +263,33 @@ priv fn SvgCanvas.draw(mut c: SvgCanvas, s: SvgShape, look: PartLook) needs { st
         }
     }
     lay_over(mut c.layers[top], img, x0, y0, opacity)
+}
+
+/// Draws an emoji on the topmost layer.
+priv fn SvgCanvas.draw_pixels(mut c: SvgCanvas, p: SvgPixels, map: Affine, opacity: f32) fails { PathError } {
+    let place = affine_mul(map, p.map)
+    let g = p.glyph.clone()
+    // Halved until its pixels are about as large as those of the picture.
+    while place.scale() < 0.6 && g.w > 1 && g.h > 1 {
+        g = g.halved()
+        place = affine_mul(place, Affine { a: 2.0, d: 2.0 })
+    }
+    let .Some(back) = place.inverse() else { return }
+    let top = c.layers.len() - 1
+    let far: [f32; 4] = [std.f32.INFINITY, std.f32.INFINITY, 0.0 - std.f32.INFINITY, 0.0 - std.f32.INFINITY]
+    for q in CORNERS {
+        let at = place.map(PathPoint { x: q.0 * g.w.to_f64(), y: q.1 * g.h.to_f64() })
+        far = [std.f32.min(far[0], at.x.to_f32()), std.f32.min(far[1], at.y.to_f32()), std.f32.max(far[2], at.x.to_f32()), std.f32.max(far[3], at.y.to_f32())]
+    }
+    let .Some(b) = touched(far[0] - 1.0, far[1] - 1.0, far[2] + 1.0, far[3] + 1.0, c.layers[top].w, c.layers[top].h) else { return }
+    c.spend(((b.x1 - b.x0) * (b.y1 - b.y0) * 16).to_u64())?
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let q = back.map(PathPoint { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 })
+            let seen = picture_sample(g, q.x.to_f32() - 0.5, q.y.to_f32() - 0.5)
+            if seen[3] > 0.5 { cover_picture(mut c.layers[top].px, ((y * c.layers[top].w + x) * 4).to_u64(), seen, opacity) }
+        }
+    }
 }
 
 /// Draws the topmost layer over the one below it, cut to its group's clip path and mask.

@@ -1,0 +1,351 @@
+/// Text that runs from right to left, alone or mixed: the bidirectional algorithm of Unicode's annex 9.
+namespace mf.render
+
+// Classes in the order of scripts/unicode-tables.py.
+priv const L: u32 = 0
+priv const R: u32 = 1
+priv const AL: u32 = 2
+priv const EN: u32 = 3
+priv const ES: u32 = 4
+priv const ET: u32 = 5
+priv const AN: u32 = 6
+priv const CS: u32 = 7
+priv const NSM: u32 = 8
+priv const BN: u32 = 9
+priv const B: u32 = 10
+priv const S: u32 = 11
+priv const WS: u32 = 12
+priv const ON: u32 = 13
+priv const LRE: u32 = 14
+priv const LRO: u32 = 15
+priv const RLE: u32 = 16
+priv const RLO: u32 = 17
+priv const PDF: u32 = 18
+priv const LRI: u32 = 19
+priv const RLI: u32 = 20
+priv const FSI: u32 = 21
+priv const PDI: u32 = 22
+
+/// The most levels inside each other.
+priv const DEEPEST: u64 = 125
+/// The most brackets that wait for their partners.
+priv const MOST_BRACKETS: u64 = 63
+
+/// Whether a paragraph needs any of this: without it, all runs from left to right.
+fn has_right_to_left(c: Characters) -> bool {
+    for p in c.props {
+        let k = bidi_of(p)
+        if k == R || k == AL || k == AN || k == RLE || k == RLO || k == RLI { return true }
+    }
+    false
+}
+
+@inline
+priv fn opens_isolate(k: u32) -> bool { k >= LRI && k <= FSI }
+/// Characters that the rest of the algorithm does not see.
+@inline
+priv fn is_removed(k: u32) -> bool { k == BN || (k >= LRE && k <= PDF) }
+
+/// The direction of a paragraph by its first letter that has one: 1 is right to left. Text in isolates
+/// does not count, and ends the search when `inside` one.
+priv fn first_direction(kinds: Vec<u32>, from: u64, inside: bool) -> u8 {
+    let depth: u64 = 0
+    for i in from..kinds.len() {
+        let k = kinds[i]
+        if opens_isolate(k) { depth += 1 } else if k == PDI {
+            if depth == 0 && inside { return 0 }
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 {
+            if k == L { return 0 }
+            if k == R || k == AL { return 1 }
+        }
+    }
+    0
+}
+
+/// The direction in which a text would run by itself: 1 is right to left.
+fn own_direction(c: Characters) -> u8 { first_direction(kinds_of(c), 0, false) }
+
+priv fn kinds_of(c: Characters) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(c.props.len())
+    for p in c.props { out.push(bidi_of(p)) }
+    out
+}
+
+@derive(Copy)
+priv struct Embedding { level: u8, forced: u32, isolate: bool }
+
+/// The level of each code point of a paragraph whose own level is `base`. Odd levels run from right to
+/// left.
+fn bidi_levels(c: Characters, base: u8) -> Vec<u8> needs { mf.native.Ft } {
+    let n = c.cps.len()
+    let kinds = kinds_of(c)
+    let was = kinds.clone()
+    let levels: Vec<u8> = Vec.filled(n, base)
+    // The end of each isolate, and which ends have a start.
+    let ends: Vec<u64> = Vec.filled(n, n)
+    let ended: Vec<bool> = Vec.filled(n, false)
+    let open: Vec<u64> = []
+    for i in 0..n {
+        if opens_isolate(kinds[i]) { open.push(i) } else if kinds[i] == PDI && !open.is_empty() {
+            let from = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+            ends[from] = i
+            ended[i] = true
+        }
+    }
+    // X1 to X8: levels that marks ask for.
+    let none: u32 = 99
+    let stack: Vec<Embedding> = [Embedding { level: base, forced: none, isolate: false }]
+    let lost_isolates: u64 = 0
+    let lost: u64 = 0
+    let isolates: u64 = 0
+    for i in 0..n {
+        let k = kinds[i]
+        let top = stack[stack.len() - 1]
+        levels[i] = top.level
+        if (k >= LRE && k <= RLO) || opens_isolate(k) {
+            let isolate = opens_isolate(k)
+            if isolate && top.forced != none { kinds[i] = top.forced }
+            let right = k == RLE || k == RLO || k == RLI || (k == FSI && first_direction(was, i + 1, true) == 1)
+            let next: u64 = if right { (top.level.to_u64() + 1) | 1 } else { (top.level.to_u64() + 2) & 254 }
+            if next <= DEEPEST && lost_isolates == 0 && lost == 0 {
+                if isolate { isolates += 1 }
+                stack.push(Embedding { level: next.to_u8(), forced: if k == LRO { L } else if k == RLO { R } else { none }, isolate })
+            } else if isolate {
+                lost_isolates += 1
+            } else if lost_isolates == 0 {
+                lost += 1
+            }
+        } else if k == PDI {
+            if lost_isolates > 0 { lost_isolates -= 1 } else if isolates > 0 {
+                lost = 0
+                while !stack[stack.len() - 1].isolate { stack.truncate(stack.len() - 1) }
+                stack.truncate(stack.len() - 1)
+                isolates -= 1
+            }
+            let now = stack[stack.len() - 1]
+            levels[i] = now.level
+            if now.forced != none { kinds[i] = now.forced }
+        } else if k == PDF {
+            if lost_isolates == 0 {
+                if lost > 0 { lost -= 1 } else if !top.isolate && stack.len() > 1 { stack.truncate(stack.len() - 1) }
+            }
+        } else if k == B {
+            levels[i] = base
+        } else if k != BN && top.forced != none {
+            kinds[i] = top.forced
+        }
+    }
+    // X10: runs of one level, joined across isolates into sequences.
+    let seen: Vec<u64> = []
+    for i in 0..n { if !is_removed(was[i]) { seen.push(i) } }
+    let runs: Vec<(u64, u64)> = []
+    let run_of: Vec<u64> = Vec.filled(n, 0)
+    for s in 0..seen.len() {
+        if s == 0 || levels[seen[s]] != levels[seen[s - 1]] { runs.push((s, s)) }
+        runs[runs.len() - 1].1 = s + 1
+        run_of[seen[s]] = runs.len() - 1
+    }
+    // Runs look at the levels that marks gave to those beside them.
+    let given = levels.clone()
+    for first in 0..runs.len() {
+        if ended[seen[runs[first].0]] && was[seen[runs[first].0]] == PDI { continue }
+        let places: Vec<u64> = []
+        let r = first
+        while true {
+            for s in runs[r].0..runs[r].1 { places.push(seen[s]) }
+            let last = seen[runs[r].1 - 1]
+            if !opens_isolate(was[last]) || ends[last] == n { break }
+            r = run_of[ends[last]]
+        }
+        let level = levels[places[0]]
+        let before = if runs[first].0 == 0 { base } else { given[seen[runs[first].0 - 1]] }
+        let last = places[places.len() - 1]
+        let after = if opens_isolate(was[last]) || runs[r].1 == seen.len() { base } else { given[seen[runs[r].1]] }
+        let sos = std.num.max(level, before).to_u32() & 1
+        let eos = std.num.max(level, after).to_u32() & 1
+        settle_weak(mut kinds, places, sos)
+        settle_brackets(mut kinds, was, places, c.cps, level.to_u32() & 1, sos)
+        settle_neutral(mut kinds, places, level.to_u32() & 1, sos, eos)
+        // I1 and I2.
+        for i in places {
+            let k = kinds[i]
+            if level & 1 == 0 { levels[i] = level + (if k == R { 1 } else if k == AN || k == EN { 2 } else { 0 }) } else { levels[i] = level + (if k == R { 0 } else { 1 }) }
+        }
+    }
+    // Those that were not seen go with what is before them.
+    for i in 0..n { if is_removed(was[i]) { levels[i] = if i == 0 { base } else { levels[i - 1] } } }
+    levels
+}
+
+/// W1 to W7: numbers, the signs in them, and marks.
+priv fn settle_weak(mut kinds: Vec<u32>, places: Vec<u64>, sos: u32) {
+    let n = places.len()
+    let last = sos
+    for i in places {
+        if kinds[i] == NSM { kinds[i] = last }
+        last = if opens_isolate(kinds[i]) || kinds[i] == PDI { ON } else { kinds[i] }
+    }
+    let strong = sos
+    for i in places {
+        let k = kinds[i]
+        if k == R || k == L || k == AL { strong = k }
+        if k == EN && strong == AL { kinds[i] = AN }
+    }
+    for i in places { if kinds[i] == AL { kinds[i] = R } }
+    for p in 1..n {
+        if p + 1 >= n { break }
+        let k = kinds[places[p]]
+        let a = kinds[places[p - 1]]
+        let b = kinds[places[p + 1]]
+        if a == b && ((k == ES && a == EN) || (k == CS && (a == EN || a == AN))) { kinds[places[p]] = a }
+    }
+    let p: u64 = 0
+    while p < n {
+        if kinds[places[p]] != ET {
+            p += 1
+            continue
+        }
+        let from = p
+        while p < n && kinds[places[p]] == ET { p += 1 }
+        let number = (from > 0 && kinds[places[from - 1]] == EN) || (p < n && kinds[places[p]] == EN)
+        for q in from..p { kinds[places[q]] = if number { EN } else { ON } }
+    }
+    strong = sos
+    for i in places {
+        let k = kinds[i]
+        if k == ES || k == CS { kinds[i] = ON }
+        if k == R || k == L { strong = k }
+        if k == EN && strong == L { kinds[i] = L }
+    }
+}
+
+/// The direction that a kind counts as next to neutral ones, or none.
+@inline
+priv fn side(k: u32) -> u32 { if k == L { L } else if k == R || k == EN || k == AN { R } else { ON } }
+
+/// N0: brackets take the direction of what they hold.
+priv fn settle_brackets(mut kinds: Vec<u32>, was: Vec<u32>, places: Vec<u64>, cps: Vec<u32>, own: u32, sos: u32) needs { mf.native.Ft } {
+    let waiting: Vec<(u32, u64)> = []
+    let pairs: Vec<(u64, u64)> = []
+    for p in 0..places.len() {
+        if kinds[places[p]] != ON { continue }
+        let partner = mf.native.Ft.bracket(cps[places[p]])
+        if partner == 0 { continue }
+        if partner >> 31 == 1 {
+            if waiting.len() == MOST_BRACKETS { break }
+            waiting.push((same_bracket(partner & 0x7FFFFFFF), p))
+            continue
+        }
+        let me = same_bracket(cps[places[p]])
+        let k = waiting.len()
+        while k > 0 {
+            k -= 1
+            if waiting[k].0 == me {
+                pairs.push((waiting[k].1, p))
+                waiting.truncate(k)
+                break
+            }
+        }
+    }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    for pair in pairs {
+        let found = ON
+        for p in pair.0 + 1..pair.1 {
+            let s = side(kinds[places[p]])
+            if s == own {
+                found = own
+                break
+            }
+            if s != ON { found = s }
+        }
+        if found == ON { continue }
+        if found != own {
+            // What is before the bracket decides whether it goes with its content.
+            let before = sos
+            let p = pair.0
+            while p > 0 {
+                p -= 1
+                if side(kinds[places[p]]) != ON {
+                    before = side(kinds[places[p]])
+                    break
+                }
+            }
+            if before != found { found = own }
+        }
+        for at in [pair.0, pair.1] {
+            kinds[places[at]] = found
+            // Marks on a bracket go with it.
+            let q = at + 1
+            while q < places.len() && was[places[q]] == NSM {
+                kinds[places[q]] = found
+                q += 1
+            }
+        }
+    }
+}
+
+/// Two forms of the angle brackets are the same.
+priv fn same_bracket(cp: u32) -> u32 { if cp == 0x232A { 0x3009 } else if cp == 0x2329 { 0x3008 } else { cp } }
+
+/// N1 and N2: what has no direction takes that of both its neighbors, or else that of its level.
+priv fn settle_neutral(mut kinds: Vec<u32>, places: Vec<u64>, own: u32, sos: u32, eos: u32) {
+    let n = places.len()
+    let p: u64 = 0
+    while p < n {
+        if side(kinds[places[p]]) != ON {
+            p += 1
+            continue
+        }
+        let from = p
+        while p < n && side(kinds[places[p]]) == ON { p += 1 }
+        let a = if from == 0 { sos } else { side(kinds[places[from - 1]]) }
+        let b = if p == n { eos } else { side(kinds[places[p]]) }
+        for q in from..p { kinds[places[q]] = if a == b { a } else { own } }
+    }
+}
+
+/// L1: white space at the end of a line, and tabs with that before them, take the paragraph's level.
+fn settle_line_end(c: Characters, from: u64, to: u64, base: u8, mut levels: Vec<u8>) {
+    let open = true
+    let i = to
+    while i > from {
+        i -= 1
+        let k = bidi_of(c.props[i])
+        if k == S || k == B { open = true } else if !(k == WS || opens_isolate(k) || k == PDI || is_removed(k)) { open = false }
+        if open { levels[i] = base }
+    }
+}
+
+/// L2: the order in which stretches with these levels stand from left to right.
+fn visual_order(levels: Vec<u8>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let top: u8 = 0
+    for i in 0..levels.len() {
+        order.push(i)
+        top = std.num.max(top, levels[i])
+    }
+    while top > 0 {
+        let i: u64 = 0
+        while i < order.len() {
+            if levels[order[i]] < top {
+                i += 1
+                continue
+            }
+            let from = i
+            while i < order.len() && levels[order[i]] >= top { i += 1 }
+            let a = from
+            let b = i
+            while a + 1 < b {
+                b -= 1
+                let was = order[a]
+                order[a] = order[b]
+                order[b] = was
+                a += 1
+            }
+        }
+        top -= 1
+    }
+    order
+}

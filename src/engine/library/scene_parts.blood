@@ -192,6 +192,28 @@ local WORDS = {}
 for w in ([[and break case catch class const continue def do else elseif end enum export extends false fails finally fn for from func function
   global if impl import in interface let local loop match mut namespace needs new nil none not null or pass pub return self static struct
   super switch test then this throw true try type until use var void while with yield async await None True False]]):gmatch('%S+') do WORDS[w] = true end
+-- A piece of a line as tokens: {text, kind, letters, color, the bytes up to each letter, columns}. Each
+-- letter as wide as two, such as a Chinese one, is a token of its own, so that it keeps to its columns.
+local function cells(s, kind, color)
+  if not s:find('[\128-\255]') then return {{s, kind, #s, color, nil, #s}} end
+  local out, open = {}, nil
+  for _, c in ipairs(D.cells(s)) do
+    local letter, wide = c[1], c[2] == 2
+    if not open or wide or open[6] == 2 and open.wide then
+      open = {'', kind, 0, color, {}, 0, wide = wide}
+      out[#out + 1] = open
+    end
+    open[1], open[3], open[6] = open[1] .. letter, open[3] + 1, open[6] + c[2]
+    open[5][open[3]] = #open[1]
+  end
+  return out
+end
+-- A line in one color as tokens after others, and how many letters it has.
+local function plain_tokens(row, s, color)
+  local n = 0
+  if s ~= '' then for _, tk in ipairs(cells(s, 'name', color)) do row[#row + 1], n = tk, n + tk[3] end end
+  return row, n
+end
 local function tokens(line)
   local out, i = {}, 1
   while i <= #line do
@@ -207,8 +229,8 @@ local function tokens(line)
         kind = WORDS[a] and 'word' or (after == '(' or after == '{' or after == "'" or after == '"') and 'call' or line:sub(i - 1, i - 1) == '.' and 'field' or 'name'
       end
     end
-    if not a then a = line:match('^[\194-\244][\128-\191]*', i) or line:sub(i, i); kind = 'sign' end
-    out[#out + 1] = {a, kind, #a:gsub('[\128-\191]', '')}
+    if not a then a = line:match('^[\128-\255]+', i) or line:sub(i, i); kind = 'sign' end
+    for _, tk in ipairs(cells(a, kind)) do out[#out + 1] = tk end
     i = i + #a
   end
   return out
@@ -255,9 +277,9 @@ local function listing(c, rows, o, shown)
         for _, tk in ipairs(row) do
           if n <= 0 then break end
           local s = tk[1]
-          if n < tk[3] then s = s:match('^' .. ('[%z\1-\127\194-\244][\128-\191]*'):rep(min(n, 40))) or s end
-          if tk[2] ~= 'space' then g:text(s, g.cx + left + col * cw, y, size, alpha(tk[4] or colors[tk[2]] or ink, dim), {font = font, weight = 500}) end
-          col = col + min(n, tk[3])
+          if n < tk[3] then s = s:sub(1, tk[5] and tk[5][n] or n) end
+          if tk[2] ~= 'space' then g:text(s, g.cx + left + (col + (tk.wide and 1 or 0)) * cw, y, size, alpha(tk[4] or colors[tk[2]] or ink, dim), {font = font, weight = 500, align = tk.wide and 'center' or nil}) end
+          col = col + (n < tk[3] and n or tk[6])
           n = n - tk[3]
         end
         if n <= 0 or i == #rows then caret = {g.cx + left + col * cw, y} end
@@ -269,7 +291,7 @@ end
 local function listing_size(rows, o, extra)
   local u = K.unit()
   local widest = 0
-  for _, r in ipairs(rows) do local n = 0; for _, k in ipairs(r) do n = n + k[3] end; widest = max(widest, n) end
+  for _, r in ipairs(rows) do local n = 0; for _, k in ipairs(r) do n = n + k[6] end; widest = max(widest, n) end
   local size = o.size or 30 * u
   local pad = 36 * u
   if o.w and not o.size then size = min(size, (o.w - 2 * pad) / ((widest + extra) * mono_width(100) / 100)) end
@@ -309,15 +331,15 @@ function B.terminal(b, list, o)
   local cps, pause = take(o, 'cps', 26), take(o, 'pause', 0.3)
   local now = take(o, 'typeAt', 0.4)
   for i, line in ipairs(list) do
-    local n = #line:gsub('[\128-\191]', '')
     if line:sub(1, 2) == '$ ' then
-      rows[i] = {{'$ ', 'sign', 2, th.accent}, {line:sub(3), 'name', n - 2, th.ink}}
+      local row, n = plain_tokens({{'$ ', 'sign', 2, th.accent, nil, 2}}, line:sub(3), th.ink)
+      rows[i], n = row, n + 2
       begin[i], speed[i] = now, cps
       if n > 2 then K.cue('typing', b.start + (o.at or b.at or 0) + now, {dur = (n - 2) / cps, gain = -10}) end
       now = now + (n - 2) / cps + pause
     else
       local mark = line:match('^\226\156\147') or line:match('^ok%f[%W]')
-      rows[i] = {{line, 'name', n, mark and '#3ddc84' or th.muted}}
+      rows[i] = plain_tokens({}, line, mark and '#3ddc84' or th.muted)
       begin[i], speed[i] = now, 1e6
       now = now + pause * 0.4
     end

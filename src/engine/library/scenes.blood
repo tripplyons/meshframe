@@ -741,7 +741,9 @@ local function fitted(text, role, o, b)
   return style, box
 end
 
-local function letters(s, by)
+local function letters(s, by, box)
+  -- Of other scripts, joined letters count as one and some words have no space between them.
+  if by ~= 'line' and box.letters and s:find('[\204-\244]') then return by == 'letter' and box.letters or box.words end
   if by == 'letter' then return #s:gsub('[\128-\191]', '') end
   if by == 'line' then return select(2, s:gsub('\n', '\n')) + 1 end
   return select(2, s:gsub('%S+', '%0'))
@@ -749,48 +751,24 @@ end
 
 -- The letters, words or lines of a text: what each says, its middle from the text's middle, and
 -- whether it lies between stars.
-local function text_parts(str, by, style, box)
-  local bright, inside = {}, false
-  for star, c in str:gsub('%*(.-)%*', '\1%1\1'):gmatch('(\1?)([^\1%s]?[\128-\191]*)') do
-    if star ~= '' then inside = not inside end
-    if c ~= '' then bright[#bright + 1] = inside end
-  end
-  local list, seen, widths = {}, 0, {}
-  local function wide(c)
-    -- Widths come in whole pixels with a margin of 1, so many at once are more exact.
-    if not widths[c] then widths[c] = (measured(c:rep(64), copy(style, {tracking = 0, wrap = 0})).width - 2) / 64 end
-    return widths[c]
-  end
+local function text_parts(str, by, style)
+  local box = measure(str:gsub('%*(.-)%*', '\238\128\128%1\238\128\128'), {size = style.size, weight = style.weight, font = style.font, tracking = style.tracking,
+    lineHeight = style.lineHeight, wrap = style.wrap or 0, __pieces = by})
+  local list, side = {}, style.align == 'left' and -1 or style.align == 'right' and 1 or 0
   local tall = box.height - (#box.lines - 1) * box.lineHeight
-  for row, line in ipairs(box.lines) do
-    local long, count = 0, 0
-    for c in line:gmatch('[^\128-\191][\128-\191]*') do long, count = long + wide(c), count + 1 end
-    local x, y, open = -(long + max(0, count - 1) * style.tracking) / 2, -box.height / 2 + tall / 2 + (row - 1) * box.lineHeight, nil
-    local side = style.align == 'left' and -1 or style.align == 'right' and 1 or 0
-    x = x + side * ((box.width - 2) / 2 + x)
-    for c in line:gmatch('[^\128-\191][\128-\191]*') do
-      local w, blank = wide(c), c:find('^%s$')
-      if not blank then seen = seen + 1 end
-      if blank and by ~= 'line' then open = nil
-      elseif open and by ~= 'letter' then
-        open.text, open.w = open.text .. c, x + w - open.left
-        open.marked = open.marked .. (not blank and bright[seen] and '*' .. c .. '*' or c)
-        if not blank and bright[seen] ~= open.bright then open.mixed = true end
-      else
-        open = {text = c, left = x, w = w, h = tall, y = y, line = row, bright = bright[seen], marked = bright[seen] and '*' .. c .. '*' or c}
-        list[#list + 1] = open
-      end
-      x = x + w + style.tracking
-    end
+  for i, p in ipairs(box.pieces) do
+    local text, marked, mark, left, w, row, long, bright, mixed = unpack(p)
+    left = left - long / 2 + side * (box.width - 2 - long) / 2
+    list[i] = {text = text, marked = marked, mark = mark, left = left, x = left + w / 2, y = -box.height / 2 + tall / 2 + (row - 1) * box.lineHeight, w = w, h = tall,
+      line = row, bright = bright, mixed = mixed, index = i, count = #box.pieces}
   end
-  for i, p in ipairs(list) do p.index, p.count, p.x = i, #list, p.left + p.w / 2 end
-  return list
+  return list, box.font
 end
 
 -- What a part takes, and whether that is a number.
 local PART = {x = true, y = true, scale = true, turn = true, opacity = true, color = false, effects = false}
 -- A text in pieces that `change` moves, as parts = function(p, u) return {y = ...} end.
-local function text_in_parts(b, str, by, style, box, spec, o, change)
+local function text_in_parts(b, str, by, style, spec, o, change)
   if type(change) == 'table' then
     local given = change
     change = function(p) return given[p.index] or given[p.text] end
@@ -801,7 +779,8 @@ local function text_in_parts(b, str, by, style, box, spec, o, change)
   local file, line = D.call_site(2)
   local function wrong(msg) error((line > 0 and file .. ':' .. line .. ': ' or '') .. msg, 0) end
   local own = {outline = take(o, 'outline'), outlineColor = take(o, 'outlineColor')}
-  local list = text_parts(str, by, copy(style, {align = take(o, 'align')}), box)
+  local list, font = text_parts(str, by, copy(style, {align = take(o, 'align')}))
+  own.font = font
   return B.group(b, o, function(c)
     for _, p in ipairs(list) do
       local at, now
@@ -834,7 +813,7 @@ local function text_in_parts(b, str, by, style, box, spec, o, change)
       end
       local base = p.bright and not p.mixed and spec.highlight or spec.color
       element(c, copy(copy(style, own), {
-        text = p.mixed and p.marked or p.text, highlight = p.mixed and spec.highlight or nil, wrap = 0, name = 'part ' .. p.index .. ' of text ' .. number,
+        text = p.mark .. (p.mixed and p.marked or p.text), highlight = p.mixed and spec.highlight or nil, wrap = 0, name = 'part ' .. p.index .. ' of text ' .. number,
         color = function() local v = look().color; return type(v) == 'string' and th[v] or v or base end,
       }), {
         x = function() return p.x + (look().x or 0) end, y = function() return p.y + (look().y or 0) end,
@@ -875,7 +854,7 @@ function B.text(b, str, o)
       if type(x) == 'function' then o.x = function() return (x() or 0) + half end else o.x = x + half end
     end
     o.pin = nil
-    local e = text_in_parts(b, str, by, style, box, spec, o, parts)
+    local e = text_in_parts(b, str, by, style, spec, o, parts)
     e.width_, e.height_, e.size_ = box.width, box.height, style.size
     return e
   end
@@ -886,7 +865,7 @@ function B.text(b, str, o)
     o.enter = nil
     if type(enter) == 'table' and enter.by then by = enter.by end
     local start = b.start + (o.at or b.at or 0)
-    local n = letters(plain(str), by)
+    local n = letters(plain(str), by, box)
     local T = type(enter) == 'table' and enter.time or o.enterTime
     if not T then
       if style_name == 'type' then T = n / 28 else T = 0.55 + min(0.9, n * (by == 'letter' and 0.022 or 0.08)) end
