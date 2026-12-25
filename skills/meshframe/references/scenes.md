@@ -571,8 +571,13 @@ s:icon('check', {size = 90, color = 'accent'})             -- or an SVG path wit
 s:card({w = 460, h = 300, title = 'Fast', text = '...'})   s:pill('New', {fill = 'accent'})
 s:lower_third('Ada Lovelace', 'Mathematician')             s:marquee('WORDS', {rows = 5, strength = 0.07})
 s:mesh('sphere', {size = 640, morph = {{2, 'torus'}}})     -- wireframes: sphere, torus, cube, knot, plane, helix
+s:model(mf.import('shoe.glb'), {turn = {0, 30, 0}, light = 'studio', floor = 0.4})     -- solid, with light and shadows
+s:space({camera = {distance = 6}}, function(v) v:phone{screen = draw} v:text('Tide', {depth = 0.3}) end)
 s:equalizer{w = 900}   s:ripple{x = 0, y = 0, at = 1}   s:burst{at = 1}   s:confetti{at = 1}
 ```
+
+`s:model`, `s:space`, and `g:space` are in [Things with depth](space.md): shapes, devices, letters, logos, and glTF models with
+materials, lights, and a camera.
 
 Icons: `check` `x` `plus` `minus` `play` `pause` `right` `left` `up` `down` `star` `heart` `bolt` `sparkle` `code` `terminal`
 `film` `music` `layers` `clock` `search` `user` `lock` `globe` `chart` `trend` `cursor` `folder` `download` `eye`
