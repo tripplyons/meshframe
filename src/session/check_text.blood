@@ -1,0 +1,643 @@
+/// The part of `check` that looks at texts, both clips and those that a script draws: whether they can be
+/// read, and whether they lie where they should.
+namespace mf.session
+
+/// Contrast of text in a sampled frame.
+@derive(Copy)
+priv struct Reading {
+    ratio: f64
+    needed: f64
+    ink: [f64; 3]
+    back: [f64; 3]
+    /// The darkest and the lightest that lies behind any part of it.
+    range: [[f64; 3]; 2]
+    opacity: f64
+    color: mf.core.Color
+}
+
+/// A text over all the sampled frames that show it.
+priv struct TextTrack {
+    key: str
+    clip: u64
+    drawn: bool
+    text: str
+    /// Sample indices, and in how many of them something covers it.
+    seen: Vec<u64>
+    covered: u64
+    /// How often its contrast was measured at rest, and what failed.
+    measured: u64
+    faint: Vec<(u64, Reading)>
+}
+
+/// What the text checks know so far.
+struct TextReview {
+    w: i64
+    h: i64
+    tracks: Vec<TextTrack>
+    /// Where the texts of a clip are at a time.
+    places: Vec<(u64, f64, Vec<mf.engine.SeenText>)>
+}
+
+/// Frames are drawn this wide to look at their texts.
+const REVIEW_WIDTH: i64 = 480
+/// WCAG's least contrast for text and for large text, which there is about 24 px on a screen 1000 high.
+priv const CONTRAST: f64 = 4.5
+priv const LARGE_CONTRAST: f64 = 3.0
+priv const LARGE_TEXT: f64 = 0.045
+priv const LARGE_BOLD_TEXT: f64 = 0.035
+/// Letters a fifth of the frame high can be made out with less.
+priv const HUGE_CONTRAST: f64 = 2.0
+priv const HUGE_TEXT: f64 = 0.2
+/// Below this nobody can read it.
+priv const NO_CONTRAST: f64 = 1.5
+/// Text that is fainter than this is not there to be read.
+priv const FAINT_OPACITY: f64 = 0.25
+
+fn TextReview.new(st: mf.model.Settings) -> TextReview {
+    let w = std.num.min(REVIEW_WIDTH, st.width)
+    TextReview { w, h: scaled(w, st.height, st.width), tracks: [], places: [] }
+}
+
+/// A text with each number as 0, so that a counter is one text.
+priv fn pattern_of(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { out.push_byte(if mf.core.is_digit(s.byte(i)) { '0' } else { s.byte(i) }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Where in the script a clip was made: "scene 'intro', line 12".
+fn Session.place_of(s: Session, clip: u64) -> str {
+    let e = s.evaluator
+    let out: str = ""
+    let top = clip
+    while e.parent_of(top) is .Some(p) { top = p }
+    if e.project.clip_index(top) is .Some(i) { for x in e.script.scenes { if x.name == e.project.clips[i].name { out = "scene '${x.name}'" } } }
+    if e.script_clip(clip) is .Some(i) {
+        let c = e.script.clips[i]
+        if c.line > 0 {
+            if !out.is_empty() { out.push(", ") }
+            out.push(if c.file == "script" || c.file.is_empty() { "line ${c.line}" } else { "${c.file}:${c.line}" })
+        }
+    }
+    out
+}
+
+/// A clip's own name with its place in the script. The names that clips get by themselves say nothing.
+priv fn Session.origin(s: Session, clip: u64) -> str {
+    let p = s.evaluator.project
+    let name = clip_label(p, clip)
+    let place = s.place_of(clip)
+    if place.is_empty() { return name }
+    if name.starts_with("script ") || name.starts_with("part ") || name.starts_with("#") { return place }
+    "$name, $place"
+}
+
+/// The pieces of a text that a script moves one by one, as one text again.
+priv fn whole_words(p: mf.model.Project, clip: u64, text: str) -> str {
+    let whole = whole_text(p, clip)
+    if whole.is_empty() { return text.clone() }
+    let pieces: Vec<str> = []
+    let long = false
+    for c in p.clips {
+        if whole_text(p, c.id) != whole { continue }
+        if c.props.get("text") is .Some(.Constant(.Text(x))) {
+            pieces.push(x.clone())
+            if x.len() > 4 { long = true }
+        }
+    }
+    std.text.join(pieces, if long { " " } else { "" })
+}
+
+/// `text "Fixed after release" (scene 'intro', line 12)`.
+priv fn Session.text_label(s: Session, clip: u64, drawn: bool, text: str) -> str {
+    let said = quote_text(whole_words(s.evaluator.project, clip, text))
+    "${if drawn { "drawn text" } else { "text" }} \"$said\" (${s.origin(clip)})"
+}
+
+/// What a clip is, for a message: "the rectangle (scene 'intro', line 12)".
+fn Session.thing(mut s: Session, clip: u64) -> str needs { mf.native.Machine } {
+    let .Some(i) = s.evaluator.project.clip_index(clip) else { return "something" }
+    let kind = s.evaluator.project.clips[i].kind
+    let place = s.origin(clip)
+    let what = match kind {
+        .Text => return s.text_label(clip, false, s.evaluator.text(clip, "text"))
+        .Path => if s.evaluator.text(clip, "path").is_empty() { s.evaluator.text(clip, "shape") } else { "path" }
+        .Media => "picture"
+        .Generator => "drawing"
+        .Solid => "color"
+        .Group => "group"
+        _ => "element"
+    }
+    "the $what ($place)"
+}
+
+/// What a clip's findings are kept under: the pieces of a text are one.
+priv fn owner_key(p: mf.model.Project, clip: u64) -> str {
+    let whole = whole_text(p, clip)
+    if whole.is_empty() { "$clip" } else { whole }
+}
+
+/// The texts of a clip at a time, without the pixels around them.
+priv fn Session.texts_at(mut s: Session, mut review: TextReview, clip: u64, t: f64) -> Vec<mf.engine.SeenText> needs { mf.native.Machine } {
+    for x in review.places { if x.0 == clip && x.1 == t { return x.2.clone() } }
+    let found = s.frames.texts_of(mut s.evaluator, mut s.cache, clip, t, review.w, review.h)
+    if review.places.len() > 64 { review.places.clear() }
+    review.places.push((clip, t, found.clone()))
+    found
+}
+
+/// The same text at another time: the nearest that says the same.
+priv fn Session.text_then(mut s: Session, mut review: TextReview, x: mf.engine.SeenText, t: f64) -> Option<mf.engine.SeenText> needs { mf.native.Machine } {
+    let best: Option<mf.engine.SeenText> = .None
+    let least = std.f64.INFINITY
+    for o in s.texts_at(mut review, x.clip, t) {
+        if x.drawn && pattern_of(o.text) != pattern_of(x.text) { continue }
+        let d = (o.left - x.left).abs() + (o.top - x.top).abs()
+        if d < least {
+            least = d
+            best = .Some(o.clone())
+        }
+    }
+    best
+}
+
+/// Whether a text stays put after `t`. On its way in or out it may cross edges and other text.
+priv fn Session.rests(mut s: Session, mut review: TextReview, x: mf.engine.SeenText, t: f64) -> bool needs { mf.native.Machine } {
+    let .Some(o) = s.text_then(mut review, x, t + 0.15) else { return false }
+    (o.left - x.left).abs() < 5.0 && (o.top - x.top).abs() < 5.0 && (o.right - x.right).abs() < 5.0
+}
+
+/// Whether a text is all there: not fading or writing itself in or out.
+priv fn Session.settled(mut s: Session, mut review: TextReview, x: mf.engine.SeenText, t: f64) -> bool needs { mf.native.Machine } {
+    if !x.drawn {
+        s.evaluator.set_time(t)
+        if s.evaluator.num(x.clip, "reveal", 1.0) < 1.0 { return false }
+    }
+    let known = false
+    for at in [t - 0.1, t + 0.1] {
+        let .Some(o) = s.text_then(mut review, x, at) else { continue }
+        if (o.opacity - x.opacity).abs() > 0.02 { return false }
+        known = true
+    }
+    known
+}
+
+/// Relative luminance of a color from 0 to 255, as WCAG has it.
+priv fn luminance(c: [f64; 3]) -> f64 {
+    let out: f64 = 0.0
+    let share: [f64; 3] = [0.2126, 0.7152, 0.0722]
+    for i in 0..3u64 {
+        let v = c[i] / 255.0
+        out += share[i] * (if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).pow(2.4) })
+    }
+    out
+}
+
+/// From 1 to 21.
+fn contrast_ratio(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+priv fn bytes_of(c: mf.core.Color) -> [f64; 3] { [c.r.to_f64() * 255.0, c.g.to_f64() * 255.0, c.b.to_f64() * 255.0] }
+
+priv fn hex_of(c: [f64; 3]) -> str {
+    let out: str = "#"
+    for i in 0..3u64 { mf.core.push_hex2(mut out, mf.core.clamp(c[i].round(), 0.0, 255.0).to_u64()) }
+    out
+}
+
+/// The color of the letters in a part of a text. Small ones come out weaker in a small frame than they
+/// are, so when they are on the way from the background to the text's own color, they have that.
+priv fn undiluted(c: mf.engine.TextCell, x: mf.engine.SeenText) -> [f64; 3] {
+    let own = bytes_of(x.color)
+    let along: f64 = 0.0
+    let whole: f64 = 0.0
+    let had: f64 = 0.0
+    let out: [f64; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let want = (own[k] - c.back[k]) * std.f64.min(1.0, x.opacity)
+        let got = c.ink[k] - c.back[k]
+        out[k] = c.back[k] + want
+        along += want * got
+        whole += want * want
+        had += got * got
+    }
+    if whole <= 0.0 || had <= 0.0 || along < 0.0 { return c.ink }
+    let share = along / whole
+    if share > 0.5 && share < 1.0 && along * along >= 0.97 * whole * had { out } else { c.ink }
+}
+
+/// The contrast of a text in a frame, when too much of it has too little. None when it is fine, and the
+/// flag says whether it could be told at all.
+priv fn Session.read_contrast(mut s: Session, x: mf.engine.SeenText) -> (bool, Option<Reading>) needs { mf.native.Machine } {
+    let st = s.evaluator.project.settings
+    let short = std.num.min(st.width, st.height).to_f64()
+    let bold = !x.drawn && s.evaluator.num(x.clip, "weight", 0.0) >= 700.0
+    let needed = if x.px >= short * HUGE_TEXT { HUGE_CONTRAST } else if x.px >= short * LARGE_TEXT || bold && x.px >= short * LARGE_BOLD_TEXT { LARGE_CONTRAST } else { CONTRAST }
+    let all: f64 = 0.0
+    let bad: f64 = 0.0
+    let ink: [f64; 3] = [0.0; 3]
+    let back: [f64; 3] = [0.0; 3]
+    let range: [[f64; 3]; 2] = [[255.0; 3], [0.0; 3]]
+    for c in x.cells {
+        if !c.known || c.hidden || c.gone { continue }
+        all += c.weight
+        if luminance(c.back) < luminance(range[0]) { range[0] = c.back }
+        if luminance(c.back) > luminance(range[1]) { range[1] = c.back }
+        let shown = undiluted(c, x)
+        if contrast_ratio(shown, c.back) >= needed * 0.95 { continue }
+        bad += c.weight
+        for k in 0..3u64 {
+            ink[k] += shown[k] * c.weight
+            back[k] += c.back[k] * c.weight
+        }
+    }
+    if all < 4.0 { return (false, .None) }
+    if bad < all * 0.2 { return (true, .None) }
+    for k in 0..3u64 {
+        ink[k] /= bad
+        back[k] /= bad
+    }
+    if !x.drawn && s.evaluator.num(x.clip, "outline", 0.0) > 0.0 {
+        // A line around the letters sets them off from anything.
+        if contrast_ratio(bytes_of(x.color), bytes_of(s.evaluator.color(x.clip, "outlineColor", mf.core.Color.gray(0.0)))) >= needed { return (true, .None) }
+    }
+    (true, .Some(Reading { ratio: contrast_ratio(ink, back), needed, ink, back, range, opacity: x.opacity, color: x.color }))
+}
+
+/// The color nearest to that of the text that has enough contrast with all that is behind it, lighter or darker as it is now.
+priv fn better_color(r: Reading) -> Option<[f64; 3]> {
+    let from = bytes_of(r.color)
+    let lighter = luminance(r.ink) >= luminance(r.back)
+    for up in [lighter, !lighter] {
+        let to: f64 = if up { 255.0 } else { 0.0 }
+        for step in 0..101 {
+            let k = step.to_f64() / 100.0
+            let c: [f64; 3] = [0.0; 3]
+            for i in 0..3u64 { c[i] = (from[i] + (to - from[i]) * k).round() }
+            let enough = true
+            for back in r.range {
+                let shown: [f64; 3] = [0.0; 3]
+                for i in 0..3u64 { shown[i] = back[i] + (c[i] - back[i]) * std.f64.min(1.0, r.opacity) }
+                if (luminance(shown) >= luminance(back)) != up || contrast_ratio(shown, back) < r.needed { enough = false }
+            }
+            if enough { return .Some(c) }
+        }
+    }
+    .None
+}
+
+priv fn contrast_message(label: str, r: Reading) -> str {
+    let out = "$label has a contrast of ${mf.core.fixed(r.ratio, 1)}:1 with what is behind it (${hex_of(r.ink)} on ${hex_of(r.back)}) and needs ${mf.core.fixed(r.needed, 1)}:1"
+    if better_color(r) is .Some(c) {
+        out.push("; the nearest color that has it is ${hex_of(c)}")
+    } else if r.opacity < 0.95 {
+        out.push("; at ${mf.core.fixed(r.opacity * 100.0, 0)}% opacity no color has it, so raise the opacity")
+    } else {
+        out.push("; put something plain behind it")
+    }
+    out
+}
+
+/// Remembers a finding about a text. Those of one drawing, and the pieces of one text, are one issue.
+priv fn hit_text(mut found: Vec<Finding>, p: mf.model.Project, x: mf.engine.SeenText, sample: u64, move issue: Issue) {
+    let key = "${issue.kind}:${owner_key(p, x.clip)}"
+    hit(mut found, key, sample, issue)
+    if !x.drawn { return }
+    let said = pattern_of(x.text)
+    for i in 0..found.len() { if found[i].key == key && !found[i].said.contains(said) { found[i].said.push(said.clone()) } }
+}
+
+/// Looks at the texts of one sampled frame.
+fn Session.review_texts(mut s: Session, mut review: TextReview, sample: u64, t: f64, watch: mf.engine.TextWatch, mut found: Vec<Finding>) needs { mf.native.Machine } {
+    let p = s.evaluator.project.clone()
+    let st = p.settings
+    let height = st.height.to_f64()
+    let short = std.num.min(st.width, st.height).to_f64()
+    let least = short * SMALL_TEXT
+    let shown: Vec<u64> = []
+    // While one scene gives way to the next, both lie over each other.
+    let passing = scenes_at(s.evaluator, t) > 1
+    for k in 0..watch.texts.len() {
+        let x = watch.texts[k]
+        let label = s.text_label(x.clip, x.drawn, x.text)
+        // Letters half the frame high or more are a picture, and not something to read.
+        let picture = x.px >= height * 0.5
+        let at = track_of(mut review, p, x)
+        let covered = false
+        if x.opacity >= FAINT_OPACITY && x.in_frame > 0.0 && !passing {
+            review.tracks[at].seen.push(sample)
+            covered = x.hidden_part() >= 0.5
+            if covered { review.tracks[at].covered += 1 }
+        }
+        if x.opacity >= FAINT_OPACITY && !covered && !picture && !x.bent && x.in_frame > 0.0 && !passing && !is_crossed(watch, x) {
+            let r = s.read_contrast(x)
+            // To look again at other times takes longer, so what is fine counts at once.
+            if r.1 is .Some(bad) {
+                if s.settled(mut review, x, t) {
+                    review.tracks[at].measured += 1
+                    review.tracks[at].faint.push((sample, bad))
+                }
+            } else if r.0 {
+                review.tracks[at].measured += 1
+            }
+        }
+        if x.opacity < 0.5 || covered { continue }
+        if x.px < least && s.rests(mut review, x, t) {
+            hit_text(mut found, p, x, sample, warning("small-text", x.clip, "$label is ${mf.core.fixed(x.px, 0)} px tall; keep text at ${mf.core.fixed(least.ceil(), 0)} px or more"))
+        }
+        if x.in_frame < 0.97 {
+            // A drawing may well crop letters that are this large.
+            if !(x.drawn && x.px >= height * 0.3) && s.rests(mut review, x, t) {
+                let out = if x.in_frame <= 0.0 { "outside the frame" } else { "${mf.core.fixed((1.0 - x.in_frame) * 100.0, 0)}% outside the frame" }
+                hit_text(mut found, p, x, sample, warning("off-frame", x.clip, "$label is $out"))
+            }
+        } else if !picture && !clear_of_edges(x, st) && s.rests(mut review, x, t) {
+            hit_text(mut found, p, x, sample, warning("title-safe", x.clip, "$label is very close to the edge of the frame"))
+        }
+        if s.overflow(watch, x) is .Some(over) {
+            if s.rests(mut review, x, t) { hit_text(mut found, p, x, sample, warning("text-overflow", x.clip, "$label is ${over.0} than ${s.thing(over.1)} that it sits on: ${over.2}")) }
+        }
+        shown.push(k)
+    }
+    for a in 0..shown.len() {
+        for b in a + 1..shown.len() {
+            let x = watch.texts[shown[a]]
+            let y = watch.texts[shown[b]]
+            if box_overlap(x, y) < 0.12 || !s.may_clash(p, x, y) { continue }
+            if !s.rests(mut review, x, t) || !s.rests(mut review, y, t) { continue }
+            let message = "${s.text_label(x.clip, x.drawn, x.text)} overlaps ${if x.drawn && y.drawn && x.clip == y.clip { "\"${quote_text(y.text)}\"" } else { s.text_label(y.clip, y.drawn, y.text) }}"
+            let issue = warning("text-overlap", x.clip, message)
+            issue.other = y.clip
+            hit(mut found, "text-overlap:${owner_key(p, x.clip)}:${owner_key(p, y.clip)}", sample, issue)
+        }
+    }
+}
+
+/// How many scenes are on screen.
+priv fn scenes_at(e: mf.engine.Evaluator, t: f64) -> u64 {
+    let n: u64 = 0
+    for c in e.project.clips {
+        if c.kind is .Group && e.parent_of(c.id).is_none() && e.script_clip(c.id).is_some() && e.clip_visible_at(c.id, t) {
+            for x in e.script.scenes {
+                if x.name != c.name { continue }
+                n += 1
+                break
+            }
+        }
+    }
+    n
+}
+
+/// Whether another text lies over this one or under it, which is wrong in another way than its color.
+priv fn is_crossed(watch: mf.engine.TextWatch, x: mf.engine.SeenText) -> bool {
+    for o in watch.texts { if o.order != x.order && box_overlap(o, x) >= 0.12 { return true } }
+    false
+}
+
+priv fn clear_of_edges(x: mf.engine.SeenText, st: mf.model.Settings) -> bool {
+    ClipBounds { left: x.left, top: x.top, right: x.right, bottom: x.bottom, in_frame: x.in_frame, truncated: false }.clear_of_edges(st, 0.025)
+}
+
+/// The part of the smaller box that the other one covers.
+priv fn box_overlap(x: mf.engine.SeenText, y: mf.engine.SeenText) -> f64 {
+    overlap(ClipBounds { left: x.left, top: x.top, right: x.right, bottom: x.bottom, in_frame: 1.0, truncated: false }, ClipBounds { left: y.left, top: y.top, right: y.right, bottom: y.bottom, in_frame: 1.0, truncated: false })
+}
+
+/// Characters, but for spaces.
+priv fn letters_in(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) > ' ' && (s.byte(i) < 128 || s.byte(i) >= 192) { n += 1 } }
+    n
+}
+
+/// Whether two texts that lie over each other could be a mistake.
+priv fn Session.may_clash(s: Session, p: mf.model.Project, x: mf.engine.SeenText, y: mf.engine.SeenText) -> bool {
+    if x.clip != y.clip {
+        // Clips that share the screen only for a moment are one scene giving way to the next.
+        if shared_seconds(p, x.clip, y.clip) < TRANSITION_SECONDS { return false }
+        // The pieces of a text may lie over each other.
+        let whole = whole_text(p, x.clip)
+        if !whole.is_empty() && whole == whole_text(p, y.clip) { return false }
+    }
+    if !x.drawn && !y.drawn { return true }
+    // The same words twice are a shadow, and single letters are set one by one.
+    if x.text == y.text || letters_in(x.text) < 2 || letters_in(y.text) < 2 { return false }
+    // The box of a turned text says little about its letters.
+    for turn in [x.turn, y.turn] { if (turn * std.f64.PI / 180.0).sin().abs() > 0.1 { return false } }
+    true
+}
+
+/// How a text goes past the box it sits on: "wider", the box's clip, and by how much.
+priv fn Session.overflow(s: Session, watch: mf.engine.TextWatch, x: mf.engine.SeenText) -> Option<(str, u64, str)> {
+    if (x.turn * std.f64.PI / 180.0).sin().abs() > 0.035 || x.bent { return .None }
+    let st = s.evaluator.project.settings
+    let w = x.right - x.left
+    let h = x.bottom - x.top
+    let mid = ((x.left + x.right) / 2.0, (x.top + x.bottom) / 2.0)
+    let under: Option<mf.engine.SeenShape> = .None
+    for b in watch.shapes {
+        if b.order > x.order || x.left > b.right || x.right < b.left || mid.1 < b.top || mid.1 > b.bottom { continue }
+        // The one nearest below the text that is not the scene's backdrop.
+        if b.right - b.left >= st.width.to_f64() * 0.9 || b.bottom - b.top >= st.height.to_f64() * 0.9 { continue }
+        let centered = mid.0 >= b.left && mid.0 <= b.right
+        let starts_in = x.left >= b.left && x.left <= b.left + (b.right - b.left) * 0.3
+        if centered || starts_in { under = .Some(b) }
+    }
+    let b = under?
+    let bw = b.right - b.left
+    let bh = b.bottom - b.top
+    let slack = std.f64.max(4.0, x.px * 0.08)
+    let past_x = std.f64.max(b.left - x.left, x.right - b.right)
+    let past_y = std.f64.max(b.top - x.top, x.bottom - b.bottom)
+    if past_x > slack && past_y <= 0.0 {
+        // A shape much smaller than the text is an ornament behind it.
+        let centered = (mid.0 - (b.left + b.right) / 2.0).abs() < bw * 0.1
+        let share = if b.ellipse { 0.7 } else if centered { 0.4 } else { 0.5 }
+        if w < bw * 0.9 || bw < w * share || bh < h * 1.15 || (!centered && x.left < b.left - slack) { return .None }
+        return .Some(("wider", b.clip, "${mf.core.fixed(w, 0)} px on ${mf.core.fixed(bw, 0)} px"))
+    }
+    if past_y > slack && past_x <= 0.0 && h > bh * 0.9 && bh >= h * 0.6 && !b.ellipse {
+        return .Some(("taller", b.clip, "${mf.core.fixed(h, 0)} px on ${mf.core.fixed(bh, 0)} px"))
+    }
+    .None
+}
+
+priv fn track_of(mut review: TextReview, p: mf.model.Project, x: mf.engine.SeenText) -> u64 {
+    let key = if x.drawn { "${x.clip}:${pattern_of(x.text)}" } else { owner_key(p, x.clip) }
+    for i in 0..review.tracks.len() { if review.tracks[i].key == key { return i } }
+    review.tracks.push(TextTrack { key, clip: x.clip, drawn: x.drawn, text: x.text.clone(), seen: [], covered: 0, measured: 0, faint: [] })
+    review.tracks.len() - 1
+}
+
+/// What can only be told from all the frames that show a text.
+fn Session.finish_texts(mut s: Session, mut review: TextReview, times: Vec<f64>, mut found: Vec<Finding>, issues: Vec<Issue>) needs { mf.native.Machine } {
+    let p = s.evaluator.project.clone()
+    for k in 0..review.tracks.len() {
+        let tr = review.tracks[k].clone()
+        if tr.covered * 2 > tr.seen.len() {
+            // `hidden` may have said so already.
+            let known = false
+            for i in issues { if i.kind == "hidden" && i.clip == tr.clip { known = true } }
+            if !known && s.find_cover(review, tr, times) is .Some(by) {
+                let label = s.text_label(tr.clip, tr.drawn, tr.text)
+                let what = if by.0 == 0 || by.0 == tr.clip { "something that the same drawing draws later" } else { s.thing(by.0) }
+                let issue = warning("covered-text", tr.clip, "$label is covered by $what${if by.1 { "" } else { " for most of its time" }}; draw the text after it, or move one of them")
+                if by.1 { issue.severity = "error" }
+                if by.0 != 0 { issue.other = by.0 }
+                let key = "covered-text:${if tr.drawn { "${tr.clip}" } else { tr.key }}"
+                for n in tr.seen { hit(mut found, key, n, issue.clone()) }
+                add_said(mut found, key, tr)
+            }
+            continue
+        }
+        if tr.faint.len() * 2 <= tr.measured || tr.faint.len() == 1 && !s.stays_faint(mut review, tr, times[tr.faint[0].0]) { continue }
+        // The one in the middle speaks for all.
+        let sorted = tr.faint.clone()
+        sorted.sort_by { a, b => order(a.1.ratio, b.1.ratio) }
+        let r = sorted[sorted.len() / 2].1
+        let issue = warning("contrast", tr.clip, contrast_message(s.text_label(tr.clip, tr.drawn, tr.text), r))
+        if r.ratio < NO_CONTRAST { issue.severity = "error" }
+        let key = "contrast:${if tr.drawn { "${tr.clip}" } else { tr.key }}"
+        for n in tr.faint { hit(mut found, key, n.0, issue.clone()) }
+        add_said(mut found, key, tr)
+    }
+}
+
+/// Whether a text that one frame shows with too little contrast still has too little a moment later.
+priv fn Session.stays_faint(mut s: Session, mut review: TextReview, tr: TextTrack, t: f64) -> bool needs { mf.native.Machine } {
+    for at in [t + 0.2, t - 0.2] {
+        for x in s.frames.render_watched(mut s.evaluator, mut s.cache, at, review.w, review.h).1.texts {
+            if x.clip != tr.clip || tr.drawn && pattern_of(x.text) != pattern_of(tr.text) || !s.settled(mut review, x, at) { continue }
+            let r = s.read_contrast(x)
+            if r.0 { return r.1.is_some() }
+        }
+    }
+    true
+}
+
+priv fn add_said(mut found: Vec<Finding>, key: str, tr: TextTrack) {
+    if !tr.drawn { return }
+    let said = pattern_of(tr.text)
+    for i in 0..found.len() { if found[i].key == key && !found[i].said.contains(said) { found[i].said.push(said.clone()) } }
+}
+
+/// The clip that covers a text at most of a few times of its life, and whether it does at all of them.
+priv fn Session.find_cover(mut s: Session, review: TextReview, tr: TextTrack, times: Vec<f64>) -> Option<(u64, bool)> needs { mf.native.Machine } {
+    let looks: Vec<f64> = []
+    let fps = s.evaluator.project.settings.fps
+    let .Some(i) = s.evaluator.project.clip_index(tr.clip) else { return .None }
+    let c = s.evaluator.project.clips[i]
+    if tr.drawn {
+        let count = std.num.min(4, tr.seen.len())
+        for k in 0..count { looks.push(times[tr.seen[k * tr.seen.len() / count]]) }
+    } else {
+        let end = std.f64.min(c.end(), s.evaluator.project.duration())
+        for k in [0.2f64, 0.4, 0.6, 0.8] { looks.push(snap(c.start + (end - c.start) * k, fps)) }
+    }
+    let shown: u64 = 0
+    let by: Vec<u64> = []
+    for t in looks {
+        let watch = s.frames.render_watched(mut s.evaluator, mut s.cache, t, review.w, review.h, true).1
+        for x in watch.texts {
+            if x.clip != tr.clip || x.opacity < FAINT_OPACITY || x.in_frame <= 0.0 || tr.drawn && pattern_of(x.text) != pattern_of(tr.text) { continue }
+            shown += 1
+            if x.hidden_part() >= 0.5 { by.push(x.cover) }
+            break
+        }
+    }
+    if shown == 0 || by.len() * 4 < shown * 3 { return .None }
+    .Some((by[0], by.len() == shown))
+}
+
+/// How long a text of some words takes to read.
+fn reading_time(words: u64) -> f64 { 0.35 + 0.2 * words.to_f64() }
+
+/// A drawn text while it is followed through a drawing's life.
+priv struct Said {
+    text: str
+    from: f64
+    last: f64
+}
+
+/// Whether a text is another one a moment later: a counter, or words that are being typed.
+priv fn continues(before: str, now: str) -> bool {
+    let a = pattern_of(before)
+    let b = pattern_of(now)
+    a == b || a.starts_with(b) || b.starts_with(a)
+}
+
+/// Texts that drawings show for too short a time to read. This runs the drawings without their pixels, so
+/// it also finds what comes and goes between two sampled frames.
+fn Session.find_brief_drawn(mut s: Session, mut issues: Vec<Issue>) needs { mf.native.Machine } {
+    let p = s.evaluator.project.clone()
+    for c in p.clips {
+        if c.kind != .Generator || !on_visible_video_track(p, c) || s.evaluator.is_unseen(c.id) { continue }
+        let start = c.start
+        let end = std.f64.min(c.end(), p.duration())
+        // Often enough for the shortest text that counts, but no more than 200 times.
+        let step = std.f64.max(0.2, (end - start) / 200.0)
+        let open: Vec<Said> = []
+        let brief: Vec<(str, f64, f64)> = []
+        let long: Vec<str> = []
+        let t = start
+        while true {
+            let last = t >= end
+            let words = if last { [] } else { mf.engine.drawn_words(mut s.evaluator, c.id, t) }
+            for w in words {
+                let known = false
+                for k in 0..open.len() {
+                    if !continues(open[k].text, w) { continue }
+                    if w.len() > open[k].text.len() { open[k].text = w.clone() }
+                    open[k].last = t
+                    known = true
+                    break
+                }
+                if !known { open.push(Said { text: w.clone(), from: t, last: t }) }
+            }
+            let k = open.len()
+            while k > 0 {
+                k -= 1
+                if open[k].last == t && !last { continue }
+                let x = try open.remove(k)
+                let .Ok(gone) = x else { continue }
+                let count = gone.text.split_whitespace().len()
+                // It came up to a step before it was seen, and left up to a step after.
+                if count >= 3 && gone.last - gone.from + 2.0 * step < reading_time(count) + step {
+                    let shown = s.shown_for(c.id, gone, step, start, end)
+                    if shown.1 - shown.0 < reading_time(count) { brief.push((gone.text.clone(), shown.0, shown.1)) } else { long.push(pattern_of(gone.text)) }
+                } else {
+                    long.push(pattern_of(gone.text))
+                }
+            }
+            if last { break }
+            t += step
+        }
+        let left = [b.clone() for b in brief if !long.contains(pattern_of(b.0))]
+        if left.is_empty() { continue }
+        let b = left[0]
+        let count = b.0.split_whitespace().len()
+        let issue = warning("brief-text", c.id, "${s.text_label(c.id, true, b.0)} is on screen for ${mf.core.fixed(b.2 - b.1, 1)} s; $count words need about ${mf.core.fixed(reading_time(count), 1)} s${and_more(left.len() - 1)}")
+        issue.start = b.1
+        issue.end = left[left.len() - 1].2
+        issues.push(issue)
+    }
+}
+
+fn and_more(n: u64) -> str { if n == 0 { "" } else { ", and $n more in this drawing" } }
+
+/// From when to when a drawing says something, to a twentieth of a second.
+priv fn Session.shown_for(mut s: Session, clip: u64, x: Said, step: f64, start: f64, end: f64) -> (f64, f64) needs { mf.native.Machine } {
+    let from = x.from
+    while from - 0.05 >= start && x.from - from < step && s.says(clip, x.text, from - 0.05) { from -= 0.05 }
+    let to = x.last
+    while to + 0.05 < end && to - x.last < step && s.says(clip, x.text, to + 0.05) { to += 0.05 }
+    (from, std.f64.min(end, to + 0.05))
+}
+
+priv fn Session.says(mut s: Session, clip: u64, text: str, t: f64) -> bool needs { mf.native.Machine } {
+    for w in mf.engine.drawn_words(mut s.evaluator, clip, t) { if continues(text, w) { return true } }
+    false
+}
