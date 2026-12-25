@@ -1,0 +1,174 @@
+/// Lottie animations in scripts: when they show what, their parts, and what is said of them.
+namespace mf.session
+
+/// A red bar that goes from the left to the right by 20 a second, over a blue one that stands still. It is
+/// 100 x 100 large and lasts 4 s, of which the marker `mid` is the second one.
+priv const SLIDE: str = r##"{"v":"5.7.0","fr":10,"ip":0,"op":40,"w":100,"h":100,"markers":[{"tm":10,"cm":"mid","dr":10},{"tm":30,"cm":"late","dr":0}],"layers":[
+{"ty":4,"nm":"Bar","ip":0,"op":40,"st":0,"ks":{"p":{"a":1,"k":[{"t":0,"s":[0,0]},{"t":40,"s":[80,0]}]}},"shapes":[{"ty":"gr","nm":"Box","it":[{"ty":"rc","p":{"a":0,"k":[10,25]},"s":{"a":0,"k":[20,50]},"r":{"a":0,"k":0}},{"ty":"fl","c":{"a":0,"k":[1,0,0,1]},"o":{"a":0,"k":100}},{"ty":"tr"}]}]},
+{"ty":1,"nm":"Floor","ip":0,"op":40,"st":0,"sw":100,"sh":20,"sc":"#0000ff","ks":{"p":{"a":0,"k":[0,80]}}}]}"##
+
+/// The first and last column in which a row of an image is red.
+priv fn red_columns(img: mf.render.Image, y: i64) -> (i64, i64) {
+    let out: (i64, i64) = (img.w, -1)
+    for x in 0..img.w { if rgb(img, x, y)[0] > 128 && rgb(img, x, y)[1] < 128 { out = (std.num.min(out.0, x), x) } }
+    out
+}
+
+priv fn no_errors(r: mf.core.Json) -> str {
+    if !r.text_or("error", "").is_empty() { return r.text_or("error", "") }
+    let list = own(own(r.get("result")).get("errors")).dump()
+    if list == "[]" { "" } else { list }
+}
+
+test "a Lottie plays, holds its end, loops and is cut by its options" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_lottie_time") { dir =>
+            std.sys.Fs.write("$dir/slide.json", std.bytes.of_str(SLIDE))?
+            // Options, and pairs of the time in the scene and that in the file.
+            let cases: Vec<(str, Vec<(f64, f64)>)> = [
+                ("", [(0.5, 0.5), (3.0, 3.0), (4.5, 3.9)])
+                ("loop = true", [(3.95, 3.95), (4.5, 0.5)])
+                ("speed = 2", [(1.0, 2.0), (3.0, 3.9)])
+                ("speed = -1", [(1.0, 3.0), (4.5, 0.0)])
+                ("from = 'mid'", [(0.5, 1.5), (3.0, 1.9)])
+                ("from = '5f', to = 'late'", [(0.5, 1.0), (4.0, 2.9)])
+                ("loop = 'mid'", [(0.5, 0.5), (2.5, 1.5)])
+                ("loop = {1, 'late'}, speed = 2", [(2.0, 2.0), (2.25, 2.5)])
+                ("from = 'mid', loop = true, speed = -1", [(0.5, 1.5), (1.5, 1.5)])
+                ("time = function(u) return u / 2 + 1 end", [(1.0, 1.5), (4.5, 3.25)])
+                ("time = 2", [(0.0, 2.0), (4.5, 2.0)])
+            ]
+            let script: str = "mf.project{width = 200, height = 100, fps = 20}\nlocal m = mf.import('$dir/slide.json')\nassert(m.pending or m.w == 100 and m.dur == 4 and #m.layers == 3 and m.markers[1].name == 'mid' and m.markers[1].duration == 1)\n"
+            for i in 0..cases.len() {
+                // The same through each way to draw one.
+                let how = if i % 2 == 0 { "s:lottie(m, {w = 100, ${cases[i].0}})" } else { "s:draw(function(g) g:image(m, 50, 0, 100, 100, {${cases[i].0}}) end)" }
+                script.push("mf.scene({duration = 5, color = '#000', camera = false}, function(s) $how end)\n")
+            }
+            let clips = cases.len().to_f64() * 5.0
+            script.push("mf.clip{media = m, z = 500, start = $clips, duration = 5, speed = 2, loop = true}\nmf.clip{media = m, z = 500, start = ${clips + 5.0}, duration = 5}\n")
+            let s = Session.new()
+            assert no_errors(build_text(mut s, script)) == ""
+            for i in 0..cases.len() {
+                for at in cases[i].1 {
+                    let img = s.render_frame(i.to_f64() * 5.0 + at.0, 200, 100)
+                    let left = 50.0 + 20.0 * at.1
+                    let seen = red_columns(img, 25)
+                    // The place of the bar tells the time in the file.
+                    assert "${cases[i].0} ${at.0} ${(seen.0.to_f64() - left).abs() <= 1.0 && (seen.1.to_f64() - left - 19.0).abs() <= 1.0} ${seen.0}" == "${cases[i].0} ${at.0} true ${seen.0}"
+                }
+            }
+            // A clip fills the height of the frame.
+            for at in [(1.5f64, 3.0f64), (3.5, 3.0), (6.0, 1.0), (9.5, 3.9)] {
+                let seen = red_columns(s.render_frame(clips + at.0, 200, 100), 25)
+                assert "${at.0} ${(seen.0.to_f64() - 50.0 - 20.0 * at.1).abs() <= 1.0} ${seen.0}" == "${at.0} true ${seen.0}"
+            }
+            // That it ends before its clip does is no mistake.
+            assert !done(mut s, "check").dump().contains("past-media")
+            s.close()
+        }?
+    }
+}
+
+test "a Lottie is as sharp as a path, takes other colors, and looks the same on the GPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_lottie_looks") { dir =>
+            std.sys.Fs.write("$dir/slide.json", std.bytes.of_str(SLIDE))?
+            std.sys.Fs.write("$dir/leaf.json", std.bytes.of_str("{\"fr\":30,\"ip\":0,\"op\":30,\"w\":40,\"h\":40,\"layers\":[{\"ty\":4,\"nm\":\"Leaf\",\"ip\":0,\"op\":30,\"st\":0,\"ks\":{},\"shapes\":[{\"ty\":\"sh\",\"ks\":{\"a\":0,\"k\":{\"c\":true,\"v\":[[4,20],[36,20]],\"i\":[[8,16],[-8,-16]],\"o\":[[8,-16],[-8,16]]}}},{\"ty\":\"fl\",\"c\":{\"a\":0,\"k\":[1,1,1,1]},\"o\":{\"a\":0,\"k\":100}}]}]}"))?
+            let script = "mf.project{width = 800, height = 400, fps = 10}\nlocal m, leaf = mf.import('$dir/slide.json'), mf.import('$dir/leaf.json')\nlocal function scene(f) mf.scene({duration = 1, color = '#000', camera = false}, f) end\nscene(function(s) s:lottie(leaf, {w = 400}) end)\nscene(function(s) s:path('M 40 200 C 120 40 280 40 360 200 C 280 360 120 360 40 200 Z', {fill = '#fff', stroke = '#fff', strokeWidth = 0, x = -200, y = -200}) end)\nscene(function(s) s:lottie(m, {w = 400, time = 2, parts = {Bar = {fill = '#0f0'}, Floor = {opacity = 0.5}}}) end)\nscene(function(s) s:group({x = 100, scale = 0.5, opacity = 0.5, effects = {{type = 'invert'}}}, function(g) g:lottie(m, {w = 400, time = 0, matte = function(n) n:rect{w = 400, h = 200} end}) end) end)\nscene(function(s) s:draw(function(g) g:at(400, 200, {turn = 90}, function() g:image(m, -200, -200, 400, 400, {time = 2, crop = {0, 0, 100, 50}, fit = 'contain', opacity = 0.5}) end) end) end)\nscene(function(s) s:lottie(m, {w = 200, h = 200, parts = function(p, u) if p.id == 'Box' then return {fill = '#0f0', fillOpacity = u} end end}) end)\n"
+            let s = Session.new()
+            assert no_errors(build_text(mut s, script)) == ""
+            let leaf = s.render_frame(0.5, 800, 400)
+            let path = s.render_frame(1.5, 800, 400)
+            let far: i64 = 0
+            for i in 0..leaf.px.len() { if (leaf.px[i].to_i64() - path.px[i].to_i64()).abs() > 24 { far += 1 } }
+            assert leaf.px[leaf.at(400, 200)] == 255 && leaf.px[leaf.at(400, 60)] == 0 && far * 2000 <= leaf.px.len().to_i64()
+            let colored = s.render_frame(2.5, 800, 400)
+            assert rgb(colored, 400, 100) == [0, 255, 0] && rgb(colored, 250, 360) == [0, 0, 128] && rgb(colored, 250, 100) == [0, 0, 0]
+            let faded = s.render_frame(5.5, 800, 400)
+            assert (rgb(faded, 335, 150)[1] - 128).abs() <= 2 && rgb(faded, 335, 150)[0] == 0
+            for t in [0.5f64, 2.5, 3.5, 4.5, 5.5] {
+                let img = s.render_frame(t, 800, 400)
+                assert "$t ${same_on_gpu(mut s, t, img)}" == "$t true"
+            }
+            // Drawn again after others, a frame is the same.
+            assert s.render_frame(0.5, 800, 400).px == leaf.px
+            s.close()
+        }?
+    }
+}
+
+priv fn rgb(img: mf.render.Image, x: i64, y: i64) -> [i64; 3] {
+    let at = img.at(x, y)
+    [img.px[at].to_i64(), img.px[at + 1].to_i64(), img.px[at + 2].to_i64()]
+}
+
+test "wrong options of a Lottie are told with those that work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_lottie_wrong") { dir =>
+            std.sys.Fs.write("$dir/slide.json", std.bytes.of_str(SLIDE))?
+            std.sys.Fs.write("$dir/data.json", std.bytes.of_str("{\"rows\":[1,2,3]}"))?
+            std.sys.Fs.write("$dir/one.svg", std.bytes.of_str("<svg viewBox=\"0 0 9 9\"><rect width=\"9\" height=\"9\"/></svg>"))?
+            std.sys.Fs.write("$dir/pack.lottie", mf.render.zipped([("a/one.json", std.bytes.of_str(SLIDE), true), ("a/two.json", std.bytes.of_str(SLIDE.replace("\"op\":40", "\"op\":20")), false)]))?
+            let s = Session.new()
+            let wrong: Vec<(str, str)> = [
+                ("s:lottie(m, {from = 'start'})", "line 4: from: 'slide.json' has no marker 'start'; it has late, mid")
+                ("s:lottie(m, {to = 9})", "line 4: to = 9 is outside slide.json, which is 4.00 s long")
+                ("s:lottie(m, {from = 3, to = 'mid'})", "line 4: from is at 3.00 s, and it ends at 1.00 s")
+                ("s:lottie(m, {loop = 'late'})", "line 4: loop: 'late' is a moment; give a range {from, to}")
+                ("s:lottie(m, {loop = 'mid', to = 3})", "line 4: loop ends where its range does")
+                ("s:lottie(m, {time = 1, speed = 2})", "line 4: time says what shows, so speed has no use with it")
+                ("s:lottie(m, {speed = 'fast'})", "line 4: speed needs a number")
+                ("s:lottie(m, {parts = {Hat = {opacity = 0}}})", "line 4: 'slide.json' has no layer or shape 'Hat'; it has Bar, Box, Floor")
+                ("s:lottie(m, {parts = {Bar = {turn = 9}}})", "line 4: a part of a Lottie has no option 'turn'; use fill, fillOpacity, opacity, stroke, strokeWidth")
+                ("s:lottie(m, {parts = {Bar = {stroke = '#fff'}}})", "line 4: 'Bar' has no stroke to change; it has a fill")
+                ("s:lottie(m, {parts = {Bar = {fill = 'no color'}}})", "'Bar' needs a color for fill")
+                ("s:image(m, {audio = true})", "line 4: 'slide.json' has no sound")
+                ("s:image(m, {layers = {Bar = {}}})", "line 4: layers is for the parts of an SVG")
+                ("s:lottie(svg)", "line 4: s:lottie needs a .json or .lottie file")
+                ("s:draw(function(g) g:image(svg, 0, 0, {speed = 2}) end)", "script:4: image: speed is for a Lottie, and 'one.svg' is none")
+                ("s:draw(function(g) g:image(m, 0, 0, {from = 'x'}) end)", "script:4: image: from: 'slide.json' has no marker 'x'")
+                ("mf.import('$dir/data.json')", "a script reads other data with mf.data(path)")
+                ("mf.import('$dir/pack.lottie', {animation = 'three'})", "the archive has no animation 'three'; it has one, two")
+                ("mf.import('$dir/pack.lottie', {fps = 3})", "import has no option 'fps' for a .lottie file; use animation")
+                ("mf.import('$dir/slide.json', {animation = 'one'})", "animation chooses one from a .lottie archive")
+            ]
+            for w in wrong {
+                let r = build_text(mut s, "local m, svg = mf.import('$dir/slide.json'), mf.import('$dir/one.svg')\nassert(#mf.data('$dir/data.json').rows == 3)\nmf.scene({duration = 1}, function(s)\n${w.0}\nend)").dump()
+                assert if r.contains(w.1) { w.1 } else { r } == w.1
+            }
+            s.close()
+            // Two animations of one file are two media.
+            s = Session.new()
+            let both = build_text(mut s, "local a, b = mf.import('$dir/pack.lottie', {animation = 'one'}), mf.import('$dir/pack.lottie', {animation = 'two'})\nmf.scene({duration = 1}, function(s) s:lottie(a, {x = -300, w = 200}) s:lottie(b, {w = 200}) end)\nmf.log(a.name, a.dur, b.name, b.dur)")
+            assert no_errors(both) == ""
+            let j = mf.model.media_to_json(s.project.media[s.project.media.len() - 1])
+            assert j.text_or("name", "") == "pack.lottie#two" && j.text_or("animation", "") == "two" && j.num_or("duration", 0.0) == 2.0
+            assert (try s.save("$dir/both.mfproj")).ok().is_some() && (try s.open("$dir/both.mfproj")).ok().is_some()
+            assert s.project.media[s.project.media.len() - 1].animation == "two" && s.refresh_media(true).len() == s.project.media.len()
+            s.close()
+        }?
+    }
+}
+
+test "check and media.inspect say what of a Lottie is not drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_lottie_notes") { dir =>
+            std.sys.Fs.write("$dir/odd.json", std.bytes.of_str(SLIDE.replace("\"sc\":\"#0000ff\"", "\"sc\":\"#0000ff\",\"ef\":[{\"ty\":32,\"nm\":\"Bulge\"}]")))?
+            let s = Session.new()
+            assert no_errors(build_text(mut s, "local m = mf.import('$dir/odd.json')\nmf.scene({duration = 1}, function(s) s:lottie(m, {w = 200}) s:lottie(m, {w = 100}) end)")) == ""
+            let note = "layer 'Floor': the effect 'Bulge' is left out"
+            assert done(mut s, "check").dump().split(note).count { _ => true } == 2
+            let seen = done(mut s, "media.inspect odd.json sheet=$dir/sheet.png count=3")
+            assert own(seen.get("notDrawn")).dump() == "[\"$note\"]" && own(seen.get("layers")).dump() == "[\"Bar\",\"Box\",\"Floor\"]"
+            assert own(own(seen.get("markers")).at(0)).text_or("name", "") == "mid" && exists("$dir/sheet.png")
+            // A file that changes is read again.
+            let _ = try std.sys.Fs.write("$dir/odd.json", std.bytes.of_str(SLIDE.replace("[1,0,0,1]", "[0,1,0,1]").replace("\"op\":40,\"w\"", "\"op\":30,\"w\"")))
+            assert s.refresh_media(true) == ["odd.json"] && s.project.media[0].duration == 3.0
+            s.sync()
+            let img = s.render_frame(0.0, 1920, 1080)
+            let at = rgb(img, 870, 490)
+            assert at[1] > 200 && at[0] < 60
+            s.close()
+        }?
+    }
+}

@@ -168,9 +168,9 @@ priv fn LottieReader.name(mut r: LottieReader, j: mf.core.Json) -> u64 {
 
 fn LottieReader.number(mut r: LottieReader, j: mf.core.Json) -> f64 fails { PathError } {
     let v = if j is .Bool(b) { if b { 1.0 } else { 0.0 } } else { j.as_num() ?? 0.0 }
-    if !v.is_finite() || v.abs() > 1e7 { fail path_error("Lottie holds a number that is too large") }
+    if !v.is_finite() || v.abs() > 1e7 { fail lottie_error("Lottie holds a number that is too large") }
     r.numbers += 1
-    if r.numbers > LOTTIE_NUMBERS { fail path_error("Lottie holds too many numbers") }
+    if r.numbers > LOTTIE_NUMBERS { fail lottie_error("Lottie holds too many numbers") }
     v
 }
 
@@ -326,13 +326,13 @@ priv fn LottieReader.blend(mut r: LottieReader, j: mf.core.Json) -> Blend {
 
 /// Reads the entries of a shape layer or a group.
 fn LottieReader.entries(mut r: LottieReader, list: mf.core.Json, depth: u64) -> Vec<LottieItem> fails { PathError } {
-    if depth > LOTTIE_DEPTH { fail path_error("Lottie groups nest deeper than $LOTTIE_DEPTH") }
+    if depth > LOTTIE_DEPTH { fail lottie_error("Lottie groups nest deeper than $LOTTIE_DEPTH") }
     let out: Vec<LottieItem> = []
     for i in 0..list.len() {
         let .Some(j) = list.at(i) else { continue }
         if j.bool_or("hd", false) { continue }
         r.items += 1
-        if r.items > LOTTIE_ITEMS { fail path_error("Lottie has more than $LOTTIE_ITEMS shapes") }
+        if r.items > LOTTIE_ITEMS { fail lottie_error("Lottie has more than $LOTTIE_ITEMS shapes") }
         if r.item(j, depth)? is .Some(one) { out.push(one) }
     }
     out
@@ -481,6 +481,29 @@ priv fn LottieReader.effects(mut r: LottieReader, list: mf.core.Json) -> Vec<Lot
     out
 }
 
+/// The styles that are not drawn, by their numbers.
+priv const STYLES: [str; 9] = ["stroke", "", "inner shadow", "outer glow", "inner glow", "bevel", "satin", "", "gradient overlay"]
+
+/// Reads the styles of a layer, which come after its effects.
+priv fn LottieReader.styles(mut r: LottieReader, list: mf.core.Json) -> Vec<LottieEffect> fails { PathError } {
+    let out: Vec<LottieEffect> = []
+    for i in 0..list.len() {
+        let .Some(j) = list.at(i) else { continue }
+        if j.num_or("en", 1.0) == 0.0 { continue }
+        let ty = j.int_or("ty", -1)
+        if ty == 1 {
+            let e = LottieEffect { kind: "cast", v: [r.value(j, "c")?, r.value(j, "o")?, r.value(j, "a")?, r.value(j, "d")?, r.value(j, "s")?] }
+            if r.value(j, "ch")?.num(0.0, 0.0) != 0.0 { r.note("the spread of its drop shadow is left out") }
+            out.push(e)
+        } else if ty == 7 {
+            out.push(LottieEffect { kind: "cover", v: [r.value(j, "c")?, r.value(j, "o")?] })
+        } else {
+            r.note("the layer style '${if ty >= 0 && ty < 9 { STYLES[ty.to_u64()] } else { j.text_or("nm", "") }}' is left out")
+        }
+    }
+    out
+}
+
 priv fn LottieReader.masks(mut r: LottieReader, list: mf.core.Json) -> Vec<LottieMask> fails { PathError } {
     let out: Vec<LottieMask> = []
     for i in 0..list.len() {
@@ -507,12 +530,12 @@ priv fn LottieReader.layer(mut r: LottieReader, j: mf.core.Json, ids: LottieIds,
         kind: .Empty, part: r.name(j), from: j.num_or("ip", 0.0), to: j.num_or("op", 1e7), start: j.num_or("st", 0.0), stretch: j.num_or("sr", 1.0)
         hidden: j.bool_or("hd", false), blend: r.blend(j), follows: j.num_or("ao", 0.0) != 0.0 || j.bool_or("ao", false), move_by: LottieMove {}, masks: [], aside: j.num_or("td", 0.0) != 0.0, effects: []
     }
-    for v in [one.from, one.to, one.start, one.stretch] { if !v.is_finite() || v.abs() > 1e7 { fail path_error("Lottie holds a number that is too large") } }
+    for v in [one.from, one.to, one.start, one.stretch] { if !v.is_finite() || v.abs() > 1e7 { fail lottie_error("Lottie holds a number that is too large") } }
     if one.stretch == 0.0 { one.stretch = 1.0 }
     if j.get("ks") is .Some(ks) { one.move_by = r.move_of(ks)? }
     if j.get("masksProperties") is .Some(list) { one.masks = r.masks(list)? }
     if j.get("ef") is .Some(list) { one.effects = r.effects(list)? }
-    if j.get("sy") is .Some(list) { if list.len() > 0 { r.note("layer styles are left out") } }
+    if j.get("sy") is .Some(list) { for e in move r.styles(list)? { one.effects.push(e) } }
     match ty {
         0 | 2 => {
             let id = j.text_or("refId", "")
@@ -548,7 +571,7 @@ priv fn LottieReader.layer(mut r: LottieReader, j: mf.core.Json, ids: LottieIds,
         13 => r.note("a camera is left out, so the picture stays flat")
         _ => r.note("a layer of type $ty is left out")
     }
-    if !one.w.is_finite() || !one.h.is_finite() || one.w < 0.0 || one.h < 0.0 || one.w > 1e7 || one.h > 1e7 { fail path_error("Lottie has a layer without a proper size") }
+    if !one.w.is_finite() || !one.h.is_finite() || one.w < 0.0 || one.h < 0.0 || one.w > 1e7 || one.h > 1e7 { fail lottie_error("Lottie has a layer without a proper size") }
     // What a hidden layer lacks is not missed.
     if one.hidden && !one.aside { r.notes.truncate(known) }
     // Layers with nothing to see may still carry others.
@@ -570,7 +593,7 @@ struct LottieIds { comps: Map<str, u64>, pictures: Map<str, u64> }
 
 priv fn LottieReader.comp(mut r: LottieReader, list: mf.core.Json, ids: LottieIds, mut fonts: Fonts) -> LottieComp needs { FontFiles } fails { PathError } {
     r.layers += list.len()
-    if r.layers > LOTTIE_LAYERS { fail path_error("Lottie has more than $LOTTIE_LAYERS layers") }
+    if r.layers > LOTTIE_LAYERS { fail lottie_error("Lottie has more than $LOTTIE_LAYERS layers") }
     let out = LottieComp {}
     let numbers: Map<i64, u64> = Map.new()
     for i in 0..list.len() {
@@ -595,7 +618,7 @@ priv fn LottieReader.comp(mut r: LottieReader, list: mf.core.Json, ids: LottieId
         let steps: u64 = 0
         while up is .Some(k) {
             steps += 1
-            if k == i || steps > LOTTIE_PARENTS { fail path_error("Lottie layers are each other's parents, or have more than $LOTTIE_PARENTS above them") }
+            if k == i || steps > LOTTIE_PARENTS { fail lottie_error("Lottie layers are each other's parents, or have more than $LOTTIE_PARENTS above them") }
             // What moves a layer moves what hangs on it.
             up = out.layers[k].parent
         }
@@ -604,7 +627,7 @@ priv fn LottieReader.comp(mut r: LottieReader, list: mf.core.Json, ids: LottieId
         while out.layers[at].matte > 0 {
             steps += 1
             at = out.layers[at].matte_at
-            if at == i || steps > LOTTIE_DEPTH { fail path_error("Lottie layers are each other's mattes, or more than $LOTTIE_DEPTH cut each other") }
+            if at == i || steps > LOTTIE_DEPTH { fail lottie_error("Lottie layers are each other's mattes, or more than $LOTTIE_DEPTH cut each other") }
         }
         let l = out.layers[i]
         out.times.jumps.append_copy(l.times.jumps)
@@ -617,10 +640,10 @@ priv fn LottieReader.comp(mut r: LottieReader, list: mf.core.Json, ids: LottieId
 /// How many compositions deep one is, itself counted. `known` has 0 for those not looked at yet.
 priv fn comp_depth(comps: Vec<LottieComp>, k: u64, mut known: Vec<u64>, above: u64) -> u64 fails { PathError } {
     if known[k] > 0 { return known[k] }
-    if above > LOTTIE_DEPTH { fail path_error("Lottie compositions show each other in a circle, or nest deeper than $LOTTIE_DEPTH") }
+    if above > LOTTIE_DEPTH { fail lottie_error("Lottie compositions show each other in a circle, or nest deeper than $LOTTIE_DEPTH") }
     let deep: u64 = 0
     for l in comps[k].layers { if l.kind is .Comp { deep = std.num.max(deep, comp_depth(comps, l.shows, mut known, above + 1)?) } }
-    if deep >= LOTTIE_DEPTH { fail path_error("Lottie compositions nest deeper than $LOTTIE_DEPTH") }
+    if deep >= LOTTIE_DEPTH { fail lottie_error("Lottie compositions nest deeper than $LOTTIE_DEPTH") }
     known[k] = deep + 1
     known[k]
 }
@@ -638,11 +661,11 @@ priv const LOTTIE_PIXELS: u64 = 100000000
 
 /// Reads an animation. Without `whole` its pictures are left out, for when only what it holds is asked.
 fn read_lottie(j: mf.core.Json, mut fonts: Fonts, mut files: LottieFiles, whole: bool) -> LottiePicture needs { FontFiles } fails { PathError } {
-    if !is_lottie_json(j) { fail path_error("this is no Lottie animation, which has layers, w, h, ip, op and fr") }
+    if !is_lottie_json(j) { fail lottie_error("this is no Lottie animation, which has layers, w, h, ip, op and fr; a script reads other data with mf.data(path)") }
     let p = LottiePicture { w: j.num_or("w", 0.0), h: j.num_or("h", 0.0), fps: j.num_or("fr", 0.0), from: j.num_or("ip", 0.0), to: j.num_or("op", 0.0), comps: [], images: [], names: [], markers: [], notes: [] }
-    if !(p.w >= 1.0 && p.h >= 1.0 && p.w <= 16384.0 && p.h <= 16384.0) { fail path_error("Lottie needs a size of 1 to 16384 pixels") }
-    if !(p.fps >= 0.01 && p.fps <= 1000.0) { fail path_error("Lottie needs a frame rate of 0.01 to 1000") }
-    if !(p.to > p.from) || p.from.abs() > 1e7 || p.to.abs() > 1e7 { fail path_error("Lottie ends before it starts") }
+    if !(p.w >= 1.0 && p.h >= 1.0 && p.w <= 16384.0 && p.h <= 16384.0) { fail lottie_error("Lottie needs a size of 1 to 16384 pixels") }
+    if !(p.fps >= 0.01 && p.fps <= 1000.0) { fail lottie_error("Lottie needs a frame rate of 0.01 to 1000") }
+    if !(p.to > p.from) || p.from.abs() > 1e7 || p.to.abs() > 1e7 { fail lottie_error("Lottie ends before it starts") }
     let r = LottieReader { place: Map.new(), slots: if j.get("slots") is .Some(s) { s.to_owned() } else { mf.core.Json.object() } }
     r.read_fonts(j)?
     let ids = LottieIds { comps: Map.new(), pictures: Map.new() }
@@ -669,7 +692,7 @@ fn read_lottie(j: mf.core.Json, mut fonts: Fonts, mut files: LottieFiles, whole:
                     }
                 }
                 pixels += (img.w * img.h).to_u64()
-                if pixels > LOTTIE_PIXELS { fail path_error("the pictures in a Lottie have more than ${LOTTIE_PIXELS / 1000000} million pixels") }
+                if pixels > LOTTIE_PIXELS { fail lottie_error("the pictures in a Lottie have more than ${LOTTIE_PIXELS / 1000000} million pixels") }
                 let w = a.num_or("w", img.w.to_f64())
                 let h = a.num_or("h", img.h.to_f64())
                 p.images.push(LottieImage { w: if w > 0.0 && w <= 1e6 { w } else { img.w.to_f64() }, h: if h > 0.0 && h <= 1e6 { h } else { img.h.to_f64() }, image: img })
@@ -704,29 +727,29 @@ priv fn LottieFiles.picture(mut f: LottieFiles, a: mf.core.Json) -> Image needs 
     let bytes: Vec<u8> = []
     if name.starts_with("data:") {
         let comma = (try name.find(",")).ok() ?? 0
-        if !name[0..comma].ends_with(";base64") { fail path_error("it is not written as base64") }
+        if !name[0..comma].ends_with(";base64") { fail lottie_error("it is not written as base64") }
         let digits: str = name[comma + 1..].clone()
         digits = digits.replace("\n", "").replace("\r", "").replace(" ", "")
-        bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(digits), .Standard)? } catch { _ => fail path_error("its base64 is broken") }
+        bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(digits), .Standard)? } catch { _ => fail lottie_error("its base64 is broken") }
     } else if f.zip.is_some() {
         if f.zip is .Some(z) {
-            let .Some(full) = z.picture_file(folder, name) else { fail path_error("the archive has no $name") }
+            let .Some(full) = z.picture_file(folder, name) else { fail lottie_error("the archive has no $name") }
             name = full
         }
-        let .Some(z) = std.mem.replace(mut f.zip, .None) else { fail path_error("the archive has no $name") }
+        let .Some(z) = std.mem.replace(mut f.zip, .None) else { fail lottie_error("the archive has no $name") }
         let read = try z.read(name)
         f.zip = .Some(z)
         bytes = read?
     } else {
         let rel = "$folder$name"
         // A file someone else made does not get to name any file of the machine.
-        if rel.starts_with("/") || rel.contains("://") || rel.split("/").contains("..") { fail path_error("'$rel' is not beside the file") }
+        if rel.starts_with("/") || rel.contains("://") || rel.split("/").contains("..") { fail lottie_error("'$rel' is not beside the file") }
         let full = std.path.join(f.folder, rel)
-        let long = if (try std.sys.Fs.stat(full)).ok() is .Some(s) { s.len } else { fail path_error("there is no file $rel beside it") }
-        if long > ZIP_FILE { fail path_error("$rel exceeds ${ZIP_FILE >> 20} MiB") }
-        bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => fail path_error("cannot open $rel") }
+        let long = if (try std.sys.Fs.stat(full)).ok() is .Some(s) { s.len } else { fail lottie_error("there is no file $rel beside it") }
+        if long > ZIP_FILE { fail lottie_error("$rel exceeds ${ZIP_FILE >> 20} MiB") }
+        bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => fail lottie_error("cannot open $rel") }
     }
-    let made = try { image.decode(bytes, image.Caps { max_pixels: LOTTIE_PIXELS })? } catch { _ => fail path_error("it is no PNG, JPEG, WebP, GIF or BMP that can be read") }
+    let made = try { image.decode(bytes, image.Caps { max_pixels: LOTTIE_PIXELS })? } catch { _ => fail lottie_error("it is no PNG, JPEG, WebP, GIF or BMP that can be read") }
     let out = Image { w: made.w.to_i64(), h: made.h.to_i64(), px: made.pixels }
     let i: u64 = 0
     while i + 3 < out.px.len() {

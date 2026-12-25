@@ -11,8 +11,10 @@ priv struct CachedFrame {
     index: i64
     image: mf.render.Image
     used: u64
-    /// For an SVG, the part of it that is drawn and what a script changes in it.
+    /// For an SVG or a Lottie, the part of it that is drawn and what a script changes in it.
     look: Vec<f64> = []
+    /// For a Lottie, the time it was drawn at.
+    moment: f64 = 0.0
 }
 
 /// An SVG that is read, with curves smooth enough to draw it `detail` times larger.
@@ -22,6 +24,14 @@ priv struct Drawing {
     picture: mf.render.SvgPicture
 }
 
+/// A Lottie that is read, which draws at any size.
+priv struct Animation {
+    path: str
+    which: str
+    picture: mf.render.LottiePicture
+}
+
+/// The most SVGs, and the most Lotties, that are kept.
 priv const DRAWINGS: u64 = 16
 
 priv struct DecoderSlot {
@@ -43,13 +53,14 @@ pub struct MediaCache {
     decoders: Vec<DecoderSlot>
     audio: Vec<AudioEntry>
     drawings: Vec<Drawing>
-    /// For the texts in SVG files.
+    animations: Vec<Animation>
+    /// For the texts in SVG and Lottie files.
     fonts: mf.render.Fonts
     errors: std.Map<str, str>
 }
 
 pub fn MediaCache.new(budget: u64) -> MediaCache {
-    MediaCache { budget, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], drawings: [], fonts: mf.render.Fonts.new(), errors: std.Map.new() }
+    MediaCache { budget, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], drawings: [], animations: [], fonts: mf.render.Fonts.new(), errors: std.Map.new() }
 }
 
 /// Decodes the frame shown at source time t, scaled to fit max_w x max_h. The answer is for
@@ -57,6 +68,7 @@ pub fn MediaCache.new(budget: u64) -> MediaCache {
 pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, max_w: i64, max_h: i64) -> Option<u64> needs { mf.native.Av, mf.render.FontFiles, std.tasks.Tasks } {
     if !m.has_video || m.path.is_empty() { return .None }
     if mf.render.is_svg(m.path) { return c.drawing(m, [], max_w, max_h) }
+    if mf.render.is_lottie(m.path) { return c.animation(m, [], time, max_w, max_h) }
     let fps = if m.fps > 0.0 { m.fps } else { 30.0 }
     let still = m.kind is .Image
     let t = if still || time < 0.0 { 0.0 } else { time }
@@ -135,6 +147,66 @@ priv fn MediaCache.draw(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f6
     }
     let k = c.picture(m.path, detail)?
     mf.render.draw_svg(c.drawings[k].picture, look, w, h, targets)?
+}
+
+/// A Lottie `time` seconds after its start, w x h pixels large; `look` is as for `mf.render.draw_lottie`. The
+/// answer is for `image`, and holds until the next call.
+pub fn MediaCache.animation(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<f64>, time: f64, w: i64, h: i64) -> Option<u64> needs { mf.render.FontFiles, std.tasks.Tasks } {
+    let size = (std.num.clamp(w, 1, 8192), std.num.clamp(h, 1, 8192))
+    c.clock += 1
+    let k = c.animation_at(m)?
+    let made = try c.draw_animation(k, look, time, size.0, size.1)
+    match move made {
+        .Ok(i) => .Some(i)
+        .Err(why) => {
+            c.errors.insert(m.path.clone(), why.message.clone())
+            .None
+        }
+    }
+}
+
+/// The time to draw a Lottie at for `time`: one for all times between which nothing in it moves.
+pub fn MediaCache.moment(mut c: MediaCache, m: mf.model.MediaSource, time: f64) -> f64 needs { mf.render.FontFiles } {
+    let .Some(k) = c.animation_at(m) else { return time }
+    c.animations[k].picture.moment(time)
+}
+
+/// What of a Lottie is not drawn, a line for each.
+pub fn MediaCache.notes(mut c: MediaCache, m: mf.model.MediaSource) -> Vec<str> needs { mf.render.FontFiles } {
+    let .Some(k) = c.animation_at(m) else { return [] }
+    c.animations[k].picture.notes.clone()
+}
+
+/// Where a Lottie that is read is kept.
+priv fn MediaCache.animation_at(mut c: MediaCache, m: mf.model.MediaSource) -> Option<u64> needs { mf.render.FontFiles } {
+    if c.errors.contains_str(m.path) { return .None }
+    for i in 0..c.animations.len() { if c.animations[i].path == m.path && c.animations[i].which == m.animation { return .Some(i) } }
+    let read = try mf.render.load_lottie(m.path, m.animation, mut c.fonts)
+    match move read {
+        .Ok(picture) => {
+            if c.animations.len() >= DRAWINGS { let _ = try c.animations.remove(0) }
+            c.animations.push(Animation { path: m.path.clone(), which: m.animation.clone(), picture })
+            .Some(c.animations.len() - 1)
+        }
+        .Err(why) => {
+            c.errors.insert(m.path.clone(), why.message.clone())
+            .None
+        }
+    }
+}
+
+priv fn MediaCache.draw_animation(mut c: MediaCache, k: u64, look: Vec<f64>, time: f64, w: i64, h: i64) -> u64 needs { mf.render.FontFiles, std.tasks.Tasks } fails { mf.render.PathError } {
+    let moment = c.animations[k].picture.moment(time)
+    let path = "${c.animations[k].path}\n${c.animations[k].which}"
+    for i in 0..c.frames.len() {
+        let f = c.frames[i]
+        if f.moment == moment && f.image.w == w && f.image.h == h && f.path == path && f.look == look {
+            c.frames[i].used = c.clock
+            return i
+        }
+    }
+    let image = mf.render.draw_lottie(c.animations[k].picture, look, moment, w, h)?
+    c.keep(CachedFrame { path, index: 0, image, used: c.clock, look: look.clone(), moment })
 }
 
 /// Where an SVG that is read is kept.
@@ -219,6 +291,7 @@ pub fn MediaCache.forget(mut c: MediaCache, path: str) needs { mf.native.Av } {
     c.decoders.retain { s => s.path != path }
     c.audio.retain { a => a.path != path }
     c.drawings.retain { d => d.path != path }
+    c.animations.retain { a => a.path != path }
     let _ = c.errors.remove(path)
 }
 
@@ -228,6 +301,7 @@ pub fn MediaCache.clear(mut c: MediaCache) needs { mf.native.Av } {
     c.frames.clear()
     c.audio.clear()
     c.drawings.clear()
+    c.animations.clear()
     c.errors.clear()
     c.bytes = 0
 }

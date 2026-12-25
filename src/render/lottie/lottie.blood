@@ -4,6 +4,8 @@ namespace mf.render
 /// The most bytes of a file.
 priv const LOTTIE_FILE: u64 = 64 << 20
 
+fn lottie_error(message: str) -> PathError { PathError { message: message.clone() } }
+
 priv fn ends_in(path: str, end: str) -> bool { path.len() > end.len() && std.text.lower(path[path.floor_char_boundary(path.len() - end.len())..]) == end }
 
 /// Whether a file may be a Lottie animation, by its name.
@@ -12,23 +14,23 @@ pub fn is_lottie(path: str) -> bool { ends_in(path, ".json") || ends_in(path, ".
 /// Loads an animation from a .json or a .lottie file. An archive may hold several, of which `which` names one.
 /// Without `whole` its pictures are left out.
 pub fn load_lottie(path: str, which: str, mut fonts: Fonts, whole: bool = true) -> LottiePicture needs { FontFiles } fails { PathError } {
-    let long = if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { fail path_error("cannot open $path") }
-    if long > LOTTIE_FILE { fail path_error("file exceeds ${LOTTIE_FILE >> 20} MiB") }
-    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail path_error("cannot open $path") }
+    let long = if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.len } else { fail lottie_error("cannot open $path") }
+    if long > LOTTIE_FILE { fail lottie_error("file exceeds ${LOTTIE_FILE >> 20} MiB") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail lottie_error("cannot open $path") }
     let files = LottieFiles { zip: .None, folder: std.path.parent(path) ?? "" }
     if is_zip(bytes) {
         let zip = ZipFile.open(move bytes)?
         let names = zip.animations()?
-        if names.is_empty() { fail path_error("the archive has no animation") }
+        if names.is_empty() { fail lottie_error("the archive has no animation") }
         let id = if which.is_empty() { names[0].clone() } else { which.clone() }
-        let .Some(file) = zip.animation_file(id) else { fail path_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
-        if !names.contains(id) { fail path_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
+        let .Some(file) = zip.animation_file(id) else { fail lottie_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
+        if !names.contains(id) { fail lottie_error("the archive has no animation '$which'; it has ${std.text.join(names, ", ")}") }
         bytes = zip.read(file)?
         files.zip = .Some(zip)
     } else if !which.is_empty() {
-        fail path_error("only a .lottie archive has several animations to choose from")
+        fail lottie_error("only a .lottie archive has several animations to choose from")
     }
-    let j = try { mf.core.Json.parse(std.text.from_utf8_lossy(bytes))? } catch { mf.core.BadJson { message } => fail path_error("this is no JSON: $message") }
+    let j = try { mf.core.Json.parse(std.text.from_utf8_lossy(bytes))? } catch { mf.core.BadJson { message } => fail lottie_error("this is no JSON: $message") }
     bytes = []
     read_lottie(j, mut fonts, mut files, whole)?
 }
@@ -59,13 +61,14 @@ priv fn LottiePicture.still_in(p: LottiePicture, k: u64, t: f64, mut left: u64) 
     out
 }
 
-/// A number that is the same for times at which the picture is, too.
+/// The time in seconds that stands for all those around it at which the picture is the same.
 pub fn LottiePicture.moment(p: LottiePicture, time: f64) -> f64 {
     let t = p.frame(time)
     let left = STILL_LOOKS
     let span = p.still_in(0, t, mut left)
-    if span.0 == t && span.1 == t { return t }
-    if span.0.is_finite() { span.0 } else { -1e9 }
+    // From the middle, which no rounding takes out of the span.
+    if !(span.0 == t && span.1 == t) { t = (std.f64.max(span.0, p.from) + std.f64.min(span.1, p.to)) / 2.0 }
+    (t - p.from) / p.fps
 }
 
 /// What a script can recolor in the parts with each name: 1 for fills, 2 for strokes and 3 for both.
