@@ -26,14 +26,14 @@ void mf_font_info(void *face, int64_t *out, uint8_t *family, size_t size);
 // ---- Shaping ----
 
 // The shaper's view of a face, made when it is first needed and kept with the face. Its advances are
-// FreeType's, so they fit the glyphs that are drawn. Fonts of pictures have a few sizes only, and are
-// scaled from those, so their advances come from the font's own table.
+// not rounded to whole pixels, so a small preview breaks lines where the full size does. Fonts of pictures
+// have a few sizes only, and are scaled from those, so their advances come from the font's own table.
 static hb_font_t *shaper(FT_Face f) {
     if (!f->generic.data) {
         hb_font_t *font;
         if (FT_IS_SCALABLE(f)) {
             font = hb_ft_font_create(f, NULL);
-            hb_ft_font_set_load_flags(font, FT_LOAD_DEFAULT);
+            hb_ft_font_set_load_flags(font, FT_LOAD_NO_HINTING);
         } else {
             hb_face_t *face = hb_ft_face_create(f, NULL);
             font = hb_font_create(face);

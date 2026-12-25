@@ -19,7 +19,7 @@ mf.theme('studio', {bg = '#f6f1e7', ink = '#17130f', accent = color})
 mf.music{style = 'minimal', bpm = 116, sections = {{'intro', 1}, {'drop', points > 0 and 3 or 2}}}
 
 -- The largest size at which a text breaks between words only and fits a box. Its lines must also break the
--- same in a box that is a little narrower: letters are slightly wider in small previews.
+-- same in a box that is a little narrower: letters can be a little wider in small previews.
 local function fitted(text, width, height, most)
   local size = most
   while size > 24 do

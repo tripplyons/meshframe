@@ -83,7 +83,7 @@ meshframe-cli --project card.mfproj check rows=people.csv
 With several times, each row has a line of its own. `check` runs on every row and puts `row` and `rowName`
 on each issue. Do both before an export: long names, empty values, and the other format are
 where a layout breaks. `measure(text, options)` in the script tells how much room a text takes. Leave 5% to spare:
-in small previews text is slightly wider, and a line that only just fits breaks.
+in small previews text can be about 1% wider, and a line that only just fits breaks.
 
 ## Exporting
 
