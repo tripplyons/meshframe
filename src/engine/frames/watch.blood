@@ -310,6 +310,12 @@ priv struct Letters {
     plain: bool
 }
 
+/// Whether the letters of a text clip have no gradient.
+priv fn one_color(mut e: Evaluator, clip: u64) -> bool needs { mf.native.Machine } {
+    let kind = e.text(clip, "gradient")
+    kind != "linear" && kind != "radial"
+}
+
 /// Notes the texts and shapes of a clip that was just drawn on `dst`. Without pixels in `dst`, only places.
 priv fn FrameRenderer.note(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut watch: TextWatch, dst: Canvas, c: Subject, t: f64, unit: f64) needs { mf.native.Machine } {
     if !(c.kind is .Text) && !(c.kind is .Generator) && !(c.kind is .Path) { return }
@@ -502,7 +508,9 @@ priv fn FrameRenderer.note_letters(mut r: FrameRenderer, mut e: Evaluator, mut w
     if !dst.image.is_empty() && !l.bent && b.4 > 0.0 {
         if r.spot_of(mut e, clip, offset.0, offset.1) is .Some(near) {
             let here = placed(dst, layer, near, unit)
-            pick_points(mut seen, dst, l.image, here, (l.x, l.y), seen.px * unit)
+            // An emoji has colors of its own, which say nothing about those of the letters.
+            let one = (l.plain || one_color(mut e, clip)) && mf.render.has_emoji(seen.text)
+            pick_points(mut seen, dst, l.image, here, (l.x, l.y), seen.px * unit, if one { .Some(l.color) } else { .None })
             if l.plain { expect(mut seen, dst.image, l.color, near.opacity * l.opacity) }
             observe(mut seen, dst.image, if l.plain { .Expected } else { .Colored })
         }
@@ -546,8 +554,9 @@ priv fn letter_box(img: mf.render.Image, at: mf.render.Placement, from: (f64, f6
     if all == 0.0 { .None } else { .Some((x0, y0, x1, y1, inside / all)) }
 }
 
-/// Finds pixels in the letters, spread over all of them, with the nearest clear ones around each.
-priv fn pick_points(mut seen: SeenText, dst: Canvas, image: mf.render.Image, layer_at: mf.render.Placement, from: (f64, f64), px: f64) needs { mf.native.Machine } {
+/// Finds pixels in the letters, spread over all of them, with the nearest clear ones around each. With
+/// `only`, those of other colors are left out.
+priv fn pick_points(mut seen: SeenText, dst: Canvas, image: mf.render.Image, layer_at: mf.render.Placement, from: (f64, f64), px: f64, only: Option<mf.core.Color>) needs { mf.native.Machine } {
     let mid = onto(layer_at, from.0, from.1)
     let at = layer_at
     at.cx = mid.0
@@ -587,6 +596,7 @@ priv fn pick_points(mut seen: SeenText, dst: Canvas, image: mf.render.Image, lay
         for x in 0..w {
             let a = mask.px[mask.at(x, y) + 3]
             if a < least { continue }
+            if only is .Some(c) { if !has_color(mask, x, y, c) { continue } }
             count += 1
             if count % step != 0 { continue }
             let p = TextPoint { x: (x0 + x).to_f64() + 0.5, y: (y0 + y).to_f64() + 0.5, cell: 0, cover: a.to_f64() / 255.0, near: [(0.0, 0.0); 8], count: 0, first: [0.0; 4] }
@@ -609,6 +619,15 @@ priv fn pick_points(mut seen: SeenText, dst: Canvas, image: mf.render.Image, lay
             seen.points.push(p)
         }
     }
+}
+
+/// Whether a pixel of premultiplied RGBA has about this color.
+priv fn has_color(img: mf.render.Image, x: i64, y: i64, c: mf.core.Color) -> bool {
+    let i = img.at(x, y)
+    let a = img.px[i + 3].to_f64() / 255.0
+    let want: [f64; 3] = [c.r.to_f64(), c.g.to_f64(), c.b.to_f64()]
+    for k in 0..3u64 { if (img.px[i + k].to_f64() - want[k] * a * 255.0).abs() > 24.0 { return false } }
+    true
 }
 
 /// The RGBA of the pixel at a point.
