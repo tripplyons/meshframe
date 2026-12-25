@@ -1,17 +1,25 @@
-/// Exports a range of the project to MP4 or WAV. The job runs in short steps on the caller's
-/// thread.
+/// Exports a range of the project to a video, numbered images, a GIF or a sound file. The job runs in
+/// short steps on the caller's thread.
 namespace mf.engine
 
 pub struct ExportOptions {
     pub path: str
-    /// 0 uses the project's size.
+    /// 0 uses the project's size, or a smaller one for a GIF.
     pub width: i64 = 0
     pub height: i64 = 0
     pub start: f64 = 0.0
     /// Negative uses the project's duration.
     pub end: f64 = -1.0
-    /// x264 quality: lower is better.
-    pub crf: i64 = 18
+    /// 0 uses the project's rate, or a lower one for a GIF.
+    pub fps: f64 = 0.0
+    /// Keeps what is clear, which needs a project without a background.
+    pub alpha: bool = false
+    /// Empty is the usual one for the kind of file.
+    pub codec: str = ""
+    /// Writes over numbered images that are there.
+    pub overwrite: bool = false
+    /// Quality: lower is better. Negative is the usual one for the codec.
+    pub crf: i64 = -1
     pub audio_bitrate: i64 = 192000
     /// Loudness to aim for in LUFS, and the peak limit in dBFS used with it.
     pub lufs: Option<f64> = .None
@@ -42,8 +50,19 @@ priv struct NextFrame {
 /// Frames that can be on their way at once: one drawn by the GPU while the one before is read back.
 priv const AHEAD: u64 = 2
 
-priv struct Mp4 {
-    handle: u64
+/// Where frames go.
+@derive(Copy)
+priv enum Sink {
+    Movie(u64)
+    Gif(u64)
+    Images
+}
+
+priv struct Video {
+    sink: Sink
+    fps: f64
+    /// The encoder takes the planes that the GPU makes.
+    planes: bool
     /// Samples in one encoder frame.
     chunk: i64
     w: i64
@@ -69,7 +88,7 @@ priv enum Stage {
     Measure(Measuring)
     Open
     Wav { total: i64, done: i64 }
-    Mp4(Mp4)
+    Video(Video)
 }
 
 /// While `running`, call `step` often.
@@ -86,11 +105,16 @@ pub struct ExportJob {
     /// What went wrong while rendering, each once, in the order met, and how many more there were.
     pub problems: Vec<ExportProblem> = []
     pub more_problems: i64 = 0
+    /// What the file does not have and why, for the person who asked for it.
+    pub notes: Vec<str> = []
+    /// How the pictures are stored, such as "h264". Empty when the kind of file says it.
+    pub codec: str = ""
     /// The keys and messages of all of them.
     met: std.Map<str, bool> = std.Map.new()
     /// How many exports have been started.
     pub started: u64 = 0
     stage: Stage = .Idle
+    output: Output = Output { kind: .Wav, name: "" }
     evaluator: Option<Evaluator> = .None
     cache: mf.media.MediaCache = mf.media.MediaCache.new(EXPORT_CACHE)
     mixer: Mixer = Mixer.new()
@@ -113,14 +137,20 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.error = ""
     j.problems = []
     j.more_problems = 0
+    j.notes = []
+    j.codec = ""
     j.met = std.Map.new()
     j.started += 1
     j.measured_lufs = std.f64.NAN
     j.applied_gain = 0.0
-    if !is_mp4(j.options.path) && !std.text.lower(j.options.path).ends_with(".wav") {
-        j.end_with("export path must end in .mp4 or .wav")
-        return
+    match try output_of(j.options) {
+        .Ok(out) => { j.output = out }
+        .Err(why) => {
+            j.end_with(why.message)
+            return
+        }
     }
+    j.codec = j.output.codec.clone()
     let e = Evaluator.new()
     e.set_project(p)
     // Script clips count toward the default end.
@@ -129,6 +159,12 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     if j.end_at <= j.start_at {
         e.close()
         j.end_with("nothing to export: the range is empty")
+        return
+    }
+    let wrong = j.look_over(e)
+    if !wrong.is_empty() {
+        e.close()
+        j.end_with(wrong)
         return
     }
     j.stage = if j.options.lufs.is_some() {
@@ -143,20 +179,64 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.evaluator = .Some(e)
 }
 
-priv fn is_mp4(path: str) -> bool { std.text.lower(path).ends_with(".mp4") }
+/// Notes what the file will not have. Returns why it cannot be written at all, or an empty string.
+priv fn ExportJob.look_over(mut j: ExportJob, e: Evaluator) -> str needs { mf.native.Machine } {
+    let o = j.options
+    let back = e.project.settings.background
+    if j.output.kind is .Wav { return "" }
+    if o.alpha && back.a >= 1.0 {
+        return "alpha=true, but the project's background is ${mf.core.format_color(back)}, so nothing would be clear; write mf.project{background = 'none'} in the script, or run settings background=none"
+    }
+    if !o.alpha && back.a < 1.0 { j.notes.push("the project's background is clear, and black shows there; alpha=true keeps it clear in .mov, .webm, .png and .gif") }
+    if j.output.kind is .Movie { return "" }
+    for c in e.project.clips {
+        let .Some(i) = e.project.track_index(c.track) else { continue }
+        if e.project.tracks[i].kind is .Audio && !e.project.tracks[i].muted {
+            j.notes.push("a .${j.output.name} file holds no sound, so it was left out; export a .wav for it")
+            break
+        }
+    }
+    if j.output.kind is .Images {
+        let there = mf.media.numbers_at(o.path)
+        if !there.is_empty() {
+            if !o.overwrite { return "${mf.media.numbered_path(o.path, there[0])} and ${there.len() - 1} more images are there; give another name, or overwrite=true to write over them" }
+            let count = std.num.max(1, ((j.end_at - j.start_at) * j.rate(e)).round().to_i64())
+            if there[there.len() - 1] > count || there[0] < 1 { j.notes.push("images with other numbers than 1 to $count are there from before; remove them, or players take them for part of this") }
+        }
+    }
+    ""
+}
+
+/// Frames a second of the file.
+priv fn ExportJob.rate(j: ExportJob, e: Evaluator) -> f64 {
+    let usual = e.project.settings.fps
+    if j.options.fps > 0.0 { j.options.fps } else if j.output.kind is .Gif { std.f64.min(usual, GIF_FPS) } else { usual }
+}
+
+priv fn Sink.close(s: Sink) needs { mf.native.Av } {
+    match s {
+        .Movie(h) => mf.native.Av.enc_close(h)
+        .Gif(h) => mf.native.Av.gif_close(h)
+        .Images => ()
+    }
+}
 
 /// Ends the job, and removes the partial file when there was an error.
 priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machine } {
     let stage = std.mem.replace(mut j.stage, Stage.Idle)
     let wrote = false
     match stage {
-        .Mp4(m) => {
-            mf.native.Av.mp4_close(m.handle)
+        .Video(m) => {
+            m.sink.close()
             while (try m.ahead.remove(0)).ok() is .Some(f) {
                 let next = f
                 j.renderer.discard(next.frame)
             }
-            wrote = true
+            if m.sink is .Images {
+                if !error.is_empty() { for i in 0..m.index { let _ = try std.sys.Fs.remove(mf.media.numbered_path(j.options.path, i + 1)) } }
+            } else {
+                wrote = true
+            }
         }
         .Wav { total: _, done: _ } => { wrote = true }
         .Measure(m) => { let _ = m.pass.finish() }
@@ -240,13 +320,18 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
             j.fraction = (done + n).to_f64() / total.to_f64()
             return done + n >= total
         }
-        .Mp4(m) => {
+        .Video(m) => {
             let more = try j.video_step(mut e, mut m)
-            let handle = m.handle
-            j.stage = .Mp4(m)
+            let sink = m.sink
+            j.stage = .Video(m)
             if more? { return false }
-            let err = Vec.zeroed_u8(256)
-            if mf.native.Av.mp4_finish(handle, mut err) == 0 { fail ExportError { message: mf.native.from_c(err) } }
+            let err = Vec.zeroed_u8(512)
+            let ok = match sink {
+                .Movie(h) => mf.native.Av.enc_finish(h, mut err)
+                .Gif(h) => mf.native.Av.gif_finish(h, mut err)
+                .Images => 1
+            }
+            if ok == 0 { fail ExportError { message: mf.native.from_c(err) } }
             return true
         }
     }
@@ -259,7 +344,7 @@ priv fn ExportJob.next_pass(mut j: ExportJob, mut e: Evaluator, move m: Measurin
     let gain = m.gain
     let pass = m.pass
     // A video can end up to half a frame later than the range.
-    if number == 0 { pass.go_on(mut e, mut j.cache, 1.0 / e.project.settings.fps) }
+    if number == 0 { pass.go_on(mut e, mut j.cache, 1.0 / j.rate(e)) }
     let mix = pass.take_mix()
     let found = pass.finish()
     if number == 0 {
@@ -286,7 +371,7 @@ priv fn ExportJob.next_pass(mut j: ExportJob, mut e: Evaluator, move m: Measurin
 /// Creates the output file with its headers.
 priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.native.Machine } fails { ExportError } {
     let rate = e.project.settings.sample_rate
-    if !is_mp4(j.options.path) {
+    if j.output.kind is .Wav {
         let total = ((j.end_at - j.start_at) * rate.to_f64()).round().to_i64()
         let bytes = (total * 4).to_u32()
         let head = std.bytes.Bytes.new()
@@ -306,39 +391,62 @@ priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.n
         j.append(head)?
         return .Wav { total: std.num.max(1, total), done: 0 }
     }
-    let w = if j.options.width > 0 { j.options.width } else { e.project.settings.width } / 2 * 2
-    let h = if j.options.height > 0 { j.options.height } else { e.project.settings.height } / 2 * 2
-    let fps = e.project.settings.fps
+    let st = e.project.settings
+    let w = if j.options.width > 0 { j.options.width } else { st.width }
+    let h = if j.options.height > 0 { j.options.height } else { st.height }
+    if j.output.kind is .Gif && j.options.width <= 0 && j.options.height <= 0 {
+        let k = std.f64.min(1.0, GIF_SIDE.to_f64() / std.num.max(w, h).to_f64())
+        w = std.num.max(2, (w.to_f64() * k).round().to_i64())
+        h = std.num.max(2, (h.to_f64() * k).round().to_i64())
+    }
+    let fps = j.rate(e)
+    let m = Video {
+        sink: .Images, fps, planes: false, chunk: 0, w, h, frames: std.num.max(1, ((j.end_at - j.start_at) * fps).round().to_i64()), index: 0, next: 0, ahead: [], audio_done: 0
+    }
     let path = mf.native.c_text(j.options.path)
-    let crf = j.options.crf.to_i32()
-    let bitrate = j.options.audio_bitrate.to_i32()
+    let err = Vec.zeroed_u8(512)
+    if j.output.kind is .Images {
+        let dir = std.path.parent(j.options.path) ?? "."
+        if (try std.sys.Fs.make_dir_all(if dir.is_empty() { "." } else { dir })).err() is .Some(_) { fail ExportError { message: "cannot make the folder $dir" } }
+        return .Video(m)
+    }
+    if j.output.kind is .Gif {
+        if w > 65535 || h > 65535 { fail ExportError { message: "a GIF is at most 65535 pixels wide and high" } }
+        let handle = mf.native.Av.gif_open(path, w.to_i32(), h.to_i32(), fps, if j.options.alpha { 1 } else { 0 }, mut err)
+        if handle == 0 { fail ExportError { message: mf.native.from_c(err) } }
+        m.sink = .Gif(handle)
+        return .Video(m)
+    }
+    m.w = w / 2 * 2
+    m.h = h / 2 * 2
     // Encoders and the GPU both take a while to start.
+    let o = j.options
+    let out = j.output
     let opened: (u64, str) = scope {
-        let task = fork { open_mp4(path, w, h, fps, rate, crf, bitrate) }
+        let task = fork { open_movie(path, out, o, m.w, m.h, fps, rate) }
         j.renderer.prepare()
         task.join_ok()
     }
     let handle = opened.0
     if handle == 0 { fail ExportError { message: opened.1 } }
-    let err = Vec.zeroed_u8(256)
+    m.sink = .Movie(handle)
+    m.planes = mf.native.Av.enc_planes(handle) == 1
     for c in mf.model.chapters_in(e.project, j.start_at, j.end_at) {
-        mf.native.Av.mp4_chapter(handle, (c.start * 1000.0).round().to_i64(), (c.end * 1000.0).round().to_i64(), mf.native.c_text(c.title))
+        mf.native.Av.enc_chapter(handle, (c.start * 1000.0).round().to_i64(), (c.end * 1000.0).round().to_i64(), mf.native.c_text(c.title))
     }
-    let chunk = mf.native.Av.mp4_begin(handle, path, mut err)
-    let m = Mp4 {
-        handle, chunk: chunk.to_i64(), w, h, frames: std.num.max(1, ((j.end_at - j.start_at) * fps).round().to_i64()), index: 0, next: 0, ahead: [], audio_done: 0
-    }
-    if chunk == 0 {
-        j.stage = .Mp4(m)
+    m.chunk = mf.native.Av.enc_begin(handle, path, mut err).to_i64()
+    if m.chunk == 0 {
+        j.stage = .Video(m)
         fail ExportError { message: mf.native.from_c(err) }
     }
-    .Mp4(m)
+    .Video(m)
 }
 
 /// The handle, or 0 and an error message.
-priv fn open_mp4(path: Vec<u8>, w: i64, h: i64, fps: f64, rate: i64, crf: i32, bitrate: i32) -> (u64, str) needs { mf.native.Av } {
-    let err = Vec.zeroed_u8(256)
-    let handle = mf.native.Av.mp4_open(path, w.to_i32(), h.to_i32(), fps, rate.to_i32(), crf, bitrate, mut err)
+priv fn open_movie(path: Vec<u8>, out: Output, o: ExportOptions, w: i64, h: i64, fps: f64, rate: i64) -> (u64, str) needs { mf.native.Av } {
+    let err = Vec.zeroed_u8(512)
+    let alpha: i32 = if o.alpha { 1 } else { 0 }
+    let handle = mf.native.Av.enc_open(path, mf.native.c_text(out.name), mf.native.c_text(out.codec), alpha, w.to_i32(), h.to_i32(), fps, rate.to_i32(), out.crf.to_i32(), o.audio_bitrate.to_i32(), mut err)
     (handle, mf.native.from_c(err))
 }
 
@@ -355,10 +463,10 @@ priv fn append_file(path: str, bytes: std.bytes.Bytes) needs { std.sys.Fs } fail
 }
 
 /// Starts the next frame and mixes the audio that plays until it ends.
-priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs { mf.native.Machine } {
+priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Video) needs { mf.native.Machine } {
     let n = m.next
     m.next += 1
-    let fps = e.project.settings.fps
+    let fps = m.fps
     let rate = e.project.settings.sample_rate.to_f64()
     let moments = std.num.max(1, j.options.motion_blur)
     let from = j.start_at + n.to_f64() / fps
@@ -371,12 +479,12 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs 
     }
     let times: Vec<f64> = []
     for i in 0..moments { times.push(from + open * i.to_f64() / moments.to_f64()) }
-    let frame = j.renderer.begin(mut e, mut j.cache, times, m.w, m.h, true)
+    let frame = j.renderer.begin(mut e, mut j.cache, times, m.w, m.h, m.planes)
     j.note_errors(e, from)
     let total = (m.frames.to_f64() / fps * rate).round().to_i64()
     let until = std.num.min(total, ((n + 1).to_f64() / fps * rate).round().to_i64())
     let audio: Vec<f32> = []
-    while m.audio_done < until {
+    while m.sink is .Movie(_) && m.audio_done < until {
         let len = std.num.min(m.chunk, total - m.audio_done)
         let buf: Vec<f32> = Vec.filled((len * 2).to_u64(), 0.0)
         j.mix(mut e, j.start_at + m.audio_done.to_f64() / rate, mut buf)
@@ -386,30 +494,58 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) needs 
     m.ahead.push(NextFrame { frame, audio })
 }
 
-/// Encodes a frame and its audio. Returns an error message, or an empty string.
-priv fn encode(handle: u64, chunk: i64, index: i64, image: VideoFrame, audio: Vec<f32>) -> str needs { mf.native.Av } {
-    let err = Vec.zeroed_u8(256)
-    if mf.native.Av.mp4_video(handle, image.px, if image.planes { 1 } else { 0 }, index, mut err) == 0 { return mf.native.from_c(err) }
+/// Writes a frame as a PNG file. Without alpha, what is clear is black.
+priv fn write_image(path: str, pixels: Vec<u8>, w: i64, h: i64, alpha: bool) -> str needs { std.sys.Fs } {
+    let px = pixels.clone()
+    if !alpha {
+        let i: u64 = 3
+        while i < px.len() {
+            px[i] = 255
+            i += 4
+        }
+    }
+    let wrote = match try mf.render.encode_png(mf.render.Image { w, h, px }) {
+        .Ok(bytes) => (try std.sys.Fs.write(path, bytes)).err().is_none()
+        .Err(_) => false
+    }
+    if wrote { return "" }
+    let _ = try std.sys.Fs.remove(path)
+    "cannot write $path"
+}
+
+/// Encodes a frame and its audio. `path` is that of an image, and `shape` its size and whether it keeps
+/// its alpha. Returns an error message, or an empty string.
+priv fn encode(sink: Sink, chunk: i64, index: i64, image: VideoFrame, audio: Vec<f32>, path: str, shape: (i64, i64, bool)) -> str needs { mf.native.Av, std.sys.Fs } {
+    let err = Vec.zeroed_u8(512)
+    let handle: u64 = 0
+    match sink {
+        .Images => return write_image(path, image.px, shape.0, shape.1, shape.2)
+        .Gif(h) => return if mf.native.Av.gif_frame(h, image.px, mut err) == 0 { mf.native.from_c(err) } else { "" }
+        .Movie(h) => { handle = h }
+    }
+    if mf.native.Av.enc_video(handle, image.px, if image.planes { 1 } else { 0 }, index, mut err) == 0 { return mf.native.from_c(err) }
     let at: u64 = 0
     while at < audio.len() {
         let to = std.num.min(audio.len(), at + chunk.to_u64() * 2)
-        if mf.native.Av.mp4_audio(handle, audio[at..to], mut err) == 0 { return mf.native.from_c(err) }
+        if mf.native.Av.enc_audio(handle, audio[at..to], mut err) == 0 { return mf.native.from_c(err) }
         at = to
     }
     ""
 }
 
 /// Encodes one frame while later ones render. Returns whether more remain.
-priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Mp4) -> bool needs { mf.native.Machine } fails { ExportError } {
+priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -> bool needs { mf.native.Machine } fails { ExportError } {
     if m.ahead.is_empty() { j.produce(mut e, mut m) }
     let .Ok(now) = try m.ahead.remove(0) else { return false }
     let index = m.index
-    let handle = m.handle
+    let sink = m.sink
     let chunk = m.chunk
+    let path = if sink is .Images { mf.media.numbered_path(j.options.path, index + 1) } else { "" }
+    let shape = (m.w, m.h, j.options.alpha)
     let audio = now.audio
     let image = j.renderer.finish_video(mut e, mut j.cache, now.frame)
     let error: str = scope {
-        let task = fork { encode(handle, chunk, index, image, audio) }
+        let task = fork { encode(sink, chunk, index, image, audio, path, shape) }
         while m.next < m.frames && m.ahead.len() < AHEAD { j.produce(mut e, mut m) }
         task.join_ok()
     }

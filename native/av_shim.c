@@ -8,6 +8,7 @@
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavformat/avformat.h>
+#include <libavutil/audio_fifo.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
@@ -429,6 +430,12 @@ int32_t mf_adec_take(AudioDec *d, float *dst, size_t samples) {
 
 // ---- Encoding ----
 
+int32_t mf_straight(const uint8_t *src, size_t size, uint8_t *dst, size_t room, int32_t w, int32_t h);
+void mf_whole_alpha(uint8_t *px, size_t size);
+
+// What an encoder gets of a frame's alpha.
+enum { OPAQUE, STRAIGHT, PREMULTIPLIED };
+
 typedef struct {
     AVFormatContext *oc;
     AVCodecContext *venc, *aenc;
@@ -436,13 +443,20 @@ typedef struct {
     AVFrame *vframe, *aframe, *rgba;
     AVPacket *pkt;
     struct SwsContext *sws;
-    int opened;
+    // For an encoder that does not take the project's sample rate.
+    SwrContext *swr;
+    AVAudioFifo *fifo;
+    uint8_t *px; // the frame as the encoder wants its alpha
+    int alpha, opened;
     int64_t audio_pts;
-} Mp4;
+} Encoder;
 
-void mf_mp4_close(Mp4 *m) {
+void mf_enc_close(Encoder *m) {
     if (!m) return;
     sws_freeContext(m->sws);
+    swr_free(&m->swr);
+    if (m->fifo) av_audio_fifo_free(m->fifo);
+    av_free(m->px);
     av_frame_free(&m->rgba);
     av_frame_free(&m->vframe);
     av_frame_free(&m->aframe);
@@ -456,32 +470,83 @@ void mf_mp4_close(Mp4 *m) {
     av_free(m);
 }
 
-static int open_video(Mp4 *m, const AVCodec *vc, int w, int h, AVRational rate, int crf) {
+// An encoder for a kind of video, with the pixels it gets.
+typedef struct {
+    const char *codec, *name;
+    int alpha;
+    enum AVPixelFormat pixels;
+} VideoChoice;
+
+// In the order they are tried. The media engine is about twice as fast as x264, so it comes first.
+static const VideoChoice video_choices[] = {
+    {"h264", "h264_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"h264", "libx264", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"h264", "h264", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"h264", "mpeg4", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"hevc", "hevc_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"hevc", "libx265", OPAQUE, AV_PIX_FMT_YUV420P},
+    // VideoToolbox takes HEVC's colors as premultiplied, and says so in the file.
+    {"hevc", "hevc_videotoolbox", PREMULTIPLIED, AV_PIX_FMT_AYUV},
+    {"prores", "prores_videotoolbox", OPAQUE, AV_PIX_FMT_P210LE},
+    {"prores", "prores_ks", OPAQUE, AV_PIX_FMT_YUV422P10LE},
+    {"prores4444", "prores_videotoolbox", OPAQUE, AV_PIX_FMT_P416LE},
+    {"prores4444", "prores_ks", OPAQUE, AV_PIX_FMT_YUV444P10LE},
+    {"prores4444", "prores_videotoolbox", STRAIGHT, AV_PIX_FMT_AYUV64LE},
+    {"prores4444", "prores_ks", STRAIGHT, AV_PIX_FMT_YUVA444P10LE},
+    {"vp9", "libvpx-vp9", OPAQUE, AV_PIX_FMT_YUV420P},
+    {"vp9", "libvpx-vp9", STRAIGHT, AV_PIX_FMT_YUVA420P},
+};
+
+static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, int w, int h, AVRational rate, int crf) {
     AVCodecContext *c = m->venc = avcodec_alloc_context3(vc);
     c->width = w;
     c->height = h;
     c->time_base = av_inv_q(rate);
     c->framerate = rate;
-    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    c->pix_fmt = choice->pixels;
     c->gop_size = FFMAX(1, (int)(av_q2d(rate) * 2));
     c->color_range = AVCOL_RANGE_MPEG;
     c->colorspace = AVCOL_SPC_BT709;
     c->color_primaries = AVCOL_PRI_BT709;
     c->color_trc = AVCOL_TRC_BT709;
-    if (!strcmp(vc->name, "libx264")) {
+    if (!strcmp(vc->name, "libx264") || !strcmp(vc->name, "libx265")) {
         c->max_b_frames = 2;
         av_opt_set(c->priv_data, "preset", "medium", 0);
-        av_opt_set_int(c->priv_data, "crf", crf, 0);
-    } else if (!strcmp(vc->name, "h264_videotoolbox")) {
+        av_opt_set_double(c->priv_data, "crf", crf, 0);
+        if (!strcmp(vc->name, "libx265")) av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
+    } else if (!strcmp(vc->name, "h264_videotoolbox") || !strcmp(vc->name, "hevc_videotoolbox")) {
         // Its B-frames come out with DTS after PTS, which the mp4 muxer rejects. Constant quality
         // 116 - 2 * crf matches x264's PSNR at CRF 18.
         c->max_b_frames = 0;
         c->flags |= AV_CODEC_FLAG_QSCALE;
         c->global_quality = av_clip(116 - 2 * crf, 1, 100) * FF_QP2LAMBDA;
+        // As good as the picture gets: edges of text live in the alpha.
+        if (choice->alpha) av_opt_set_double(c->priv_data, "alpha_quality", 1, 0);
+    } else if (!strcmp(vc->name, "prores_videotoolbox") || !strcmp(vc->name, "prores_ks")) {
+        int full = !strcmp(choice->codec, "prores4444");
+        av_opt_set(c->priv_data, "profile", full ? "4444" : "hq", 0);
+        if (!strcmp(vc->name, "prores_videotoolbox")) av_opt_set_int(c->priv_data, "allow_sw", 1, 0);
+        // Players and editors know files by who made them, and some take only Apple's.
+        else av_opt_set(c->priv_data, "vendor", "apl0", 0);
+        c->gop_size = 1;
+        c->max_b_frames = 0;
+    } else if (!strcmp(vc->name, "libvpx-vp9")) {
+        c->bit_rate = 0;
+        av_opt_set_int(c->priv_data, "crf", crf, 0);
+        av_opt_set(c->priv_data, "deadline", "good", 0);
+        av_opt_set_int(c->priv_data, "cpu-used", 3, 0);
+        av_opt_set_int(c->priv_data, "row-mt", 1, 0);
+        int tiles = 0;
+        while (tiles < 4 && w >> (tiles + 1) >= 256) ++tiles;
+        av_opt_set_int(c->priv_data, "tile-columns", tiles, 0);
+        // An altered reference frame is hidden, and the alpha next to it would be of another frame.
+        if (choice->alpha) av_opt_set_int(c->priv_data, "auto-alt-ref", 0, 0);
+        c->gop_size = FFMAX(1, (int)(av_q2d(rate) * 4));
     } else {
         c->max_b_frames = 2;
         c->bit_rate = (int64_t)((double)w * h * av_q2d(rate) * 0.15);
     }
+    if (c->codec_id == AV_CODEC_ID_HEVC) c->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players take no other
     if (m->oc->oformat->flags & AVFMT_GLOBALHEADER) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     if (avcodec_open2(c, vc, NULL) >= 0) return 1;
     avcodec_free_context(&m->venc);
@@ -495,50 +560,88 @@ static int supports(const enum AVSampleFormat *f, int count, enum AVSampleFormat
     return 0;
 }
 
-static int open_audio(Mp4 *m, const AVCodec *ac, int rate, int bitrate) {
+static int open_audio(Encoder *m, const AVCodec *ac, int rate, int bitrate) {
     AVCodecContext *c = m->aenc = avcodec_alloc_context3(ac);
-    const void *formats = NULL;
+    const void *found = NULL;
     int count = 0;
-    avcodec_get_supported_config(c, ac, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, &formats, &count);
-    c->sample_fmt = supports(formats, count, AV_SAMPLE_FMT_FLTP) ? AV_SAMPLE_FMT_FLTP : AV_SAMPLE_FMT_S16;
-    c->sample_rate = rate;
+    avcodec_get_supported_config(c, ac, AV_CODEC_CONFIG_SAMPLE_FORMAT, 0, &found, &count);
+    const enum AVSampleFormat formats[] = {AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_S32, AV_SAMPLE_FMT_S16};
+    int f = 0;
+    while (f < 3 && !supports(found, count, formats[f])) ++f;
+    c->sample_fmt = formats[f];
+    // Opus has a few rates of its own.
+    c->sample_rate = ac->id == AV_CODEC_ID_OPUS ? 48000 : rate;
     c->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_STEREO;
-    c->bit_rate = bitrate;
-    c->time_base = (AVRational){1, rate};
+    if (ac->id != AV_CODEC_ID_PCM_S24LE) c->bit_rate = bitrate;
+    c->time_base = (AVRational){1, c->sample_rate};
+    // FFmpeg's own Opus encoder calls itself experimental.
+    if (ac->capabilities & AV_CODEC_CAP_EXPERIMENTAL) c->strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
     if (m->oc->oformat->flags & AVFMT_GLOBALHEADER) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (supports(formats, count, c->sample_fmt) && avcodec_open2(c, ac, NULL) >= 0) return 1;
+    if (supports(found, count, c->sample_fmt) && avcodec_open2(c, ac, NULL) >= 0) {
+        if (c->sample_rate == rate) return 1;
+        swr_alloc_set_opts2(&m->swr, &c->ch_layout, c->sample_fmt, c->sample_rate, &c->ch_layout, AV_SAMPLE_FMT_FLT, rate, 0, NULL);
+        m->fifo = av_audio_fifo_alloc(c->sample_fmt, 2, 1);
+        if (m->swr && m->fifo && swr_init(m->swr) >= 0) return 1;
+        swr_free(&m->swr);
+        if (m->fifo) av_audio_fifo_free(m->fifo), m->fifo = NULL;
+    }
     avcodec_free_context(&m->aenc);
     return 0;
 }
 
-Mp4 *mf_mp4_open(const char *path, int32_t w, int32_t h, double fps, int32_t rate, int32_t crf, int32_t bitrate, char *err, size_t n) {
-    Mp4 *m = av_mallocz(sizeof *m);
+// Says why no encoder opened: which ones this FFmpeg lacks, and which would not start.
+static void no_encoder(char *err, size_t n, const char *what, const char *missing, const char *refused) {
+    if (*refused) snprintf(err, n, "cannot start an encoder for %s at this size: %s refused", what, refused);
+    else snprintf(err, n, "cannot write %s: this FFmpeg was built without %s; install one that has it", what, missing);
+}
+
+static void add_name(char *list, size_t n, const char *name) {
+    size_t at = strlen(list);
+    snprintf(list + at, n - at, "%s%s", at ? " and " : "", name);
+}
+
+// `muxer` is mp4, mov or webm, and `codec` h264, hevc, prores, prores4444 or vp9.
+Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int32_t alpha, int32_t w, int32_t h, double fps, int32_t rate, int32_t crf, int32_t bitrate, char *err, size_t n) {
+    Encoder *m = av_mallocz(sizeof *m);
+    char missing[128] = "", refused[128] = "";
     av_log_set_level(AV_LOG_ERROR);
-    int rc = avformat_alloc_output_context2(&m->oc, NULL, "mp4", path);
+    int rc = avformat_alloc_output_context2(&m->oc, NULL, muxer, path);
     if (rc < 0 || !m->oc) {
-        set_err(err, n, "cannot create mp4 container", "", rc);
+        snprintf(err, n, "cannot write .%s: this FFmpeg was built without the %s muxer; install one that has it", muxer, muxer);
         goto fail;
     }
     m->pkt = av_packet_alloc();
     AVRational r = av_d2q(fps, 100000);
-    // The media engine is about twice as fast as x264 here, so try it first.
-    const AVCodec *video[] = {avcodec_find_encoder_by_name("h264_videotoolbox"), avcodec_find_encoder_by_name("libx264"),
-                              avcodec_find_encoder(AV_CODEC_ID_H264), avcodec_find_encoder(AV_CODEC_ID_MPEG4)};
-    for (int i = 0; i < 4 && !m->venc; ++i)
-        if (video[i]) open_video(m, video[i], w, h, r, crf);
+    for (size_t i = 0; i < sizeof video_choices / sizeof *video_choices && !m->venc; ++i) {
+        const VideoChoice *choice = &video_choices[i];
+        if (strcmp(choice->codec, codec) || !choice->alpha != !alpha) continue;
+        const AVCodec *vc = avcodec_find_encoder_by_name(choice->name);
+        // "h264" stands for any other that there is.
+        if (!vc && !strcmp(choice->name, "h264")) vc = avcodec_find_encoder(AV_CODEC_ID_H264);
+        if (vc && open_video(m, choice, vc, w, h, r, crf)) m->alpha = choice->alpha;
+        else if (vc) add_name(refused, sizeof refused, vc->name);
+        else add_name(missing, sizeof missing, choice->name);
+    }
     if (!m->venc) {
-        set_err(err, n, "cannot open an H.264 or MPEG-4 encoder", "", 0);
+        const char *what = !strcmp(codec, "h264") ? "H.264" : !strcmp(codec, "vp9") ? "VP9" : strcmp(codec, "hevc") ? "ProRes" : alpha ? "HEVC with alpha" : "HEVC";
+        no_encoder(err, n, what, missing, refused);
         goto fail;
     }
     m->vst = avformat_new_stream(m->oc, NULL);
     avcodec_parameters_from_context(m->vst->codecpar, m->venc);
     m->vst->time_base = m->venc->time_base;
     m->vst->avg_frame_rate = r;
-    const AVCodec *audio[] = {avcodec_find_encoder_by_name("aac_at"), avcodec_find_encoder(AV_CODEC_ID_AAC)};
-    for (int i = 0; i < 2 && !m->aenc; ++i)
-        if (audio[i]) open_audio(m, audio[i], rate, bitrate);
+    const char *aac[] = {"aac_at", "aac"}, *opus[] = {"libopus", "opus"}, *pcm[] = {"pcm_s24le", "pcm_s24le"};
+    int webm = !strcmp(muxer, "webm"), uncompressed = !strncmp(codec, "prores", 6);
+    const char **audio = webm ? opus : uncompressed ? pcm : aac;
+    missing[0] = refused[0] = 0;
+    for (int i = 0; i < 2 && !m->aenc; ++i) {
+        const AVCodec *ac = avcodec_find_encoder_by_name(audio[i]);
+        if (ac && !open_audio(m, ac, rate, bitrate)) add_name(refused, sizeof refused, audio[i]);
+        else if (!ac) add_name(missing, sizeof missing, audio[i]);
+    }
     if (!m->aenc) {
-        set_err(err, n, "cannot open an AAC encoder", "", 0);
+        no_encoder(err, n, webm ? "Opus sound" : uncompressed ? "PCM sound" : "AAC sound", missing, refused);
         goto fail;
     }
     m->ast = avformat_new_stream(m->oc, NULL);
@@ -546,12 +649,12 @@ Mp4 *mf_mp4_open(const char *path, int32_t w, int32_t h, double fps, int32_t rat
     m->ast->time_base = m->aenc->time_base;
     return m;
 fail:
-    mf_mp4_close(m);
+    mf_enc_close(m);
     return NULL;
 }
 
-// Adds a chapter; times are in milliseconds. Call before mf_mp4_begin.
-void mf_mp4_chapter(Mp4 *m, int64_t start, int64_t end, const char *title) {
+// Adds a chapter; times are in milliseconds. Call before mf_enc_begin.
+void mf_enc_chapter(Encoder *m, int64_t start, int64_t end, const char *title) {
     AVChapter *ch = av_mallocz(sizeof *ch);
     int count = (int)m->oc->nb_chapters;
     ch->id = count + 1;
@@ -563,8 +666,8 @@ void mf_mp4_chapter(Mp4 *m, int64_t start, int64_t end, const char *title) {
     m->oc->nb_chapters = (unsigned)count;
 }
 
-// Writes the header. Returns the encoder's audio frame size, or 0 on failure.
-int32_t mf_mp4_begin(Mp4 *m, const char *path, char *err, size_t n) {
+// Writes the header. Returns how many samples a call to mf_enc_audio takes, or 0 on failure.
+int32_t mf_enc_begin(Encoder *m, const char *path, char *err, size_t n) {
     int rc = avio_open(&m->oc->pb, path, AVIO_FLAG_WRITE);
     if (rc < 0) {
         set_err(err, n, "cannot write ", path, rc);
@@ -572,13 +675,14 @@ int32_t mf_mp4_begin(Mp4 *m, const char *path, char *err, size_t n) {
     }
     m->opened = 1;
     if ((rc = avformat_write_header(m->oc, NULL)) < 0) {
-        set_err(err, n, "cannot write mp4 header", "", rc);
+        set_err(err, n, "cannot write the header of ", path, rc);
         return 0;
     }
     int size = m->aenc->frame_size > 0 ? m->aenc->frame_size : 1024;
     AVFrame *v = m->vframe = av_frame_alloc(), *a = m->aframe = av_frame_alloc(), *s = m->rgba = av_frame_alloc();
     m->sws = sws_alloc_context();
-    if (!v || !a || !s || !m->sws) {
+    if (m->alpha) m->px = av_malloc((size_t)m->venc->width * m->venc->height * 4);
+    if (!v || !a || !s || !m->sws || (m->alpha && !m->px)) {
         set_err(err, n, "cannot allocate the color converter", "", 0);
         return 0;
     }
@@ -590,7 +694,7 @@ int32_t mf_mp4_begin(Mp4 *m, const char *path, char *err, size_t n) {
     v->color_range = AVCOL_RANGE_MPEG;
     v->color_primaries = s->color_primaries = AVCOL_PRI_BT709;
     v->color_trc = s->color_trc = AVCOL_TRC_BT709;
-    s->format = AV_PIX_FMT_RGBA;
+    s->format = m->alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB0;
     s->colorspace = AVCOL_SPC_RGB;
     s->color_range = AVCOL_RANGE_JPEG;
     m->sws->flags = SWS_BICUBIC;
@@ -603,7 +707,7 @@ int32_t mf_mp4_begin(Mp4 *m, const char *path, char *err, size_t n) {
     return size;
 }
 
-static int send_frame(Mp4 *m, AVCodecContext *enc, AVStream *st, AVFrame *frame, char *err, size_t n) {
+static int send_frame(Encoder *m, AVCodecContext *enc, AVStream *st, AVFrame *frame, char *err, size_t n) {
     int rc = avcodec_send_frame(enc, frame);
     if (rc < 0 && rc != AVERROR_EOF) {
         set_err(err, n, "encode failed", "", rc);
@@ -625,8 +729,11 @@ static int send_frame(Mp4 *m, AVCodecContext *enc, AVStream *st, AVFrame *frame,
     }
 }
 
-// `px` holds the Y, U and V planes one after the other when `planes` is not 0, else RGBA.
-int32_t mf_mp4_video(Mp4 *m, const uint8_t *px, size_t size, int32_t planes, int64_t index, char *err, size_t n) {
+// Whether frames can come as the Y, U and V planes that the GPU makes.
+int32_t mf_enc_planes(Encoder *m) { return m->venc->pix_fmt == AV_PIX_FMT_YUV420P; }
+
+// `px` holds the Y, U and V planes one after the other when `planes` is not 0, else premultiplied RGBA.
+int32_t mf_enc_video(Encoder *m, const uint8_t *px, size_t size, int32_t planes, int64_t index, char *err, size_t n) {
     size_t w = (size_t)m->rgba->width, h = (size_t)m->rgba->height;
     if (size < (planes ? w * h * 3 / 2 : w * h * 4)) {
         set_err(err, n, "the frame is too small", "", 0);
@@ -638,9 +745,15 @@ int32_t mf_mp4_video(Mp4 *m, const uint8_t *px, size_t size, int32_t planes, int
         const int rows[4] = {(int)w, (int)w / 2, (int)w / 2};
         av_image_copy(m->vframe->data, m->vframe->linesize, from, rows, AV_PIX_FMT_YUV420P, (int)w, (int)h);
     } else if (rc >= 0) {
-        m->rgba->data[0] = (uint8_t *)px;
+        if (m->alpha == STRAIGHT) {
+            if (!mf_straight(px, size, m->px, w * h * 4, (int)w, (int)h)) rc = AVERROR(ENOMEM);
+        } else if (m->alpha) {
+            memcpy(m->px, px, w * h * 4);
+            mf_whole_alpha(m->px, w * h * 4);
+        }
+        m->rgba->data[0] = m->alpha ? m->px : (uint8_t *)px;
         m->rgba->linesize[0] = (int)w * 4;
-        rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
+        if (rc >= 0) rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
     }
     if (rc < 0) {
         set_err(err, n, "cannot convert frame colors", "", rc);
@@ -650,14 +763,47 @@ int32_t mf_mp4_video(Mp4 *m, const uint8_t *px, size_t size, int32_t planes, int
     return send_frame(m, m->venc, m->vst, m->vframe, err, n);
 }
 
+// Sends what the resampler has made in whole frames, and at the end the rest.
+static int send_resampled(Encoder *m, int last, char *err, size_t n) {
+    int size = m->aenc->frame_size > 0 ? m->aenc->frame_size : 1024;
+    while (av_audio_fifo_size(m->fifo) >= (last ? 1 : size)) {
+        av_frame_make_writable(m->aframe);
+        m->aframe->nb_samples = av_audio_fifo_read(m->fifo, (void **)m->aframe->data, size);
+        m->aframe->pts = m->audio_pts;
+        m->audio_pts += m->aframe->nb_samples;
+        if (!send_frame(m, m->aenc, m->ast, m->aframe, err, n)) return 0;
+    }
+    return 1;
+}
+
+static int resample(Encoder *m, const float *stereo, int frames, char *err, size_t n) {
+    int room = swr_get_out_samples(m->swr, frames);
+    uint8_t *out[2] = {NULL};
+    if (room <= 0) return 1;
+    int rc = av_samples_alloc(out, NULL, 2, room, m->aenc->sample_fmt, 0);
+    if (rc >= 0) rc = swr_convert(m->swr, out, room, stereo ? (const uint8_t *[]){(const uint8_t *)stereo} : NULL, frames);
+    if (rc > 0) rc = av_audio_fifo_write(m->fifo, (void **)out, rc);
+    av_freep(&out[0]);
+    if (rc >= 0) return 1;
+    set_err(err, n, "cannot resample the sound", "", rc);
+    return 0;
+}
+
 // At most one encoder frame of interleaved stereo.
-int32_t mf_mp4_audio(Mp4 *m, const float *stereo, size_t samples, char *err, size_t n) {
+int32_t mf_enc_audio(Encoder *m, const float *stereo, size_t samples, char *err, size_t n) {
     int frames = (int)(samples / 2);
+    if (m->swr) return resample(m, stereo, frames, err, n) && send_resampled(m, 0, err, n);
     av_frame_make_writable(m->aframe);
     m->aframe->nb_samples = frames;
     if (m->aenc->sample_fmt == AV_SAMPLE_FMT_S16) {
         int16_t *out = (int16_t *)m->aframe->data[0];
         for (int i = 0; i < frames * 2; ++i) out[i] = (int16_t)lrintf(av_clipf(stereo[i], -1, 1) * 32767);
+    } else if (m->aenc->sample_fmt == AV_SAMPLE_FMT_S32) {
+        // 24 bits, in the upper part.
+        int32_t *out = (int32_t *)m->aframe->data[0];
+        for (int i = 0; i < frames * 2; ++i) out[i] = (int32_t)lrint(av_clipd(stereo[i], -1, 1) * 8388607) * 256;
+    } else if (m->aenc->sample_fmt == AV_SAMPLE_FMT_FLT) {
+        memcpy(m->aframe->data[0], stereo, (size_t)frames * 2 * sizeof(float));
     } else {
         float *l = (float *)m->aframe->data[0], *r = (float *)m->aframe->data[1];
         for (int i = 0; i < frames; ++i) l[i] = stereo[i * 2], r[i] = stereo[i * 2 + 1];
@@ -667,10 +813,11 @@ int32_t mf_mp4_audio(Mp4 *m, const float *stereo, size_t samples, char *err, siz
     return send_frame(m, m->aenc, m->ast, m->aframe, err, n);
 }
 
-int32_t mf_mp4_finish(Mp4 *m, char *err, size_t n) {
+int32_t mf_enc_finish(Encoder *m, char *err, size_t n) {
+    if (m->swr && !(resample(m, NULL, 0, err, n) && send_resampled(m, 1, err, n))) return 0;
     if (!send_frame(m, m->venc, m->vst, NULL, err, n) || !send_frame(m, m->aenc, m->ast, NULL, err, n)) return 0;
     int rc = av_write_trailer(m->oc);
-    if (rc < 0) set_err(err, n, "cannot finish mp4", "", rc);
+    if (rc < 0) set_err(err, n, "cannot finish the file", "", rc);
     return rc >= 0;
 }
 

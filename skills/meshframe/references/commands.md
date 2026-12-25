@@ -132,7 +132,7 @@ argument with its type and description. Add `--json` for the same as JSON.
    the clip it concerns, and a message: script errors and errors at any
    sampled time (`script`, `expression`), gaps with no video, clips past the
    end of their media, missing and unused media, clips hidden under an opaque
-   full-frame clip, black frames, text off the frame or close to its edge,
+   full-frame clip, black frames (empty ones without a background), text off the frame or close to its edge,
    overlapping text, clipping, and loudness or true peak off target
    (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
    and at clip edges. Fix errors; judge warnings against what the user asked
@@ -209,7 +209,7 @@ from the same specs the commands use, so read it instead of guessing names.
   place clips and keys at `@name` and read `marker.NAME` in expressions and
   the script. Moving a marker updates everything that reads it through
   `marker.NAME`; clips placed with `@name` keep their time. A marker with a
-  `title` starts a chapter: MP4 exports carry the chapters, and `chapters`
+  `title` starts a chapter: exports as `.mp4`, `.mov` and `.webm` carry the chapters, and `chapters`
   lists them as YouTube description lines.
 - **Eases** shape keyframe segments and transition curves. A key's ease
   shapes the segment that starts at that key.
@@ -234,7 +234,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [crf] [wait] [lufs] [peak] [motionBlur] [shutter]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -256,15 +256,15 @@ Notes:
   `clip.add solid V1 intro.end 3 bg`.
 - `transition.curve` takes an ease name or a JSON key list such as
   `'[{"t":0,"v":0},{"t":1,"v":1,"interp":"linear"}]'`.
-- `export` writes MP4 (H.264 and AAC) or, for a `.wav` path, audio only. It
-  runs in the background. Use `wait=true` to reply when it finishes, or poll
+- `export` writes the kind of file that the path ends in; see
+  [What export writes](#what-export-writes). It runs in the background. Use `wait=true` to reply when it finishes, or poll
   `export.status`. `problems` in the reply lists what went wrong on the way,
   each once with the `time` it was first met: a file that cannot be drawn or
   played, a drawing function that failed, a denoise model that is missing.
-  The file is written all the same, without those parts. `crf` is 0 to 51, and lower means higher quality. On macOS
+  The file is written all the same, without those parts. `crf` is 0 to 51 (0 to 63 for `.webm`), and lower means higher quality. On macOS
   it sets VideoToolbox's constant quality, so the default of 18 gives files
   about 1.5 times as large as x264 would at the same quality. Titled markers
-  in the exported range become MP4 chapters. `width=1280` alone keeps
+  in the exported range become chapters of `.mp4`, `.mov` and `.webm`. `width=1280` alone keeps
   the video's shape and makes a quick preview. `motionBlur=16` averages 16
   moments within half of each frame, as a camera would, and takes a few times
   as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes,
@@ -296,6 +296,40 @@ Notes:
   it replies with `timedOut: true`. Use it to see what another
   client changes: read `revision` from `status`, then call `wait` in a loop with the
   last reply's `revision`.
+
+## What export writes
+
+| Path | Pictures | Sound | `codec=` | `alpha=true` |
+| --- | --- | --- | --- | --- |
+| `out.mp4` | H.264 | AAC | `h264`, `hevc` | no |
+| `out.mov` | ProRes 422 HQ | PCM, 24 bits | `prores`, `prores4444`, `hevc`, `h264` | ProRes 4444, or `codec=hevc` |
+| `out.webm` | VP9 | Opus | | yes |
+| `'frames/%04d.png'` | One PNG per frame, from 1 | none | | yes |
+| `out.gif` | GIF that loops | none | | yes, but each pixel is there or not |
+| `out.wav` | none | PCM, 16 bits | | |
+
+```sh
+meshframe-cli --project lower.mfproj export lower.mov alpha=true wait=true          # for editors
+meshframe-cli --project lower.mfproj export lower.webm alpha=true wait=true         # for browsers
+meshframe-cli --project lower.mfproj export 'frames/%04d.png' alpha=true wait=true
+meshframe-cli --project lower.mfproj export lower.gif width=480 fps=12 wait=true
+```
+
+- `alpha=true` needs a project without a background: `mf.project{background = 'none'}`, or
+  `settings background=none`. Without `alpha=true` such a project exports over black.
+- ProRes 4444, VP9 and PNG hold straight alpha, which is what editors, browsers and FFmpeg
+  expect. HEVC holds premultiplied alpha and says so: Apple's programs read it right. In
+  FFmpeg put `format=rgba,unpremultiply=inplace=1` before `overlay`.
+- FFmpeg shows the alpha of a `.webm` only with `-c:v libvpx-vp9` before `-i`.
+- ProRes has one quality, so it takes no `crf`, and its files are large: about 10 MB a second at 720p.
+  For HEVC with `codec=hevc`, players from Apple and most new ones work.
+- A GIF is at most 640 pixels on its longer side and 15 frames a second unless `width=`, `height=` or `fps=`
+  say otherwise. Flat colors and few seconds keep it small. Frames that show the same picture
+  become one longer frame.
+- Numbered images are not written over: give another name, or `overwrite=true`. The folder is made.
+- `fps=` sets the rate of any video or GIF, by default the project's.
+- An option that does not go with the kind of file is an error, such as `lufs` for a GIF. `notes` in the
+  reply says what the file does not have, such as sound in a GIF.
 
 ## Example: a short title sequence
 

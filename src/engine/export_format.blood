@@ -1,0 +1,98 @@
+/// What an export writes, by the end of its path: containers, codecs, and which options go with them.
+namespace mf.engine
+
+@derive(Copy, Eq)
+enum OutputKind {
+    /// Sound alone.
+    Wav
+    /// A container of FFmpeg's, with picture and sound.
+    Movie
+    /// Numbered PNG files.
+    Images
+    Gif
+}
+
+priv struct Container {
+    ext: str
+    kind: OutputKind
+    /// Each with whether it can hold alpha. The first is the usual one, and the first that can is with alpha.
+    codecs: Vec<(str, bool)>
+}
+
+priv fn containers() -> Vec<Container> {
+    [
+        Container { ext: ".mp4", kind: .Movie, codecs: [("h264", false), ("hevc", false)] },
+        Container { ext: ".mov", kind: .Movie, codecs: [("prores", false), ("prores4444", true), ("hevc", true), ("h264", false)] },
+        Container { ext: ".webm", kind: .Movie, codecs: [("vp9", true)] },
+        Container { ext: ".png", kind: .Images, codecs: [] },
+        Container { ext: ".gif", kind: .Gif, codecs: [] },
+        Container { ext: ".wav", kind: .Wav, codecs: [] },
+    ]
+}
+
+/// What an export's options come to.
+struct Output {
+    kind: OutputKind
+    /// The container without its dot.
+    name: str
+    codec: str = ""
+    crf: i64 = 0
+}
+
+/// Frames a second and the longer side of a GIF that does not say.
+const GIF_FPS: f64 = 15.0
+const GIF_SIDE: i64 = 640
+/// Browsers slow down GIFs with frames shorter than 2 hundredths of a second.
+priv const GIF_MOST_FPS: f64 = 50.0
+
+priv const ALPHA_HELP: str = "for transparency write .mov (ProRes 4444), .webm (VP9), numbered .png or .gif"
+
+/// Reads the options that depend on the kind of file. Fails when one does not go with it.
+fn output_of(o: ExportOptions) -> Output fails { ExportError } {
+    let path = std.text.lower(o.path)
+    let found: Option<Container> = .None
+    for c in containers() { if path.ends_with(c.ext) { found = .Some(c.clone()) } }
+    let .Some(c) = found else { fail ExportError { message: "export path must end in .mp4, .mov, .webm, .gif, .wav, or .png with a number such as %04d in the name" } }
+    let ext = c.ext
+    let out = Output { kind: c.kind, name: ext[1..].clone() }
+    let lost: Vec<str> = []
+    if c.kind is .Wav {
+        if o.width > 0 { lost.push("width") }
+        if o.height > 0 { lost.push("height") }
+        if o.fps > 0.0 { lost.push("fps") }
+        if o.motion_blur > 1 { lost.push("motionBlur") }
+        if o.alpha { lost.push("alpha") }
+    }
+    if c.codecs.is_empty() && !o.codec.is_empty() { lost.push("codec") }
+    if c.codecs.is_empty() && o.crf >= 0 { lost.push("crf") }
+    if (c.kind is .Images || c.kind is .Gif) && o.lufs.is_some() { lost.push("lufs") }
+    if !lost.is_empty() {
+        let why = if c.kind is .Wav { "holds only sound" } else if lost.contains("lufs") { "holds no sound" } else { "has one way to store pictures" }
+        fail ExportError { message: "a $ext file $why; leave out ${std.text.join(lost, ", ")}" }
+    }
+    if c.kind is .Images && !mf.media.is_sequence(o.path) {
+        fail ExportError { message: "a .png path needs a number for the frames in its name, such as frames/%04d.png; for one picture use the frame command" }
+    }
+    if c.kind is .Gif && o.fps > GIF_MOST_FPS { fail ExportError { message: "a .gif shows at most ${GIF_MOST_FPS.to_i64()} frames a second; give a lower fps" } }
+    if c.codecs.is_empty() { return out }
+    if o.alpha {
+        let can = false
+        for k in c.codecs { can = can || k.1 }
+        if !can { fail ExportError { message: "a $ext file holds no transparency; $ALPHA_HELP, or leave out alpha" } }
+    }
+    let known = false
+    for k in c.codecs {
+        let wanted = if o.codec.is_empty() { !o.alpha || k.1 } else { k.0 == o.codec }
+        if known || !wanted { continue }
+        if o.alpha && !k.1 { fail ExportError { message: "codec=${k.0} holds no transparency; for that a $ext file takes ${std.text.join([x.0.clone() for x in c.codecs if x.1], ", ")}" } }
+        out.codec = k.0.clone()
+        known = true
+    }
+    if !known { fail ExportError { message: "a $ext file has no codec '${o.codec}'; use one of ${std.text.join([x.0.clone() for x in c.codecs], ", ")}" } }
+    // VP9 counts quality in steps of its own.
+    let most: i64 = if out.codec == "vp9" { 63 } else { 51 }
+    out.crf = if o.crf >= 0 { o.crf } else if out.codec == "vp9" { 24 } else { 18 }
+    if out.codec.starts_with("prores") && o.crf >= 0 { fail ExportError { message: "ProRes has one quality; leave out crf, or give codec=hevc or codec=h264" } }
+    if out.crf > most { fail ExportError { message: "crf is from 0, the best, to $most for ${out.codec}" } }
+    out
+}
