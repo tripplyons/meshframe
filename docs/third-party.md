@@ -69,7 +69,8 @@ them into the program, unchanged.
 | [FFmpeg](https://ffmpeg.org) | 9.1 | LGPL 2.1 or later; GPL 2 or later with x264 | Media files, resampling, `denoise` |
 | [x264](https://www.videolan.org/developers/x264.html) | r3222 (`b35605a`) | GPL 2 or later | H.264 when VideoToolbox refuses; not with `--lgpl` |
 | [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.5 | BSD 2-clause | AV1 |
-| [libvpx](https://github.com/webmproject/libvpx) | 1.17.0 | BSD 3-clause | VP8 and VP9 with alpha |
+| [libvpx](https://github.com/webmproject/libvpx) | 1.17.0 | BSD 3-clause | Reading VP8 and VP9 with alpha, writing VP9 |
+| [Opus](https://opus-codec.org) | 1.6.1 | BSD 3-clause | Sound of `.webm` exports |
 | [LuaJIT](https://luajit.org) | 2.1.1795877850 | MIT | Scripts |
 | [FreeType](https://freetype.org) | 2.15.0 | FreeType License or GPL 2 or later | Fonts |
 | [libpng](http://www.libpng.org/pub/png/libpng.html) | 1.6.59 | libpng license | Emoji fonts |
