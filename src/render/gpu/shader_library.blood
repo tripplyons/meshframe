@@ -1,0 +1,172 @@
+/// What the shaders of a script can use: Metal's own functions, GLSL's names for them, and helpers.
+namespace mf.render
+
+/// Comes before every shader. Functions here stand outside of the shader, so one of the same name that
+/// the script defines takes the place of these.
+const SHADER_LIBRARY: str = r#"#include <metal_stdlib>
+using namespace metal;
+constant float PI = 3.14159265358979f;
+constant float TAU = 6.28318530717959f;
+
+// What GLSL has and Metal has not.
+template <typename T, typename U> T mod(T x, U y) { return x - y * floor(x / y); }
+inline float atan(float y, float x) { return atan2(y, x); }
+template <int N> vec<float, N> atan(vec<float, N> y, vec<float, N> x) { return atan2(y, x); }
+template <int N> thread vec<float, N>& operator*=(thread vec<float, N>& v, matrix<float, N, N> m) { v = v * m; return v; }
+template <typename T> T inversesqrt(T v) { return rsqrt(v); }
+template <typename T> T radians(T v) { return v * 0.017453292519943295f; }
+template <typename T> T degrees(T v) { return v * 57.29577951308232f; }
+template <typename T> auto lessThan(T a, T b) -> decltype(a < b) { return a < b; }
+template <typename T> auto lessThanEqual(T a, T b) -> decltype(a <= b) { return a <= b; }
+template <typename T> auto greaterThan(T a, T b) -> decltype(a > b) { return a > b; }
+template <typename T> auto greaterThanEqual(T a, T b) -> decltype(a >= b) { return a >= b; }
+template <typename T> auto equal(T a, T b) -> decltype(a == b) { return a == b; }
+template <typename T> auto notEqual(T a, T b) -> decltype(a != b) { return a != b; }
+inline int floatBitsToInt(float v) { return as_type<int>(v); }
+inline uint floatBitsToUint(float v) { return as_type<uint>(v); }
+inline float intBitsToFloat(int v) { return as_type<float>(v); }
+inline float uintBitsToFloat(uint v) { return as_type<float>(v); }
+
+// Random numbers from 0 to 1. They work with whole numbers, so every place and time gives its own.
+inline uint mf_stir(uint v) {
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+inline float mf_unit(uint v) { return float(v >> 8u) * 5.9604644775390625e-8f; }
+inline float hash(float v) { return mf_unit(mf_stir(as_type<uint>(v + 0.0f))); }
+inline float hash(float2 p) { uint2 b = as_type<uint2>(p + 0.0f); return mf_unit(mf_stir(b.x + mf_stir(b.y))); }
+inline float hash(float3 p) { uint3 b = as_type<uint3>(p + 0.0f); return mf_unit(mf_stir(b.x + mf_stir(b.y + mf_stir(b.z)))); }
+inline float2 hash2(float2 p) { uint2 b = as_type<uint2>(p + 0.0f); uint v = mf_stir(b.x + mf_stir(b.y)); return float2(mf_unit(v), mf_unit(mf_stir(v))); }
+
+// Smooth noise from 0 to 1, with a size of 1, and layers of it.
+inline float noise(float2 p) {
+    float2 i = floor(p), f = p - i;
+    f = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    return mix(mix(hash(i), hash(i + float2(1, 0)), f.x), mix(hash(i + float2(0, 1)), hash(i + float2(1, 1)), f.x), f.y);
+}
+inline float noise(float3 p) {
+    float3 i = floor(p), f = p - i;
+    f = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+    float4 a = float4(hash(i), hash(i + float3(1, 0, 0)), hash(i + float3(0, 1, 0)), hash(i + float3(1, 1, 0)));
+    float4 b = float4(hash(i + float3(0, 0, 1)), hash(i + float3(1, 0, 1)), hash(i + float3(0, 1, 1)), hash(i + float3(1, 1, 1)));
+    a = mix(a, b, f.z);
+    return mix(mix(a.x, a.y, f.x), mix(a.z, a.w, f.x), f.y);
+}
+template <typename P> float mf_layers(P p, int octaves) {
+    float sum = 0, part = 0.5f, all = 0;
+    for (int i = 0; i < clamp(octaves, 1, 10); i++) {
+        sum += part * noise(p);
+        all += part;
+        part *= 0.5f;
+        p = p * 2.03f + 17.17f;
+    }
+    return sum / all;
+}
+inline float fbm(float2 p, int octaves = 5) { return mf_layers(p, octaves); }
+inline float fbm(float3 p, int octaves = 5) { return mf_layers(p, octaves); }
+
+// Turns p around (0, 0), clockwise on the screen, by an angle in radians.
+inline float2 rotate(float2 p, float angle) { float c = cos(angle), s = sin(angle); return float2(c * p.x - s * p.y, s * p.x + c * p.y); }
+
+// Distances to the edge of a shape around (0, 0), below 0 inside.
+inline float sdCircle(float2 p, float r) { return length(p) - r; }
+inline float sdBox(float2 p, float2 halfSize, float r = 0) { float2 d = abs(p) - halfSize + r; return length(max(d, 0.0f)) + min(max(d.x, d.y), 0.0f) - r; }
+inline float sdLine(float2 p, float2 a, float2 b) { float2 q = p - a, d = b - a; return length(q - d * saturate(dot(q, d) / max(dot(d, d), 1e-9f))); }
+inline float smin(float a, float b, float k) { float h = max(k - abs(a - b), 0.0f) / max(k, 1e-9f); return min(a, b) - h * h * k * 0.25f; }
+
+// Colors. Those of pictures and settings are multiplied by their alpha already.
+inline float luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+inline float luma(float4 c) { return luma(c.rgb); }
+inline float4 premul(float4 c) { return float4(c.rgb * c.a, c.a); }
+inline float4 straight(float4 c) { return c.a > 0 ? float4(c.rgb / c.a, c.a) : float4(0); }
+inline float4 over(float4 top, float4 under) { return top + under * (1 - top.a); }
+inline float3 palette(float t, float3 a, float3 b, float3 c, float3 d) { return a + b * cos(TAU * (c * t + d)); }
+
+struct mf_Env {
+    // The layer's size and where the pixels to draw start.
+    uint4 sizes;
+    // Where the content is on the layer, pixels to one of the project, and the other way.
+    float4 place;
+    // The content's size, the time, and the time since the start.
+    float4 frame;
+    // u, frames a second, how far past the content to draw or -1 for anywhere, and whether there is a map.
+    float4 more;
+};
+float4 mf_unpack(uchar4 c) { return float4(c) * 0.00392156862745098f; }
+float4 mf_pixel(device const uchar4* px, int2 at, int2 size) { return any(at < 0) || any(at >= size) ? float4(0) : mf_unpack(px[at.y * size.x + at.x]); }
+// The picture between pixels. Without `clear`, the nearest pixels go on past the edges.
+float4 mf_read(device const uchar4* px, float2 p, constant mf_Env& e, bool clear) {
+    int2 size = int2(e.sizes.xy);
+    float2 q = p * e.place.z + e.place.xy - 0.5f;
+    q = clamp(select(q, float2(-1e6f), isnan(q)), -1e6f, 1e6f);
+    // In the middle of a pixel it is that pixel.
+    float2 near = round(q);
+    q = select(q, near, abs(q - near) < 2e-3f);
+    if (!clear) q = clamp(q, 0.0f, float2(size - 1));
+    int2 i = int2(floor(q));
+    float2 f = q - float2(i);
+    if (all(f == 0)) return mf_pixel(px, i, size);
+    int2 j = clear ? i + 1 : min(i + 1, size - 1);
+    return mix(mix(mf_pixel(px, i, size), mf_pixel(px, int2(j.x, i.y), size), f.x), mix(mf_pixel(px, int2(i.x, j.y), size), mf_pixel(px, j, size), f.x), f.y);
+}
+"#
+
+/// The start of the shader itself. What the script wrote goes in as members, so that its functions can
+/// call each other in any order and read the time and the settings.
+const SHADER_HEAD: str = r#"struct mf_Shader {
+    constant mf_Env* mf_env;
+    device const uchar4* mf_src;
+    device const uchar4* mf_map;
+    device atomic_uint* mf_fault;
+    int mf_left;
+    int mf_deep;
+    float2 size;
+    float time, since, px;
+    // Counts the rounds of loops, so that one without an end stops, and any stops when it takes too long.
+    bool mf_tick() {
+        if (--mf_left <= 0) return false;
+        if ((mf_left & 1023) == 0 && atomic_load_explicit(mf_fault, memory_order_relaxed) != 0) mf_left = -1000000;
+        return mf_left > 0;
+    }
+    // Functions of one name that call each other may be a few that differ in what they take.
+    bool mf_enter() {
+        if (mf_deep <= 8) return true;
+        if (mf_left > 0) mf_left = -2000000;
+        return false;
+    }
+    template <typename T> T mf_leave(T v) { mf_deep--; return v; }
+"#
+
+/// The end of every shader. `MF_BODY` is how it gets its color.
+const SHADER_TAIL: str = r#"
+kernel void mf_run(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], device const uchar4* map [[buffer(2)]],
+                   device atomic_uint* fault [[buffer(3)]], constant mf_Env& e [[buffer(4)]], constant float4* v [[buffer(5)]], uint2 at [[thread_position_in_grid]]) {
+    if (atomic_load_explicit(fault, memory_order_relaxed) != 0) return;
+    at += e.sizes.zw;
+    mf_Shader mf_s{};
+    mf_s.mf_env = &e;
+    mf_s.mf_src = src;
+    mf_s.mf_map = map;
+    mf_s.mf_fault = fault;
+    mf_s.mf_left = 200000;
+    mf_s.mf_deep = 0;
+    mf_s.size = e.frame.xy;
+    mf_s.time = e.frame.z;
+    mf_s.since = e.frame.w;
+    mf_s.px = e.place.w;
+    mf_s.mf_set(v);
+    float2 p = (float2(at) + 0.5f - e.place.xy) * e.place.w;
+    float4 c = mf_s.mf_main(p);
+    // Between the two, something else has said what is wrong.
+    if (mf_s.mf_left <= -1500000) atomic_store_explicit(fault, 3u, memory_order_relaxed);
+    else if (mf_s.mf_left <= 0 && mf_s.mf_left > -500000) atomic_store_explicit(fault, 1u, memory_order_relaxed);
+    c = clamp(select(c, float4(0), isnan(c)), 0.0f, 1.0f);
+    c.rgb = min(c.rgb, c.a);
+    if (e.more.z >= 0) {
+        float2 d = min(p + e.more.z, e.frame.xy + e.more.z - p) * e.place.z;
+        c *= saturate(d.x + 0.5f) * saturate(d.y + 0.5f);
+    }
+    dst[at.y * e.sizes.x + at.x] = uchar4(c * 255.0f + 0.5f);
+}
+"#

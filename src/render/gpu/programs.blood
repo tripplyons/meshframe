@@ -1,0 +1,255 @@
+/// The shaders of a script: compiling them, and running one on a layer. A shader runs on the GPU also
+/// when the CPU draws the rest, so that both give the same picture.
+namespace mf.render
+
+/// A shader's settings and moment, as a layer's effect.
+pub struct ShaderStep {
+    program: mf.native.Program
+    /// Where the content is on the layer.
+    box: PixelBox
+    /// Pixels of the layer to one of the project.
+    unit: f64
+    time: f64
+    since: f64
+    u: f64
+    fps: f64
+    /// Four for each setting.
+    values: Vec<f32>
+    /// Its place among the maps.
+    map: Option<u64>
+    /// For a picture of its own size: how far past that it draws. Others draw on all of the layer.
+    room: Option<f64> = .None
+}
+
+/// What a shader needs to run: a GPU and a queue of its own, for runs between those of a frame. It keeps
+/// every shader that it has compiled, by its text.
+pub struct Programs {
+    opened: bool = false
+    device: Option<(mf.native.Obj, mf.native.Obj)> = .None
+    known: Vec<(str, mf.native.Program)> = []
+}
+
+pub fn Programs.new() -> Programs { Programs {} }
+
+pub fn Programs.close(mut g: Programs) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    for k in g.known {
+        mf.native.Metal.release(k.1.pipeline)
+        mf.native.Metal.release(k.1.fault)
+    }
+    if g.device is .Some(d) {
+        mf.native.Metal.release(d.1)
+        mf.native.Metal.release(d.0)
+    }
+    g.known.clear()
+    g.device = .None
+}
+
+/// Whether this machine can run shaders.
+pub fn Programs.ready(mut g: Programs) -> bool needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !g.opened {
+        g.opened = true
+        let pool = mf.native.Metal.pool_push()
+        if mf.native.Metal.device() is .Some(device) {
+            if mf.native.Metal.new_queue(device) is .Some(queue) { g.device = .Some((device, queue)) }
+        }
+        mf.native.Metal.pool_pop(pool)
+    }
+    g.device.is_some()
+}
+
+/// Compiles a shader, or finds it among those it has compiled. The problems have the lines of its body.
+pub fn Programs.compile(mut g: Programs, s: ShaderText) -> mf.native.Program needs { mf.native.Metal, mf.native.Mem } fails { ShaderProblem } {
+    if !(std.os.target() is .MacOs) { fail trouble(0, "shaders need a GPU with Metal") }
+    for k in g.known { if k.0 == s.text { return k.1 } }
+    let .Some(d) = g.device else { fail trouble(0, "shaders need a GPU with Metal") }
+    let pool = mf.native.Metal.pool_push()
+    let made = try compile_program(d.0, d.1, s, g.known.len())
+    mf.native.Metal.pool_pop(pool)
+    let p = made?
+    g.known.push((s.text.clone(), p))
+    p
+}
+
+priv fn compile_program(device: mf.native.Obj, queue: mf.native.Obj, s: ShaderText, id: u64) -> mf.native.Program needs { mf.native.Metal, mf.native.Mem } fails { ShaderProblem } {
+    if !(std.os.target() is .MacOs) { fail trouble(0, "shaders need a GPU with Metal") }
+    let error: [u64; 1] = [0]
+    let strings = mf.native.Metal.string_class()
+    // Fast math may give other results for the same numbers, and takes away the test for those that are none.
+    let options = mf.native.Metal.new_object(mf.native.Metal.options_class())
+    if options is .Some(o) { mf.native.Metal.set_fast_math(o, false) }
+    let made = mf.native.Metal.new_library(device, mf.native.Metal.string(strings, mf.native.c_text(s.text)), options, mut error)
+    if options is .Some(o) { mf.native.Metal.release(o) }
+    let .Some(library) = made else { fail read_problem(error_text(error[0]), s) }
+    let found: Option<mf.native.Obj> = .None
+    if mf.native.Metal.new_function(library, mf.native.Metal.string(strings, mf.native.c_text("mf_run"))) is .Some(function) {
+        found = mf.native.Metal.new_pipeline(device, function, mut error)
+        mf.native.Metal.release(function)
+    }
+    mf.native.Metal.release(library)
+    let .Some(pipeline) = found else { fail trouble(0, "the GPU does not take it: ${error_text(error[0])}") }
+    let .Some(fault) = mf.native.Metal.new_buffer(device, 16, 0) else { fail trouble(0, "the GPU has no memory left") }
+    let p = mf.native.Program { id, device, queue, pipeline, fault, lanes: mf.native.Metal.lanes(pipeline), threads: mf.native.Metal.max_threads(pipeline) }
+    set_fault(p, 0)
+    p
+}
+
+priv fn error_text(error: u64) -> str needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return "" }
+    let .Some(e) = mf.native.left_behind(error) else { return "no reason given" }
+    let .Some(text) = mf.native.Metal.describe(e) else { return "no reason given" }
+    let at = mf.native.Metal.text_of(text)
+    if at == 0 { return "no reason given" }
+    let n = mf.native.Mem.length(at)
+    let bytes = Vec.zeroed_u8(n)
+    let _ = mf.native.Mem.copy_out(mut bytes, at, n)
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// The first error of the compiler that is in the body: "program_source:LINE:COLUMN: error: TEXT".
+priv fn read_problem(text: str, s: ShaderText) -> ShaderProblem {
+    let other: str = ""
+    for row in text.split("\n") {
+        let .Ok(at) = try row.find(": error: ") else { continue }
+        let message = row[at + 9..].clone()
+        if message == "non-const reference cannot bind to vector element" { message = "an out or inout parameter cannot take a part of a vector such as p.xy; copy that to a variable, and back after the call" }
+        let place = row[0..at].clone()
+        let parts = place.split(":")
+        let line = if parts.len() >= 3 { (try std.num.parse_i64(parts[parts.len() - 2])).ok() ?? 0 } else { 0 }
+        if line > s.before && line <= s.before + s.lines { return trouble(line - s.before, message) }
+        if other.is_empty() { other = message }
+    }
+    trouble(0, if other.is_empty() { text.trim().clone() } else { other })
+}
+
+/// Why a shader stopped, once one has: 1 for loops without an end, 2 for taking too long, 3 for calls
+/// without an end, 4 when the GPU gave up.
+pub fn fault_of(p: mf.native.Program) -> u32 needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let b = Vec.zeroed_u8(4)
+    let _ = mf.native.Mem.copy_out(mut b, mf.native.Metal.contents(p.fault), 4)
+    b[0].to_u32()
+}
+
+/// Any number but 0 stops the runs under way, and keeps others from starting.
+fn set_fault(p: mf.native.Program, why: u8) needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return }
+    let _ = mf.native.Mem.copy_in(mf.native.Metal.contents(p.fault), [why, 0, 0, 0], 4)
+}
+
+/// Lets a shader that stopped run again.
+pub fn clear_fault(p: mf.native.Program) needs { mf.native.Metal, mf.native.Mem } { set_fault(p, 0) }
+
+pub fn fault_text(why: u32) -> str {
+    match why {
+        1 => "a loop goes on without an end (more than 200000 rounds for one pixel)"
+        2 => "it takes longer than ${PATIENCE / 1000} seconds for one frame; use fewer rounds or simpler steps"
+        3 => "a function calls itself without an end"
+        _ => "the GPU could not finish it"
+    }
+}
+
+/// How long to wait for a frame with shaders, in milliseconds. macOS lets a shader go on for minutes.
+priv const PATIENCE: i64 = 15000
+
+/// Waits for commands that run shaders, and stops those that take too long. Returns whether all went well.
+fn wait_for(commands: mf.native.Obj, programs: Vec<mf.native.Program>) -> bool needs { mf.native.Shaders } {
+    if !(std.os.target() is .MacOs) { return false }
+    let start = std.sys.Clock.now()
+    let stopped = false
+    while mf.native.Metal.status(commands) < 4 {
+        let waited = (std.sys.Clock.now() - start).to_i64() / 1000000
+        if waited > PATIENCE && !stopped {
+            for p in programs { if fault_of(p) == 0 { set_fault(p, 2) } }
+            stopped = true
+        }
+        // It did not even stop when told to. Its memory stays with it.
+        if waited > PATIENCE * 2 { return false }
+        std.sys.Clock.sleep(std.time.nanos(if waited < 20 { 100000 } else { 1000000 }))
+    }
+    if mf.native.Metal.status(commands) != 4 {
+        for p in programs { if fault_of(p) == 0 { set_fault(p, 4) } }
+        return false
+    }
+    for p in programs { if fault_of(p) != 0 { return false } }
+    true
+}
+
+/// What the kernel reads besides the settings: see `mf_Env`.
+fn ShaderStep.words(s: ShaderStep, w: i64, h: i64, area: Bounds) -> Vec<u32> {
+    [
+        word(w), word(h), word(area.x0), word(area.y0), real(s.box.x), real(s.box.y), real(s.unit), real(1.0 / s.unit)
+        real(s.box.w / s.unit), real(s.box.h / s.unit), real(s.time), real(s.since)
+        real(s.u), real(s.fps), real(s.room ?? -1.0), real(if s.map is .Some(_) { 1.0 } else { 0.0 }),
+    ]
+}
+
+/// The settings for the kernel, of which there may be none.
+fn ShaderStep.numbers(s: ShaderStep) -> Vec<u32> {
+    let out: Vec<u32> = [bits(v) for v in s.values]
+    if out.is_empty() { out = [0, 0, 0, 0] }
+    out
+}
+
+/// Runs a shader on an image. When that goes wrong, the image stays as it is and the program says why.
+fn run_shader(mut img: Image, s: ShaderStep, maps: Vec<Image>) needs { mf.native.Shaders } {
+    if !(std.os.target() is .MacOs) { return }
+    if img.is_empty() || fault_of(s.program) != 0 { return }
+    let pool = mf.native.Metal.pool_push()
+    let bytes = img.px.len()
+    let map: Option<u64> = .None
+    if s.map is .Some(k) { if k < maps.len() && maps[k].px.len() == bytes { map = .Some(k) } }
+    let buffers: Vec<mf.native.Obj> = []
+    let count: u64 = if map is .Some(_) { 3 } else { 2 }
+    for _ in 0..count { if mf.native.Metal.new_buffer(s.program.device, bytes, 0) is .Some(b) { buffers.push(b) } }
+    let done = false
+    if buffers.len() == count {
+        let _ = mf.native.Mem.copy_in(mf.native.Metal.contents(buffers[0]), img.px, bytes)
+        if map is .Some(k) { let _ = mf.native.Mem.copy_in(mf.native.Metal.contents(buffers[2]), maps[k].px, bytes) }
+        if mf.native.Metal.command_buffer(s.program.queue) is .Some(commands) {
+            if mf.native.Metal.encoder(commands) is .Some(e) {
+                encode_shader(e, s, buffers[0], buffers[1], if map is .Some(_) { .Some(buffers[2]) } else { .None }, img.w, img.h, Bounds { x1: img.w, y1: img.h })
+                mf.native.Metal.end_encoding(e)
+                mf.native.Metal.commit(commands)
+                done = wait_for(commands, [s.program])
+            }
+        }
+        if done { let _ = mf.native.Mem.copy_out(mut img.px, mf.native.Metal.contents(buffers[1]), bytes) }
+    }
+    if !done && fault_of(s.program) == 0 { set_fault(s.program, 4) }
+    for b in buffers { mf.native.Metal.release(b) }
+    mf.native.Metal.pool_pop(pool)
+}
+
+/// Records a run over a part of a w x h layer.
+priv fn encode_shader(e: mf.native.Obj, s: ShaderStep, src: mf.native.Obj, dst: mf.native.Obj, map: Option<mf.native.Obj>, w: i64, h: i64, area: Bounds) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    let p = s.program
+    mf.native.Metal.set_pipeline(e, p.pipeline)
+    mf.native.Metal.set_buffer(e, src, 0, 0)
+    mf.native.Metal.set_buffer(e, dst, 0, 1)
+    mf.native.Metal.set_buffer(e, map ?? src, 0, 2)
+    mf.native.Metal.set_buffer(e, p.fault, 0, 3)
+    let words = s.words(w, h, area)
+    // A map that is not there reads as clear.
+    if map.is_none() { words[15] = 0 }
+    let numbers = s.numbers()
+    mf.native.Metal.set_words(e, words, words.len() * 4, 4)
+    mf.native.Metal.set_words(e, numbers, numbers.len() * 4, 5)
+    mf.native.Metal.dispatch_threads(e, mf.native.Size3 { w: (area.x1 - area.x0).to_u64(), h: (area.y1 - area.y0).to_u64(), d: 1 }, mf.native.Size3 { w: p.lanes, h: std.num.min(8, p.threads / p.lanes), d: 1 })
+}
+
+/// Runs a shader on a surface in the frame being recorded. Returns another one with the result.
+fn Gpu.shade(mut g: Gpu, s: Surface, step: ShaderStep, maps: Vec<Surface>, need: Reach) -> Surface needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return s }
+    let .Some(out) = g.scratch(s.w, s.h) else { return s }
+    let .Some(r) = g.recording else { return s }
+    let ink = out.ink.meet(need)
+    let b = g.clear_around(out, ink)
+    let map: Option<mf.native.Obj> = if step.map is .Some(k) { if k < maps.len() { .Some(maps[k].buffer) } else { .None } } else { .None }
+    encode_shader(r.encoder, step, s.buffer, out.buffer, map, s.w, s.h, b)
+    if !g.programs.contains(step.program) { g.programs.push(step.program) }
+    g.retire(s)
+    out.inked(ink)
+}

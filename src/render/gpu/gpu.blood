@@ -64,6 +64,8 @@ pub struct GpuFrame {
     canvas: Surface
     /// Free again once the frame is done.
     retired: Vec<Surface>
+    /// The script's shaders that it runs.
+    programs: Vec<mf.native.Program>
 }
 
 pub struct Gpu {
@@ -78,9 +80,11 @@ pub struct Gpu {
     retired: Vec<Surface>
     /// Not used by any frame, oldest first.
     free: Vec<Surface>
+    /// The script's shaders that this frame runs.
+    programs: Vec<mf.native.Program>
 }
 
-pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], free: [] } }
+pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], free: [], programs: [] } }
 
 priv const FREE_BYTES: u64 = 256 << 20
 /// The pixels a group of `blur_rows` reads.
@@ -157,6 +161,7 @@ pub fn Gpu.begin(mut g: Gpu) -> bool needs { mf.native.Metal } {
     g.open()
     let pool = mf.native.Metal.pool_push()
     g.failed = false
+    g.programs = []
     if g.device is .Some(d) {
         if mf.native.Metal.command_buffer(d.queue) is .Some(commands) {
             if mf.native.Metal.encoder(commands) is .Some(encoder) {
@@ -273,15 +278,19 @@ pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs
         return .None
     }
     mf.native.Metal.commit(r.commands)
-    .Some(GpuFrame { commands: r.commands, canvas, retired: std.mem.replace(mut g.retired, []) })
+    .Some(GpuFrame { commands: r.commands, canvas, retired: std.mem.replace(mut g.retired, []), programs: std.mem.replace(mut g.programs, []) })
 }
 
 /// Waits for a frame and frees what it used. Copies as many of its bytes to `out` as fit there.
 /// Returns false when the GPU could not finish it.
-pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { mf.native.Metal, mf.native.Mem } {
+pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { mf.native.Shaders } {
     if !(std.os.target() is .MacOs) { return false }
-    mf.native.Metal.wait(f.commands)
-    let ok = mf.native.Metal.status(f.commands) == 4
+    let ok = if f.programs.is_empty() {
+        mf.native.Metal.wait(f.commands)
+        mf.native.Metal.status(f.commands) == 4
+    } else { wait_for(f.commands, f.programs) }
+    // The GPU still writes to what a frame has that will not end.
+    if mf.native.Metal.status(f.commands) < 4 { return false }
     mf.native.Metal.release(f.commands)
     if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out, mf.native.Metal.contents(f.canvas.buffer), std.num.min(out.len(), f.canvas.bytes())) }
     for s in f.retired { g.free.push(s) }

@@ -14,6 +14,10 @@ pub enum LayerKind {
 
 /// Pixels an effect draws past the clip's edges, so the layer can be padded first.
 pub fn effect_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64, layer: LayerKind) -> i64 {
+    if p.shader is .Some(s) {
+        let room = std.f64.min(s.margin * unit, std.f64.max(std.f64.max(w, h) * 2.0, 2200.0 * unit))
+        return if room > 0.0 { room.ceil().to_i64() + 1 } else { 0 }
+    }
     let reach = move_margin(kind, p, unit, w, h)
     if reach.0 > 0.0 {
         if layer is .Frame || (layer is .Picture && reach.1) { return 0 }
@@ -50,6 +54,8 @@ pub enum EffectStep {
     Shadow(Shadow)
     Bloom(Bloom)
     Warp(Warp)
+    /// One that the script wrote.
+    Shader(ShaderStep)
     /// What follows changes a copy of the picture, or of what the chain began with.
     Branch { start: bool }
     /// Puts the copy together with the picture it left.
@@ -82,6 +88,13 @@ pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, o
     let by = content.y
     let bw = content.w
     let bh = content.h
+    if p.shader is .Some(s) {
+        return .Shader(ShaderStep {
+            program: s.program, box: content, unit, time: s.time, since: s.since, u: s.u, fps: s.fps, values: s.values.clone()
+            map: if p.get("mapAt") is .Number(k) { .Some(k.to_u64()) } else { .None }
+            room: if s.framed { .Some(s.margin) } else { .None }
+        })
+    }
     if kind == "branch" { return .Branch { start: p.text("from") == "start" } }
     if kind == "merge" { return .Merge(merge_named(p.text("blend"), mf.core.clamp(p.num("mix", 1.0), 0.0, 1.0).to_f32())) }
     if kind == "brightness_contrast" {
@@ -184,7 +197,7 @@ pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, o
 }
 
 /// Runs an effect on the CPU, in place.
-pub fn apply_effect(mut img: Image, step: EffectStep, maps: Vec<Image> = []) needs { std.tasks.Tasks } {
+pub fn apply_effect(mut img: Image, step: EffectStep, maps: Vec<Image> = []) needs { std.tasks.Tasks, mf.native.Shaders } {
     match step {
         .Nothing => ()
         .Tone(t) => tone_image(mut img, t)
@@ -195,6 +208,7 @@ pub fn apply_effect(mut img: Image, step: EffectStep, maps: Vec<Image> = []) nee
         .Bloom(b) => bloom_image(mut img, b)
         // Without its map, an effect changes nothing.
         .Warp(w) => if w.map is .Some(k) { if k < maps.len() { warp_image(mut img, w, maps[k]) } } else { warp_image(mut img, w, Image.new(0, 0)) }
+        .Shader(s) => run_shader(mut img, s, maps)
         // These need the rest of the chain.
         .Branch { .. } | .Merge(_) => ()
     }
@@ -202,7 +216,7 @@ pub fn apply_effect(mut img: Image, step: EffectStep, maps: Vec<Image> = []) nee
 
 /// Runs a chain of effects on the CPU, in place. A branch that nothing merges goes over the picture
 /// it left. `maps` have the size of the image.
-pub fn apply_chain(mut img: Image, steps: Vec<EffectStep>, maps: Vec<Image> = []) needs { std.tasks.Tasks } {
+pub fn apply_chain(mut img: Image, steps: Vec<EffectStep>, maps: Vec<Image> = []) needs { std.tasks.Tasks, mf.native.Shaders } {
     let again = false
     for step in steps { if step is .Branch { start: true } { again = true } }
     let first = if again { img.clone() } else { Image.new(0, 0) }
@@ -275,6 +289,11 @@ pub fn chain_reach(steps: Vec<EffectStep>) -> ChainReach {
                 }
                 marks = marks || w.kind is .Split || w.kind is .Streak || w.kind is .Wave || w.kind is .Glitch || w.kind is .Relief || w.kind is .Mosaic
                 r.holes = r.holes || far.is_none() || w.kind is .Halftone || w.kind is .Stipple || w.kind is .Outline
+            }
+            // It may look anywhere and leave anything.
+            .Shader(_) => {
+                r.whole = true
+                r.holes = true
             }
             .Branch { .. } => { depth += 1 }
             .Merge(m) => {

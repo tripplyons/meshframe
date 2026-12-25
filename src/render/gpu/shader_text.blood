@@ -1,0 +1,673 @@
+/// Turns what a script wrote for a shader into Metal's language. The body may be in Metal's own terms or
+/// in GLSL's, also as Shadertoy and gl-transitions.com write it. Lines stay where they are, so that the
+/// compiler's errors can name them.
+namespace mf.render
+
+/// What a setting is in the shader.
+@derive(Copy, Eq)
+pub enum ShaderKind { Number, Color, Point }
+
+/// A shader as a script declares it.
+pub struct ShaderSource {
+    pub settings: Vec<(str, ShaderKind)>
+    pub body: str
+    /// It goes from one picture to another.
+    pub transition: bool = false
+}
+
+/// Line 0 is the shader as a whole.
+pub struct ShaderProblem {
+    pub line: i64
+    pub message: str
+}
+
+/// A shader for the compiler.
+pub struct ShaderText {
+    pub text: str
+    /// How many lines come before the body.
+    pub before: i64
+    /// How many the body has.
+    pub lines: i64
+    /// What it draws depends on the time.
+    pub moves: bool
+}
+
+/// A word, a number or a sign, with the blanks before it.
+priv struct Token {
+    text: str
+    gap: str
+    line: i64
+    word: bool
+}
+
+/// A function that the body defines.
+priv struct ShaderFunction {
+    name: str
+    /// Where its `(`, `{` and `}` are.
+    open: u64
+    start: u64
+    end: u64
+    calls: Vec<str>
+}
+
+priv fn trouble(line: i64, message: str) -> ShaderProblem { ShaderProblem { line, message: message.clone() } }
+
+priv fn is_word(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' }
+
+/// Signs of two letters that stand for one thing.
+priv const PAIRS: [str; 22] = ["##", "::", "->", "++", "--", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "[["]
+
+/// Splits a body. Comments become blanks.
+priv fn split_tokens(body: str) -> Vec<Token> fails { ShaderProblem } {
+    let out: Vec<Token> = []
+    let gap = std.bytes.Bytes.new()
+    let line: i64 = 1
+    let i: u64 = 0
+    let n = body.len()
+    while i < n {
+        let c = body.byte(i)
+        if c == '\n' || c == ' ' || c == '\t' || c == '\r' {
+            if c == '\n' { line += 1 }
+            if c != '\r' { gap.push_byte(c) }
+            i += 1
+            continue
+        }
+        // A line that goes on.
+        if c == '\\' {
+            gap.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && body.byte(i + 1) == '/' {
+            while i < n && body.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && body.byte(i + 1) == '*' {
+            let from = line
+            i += 2
+            gap.push_byte(' ')
+            while i + 1 < n && !(body.byte(i) == '*' && body.byte(i + 1) == '/') {
+                if body.byte(i) == '\n' {
+                    line += 1
+                    gap.push_byte('\n')
+                }
+                i += 1
+            }
+            if i + 1 >= n { fail trouble(from, "the comment that starts here has no end") }
+            i += 2
+            continue
+        }
+        if c == '"' || c == '\'' || c == '`' || c >= 128 || c < 32 { fail trouble(line, "a shader cannot have the sign ${if c == '"' { "\"" } else { body[i..i + 1] }}; it takes numbers, names and operators") }
+        let from = i
+        let word = is_word(c)
+        if word || c == '.' && i + 1 < n && body.byte(i + 1) >= '0' && body.byte(i + 1) <= '9' {
+            let number = !word || c >= '0' && c <= '9'
+            while i < n && (is_word(body.byte(i)) || number && (body.byte(i) == '.' || (body.byte(i) == '+' || body.byte(i) == '-') && (body.byte(i - 1) == 'e' || body.byte(i - 1) == 'E') && !body[from..i].starts_with("0x"))) { i += 1 }
+            word = !number
+        } else {
+            i += 1
+            if i < n && among(PAIRS, body[from..i + 1]) { i += 1 }
+        }
+        out.push(Token { text: body[from..i].clone(), gap: std.text.from_utf8_lossy(gap), line, word })
+        gap = std.bytes.Bytes.new()
+    }
+    out
+}
+
+/// GLSL's names for what Metal has.
+priv const RENAMED: [(str, str); 37] = [
+    ("vec2", "float2"), ("vec3", "float3"), ("vec4", "float4"), ("ivec2", "int2"), ("ivec3", "int3"), ("ivec4", "int4"), ("uvec2", "uint2"), ("uvec3", "uint3"), ("uvec4", "uint4"),
+    ("bvec2", "bool2"), ("bvec3", "bool3"), ("bvec4", "bool4"), ("mat2", "float2x2"), ("mat3", "float3x3"), ("mat4", "float4x4"), ("mat2x2", "float2x2"), ("mat2x3", "float2x3"), ("mat2x4", "float2x4"),
+    ("mat3x2", "float3x2"), ("mat3x3", "float3x3"), ("mat3x4", "float3x4"), ("mat4x2", "float4x2"), ("mat4x3", "float4x3"), ("mat4x4", "float4x4"),
+    // Of Shadertoy and gl-transitions.com.
+    ("iTime", "since"), ("iGlobalTime", "since"), ("iResolution", "mf_resolution"), ("iFrame", "mf_frame"), ("iTimeDelta", "mf_step"), ("iFrameRate", "mf_rate"), ("iMouse", "mf_mouse"),
+    ("progress", "u"), ("ratio", "mf_ratio"), ("getFromColor", "mf_from"), ("getToColor", "mf_to"), ("texture2D", "texture"), ("textureLod", "texture"),
+]
+
+/// Words that mean something this does not take, with what to do instead.
+priv const REFUSED: [(str, str); 27] = [
+    ("dFdx", "dFdx needs neighboring pixels, which a shader here has not; px is the size of one pixel of the frame, for edges that are one pixel soft"),
+    ("dFdy", "dFdy needs neighboring pixels, which a shader here has not; px is the size of one pixel of the frame, for edges that are one pixel soft"),
+    ("fwidth", "fwidth needs neighboring pixels, which a shader here has not; px is the size of one pixel of the frame, for edges that are one pixel soft"),
+    ("dfdx", "dfdx needs neighboring pixels, which a shader here has not; px is the size of one pixel of the frame, for edges that are one pixel soft"),
+    ("dfdy", "dfdy needs neighboring pixels, which a shader here has not; px is the size of one pixel of the frame, for edges that are one pixel soft"),
+    ("uniform", "uniforms are settings here: put them in the table of mf.shader, {name = value}, and read them by name"),
+    ("varying", "there is no varying here; pixel(p) gets the place, and size is the picture's size"),
+    ("attribute", "there is no attribute here; pixel(p) gets the place, and size is the picture's size"),
+    ("layout", "there is no layout here; write float4 pixel(float2 p) { ... }"),
+    ("gl_FragCoord", "there is no gl_FragCoord here; write float4 pixel(float2 p) { ... }, or void mainImage(out vec4 fragColor, in vec2 fragCoord) { ... }"),
+    ("gl_FragColor", "there is no gl_FragColor here; write float4 pixel(float2 p) { return ...; }, or void mainImage(out vec4 fragColor, in vec2 fragCoord) { ... }"),
+    ("sampler2D", "pictures cannot be passed on; read the one that comes in with src(p) and the map with map(p)"),
+    ("discard", "there is no discard here; return float4(0) for a clear pixel"),
+    ("discard_fragment", "there is no discard here; return float4(0) for a clear pixel"),
+    ("iChannel2", "there are two pictures: iChannel0 is what comes in, and iChannel1 the map"),
+    ("iChannel3", "there are two pictures: iChannel0 is what comes in, and iChannel1 the map"),
+    ("iChannelResolution", "iChannel0 and iChannel1 are as large as iResolution; use that"),
+    ("iChannelTime", "there is no iChannelTime; use iTime"),
+    ("iDate", "a video has no date; use time, or a setting"),
+    ("iSampleRate", "a shader makes no sound; use mf.synth"),
+    ("goto", "a shader has no goto"),
+    ("asm", "a shader has no asm"),
+    ("kernel", "write only the functions; the kernel around them is there already"),
+    ("fragment", "write only the functions; what calls them is there already"),
+    ("vertex", "write only the functions; what calls them is there already"),
+    ("device", "a shader reads its pictures with src(p) and map(p), and has no buffers"),
+    ("threadgroup", "a shader runs for each pixel by itself, and has no threadgroup"),
+]
+
+/// What the body may read, so a setting cannot have the name.
+priv const TAKEN: [str; 21] = [
+    "size", "time", "since", "px", "u", "src", "srcEdge", "srcSoft", "map", "from", "to", "fill", "p", "pixel", "mainImage", "transition", "margin", "type", "enabled", "mix", "blend",
+]
+
+/// Words of the language.
+priv const RESERVED: [str; 66] = [
+    "float", "float2", "float3", "float4", "half", "half2", "half3", "half4", "int", "int2", "int3", "int4", "uint", "uint2", "uint3", "uint4", "bool", "bool2", "bool3", "bool4", "char", "short", "long", "double",
+    "void", "if", "else", "for", "while", "do", "return", "break", "continue", "switch", "case", "default", "struct", "class", "enum", "union", "const", "constant", "constexpr", "static", "thread", "auto", "using",
+    "namespace", "template", "typename", "typedef", "true", "false", "this", "new", "delete", "operator", "public", "private", "protected", "signed", "unsigned", "inline", "sizeof", "texture", "in",
+]
+
+priv fn replacement(list: [(str, str)], name: str) -> Option<str> {
+    for r in list { if r.0 == name { return .Some(r.1.clone()) } }
+    .None
+}
+
+priv fn among(list: [str], name: view str) -> bool {
+    for x in list { if x == name { return true } }
+    false
+}
+
+/// Where the bracket that opens at `at` closes.
+priv fn closing(tokens: Vec<Token>, at: u64) -> Option<u64> {
+    let depth: i64 = 0
+    for i in at..tokens.len() {
+        let t: view str = tokens[i].text
+        if t == "(" || t == "{" || t == "[" { depth += 1 }
+        if t == ")" || t == "}" || t == "]" {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Whether this token is the first of its line, as the `#` of a directive is.
+priv fn starts_line(tokens: Vec<Token>, i: u64) -> bool { i == 0 || tokens[i].line != tokens[i - 1].line }
+
+/// The first token after a directive's line, which goes on past a `\`.
+priv fn line_end(tokens: Vec<Token>, at: u64) -> u64 {
+    let i = at + 1
+    while i < tokens.len() && (tokens[i].line == tokens[i - 1].line || tokens[i].gap.contains("\\")) { i += 1 }
+    i
+}
+
+/// Fixes that take one word for another, and what GLSL says that Metal does not.
+priv fn rename_words(mut tokens: Vec<Token>) fails { ShaderProblem } {
+    // Letters of a vector that only GLSL has. A struct may have fields of the same names.
+    let named: Vec<str> = []
+    for i in 0..tokens.len() { if tokens[i].word && (i == 0 || tokens[i - 1].text != ".") && !named.contains(tokens[i].text) { named.push(tokens[i].text.clone()) } }
+    for i in 0..tokens.len() {
+        if !tokens[i].word { continue }
+        let line = tokens[i].line
+        if i > 0 && tokens[i - 1].text == "." {
+            let text = tokens[i].text.clone()
+            let stpq = text.len() <= 4
+            for k in 0..text.len() { if text.byte(k) != 's' && text.byte(k) != 't' && text.byte(k) != 'p' && text.byte(k) != 'q' { stpq = false } }
+            if stpq && !named.contains(text) {
+                let out: str = ""
+                for k in 0..text.len() { out.push(if text.byte(k) == 's' { "x" } else if text.byte(k) == 't' { "y" } else if text.byte(k) == 'p' { "z" } else { "w" }) }
+                tokens[i].text = out
+            }
+            continue
+        }
+        if tokens[i].text.starts_with("mf_") { fail trouble(line, "names that start with mf_ are taken") }
+        if replacement(REFUSED, tokens[i].text) is .Some(why) { fail trouble(line, why) }
+        if replacement(RENAMED, tokens[i].text) is .Some(name) { tokens[i].text = name }
+        let text = tokens[i].text.clone()
+        if text == "highp" || text == "mediump" || text == "lowp" { tokens[i].text = "" }
+        if text == "precision" {
+            for k in i..tokens.len() {
+                let last = tokens[k].text == ";"
+                tokens[k].text = ""
+                if last { break }
+            }
+        }
+        // texture(iChannel0, uv) and texelFetch(iChannel0, at, 0).
+        if text == "texture" || text == "texelFetch" {
+            if i + 3 >= tokens.len() || tokens[i + 1].text != "(" || !tokens[i + 2].text.starts_with("iChannel") || tokens[i + 3].text != "," { fail trouble(line, "$text reads iChannel0, which is what comes in, or iChannel1, the map: $text(iChannel0, uv)") }
+            let second = tokens[i + 2].text == "iChannel1"
+            if replacement(REFUSED, tokens[i + 2].text) is .Some(why) { fail trouble(line, why) }
+            tokens[i].text = "${if text == "texture" { "mf_texture" } else { "mf_texel" }}${if second { "1" } else { "0" }}"
+            tokens[i + 2].text = ""
+            tokens[i + 3].text = ""
+        }
+        if text == "iChannel0" || text == "iChannel1" { fail trouble(line, "$text is read with texture($text, uv)") }
+    }
+    drop_empty(mut tokens)
+}
+
+/// Takes out words that are no more. Their blanks stay, for the lines.
+priv fn drop_empty(mut tokens: Vec<Token>) {
+    let kept: Vec<Token> = []
+    let gap: str = ""
+    for t in move std.mem.take(mut tokens) {
+        let next = t
+        if next.text.is_empty() {
+            gap.push(next.gap)
+            continue
+        }
+        if !gap.is_empty() { next.gap = "$gap${next.gap}" }
+        gap = ""
+        kept.push(next)
+    }
+    tokens = kept
+}
+
+/// Takes in, out and inout from the parameters: Metal has references.
+priv fn fix_parameters(mut tokens: Vec<Token>) {
+    for i in 1..tokens.len() {
+        let how = tokens[i].text.clone()
+        if how != "in" && how != "out" && how != "inout" { continue }
+        if i + 2 >= tokens.len() || !tokens[i + 1].word || !tokens[i + 2].word { continue }
+        let before: view str = tokens[i - 1].text
+        if before != "(" && before != "," && before != "const" { continue }
+        tokens[i].text = if how == "in" { "" } else { "thread" }
+        if how == "in" { continue }
+        if i + 3 < tokens.len() && tokens[i + 3].text == "[" { tokens[i + 2].text = "(&${tokens[i + 2].text})" } else { tokens[i + 1].text = "${tokens[i + 1].text}&" }
+    }
+}
+
+/// `v.xy *= m` with a matrix, which Metal has only for whole vectors.
+priv fn fix_products(mut tokens: Vec<Token>) {
+    let added: Vec<(u64, str)> = []
+    for i in 2..tokens.len() {
+        if tokens[i].text != "*=" || tokens[i - 2].text != "." { continue }
+        let part = tokens[i - 1].text.clone()
+        let vector = part.len() >= 2 && part.len() <= 4
+        for k in 0..part.len() { if !"xyzwrgba".contains(part[k..k + 1]) { vector = false } }
+        if !vector { continue }
+        // Back to where the left side starts.
+        let from = i - 2
+        while from > 0 {
+            if tokens[from - 1].text == "]" {
+                let depth: i64 = 0
+                while from > 0 {
+                    from -= 1
+                    if tokens[from].text == "]" { depth += 1 }
+                    if tokens[from].text == "[" { depth -= 1 }
+                    if depth == 0 { break }
+                }
+                continue
+            }
+            if !tokens[from - 1].word { break }
+            from -= 1
+            if from == 0 || tokens[from - 1].text != "." { break }
+            from -= 1
+        }
+        let left: str = ""
+        for k in from..i { left.push(tokens[k].text) }
+        let depth: i64 = 0
+        let end = i + 1
+        while end < tokens.len() {
+            let t: view str = tokens[end].text
+            if depth == 0 && (t == ";" || t == "," || t == ")") { break }
+            if t == "(" || t == "[" || t == "{" { depth += 1 }
+            if t == ")" || t == "]" || t == "}" { depth -= 1 }
+            end += 1
+        }
+        tokens[i].text = "= $left * ("
+        added.push((end, ")"))
+    }
+    let k = added.len()
+    while k > 0 {
+        k -= 1
+        if added[k].0 < tokens.len() { tokens[added[k].0].text = "${added[k].1}${tokens[added[k].0].text}" }
+    }
+}
+
+/// `vec3[2](a, b)` and, for a struct of the body, `Hit(a, b)`: Metal writes both with braces.
+priv fn fix_lists(mut tokens: Vec<Token>) {
+    let structs: Vec<str> = []
+    for i in 1..tokens.len() { if tokens[i - 1].text == "struct" && tokens[i].word { structs.push(tokens[i].text.clone()) } }
+    for i in 0..tokens.len() {
+        if !tokens[i].word { continue }
+        let open = i + 1
+        let list = false
+        if open + 1 < tokens.len() && tokens[open].text == "[" {
+            let .Some(end) = closing(tokens, open) else { continue }
+            if end + 1 >= tokens.len() || tokens[end + 1].text != "(" || end > open + 2 { continue }
+            // The size of the list, for a name that leaves it out.
+            open = end + 1
+            list = true
+        } else if !structs.contains(tokens[i].text) || open >= tokens.len() || tokens[open].text != "(" { continue }
+        let .Some(end) = closing(tokens, open) else { continue }
+        if list { for k in i..open { tokens[k].text = "" } }
+        tokens[open].text = "{"
+        tokens[end].text = "}"
+    }
+}
+
+/// Names outside of functions become members, which know no `constant` and need the length of a list.
+/// `const int` stays known to the compiler, so that a list may be that long.
+priv fn fix_globals(mut tokens: Vec<Token>) {
+    let depth: i64 = 0
+    let start = true
+    for i in 0..tokens.len() {
+        let t = tokens[i].text.clone()
+        if t == "#" && starts_line(tokens, i) {
+            start = true
+            continue
+        }
+        if depth == 0 && start && (t == "static" || t == "constant" || t == "constexpr") && i + 1 < tokens.len() {
+            // `static constant` and the like are one const.
+            tokens[i].text = if tokens[i + 1].text == "constant" || tokens[i + 1].text == "constexpr" || tokens[i + 1].text == "const" { "" } else { "const" }
+            t = tokens[i].text.clone()
+            if t.is_empty() { continue }
+        }
+        if depth == 0 && start && t == "const" && i + 3 < tokens.len() && tokens[i + 1].text == "int" && tokens[i + 3].text == "=" {
+            let plain = true
+            let k = i + 4
+            while k < tokens.len() && tokens[k].text != ";" {
+                if tokens[k].text == "(" || tokens[k].text == "[" || tokens[k].text == "." || tokens[k].text == "{" { plain = false }
+                k += 1
+            }
+            if plain { tokens[i].text = "static constexpr constant" }
+        }
+        if depth == 0 && t == "[" && i + 3 < tokens.len() && tokens[i + 1].text == "]" && tokens[i + 2].text == "=" && tokens[i + 3].text == "{" {
+            if closing(tokens, i + 3) is .Some(end) {
+                let count: i64 = if end == i + 4 { 0 } else { 1 }
+                let inner: i64 = 0
+                for k in i + 4..end {
+                    let x: view str = tokens[k].text
+                    if x == "(" || x == "{" || x == "[" { inner += 1 }
+                    if x == ")" || x == "}" || x == "]" { inner -= 1 }
+                    if x == "," && inner == 0 && k + 1 < end { count += 1 }
+                }
+                tokens[i].text = "[$count"
+            }
+        }
+        if t == "{" || t == "(" || t == "[" { depth += 1 }
+        if t == "}" || t == ")" || t == "]" { depth -= 1 }
+        start = depth == 0 && (t == ";" || t == "}")
+    }
+}
+
+/// Every round of a loop asks whether there may be another.
+priv fn guard_loops(mut tokens: Vec<Token>) fails { ShaderProblem } {
+    for i in 0..tokens.len() {
+        if !tokens[i].word || tokens[i].text != "for" && tokens[i].text != "while" { continue }
+        let line = tokens[i].line
+        if i + 1 >= tokens.len() || tokens[i + 1].text != "(" { fail trouble(line, "'${tokens[i].text}' needs its ( right after it") }
+        let .Some(end) = closing(tokens, i + 1) else { fail trouble(line, "the ( after '${tokens[i].text}' is never closed") }
+        let from = i + 2
+        let to = end
+        if tokens[i].text == "for" {
+            let ends: Vec<u64> = []
+            let depth: i64 = 0
+            for k in i + 2..end {
+                let t: view str = tokens[k].text
+                if t == "(" || t == "{" || t == "[" { depth += 1 }
+                if t == ")" || t == "}" || t == "]" { depth -= 1 }
+                if t == ";" && depth == 0 { ends.push(k) }
+            }
+            if ends.len() != 2 { fail trouble(line, "a for loop needs three parts: for (int i = 0; i < 8; i++)") }
+            from = ends[0] + 1
+            to = ends[1]
+        }
+        if from == to {
+            tokens[to].text = " mf_tick()${tokens[to].text}"
+        } else {
+            tokens[from].text = "(${tokens[from].text}"
+            tokens[to].text = ") && mf_tick()${tokens[to].text}"
+        }
+    }
+}
+
+/// The functions that a body defines, and what each calls.
+priv fn find_functions(tokens: Vec<Token>) -> Vec<ShaderFunction> {
+    let out: Vec<ShaderFunction> = []
+    let i: u64 = 0
+    let depth: i64 = 0
+    while i < tokens.len() {
+        let t: view str = tokens[i].text
+        if t == "#" && starts_line(tokens, i) {
+            // A macro may call too.
+            let end = line_end(tokens, i)
+            if i + 2 < end && tokens[i + 1].text == "define" {
+                let f = ShaderFunction { name: tokens[i + 2].text.clone(), open: 0, start: 0, end: 0, calls: [] }
+                for k in i + 3..end { if tokens[k].word && !f.calls.contains(tokens[k].text) { f.calls.push(tokens[k].text.clone()) } }
+                out.push(f)
+            }
+            i = end
+            continue
+        }
+        if t == "{" { depth += 1 }
+        if t == "}" { depth -= 1 }
+        if depth == 0 && t == "(" && i > 1 && tokens[i - 1].word && (tokens[i - 2].word || tokens[i - 2].text == "&" || tokens[i - 2].text == ">") {
+            if closing(tokens, i) is .Some(end) {
+                let start = end + 1
+                if start < tokens.len() && tokens[start].text == "const" { start += 1 }
+                if start < tokens.len() && tokens[start].text == "{" {
+                    if closing(tokens, start) is .Some(last) {
+                        let f = ShaderFunction { name: tokens[i - 1].text.clone(), open: i, start, end: last, calls: [] }
+                        for k in start..last { if tokens[k].word && tokens[k - 1].text != "." && !f.calls.contains(tokens[k].text) { f.calls.push(tokens[k].text.clone()) } }
+                        out.push(f)
+                        i = last + 1
+                        continue
+                    }
+                }
+                i = end + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+/// Whether one function gets to another by calls.
+priv fn gets_to(list: Vec<ShaderFunction>, from: str, to: str) -> bool {
+    let seen: Vec<str> = [from.clone()]
+    let at: u64 = 0
+    while at < seen.len() {
+        let name = seen[at].clone()
+        at += 1
+        for f in list {
+            if f.name != name { continue }
+            for c in f.calls {
+                if c == to { return true }
+                if !seen.contains(c) { for g in list { if g.name == c && !seen.contains(c) { seen.push(c.clone()) } } }
+            }
+        }
+    }
+    false
+}
+
+/// A function that calls itself without an end would hang the GPU, where nothing stops it. Several with
+/// one name may call each other, as noise(vec2) calls noise(vec3), so those count how deep they are.
+priv fn guard_calls(mut tokens: Vec<Token>, functions: Vec<ShaderFunction>) fails { ShaderProblem } {
+    let round: Vec<str> = []
+    for f in functions { if !round.contains(f.name) && gets_to(functions, f.name, f.name) { round.push(f.name.clone()) } }
+    if round.is_empty() { return }
+    for f in functions {
+        if !round.contains(f.name) { continue }
+        let count: u64 = 0
+        for g in functions { if g.name == f.name && g.open > 0 { count += 1 } }
+        let line = if f.open > 0 { tokens[f.open].line } else { 0 }
+        // A macro of its own name is not expanded again.
+        if f.open == 0 && f.calls.contains(f.name) && round.len() == 1 { return }
+        let empty = f.open > 1 && tokens[f.open - 2].text == "void"
+        if count < 2 || empty { fail trouble(line, "'${f.name}' calls itself, which a shader cannot do; use a loop") }
+    }
+    for f in functions {
+        if !round.contains(f.name) || f.open == 0 { continue }
+        tokens[f.start].text = "{ if (!mf_enter()) return {};"
+        for k in f.start + 1..f.end {
+            if !tokens[k].word || !round.contains(tokens[k].text) || tokens[k - 1].text == "." || tokens[k + 1].text != "(" { continue }
+            let .Some(end) = closing(tokens, k + 1) else { continue }
+            tokens[k].text = "(mf_deep++, mf_leave(${tokens[k].text}"
+            tokens[end].text = "${tokens[end].text}))"
+        }
+    }
+}
+
+/// Checks the lines that start with #, and lists the names they define.
+priv fn read_directives(tokens: Vec<Token>) -> Vec<str> fails { ShaderProblem } {
+    let out: Vec<str> = []
+    for i in 0..tokens.len() {
+        if tokens[i].text == "##" || tokens[i].text == "[[" || tokens[i].text == "\\" { fail trouble(tokens[i].line, "a shader cannot have ${tokens[i].text}") }
+        if tokens[i].text != "#" { continue }
+        if !starts_line(tokens, i) || i + 1 >= tokens.len() { fail trouble(tokens[i].line, "# starts a line such as #define N 8, and stands nowhere else") }
+        let name = tokens[i + 1].text.clone()
+        if name == "define" && i + 2 < tokens.len() {
+            if !out.contains(tokens[i + 2].text) { out.push(tokens[i + 2].text.clone()) }
+            let depth: i64 = 0
+            let end = line_end(tokens, i)
+            for k in i + 2..end {
+                let t: view str = tokens[k].text
+                if t == "(" || t == "{" || t == "[" { depth += 1 }
+                if t == ")" || t == "}" || t == "]" { depth -= 1 }
+            }
+            if depth != 0 { fail trouble(tokens[i].line, "a #define must close the brackets that it opens") }
+        } else if name != "undef" && name != "if" && name != "ifdef" && name != "ifndef" && name != "else" && name != "elif" && name != "endif" {
+            fail trouble(tokens[i].line, "a shader cannot have #$name; it takes #define, #undef, #if, #ifdef, #ifndef, #else, #elif and #endif")
+        }
+    }
+    out
+}
+
+priv fn check_brackets(tokens: Vec<Token>) fails { ShaderProblem } {
+    let open: Vec<u64> = []
+    for i in 0..tokens.len() {
+        let t: view str = tokens[i].text
+        if t == "(" || t == "{" || t == "[" { open.push(i) }
+        if t != ")" && t != "}" && t != "]" { continue }
+        let .Some(k) = open.try_pop() else { fail trouble(tokens[i].line, "this $t closes nothing") }
+        let o: view str = tokens[k].text
+        if (o == "(") != (t == ")") || (o == "{") != (t == "}") { fail trouble(tokens[i].line, "this $t does not close the $o of line ${tokens[k].line} of the shader") }
+    }
+    if open.try_pop() is .Some(k) { fail trouble(tokens[k].line, "this ${tokens[k].text} is never closed") }
+}
+
+/// Whether the body reads a name, other than as a part of something.
+priv fn mentions(tokens: Vec<Token>, name: str) -> bool {
+    for i in 0..tokens.len() { if tokens[i].word && tokens[i].text == name && (i == 0 || tokens[i - 1].text != ".") { return true } }
+    false
+}
+
+priv const READERS: [(str, str); 7] = [
+    ("src", "    float4 src(float2 p) { return mf_read(mf_src, p, *mf_env, true); }\n"),
+    ("srcEdge", "    float4 srcEdge(float2 p) { return mf_read(mf_src, p, *mf_env, false); }\n"),
+    // Places on a disc that a turn of the golden angle spreads evenly.
+    ("srcSoft", "    float4 srcSoft(float2 p, float r) { float4 c = 0; for (int i = 0; i < 32; i++) { float a = float(i) * 2.39996323f; c += mf_read(mf_src, p + r * sqrt((float(i) + 0.5f) / 32.0f) * float2(cos(a), sin(a)), *mf_env, true); } return c / 32.0f; }\n"),
+    ("map", "    float4 map(float2 p) { return mf_env->more.w > 0 ? mf_read(mf_map, p, *mf_env, true) : float4(0); }\n"),
+    ("from", "    float4 from(float2 p) { return mf_read(mf_map, p, *mf_env, false); }\n"),
+    ("to", "    float4 to(float2 p) { return mf_read(mf_src, p, *mf_env, false); }\n"),
+    ("fill", "    float fill(float d) { return saturate(0.5f - d / px); }\n"),
+]
+
+/// What Shadertoy and gl-transitions.com have, only for bodies that use it.
+priv const GUESTS: [(str, str); 11] = [
+    ("mf_resolution", "    float3 mf_resolution;\n"),
+    ("mf_frame", "    int mf_frame;\n"),
+    ("mf_step", "    float mf_step;\n"),
+    ("mf_rate", "    float mf_rate;\n"),
+    ("mf_mouse", "    float4 mf_mouse;\n"),
+    ("mf_ratio", "    float mf_ratio;\n"),
+    ("mf_from", "    float4 mf_from(float2 uv) { return straight(mf_read(mf_map, float2(uv.x, 1 - uv.y) * size, *mf_env, false)); }\n"),
+    ("mf_to", "    float4 mf_to(float2 uv) { return straight(mf_read(mf_src, float2(uv.x, 1 - uv.y) * size, *mf_env, false)); }\n"),
+    ("mf_texture0", "    float4 mf_texture0(float2 uv, float = 0) { return straight(mf_read(mf_src, float2(uv.x, 1 - uv.y) * size, *mf_env, false)); }\n    float4 mf_texel0(int2 at, int) { return mf_texture0((float2(at) + 0.5f) / size); }\n"),
+    ("mf_texture1", "    float4 mf_texture1(float2 uv, float = 0) { return straight(mf_read(mf_map, float2(uv.x, 1 - uv.y) * size, *mf_env, false)); }\n    float4 mf_texel1(int2 at, int) { return mf_texture1((float2(at) + 0.5f) / size); }\n"),
+    ("u", "    float u;\n"),
+]
+
+/// Writes a shader for Metal.
+pub fn write_shader(s: ShaderSource) -> ShaderText fails { ShaderProblem } {
+    let tokens = split_tokens(s.body)?
+    let calls: Vec<str> = []
+    for i in 1..tokens.len() { if tokens[i].text == "(" && tokens[i - 1].word && !calls.contains(tokens[i - 1].text) { calls.push(tokens[i - 1].text.clone()) } }
+    let numbers: str = ""
+    let fields: str = ""
+    for i in 0..s.settings.len() {
+        let name = s.settings[i].0
+        if name.is_empty() || !is_word(name.byte(0)) || name.byte(0) >= '0' && name.byte(0) <= '9' { fail trouble(0, "'$name' cannot be the name of a setting; use letters, digits and _") }
+        for k in 0..name.len() { if !is_word(name.byte(k)) { fail trouble(0, "'$name' cannot be the name of a setting; use letters, digits and _") } }
+        if among(TAKEN, name) || among(RESERVED, name) || name.starts_with("mf_") || replacement(RENAMED, name).is_some() || replacement(REFUSED, name).is_some() { fail trouble(0, "the name '$name' means something in shaders already; choose another one for the setting") }
+        if calls.contains(name) { fail trouble(0, "the setting '$name' hides the function $name(); choose another name for the setting") }
+        let type_name = match s.settings[i].1 {
+            .Number => "float"
+            .Color => "float4"
+            .Point => "float2"
+        }
+        fields.push("    $type_name $name;\n")
+        numbers.push(" $name = v[$i]${match s.settings[i].1 { .Number => ".x", .Color => "", .Point => ".xy" }};")
+    }
+    check_brackets(tokens)?
+    rename_words(mut tokens)?
+    let defined = read_directives(tokens)?
+    fix_products(mut tokens)
+    fix_lists(mut tokens)
+    fix_parameters(mut tokens)
+    drop_empty(mut tokens)
+    fix_globals(mut tokens)
+    let functions = find_functions(tokens)
+    let names: Vec<str> = []
+    for f in functions { if f.open > 0 { names.push(f.name.clone()) } }
+    let main: str = if names.contains("pixel") {
+        "return pixel(p);"
+    } else if names.contains("mainImage") {
+        "float4 c = float4(0, 0, 0, 1); mainImage(c, float2(p.x, size.y - p.y)); return premul(saturate(c));"
+    } else if names.contains("transition") && s.transition {
+        "return premul(saturate(transition(float2(p.x, size.y - p.y) / size)));"
+    } else {
+        fail trouble(0, if s.transition { "a transition needs float4 pixel(float2 p) { ... }, which returns the color at p; from(p) and to(p) are the scenes, and u goes from 0 to 1" } else { "a shader needs float4 pixel(float2 p) { ... }, which returns the color at p" })
+    }
+    guard_calls(mut tokens, functions)?
+    guard_loops(mut tokens)?
+
+    let head: str = "$SHADER_LIBRARY$SHADER_HEAD$fields"
+    let set: str = ""
+    for g in GUESTS {
+        if !mentions(tokens, g.0) && !(g.0.starts_with("mf_texture") && mentions(tokens, "mf_texel${g.0[10..]}")) { continue }
+        if g.0 == "u" && !s.transition { continue }
+        head.push(g.1)
+        set.push(match g.0 {
+            "mf_resolution" => " mf_resolution = float3(size, 1);"
+            "mf_frame" => " mf_frame = int(floor(since * mf_env->more.y + 0.001f));"
+            "mf_step" => " mf_step = 1 / mf_env->more.y;"
+            "mf_rate" => " mf_rate = mf_env->more.y;"
+            "mf_mouse" => " mf_mouse = float4(0);"
+            "mf_ratio" => " mf_ratio = size.x / size.y;"
+            "u" => " u = mf_env->more.x;"
+            _ => ""
+        })
+    }
+    for r in READERS {
+        if !mentions(tokens, r.0) || names.contains(r.0) || defined.contains(r.0) { continue }
+        if (r.0 == "from" || r.0 == "to") && !s.transition { continue }
+        head.push(r.1)
+    }
+    let before: i64 = 0
+    for i in 0..head.len() { if head.byte(i) == '\n' { before += 1 } }
+    let out = std.bytes.Bytes.new()
+    out.push_str(head)
+    let lines: i64 = 1
+    for i in 0..s.body.len() { if s.body.byte(i) == '\n' { lines += 1 } }
+    let line: i64 = 1
+    for t in tokens {
+        out.push_str(t.gap)
+        out.push_str(t.text)
+        line = t.line
+    }
+    while line < lines {
+        out.push_byte('\n')
+        line += 1
+    }
+    out.push_byte('\n')
+    for d in defined { out.push_str("#undef $d\n") }
+    out.push_str("    void mf_set(constant float4* v) {$numbers$set }\n    float4 mf_main(float2 p) { $main }\n};\n")
+    out.push_str(SHADER_TAIL)
+    let moves = false
+    for name in ["time", "since", "mf_frame"] { moves = moves || mentions(tokens, name) }
+    ShaderText { text: std.text.from_utf8_lossy(out), before, lines, moves }
+}
