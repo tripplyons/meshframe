@@ -103,4 +103,5 @@ They make a video rich when they belong to its idea, and cheap when they are lai
 - Which scenes are one shape on one color? Give each a second thing that reacts to the first.
 - Look at 8 frames of each scene (`build video.lua scene=NAME frames=8`). Does each frame hold something
   that the last did not?
+- Look at how things move (`mode=onion`) and how scenes change (`mode=cuts`), not only at how they rest.
 - Would someone guess that a model made this? Say what gives it away, and change that.

@@ -14,6 +14,8 @@ meshframe-cli clip.add text V2 0 4 title 'props={"text":"Hello"}'
 meshframe-cli effect.add title drop_shadow
 meshframe-cli prop.expr title y "sin(t * 2) * 20"
 meshframe-cli sheet frames.png count=12          # contact sheet
+meshframe-cli sheet cuts.png mode=cuts           # five frames around every cut
+meshframe-cli frame close.png 3 clip=title       # the part around one clip, enlarged
 meshframe-cli clip.remove title ripple=true       # pull later clips left
 ```
 
@@ -26,6 +28,7 @@ project is saved beside the script:
 ```sh
 meshframe-cli build video.lua                        # video.mfproj and video-sheet.png
 meshframe-cli build video.lua scene=intro frames=8   # one scene, closer
+meshframe-cli build video.lua scene=intro mode=onion # how things move in it
 meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14 motionBlur=16
 ```
 

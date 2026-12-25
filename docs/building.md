@@ -103,7 +103,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/core` | Values, colors, curves, JSON, time codes |
 | `src/model` | Projects, schemas, undo, files, captions |
 | `src/model/edit` | The edits of a project, by what they change |
-| `src/render` | Images, compositing, shapes, text |
+| `src/render` | Images, compositing, shapes, text, contact sheets and onion skins |
 | `src/render/effects` | Video effects and transitions on the CPU |
 | `src/render/gpu` | The Metal backend and its shaders |
 | `src/render/path` | Paths: reading, morphing, drawing |
