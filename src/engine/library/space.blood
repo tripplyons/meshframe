@@ -1,0 +1,564 @@
+/// Things with depth for the scene library: `s:space`, `s:model` and `g:space`. `space_ops.blood` reads what
+/// it writes.
+namespace mf.engine
+
+const SPACE: str = r##"
+-- A space is a picture of solid things in the light: y goes up, and the viewer looks from +z. Every number,
+-- place and color may be a function, which gets the seconds since the element appeared.
+local D = ...
+local K = D.K
+local B, copy, take, fail, paint = K.B, K.copy, K.take, K.fail, K.paint
+local canvas, put, rgba = D.canvas, D.put, D.rgba
+local sin, cos, rad, floor, min, max, abs = math.sin, math.cos, math.rad, math.floor, math.min, math.max, math.abs
+
+-- What is read now: `dry` checks options without calling functions, and `where` is the line of the element.
+local now, dry, where = 0, false, ''
+local function bad(msg)
+  local file, line = D.call_site(2)
+  error((line > 0 and file .. ':' .. line .. ': ' or where) .. msg, 0)
+end
+local function names(list, more)
+  local out = {}
+  for k in pairs(list) do out[#out + 1] = tostring(k) end
+  if more then for k in pairs(more) do out[#out + 1] = tostring(k) end end
+  table.sort(out)
+  return table.concat(out, ', ')
+end
+local function set(s) local out = {}; for k in s:gmatch('%S+') do out[k] = true end return out end
+local function check(o, who, own, more)
+  if type(o) ~= 'table' then bad(who .. ' needs a table of options, such as {at = {0, 1, 0}}') end
+  for k in pairs(o) do
+    if not own[k] and not (more and more[k]) then bad(who .. " has no option '" .. tostring(k) .. "'; use " .. names(own, more)) end
+  end
+end
+-- The value of an option now. In a dry run a function has none.
+local function value(v)
+  if type(v) ~= 'function' then return v end
+  if dry then return nil end
+  return v(now)
+end
+local function number(v, d, what)
+  v = value(v)
+  if v == nil then return d end
+  local x = tonumber(v)
+  if not x or x ~= x or abs(x) > 1e9 then bad(what .. ' must be a number, not ' .. (type(v) == 'number' and tostring(v) or type(v))) end
+  return x
+end
+local function above(v, d, what)
+  local x = number(v, d, what)
+  if x <= 0 then bad(what .. ' must be above 0') end
+  return x
+end
+local function flag(v, d) v = value(v); if v == nil then return d end return v and true or false end
+-- Three numbers. A single one is what `one` makes of it.
+local function vec(v, x, y, z, what, one)
+  v = value(v)
+  if v == nil then return x, y, z end
+  if type(v) == 'number' and one then return one(v) end
+  if type(v) ~= 'table' then bad(what .. ' must be three numbers, such as {0, 1, 0}') end
+  return number(v[1] or v.x, x, what), number(v[2] or v.y, y, what), number(v[3] or v.z, z, what)
+end
+local function color(v, d, what)
+  v = value(v)
+  if v == nil then v = d end
+  local r, g, b, a = rgba(paint(v))
+  if not r then bad("'" .. tostring(v) .. "' is not a color for " .. what) end
+  return r, g, b, a
+end
+local function add(list, ...)
+  local n = list.n
+  for i = 1, select('#', ...) do list[n + i] = (select(i, ...)) end
+  list.n = n + select('#', ...)
+end
+-- The number of a text among those of the draw list.
+local function text_at(...)
+  local texts = D.texts
+  if dry then return 1 end
+  local first = #texts + 1
+  for i = 1, select('#', ...) do texts[#texts + 1] = (select(i, ...)) end
+  return first
+end
+
+---------------------------------------------------------------- places
+
+-- A place as three columns and an origin.
+local function placed(o)
+  local x, y, z = vec(o.at, 0, 0, 0, 'at')
+  local a, b, c = vec(o.turn, 0, 0, 0, 'turn', function(v) return 0, v, 0 end)
+  local kx, ky, kz = vec(o.scale, 1, 1, 1, 'scale', function(v) return v, v, v end)
+  a, b, c = rad(a), rad(b), rad(c)
+  local ca, sa, cb, sb, cc, sc = cos(a), sin(a), cos(b), sin(b), cos(c), sin(c)
+  -- Around z first, then x, then y.
+  return {
+    (cb * cc + sb * sa * sc) * kx, ca * sc * kx, (-sb * cc + cb * sa * sc) * kx,
+    (-cb * sc + sb * sa * cc) * ky, ca * cc * ky, (sb * sc + cb * sa * cc) * ky,
+    sb * ca * kz, -sa * kz, cb * ca * kz,
+    x, y, z,
+  }
+end
+local function after(m, n)
+  if not m then return n end
+  local out = {}
+  for i = 1, 10, 3 do
+    local x, y, z = n[i], n[i + 1], n[i + 2]
+    for k = 0, 2 do out[i + k] = m[1 + k] * x + m[4 + k] * y + m[7 + k] * z + (i == 10 and m[10 + k] or 0) end
+  end
+  return out
+end
+local function moved(m, x, y, z)
+  if not m then return x, y, z end
+  return m[1] * x + m[4] * y + m[7] * z + m[10], m[2] * x + m[5] * y + m[8] * z + m[11], m[3] * x + m[6] * y + m[9] * z + m[12]
+end
+
+---------------------------------------------------------------- materials
+
+local MATERIALS = {
+  matte = {roughness = 0.95}, plastic = {roughness = 0.35}, gloss = {roughness = 0.3, coat = 1}, metal = {metal = 1, roughness = 0.32},
+  chrome = {metal = 1, roughness = 0.05, color = '#f1f3f6'}, gold = {metal = 1, roughness = 0.2, color = '#ffcb6b'}, glass = {roughness = 0.04, opacity = 0.16, coat = 1},
+}
+local PLACE = set'at turn scale shadow'
+local LOOK = set'material color metal roughness emission opacity coat texture screen side'
+local SCREEN = set'draw w h glow'
+
+-- A canvas for a drawing on a face, w x h of its own pixels.
+local function draw_on(v, w, h, fn, what)
+  if #v.screens >= 16 then bad('a space can have 16 screens and textures') end
+  if not (w >= 1 and h >= 1 and w <= 8192 and h <= 8192) then bad(what .. ' must be 1 to 8192 wide and high') end
+  local list = {n = 0}
+  local outer = v.g
+  if not dry then
+    local g = setmetatable({__dl = list, w = w, h = h, cx = w / 2, cy = h / 2, t = outer.t, lt = outer.lt, progress = outer.progress, since = now}, getmetatable(outer))
+    -- Spaces on the screen read options of their own.
+    local was = {now, where}
+    fn(g, now)
+    now, where = was[1], was[2]
+    g.__dl = nil
+  end
+  v.screens[#v.screens + 1] = {w, h, list}
+  return #v.screens
+end
+local function media_of(m, what)
+  if type(m) == 'string' then m = media(m) or bad("no media named '" .. m .. "'; add it with mf.import(path)") end
+  if type(m) ~= 'table' or not m.name then bad(what .. " needs a file: mf.import('...')") end
+  return m
+end
+-- Adds what a thing is made of. `aspect` is how wide a face is for its height, or nil when that is not known.
+local function material(v, o, who, usual, aspect)
+  local base = {}
+  local kind = value(o.material)
+  if kind ~= nil then base = MATERIALS[kind] or bad("no material '" .. tostring(kind) .. "'; use " .. names(MATERIALS)) end
+  local given = 0
+  local function have(k, bit) if o[k] ~= nil or base[k] ~= nil then given = given + bit end end
+  have('color', 1); have('metal', 2); have('roughness', 4); have('emission', 8); have('opacity', 16); have('coat', 32)
+  local r, g, b, a = color(o.color, base.color or usual or '#ffffff', 'color')
+  local opacity = number(o.opacity, base.opacity or 1, 'opacity')
+  if a < 1 and o.opacity == nil and base.opacity == nil then given = given + 16 end
+  local er, eg, eb, strength = 0, 0, 0, 0
+  local glow = value(o.emission)
+  if type(glow) == 'number' then er, eg, eb, strength = r, g, b, glow
+  elseif type(glow) == 'table' and (glow.strength or glow.color) then
+    check(glow, 'emission', set'color strength')
+    er, eg, eb = color(glow.color, {r, g, b}, 'emission')
+    strength = number(glow.strength, 1, 'strength')
+  elseif glow ~= nil then er, eg, eb = color(glow, nil, 'emission'); strength = 1 end
+  local face, glows = 0, 0
+  if o.texture ~= nil then
+    if o.screen ~= nil then bad(who .. ' shows a texture or a screen, not both') end
+    local m = media_of(o.texture, 'texture')
+    if not m.pending then
+      if not (m.w > 0 and m.h > 0) then bad("texture: '" .. m.name .. "' has no picture") end
+      -- As large as the file, or cut to the face.
+      local w, h = m.w, m.h
+      if aspect then if w / h > aspect then w = h * aspect else h = w / aspect end end
+      local k = min(1, 4096 / max(w, h))
+      w, h = max(1, w * k), max(1, h * k)
+      face = draw_on(v, w, h, function(g) g:image(m, 0, 0, w, h) end, 'a texture')
+      if o.color == nil then r, g, b = 1, 1, 1 end
+    end
+  elseif o.screen ~= nil then
+    local s = o.screen
+    if type(s) == 'function' then s = {draw = s} end
+    if type(s) ~= 'table' or type(s.draw) ~= 'function' then bad('write screen = function(g) ... end, or screen = {w = 390, h = 844, draw = function(g) ... end}') end
+    check(s, 'screen', SCREEN)
+    local w, h = s.w and above(s.w, 1, 'w of a screen'), s.h and above(s.h, 1, 'h of a screen')
+    if not aspect and not (w and h) then bad('a screen on ' .. who .. ' needs its size: screen = {w = 800, h = 600, draw = function(g) ... end}') end
+    if not w and not h then if aspect > 1 then w = 1000 else h = 1000 end end
+    w, h = w or h * aspect, h or w / aspect
+    face, glows = draw_on(v, w, h, s.draw, 'a screen'), s.glow ~= false and 1 or 0
+  end
+  add(v.materials, given, r, g, b, opacity * a, number(o.metal, base.metal or 0, 'metal'), number(o.roughness, base.roughness or 0.4, 'roughness'),
+    er, eg, eb, strength, number(o.coat, base.coat or 0, 'coat'), face, glows)
+  v.made = v.made + 1
+  return v.made - 1
+end
+-- The materials of a face and of the rest, which is like the face unless `side` says otherwise.
+local function materials(v, o, who, usual, aspect)
+  local face = material(v, o, who, usual, aspect)
+  local side = o.side
+  if type(side) == 'string' or type(side) == 'function' then side = {color = side} end
+  if side ~= nil then
+    check(side, 'side', LOOK)
+    if side.screen or side.texture or side.side then bad('side is a plain material: side = {color = ..., metal = 1}') end
+    side = copy({material = o.material, metal = o.metal, roughness = o.roughness, coat = o.coat, opacity = o.opacity, color = o.color}, side)
+  elseif o.texture or o.screen then
+    side = {material = o.material, metal = o.metal, roughness = o.roughness, coat = o.coat, opacity = o.opacity, color = o.color}
+  else return face, face end
+  return face, material(v, side, 'side', usual)
+end
+local function item(v, kind, o, face, body, painted, ...)
+  v.count = v.count + 1
+  if v.count > 2000 then bad('a space can have 2000 things') end
+  local m = after(v.m, placed(o))
+  add(v.items, kind)
+  for i = 1, 12 do add(v.items, m[i]) end
+  add(v.items, face, body, painted and 1 or 0, flag(o.shadow, true) and 1 or 0, ...)
+end
+
+---------------------------------------------------------------- things
+
+local V = {}
+local META = {__index = function(_, k) return V[k] or bad("a space has no '" .. tostring(k) .. "'; use " .. names(V)) end}
+local USUAL = 'accent'
+local function things(own)
+  local list = set(own)
+  for k in pairs(PLACE) do list[k] = true end
+  for k in pairs(LOOK) do list[k] = true end
+  return list
+end
+local function named(k, own, fn)
+  own = things(own)
+  V[k] = function(v, o)
+    o = o or {}
+    check(o, k, own)
+    fn(v, o)
+  end
+end
+named('box', 'w h d radius bevel', function(v, o)
+  local w, h, d = above(o.w, 1, 'w'), above(o.h, 1, 'h'), above(o.d, 1, 'd')
+  local radius = max(0, number(o.radius, 0, 'radius'))
+  local bevel = max(0, number(o.bevel, max(min(w, h, d) * 0.015, min(radius, d * 0.3)), 'bevel'))
+  local face, body = materials(v, o, 'a box', USUAL, w / h)
+  item(v, 1, o, face, body, false, w, h, d, bevel, radius)
+end)
+named('sphere', 'r', function(v, o)
+  local face = material(v, o, 'a sphere', USUAL, 2)
+  item(v, 2, o, face, face, false, above(o.r, 0.5, 'r'))
+end)
+named('cylinder', 'r h top bevel', function(v, o)
+  local r, h = above(o.r, 0.5, 'r'), above(o.h, 1, 'h')
+  local top = max(0, number(o.top, r, 'top'))
+  local face, body = materials(v, o, 'a cylinder', USUAL, 2 * math.pi * max(r, top) / h)
+  item(v, 3, o, face, body, false, r, top, h, max(0, number(o.bevel, min(r, h) * 0.02, 'bevel')))
+end)
+named('cone', 'r h bevel', function(v, o)
+  local r, h = above(o.r, 0.5, 'r'), above(o.h, 1, 'h')
+  local face, body = materials(v, o, 'a cone', USUAL, 2 * math.pi * r / h)
+  item(v, 3, o, face, body, false, r, 0, h, max(0, number(o.bevel, min(r, h) * 0.02, 'bevel')))
+end)
+named('torus', 'r thick', function(v, o)
+  local r, thick = above(o.r, 0.5, 'r'), above(o.thick, 0.15, 'thick')
+  local face = material(v, o, 'a torus', USUAL, r / thick)
+  item(v, 4, o, face, face, false, r, thick)
+end)
+named('plane', 'w h radius', function(v, o)
+  local w, h = above(o.w, 1, 'w'), above(o.h, 1, 'h')
+  local face = material(v, o, 'a plane', USUAL, w / h)
+  item(v, 5, o, face, face, false, w, h, max(0, number(o.radius, 0, 'radius')))
+end)
+named('capsule', 'r h', function(v, o)
+  local r, h = above(o.r, 0.25, 'r'), above(o.h, 1, 'h')
+  local face = material(v, o, 'a capsule', USUAL, 2 * math.pi * r / h)
+  item(v, 6, o, face, face, false, r, max(h, 2 * r))
+end)
+
+local TEXT = things'size depth bevel font weight align tracking'
+local ALIGN = {left = 0, center = 0.5, right = 1}
+function V.text(v, text, o)
+  if type(text) ~= 'string' and type(text) ~= 'number' and type(text) ~= 'function' then bad("write v:text('Tide', {depth = 0.3})") end
+  o = o or {}
+  check(o, 'text', TEXT)
+  text = tostring(value(text) or '')
+  local th = D.drawing and D.theme or K.theme()
+  local heading = th.heading or th.font
+  local font = value(o.font) or heading or ''
+  local weight = number(o.weight, not o.font and heading == th.font and 800 or 0, 'weight')
+  local size = above(o.size, 1, 'size')
+  local align = ALIGN[value(o.align) or 'center'] or bad("text has no align '" .. tostring(o.align) .. "'; use center, left, right")
+  local face, body = materials(v, o, 'text', 'ink')
+  if not text:find('%S') then return end
+  item(v, 7, o, face, body, false, text_at(text, tostring(font)), weight, size, max(0, number(o.depth, 0.2 * size, 'depth')), max(0, number(o.bevel, 0.015 * size, 'bevel')), align,
+    number(o.tracking, 0, 'tracking'))
+end
+
+local SVG = things'size depth bevel'
+function V.svg(v, m, o)
+  o = o or {}
+  check(o, 'svg', SVG)
+  m = media_of(m, 'svg')
+  if o.texture or o.screen or o.side then bad('an SVG has the colors of its file, or one color: v:svg(logo, {color = "accent"})') end
+  if not m.pending and m.path:lower():sub(-4) ~= '.svg' then bad("'" .. m.name .. "' is not an SVG file") end
+  local size = above(o.size, 2, 'size')
+  local face = material(v, o, 'an SVG', '#ffffff')
+  if m.pending then return end
+  item(v, 8, o, face, face, o.color ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].color ~= nil, text_at(m.name), size, max(0, number(o.depth, 0.1 * size, 'depth')), max(0, number(o.bevel, 0.005 * size, 'bevel')))
+end
+
+local MODEL = things'size animation time loop materials'
+MODEL.texture, MODEL.screen, MODEL.side = nil, nil, nil
+function V.model(v, m, o)
+  o = o or {}
+  check(o, 'model', MODEL)
+  m = media_of(m, 'model')
+  if not m.pending and m.kind ~= 'model' then bad("'" .. m.name .. "' is not a 3D model; import a .glb or .gltf file") end
+  local size = value(o.size)
+  if size == 'own' then size = 0 else size = above(size, 2, "size (or 'own')") end
+  -- A file that cannot be read has no lists, and drawing it says why.
+  local read = m.size ~= nil
+  local animation, time = value(o.animation), number(o.time, now, 'time')
+  local index = 0
+  if animation ~= nil and animation ~= false and read then
+    local list = {}
+    for i, a in ipairs(m.animations) do
+      list[i] = "'" .. a.name .. "'"
+      if index == 0 and (a.name == animation or i == animation or animation == true) then index = i end
+    end
+    if index == 0 then bad("'" .. m.name .. "' has " .. (#list == 0 and 'no animations' or 'no animation ' .. tostring(animation) .. '; use ' .. table.concat(list, ', ') .. ' or its number')) end
+    local long = m.animations[index].duration
+    if flag(o.loop, true) and long > 0 then time = time % long end
+  end
+  local whole = false
+  for k in pairs(LOOK) do if o[k] ~= nil then whole = true end end
+  local face = material(v, o, 'a model', '#ffffff')
+  local own = {}
+  if o.materials ~= nil then
+    if type(o.materials) ~= 'table' then bad("materials has a material by its name in the model: materials = {Screen = {color = 'accent'}}") end
+    local there, list = {}, {}
+    for _, p in ipairs(m.materials or {}) do if p.name ~= '' then there[p.name] = p; list[#list + 1] = "'" .. p.name .. "'" end end
+    local keys = {}
+    for k in pairs(o.materials) do keys[#keys + 1] = k end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    for _, k in ipairs(keys) do
+      local look = o.materials[k]
+      if read and not there[k] then bad("'" .. m.name .. "' has no material '" .. tostring(k) .. "'; it has " .. (#list > 0 and table.concat(list, ', ') or 'none with a name')) end
+      check(look, 'a material', LOOK)
+      if look.side then bad('a material of a model has no side') end
+      if read and (look.screen or look.texture) and not there[k].places then bad("the material '" .. k .. "' of '" .. m.name .. "' has no texture places (UVs), so nothing can be drawn on it") end
+      own[#own + 1] = {k, material(v, look, "a model's material", '#ffffff')}
+    end
+  end
+  if m.pending then return end
+  item(v, 9, o, face, face, whole, text_at(m.name), size, index, time, #own)
+  for _, p in ipairs(own) do add(v.items, text_at(p[1]), p[2]) end
+end
+
+-- Things that move together.
+function V.group(v, o, fn)
+  if fn == nil and type(o) == 'function' then o, fn = {}, o end
+  if type(fn) ~= 'function' then bad('write v:group({turn = {0, 30, 0}}, function(v) ... end)') end
+  check(o, 'group', set'at turn scale')
+  local m = v.m
+  v.m = after(m, placed(o))
+  fn(v)
+  v.m = m
+end
+
+---------------------------------------------------------------- light
+
+local LIGHT = set'kind at from to color strength soft angle edge shadow'
+local KINDS = {sun = 0, point = 1, spot = 2}
+function V.light(v, o)
+  check(o, 'light', LIGHT)
+  local kind = value(o.kind) or (o.from and 'sun') or (o.to and 'spot') or 'point'
+  local k = KINDS[kind] or bad("no light '" .. tostring(kind) .. "'; use " .. names(KINDS))
+  if v.lights.count >= 8 then bad('a space can have 8 lights') end
+  if k == 0 and o.at or k > 0 and o.from then bad('a sun has from = {x, y, z}, where it shines from; a point and a spot have at') end
+  local x, y, z = vec(k == 0 and o.from or o.at, 2, 3, 3, k == 0 and 'from' or 'at')
+  local tx, ty, tz = vec(o.to, 0, 0, 0, 'to')
+  if k > 0 then x, y, z = moved(v.m, x, y, z); tx, ty, tz = moved(v.m, tx, ty, tz) end
+  local r, g, b = color(o.color, '#ffffff', 'a light')
+  v.lights.count = v.lights.count + 1
+  add(v.lights, k, x, y, z, tx, ty, tz, r, g, b, max(0, number(o.strength, 1, 'strength')), max(0, number(o.soft, k == 0 and 0.06 or 0.2, 'soft')),
+    rad(min(89, above(o.angle, 50, 'angle') / 2)), min(1, max(0.01, number(o.edge, 0.4, 'edge'))), flag(o.shadow, true) and 1 or 0)
+end
+function V.floor(v, o)
+  if type(o) == 'number' then o = {shadow = o} elseif o == nil or o == true then o = {} end
+  check(o, 'floor', set'y shadow color')
+  if v.floor_ then bad('a space has one floor') end
+  local r, g, b = color(o.color, '#000000', 'the shadow')
+  local y = o.y ~= nil and number(o.y, 0, 'y')
+  v.floor_ = {1, y and 1 or 0, y or 0, min(1, max(0, number(o.shadow, 0.5, 'shadow'))), r, g, b}
+end
+
+---------------------------------------------------------------- devices
+
+local DEVICE = set'at turn scale screen color metal roughness'
+local function shell(o, d) return {color = o.color or d, metal = o.metal or 0.6, roughness = o.roughness or 0.36} end
+-- Two units tall, with a screen of 390 x 844.
+function V.phone(v, o)
+  o = o or {}
+  check(o, 'phone', DEVICE)
+  V.group(v, {at = o.at, turn = o.turn, scale = o.scale}, function()
+    local body = shell(o, '#2b2d33')
+    v:box(copy({w = 0.96, h = 2, d = 0.1, radius = 0.165, bevel = 0.03}, body))
+    v:plane{w = 0.925, h = 1.965, radius = 0.148, at = {0, 0, 0.0505}, color = '#050507', roughness = 0.12, coat = 1, shadow = false}
+    local s = o.screen
+    if type(s) == 'function' then s = {w = 390, h = 844, draw = s} elseif type(s) == 'table' and not s.w and not s.h then s = copy({w = 390, h = 844}, s) end
+    v:plane{w = 0.875, h = 1.915, radius = 0.125, at = {0, 0, 0.0515}, color = '#08090c', roughness = 0.1, screen = s, shadow = false}
+    v:plane{w = 0.24, h = 0.066, radius = 0.033, at = {0, 0.875, 0.0522}, color = '#000000', roughness = 0.2, shadow = false}
+    for _, b in ipairs{{0.485, 0.35, 0.26}, {-0.485, 0.5, 0.15}, {-0.485, 0.29, 0.15}} do v:box(copy({w = 0.02, h = b[3], d = 0.035, at = {b[1], b[2], 0}}, body)) end
+    v:box(copy(body, {w = 0.42, h = 0.42, d = 0.05, radius = 0.12, bevel = 0.015, at = {0.24, 0.72, -0.055}, turn = {0, 180, 0}}))
+    for _, c in ipairs{{0.335, 0.815}, {0.335, 0.625}, {0.145, 0.72}} do
+      v:cylinder{r = 0.078, h = 0.05, at = {c[1], c[2], -0.085}, turn = {90, 0, 0}, color = '#17181c', metal = 0.8, roughness = 0.3}
+      v:cylinder{r = 0.055, h = 0.052, at = {c[1], c[2], -0.086}, turn = {90, 0, 0}, color = '#07080c', roughness = 0.05, coat = 1}
+    end
+  end)
+end
+-- Three units wide, standing on y = 0, with a screen of 1440 x 900. `open` is the angle of its lid.
+function V.laptop(v, o)
+  o = o or {}
+  check(o, 'laptop', DEVICE, {open = true})
+  V.group(v, {at = o.at, turn = o.turn, scale = o.scale}, function()
+    local body = shell(o, '#c3c6cc')
+    v:box(copy({w = 3, h = 2.1, d = 0.09, radius = 0.12, bevel = 0.025, at = {0, 0.045, 0}, turn = {-90, 0, 0}, side = body}, copy(body, {screen = {w = 1500, h = 1050, glow = false, draw = function(g)
+      g:rect(0, 0, 1500, 1050, o.color and value(o.color) or '#c3c6cc')
+      g:rrect(150, 100, 1200, 470, 22, '#14151a')
+      local y = 116
+      for row, n in ipairs{14, 14, 13, 12, 11} do
+        local w = (1168 - (n - 1) * 10) / n
+        for i = 0, n - 1 do g:rrect(166 + i * (w + 10), y, w, 76, 10, '#2a2c33') end
+        y = y + 87
+      end
+      g:rrect(490, 620, 520, 340, 20, '#ffffff1f')
+    end}})))
+    V.group(v, {at = {0, 0.09, -1.03}, turn = {90 - number(o.open, 108, 'open'), 0, 0}}, function()
+      v:box(copy({w = 3, h = 2.02, d = 0.055, radius = 0.11, bevel = 0.02, at = {0, 1.02, 0}}, body))
+      v:plane{w = 2.94, h = 1.96, radius = 0.09, at = {0, 1.02, 0.0283}, color = '#060609', roughness = 0.15, coat = 1, shadow = false}
+      local s = o.screen
+      if type(s) == 'function' then s = {w = 1440, h = 900, draw = s} elseif type(s) == 'table' and not s.w and not s.h then s = copy({w = 1440, h = 900}, s) end
+      v:plane{w = 2.8, h = 1.75, radius = 0.03, at = {0, 1.06, 0.0293}, color = '#08090c', roughness = 0.12, screen = s, shadow = false}
+    end)
+  end)
+end
+
+---------------------------------------------------------------- the view
+
+local SKIES = {studio = 0, soft = 1, sunset = 2, night = 3}
+local VIEW = set'camera light lights floor exposure'
+local FRAME = set'x y w h opacity'
+local function read_camera(c)
+  c = value(c) or {}
+  check(c, 'camera', set'distance orbit target fov roll at')
+  local tx, ty, tz = vec(c.target, 0, 0, 0, 'target')
+  local x, y, z
+  if c.at ~= nil then
+    if c.distance ~= nil or c.orbit ~= nil then bad('a camera has a place (at), or a distance and an orbit, not both') end
+    x, y, z = vec(c.at, 0, 0, 5, 'at')
+  else
+    local d = above(c.distance, 5, 'distance')
+    local o = value(c.orbit)
+    if type(o) == 'number' then o = {o} elseif o == nil then o = {} elseif type(o) ~= 'table' then bad('orbit is two angles, around and up: orbit = {30, 15}') end
+    local a, u = rad(number(o[1], 0, 'orbit')), rad(min(89.9, max(-89.9, number(o[2], 10, 'orbit'))))
+    x, y, z = tx + d * sin(a) * cos(u), ty + d * sin(u), tz + d * cos(a) * cos(u)
+  end
+  local fov = number(c.fov, 30, 'fov')
+  if fov < 1 or fov > 150 then bad('fov must be 1 to 150 degrees') end
+  return x, y, z, tx, ty, tz, rad(number(c.roll, 0, 'roll')), rad(fov)
+end
+local function read_sky(o)
+  o = value(o)
+  if o == false then return 0, 0, 0 end
+  if type(o) == 'string' then o = {o} elseif o == nil then o = {} end
+  if type(o) ~= 'table' then bad("light is one of " .. names(SKIES) .. ", {'studio', strength = 0.8, turn = 40}, or false") end
+  check(o, 'light', {[1] = true, strength = true, turn = true})
+  local kind = value(o[1]) or 'studio'
+  return SKIES[kind] or bad("no light '" .. tostring(kind) .. "'; use " .. names(SKIES)), max(0, number(o.strength, 1, 'strength')), rad(number(o.turn, 0, 'turn'))
+end
+-- What `fn` puts in a space, as numbers.
+local function view(g, o, fn)
+  local v = setmetatable({g = g, m = false, made = 0, count = 0, lights = {n = 0, count = 0}, materials = {n = 0}, items = {n = 0}, screens = {}, floor_ = false}, META)
+  local head = {n = 0}
+  add(head, read_camera(o.camera))
+  add(head, read_sky(o.light))
+  add(head, max(0, number(o.exposure, 1, 'exposure')))
+  if o.lights ~= nil then
+    if type(o.lights) ~= 'table' or o.lights.kind or o.lights.at or o.lights.from then bad('lights is a list: lights = {{at = {2, 3, 3}, strength = 2}}') end
+    for _, l in ipairs(o.lights) do v:light(l) end
+  end
+  if o.floor then v:floor(o.floor) end
+  fn(v)
+  return v, head
+end
+-- g:space({x, y, w, h, camera, light}, function(v) v:box{} end) draws it with its left upper corner at (x, y).
+function canvas.space(g, o, fn)
+  if type(o) == 'function' and fn == nil then o, fn = {}, o end
+  if type(o) ~= 'table' or type(fn) ~= 'function' then bad('write g:space({camera = {distance = 5}}, function(v) v:box{} end)') end
+  check(o, 'space', VIEW, FRAME)
+  local was, was_dry = now, dry
+  now, dry = g.since or g.lt or 0, false
+  local w, h = above(o.w, g.w, 'w'), above(o.h, g.h, 'h')
+  local x, y, seen = number(o.x, 0, 'x') + w / 2, number(o.y, 0, 'y') + h / 2, number(o.opacity, 1, 'opacity')
+  local v, head = view(g, o, fn)
+  now, dry = was, was_dry
+  if v.count == 0 or not (seen > 0) then return end
+  local m, box = g.__m, g.__clip
+  local turn = 0
+  if m then x, y = D.map(m, x, y); w, h, turn = w * m[5], h * m[5], rad(m[6]) end
+  put(g, 17, x, y, w, h, turn, min(1, seen))
+  put(g, box and 1 or 0, box and box[1] or 0, box and box[2] or 0, box and box[3] or 0, box and box[4] or 0)
+  local list = g.__dl
+  local function all(from) for i = 1, from.n do list[list.n + i] = from[i] end; list.n = list.n + from.n end
+  all(head)
+  local f = v.floor_ or {0, 0, 0, 0, 0, 0, 0}
+  put(g, f[1], f[2], f[3], f[4], f[5], f[6], f[7])
+  put(g, v.lights.count); all(v.lights)
+  put(g, #v.screens)
+  for _, s in ipairs(v.screens) do put(g, s[1], s[2], s[3].n); all(s[3]) end
+  put(g, v.made); all(v.materials)
+  put(g, v.count); all(v.items)
+end
+
+-- Takes the options of a space out of those of an element.
+local function split(o, more)
+  local own = {}
+  for k in pairs(VIEW) do own[k] = take(o, k) end
+  own.w, own.h = take(o, 'w'), take(o, 'h')
+  if more then for k in pairs(more) do own[k] = take(o, k) end end
+  return own
+end
+local function here()
+  local file, line = D.call_site(2)
+  return line > 0 and file .. ':' .. line .. ': ' or ''
+end
+-- Several things in one space: s:space({camera = {...}, light = 'studio', floor = 0.4}, function(v) v:box{} end)
+function B.space(b, o, fn)
+  if type(o) == 'function' and fn == nil then o, fn = {}, o end
+  if type(o) ~= 'table' or type(fn) ~= 'function' then fail('write s:space({camera = {distance = 5}}, function(v) v:box{} end)') end
+  K.ready()
+  o = copy(o)
+  local own, line = split(o), here()
+  -- Wrong options are told of right away, those in functions when they are drawn.
+  dry, where = true, line
+  view(nil, own, function() end)
+  dry = false
+  return B.draw(b, function(g)
+    where = line
+    local w, h = own.w and above(own.w, 1, 'w') or g.w, own.h and above(own.h, 1, 'h') or g.h
+    g:space(copy(own, {w = w, h = h, x = g.cx - w / 2, y = g.cy - h / 2}), fn)
+  end, o)
+end
+-- One model: s:model(mf.import('phone.glb'), {turn = {0, 30, 0}, light = 'soft'})
+function B.model(b, m, o)
+  if o ~= nil and type(o) ~= 'table' then fail("write s:model(mf.import('phone.glb'), {turn = {0, 30, 0}})") end
+  K.ready()
+  o = copy(o)
+  -- `at` and `scale` are those of the element, and the model has a turn and a size.
+  local more = copy(MODEL)
+  more.at, more.scale, more.opacity, more.shadow = nil, nil, nil, nil
+  local thing = {}
+  for k in pairs(more) do thing[k] = take(o, k) end
+  dry, where = true, here()
+  view(nil, {}, function(v) v:model(m, thing) end)
+  dry = false
+  return B.space(b, o, function(v) v:model(m, thing) end)
+end
+"##

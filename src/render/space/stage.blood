@@ -1,0 +1,323 @@
+/// Puts the things of a space in place: all their triangles in one list, with what each is made of.
+namespace mf.space
+
+/// A point of a triangle, in the space.
+@derive(Copy)
+struct Corner {
+    at: V3
+    normal: V3
+    uv: [f32; 2]
+    uv2: [f32; 2]
+    tangent: [f32; 4]
+    color: [f32; 4]
+}
+
+/// Which texture a map is: one of a model, or a screen.
+@derive(Copy)
+struct MapRef {
+    model: Option<u64>
+    use: MapUse
+}
+
+/// A material with all its maps, ready to draw.
+@derive(Copy)
+struct Finish {
+    color: V3
+    opacity: f32
+    metal: f32
+    roughness: f32
+    emission: V3
+    coat: f32
+    color_map: Option<MapRef> = .None
+    metal_map: Option<MapRef> = .None
+    normal_map: Option<MapRef> = .None
+    occlusion_map: Option<MapRef> = .None
+    emission_map: Option<MapRef> = .None
+    normal_scale: f32 = 1.0
+    occlusion: f32 = 1.0
+    cutoff: Option<f32> = .None
+    /// Whether what is behind shows through.
+    clear: bool = false
+    two_sided: bool = false
+    unlit: bool = false
+    /// The color map shows its colors as they are, in the light or not.
+    glows: bool = false
+    /// Drawings leave the material free where they are clear.
+    drawn: bool = false
+    /// What catches shadows and shows nothing else.
+    floor: bool = false
+}
+
+/// Triangles with one finish.
+@derive(Copy)
+struct Batch { first: u64, count: u64, finish: u64 }
+
+struct Stage {
+    corners: Vec<Corner>
+    index: Vec<u32>
+    batches: Vec<Batch>
+    finishes: Vec<Finish>
+    /// The places alone and the triangles that throw shadows.
+    places: Vec<V3>
+    casts: Vec<u32>
+}
+
+/// What is kept between frames: shapes and models that are read.
+pub struct SpaceStore {
+    meshes: Vec<KeptMesh>
+    pub models: Vec<KeptModel>
+    clock: u64
+}
+
+priv struct KeptMesh { key: str, mesh: Mesh, colors: Vec<mf.core.Color>, used: u64 }
+pub struct KeptModel { pub path: str, pub model: Model }
+
+pub fn SpaceStore.new() -> SpaceStore { SpaceStore { meshes: [], models: [], clock: 0 } }
+
+/// Triangles kept in shapes that are not drawn now.
+priv const KEPT_TRIANGLES: u64 = 1000000
+
+pub fn SpaceStore.model_at(s: SpaceStore, path: str) -> Option<u64> {
+    for i in 0..s.models.len() { if s.models[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn SpaceStore.forget(mut s: SpaceStore, path: str) {
+    s.models.retain { m => m.path != path }
+    s.meshes.retain { m => !m.key.contains(path) }
+}
+
+pub fn SpaceStore.clear(mut s: SpaceStore) {
+    s.models.clear()
+    s.meshes.clear()
+}
+
+/// Makes the shape of a thing, or finds it made. None for a model.
+priv fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.render.Fonts) -> Option<u64> needs { mf.render.FontFiles } fails { SpaceError } {
+    let key = match form {
+        .Box { w, h, d, round, corner } => "box $w $h $d $round $corner"
+        .Sphere { r } => "sphere $r"
+        .Cylinder { r, top, h, round } => "cylinder $r $top $h $round"
+        .Torus { r, thick } => "torus $r $thick"
+        .Plane { w, h, corner } => "plane $w $h $corner"
+        .Capsule { r, h } => "capsule $r $h"
+        .Text { text, face, size, depth, bevel, align, tracking } => "text ${fonts.faces[face].handle} $size $depth $bevel $align $tracking $text"
+        .Drawing { path, size, depth, bevel } => "svg $plain $size $depth $bevel $path"
+        .Model { .. } => return .None
+    }
+    s.clock += 1
+    for i in 0..s.meshes.len() {
+        if s.meshes[i].key == key {
+            s.meshes[i].used = s.clock
+            return .Some(i)
+        }
+    }
+    let colors: Vec<mf.core.Color> = []
+    let mesh = match form {
+        .Box { w, h, d, round, corner } => box_mesh(w, h, d, round, corner)
+        .Sphere { r } => sphere(r)
+        .Cylinder { r, top, h, round } => cylinder(r, top, h, round)
+        .Torus { r, thick } => torus(r, thick)
+        .Plane { w, h, corner } => plane(w, h, corner)
+        .Capsule { r, h } => capsule(r, h)
+        .Text { text, face, size, depth, bevel, align, tracking } => text_mesh(mut fonts, face, text, size, depth, bevel, align, tracking)?
+        .Drawing { path, size, depth, bevel } => drawing_mesh(mut fonts, path, size, depth, bevel, plain, mut colors)?
+        .Model { .. } => Mesh.new()
+    }
+    s.meshes.push(KeptMesh { key, mesh, colors, used: s.clock })
+    .Some(s.meshes.len() - 1)
+}
+
+/// Lets go of the shapes that were not used for the longest time, when there are too many.
+priv fn SpaceStore.trim(mut s: SpaceStore, since: u64) {
+    let sum: u64 = 0
+    for m in s.meshes { sum += m.mesh.triangles() + 500 }
+    while sum > KEPT_TRIANGLES {
+        let oldest: Option<u64> = .None
+        for i in 0..s.meshes.len() {
+            if s.meshes[i].used > since { continue }
+            if oldest is .Some(o) { if s.meshes[o].used <= s.meshes[i].used { continue } }
+            oldest = .Some(i)
+        }
+        let .Some(i) = oldest else { return }
+        sum -= s.meshes[i].mesh.triangles() + 500
+        let _ = try s.meshes.remove(i)
+    }
+}
+
+/// A script's material, with nothing of a model's.
+priv fn finish_of(m: Material, face: bool) -> Finish {
+    let f = Finish { color: m.color, opacity: m.opacity, metal: m.metal, roughness: m.roughness, emission: m.emission, coat: m.coat, clear: m.opacity < 0.999 }
+    if face && m.screen > 0 { f.show(m) }
+    f
+}
+
+priv fn Finish.show(mut f: Finish, m: Material) {
+    f.color_map = .Some(MapRef { model: .None, use: MapUse { texture: m.screen - 1, wrap_u: .Clamp, wrap_v: .Clamp } })
+    f.glows = m.glows
+    f.drawn = true
+}
+
+/// Puts what a script gives over a model's own material.
+priv fn Finish.change(mut f: Finish, m: Material) {
+    if m.given & GIVES_COLOR != 0 {
+        f.color = m.color
+        f.color_map = .None
+    }
+    if m.given & GIVES_METAL != 0 {
+        f.metal = m.metal
+        if m.given & GIVES_ROUGHNESS != 0 { f.metal_map = .None }
+    }
+    if m.given & GIVES_ROUGHNESS != 0 {
+        f.roughness = m.roughness
+        if m.given & GIVES_METAL != 0 { f.metal_map = .None }
+    }
+    if m.given & GIVES_EMISSION != 0 {
+        f.emission = m.emission
+        f.emission_map = .None
+    }
+    if m.given & GIVES_OPACITY != 0 {
+        f.opacity = m.opacity
+        f.clear = m.opacity < 0.999
+    }
+    if m.given & GIVES_COAT != 0 { f.coat = m.coat }
+    if m.screen > 0 {
+        if m.glows {
+            f.emission = v3(0.0, 0.0, 0.0)
+            f.emission_map = .None
+        }
+        f.show(m)
+    }
+}
+
+priv fn in_model(u: Option<MapUse>, model: u64) -> Option<MapRef> { if u is .Some(x) { .Some(MapRef { model: .Some(model), use: x }) } else { .None } }
+
+priv fn model_finish(m: ModelMaterial, model: u64) -> Finish {
+    Finish {
+        color: m.color, opacity: m.opacity, metal: m.metal, roughness: m.roughness, emission: m.emission, coat: m.coat
+        color_map: in_model(m.color_map, model), metal_map: in_model(m.metal_map, model), normal_map: in_model(m.normal_map, model), occlusion_map: in_model(m.occlusion_map, model), emission_map: in_model(m.emission_map, model)
+        normal_scale: m.normal_scale, occlusion: m.occlusion, cutoff: m.cutoff, clear: m.blend, two_sided: m.two_sided, unlit: m.unlit
+    }
+}
+
+/// Adds a mesh whose places and normals are given, moved by `map`.
+priv fn Stage.add(mut s: Stage, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3, finishes: Vec<u64>, shadow: bool) needs { std.tasks.Tasks } fails { SpaceError } {
+    let base = s.corners.len()
+    if (s.index.len() + m.index.len()) / 3 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this one has more") }
+    let turn = map.for_normals()
+    let blank = Corner { at: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 1.0), uv: [0.0; 2], uv2: [0.0; 2], tangent: [0.0; 4], color: [1.0; 4] }
+    let more: Vec<Corner> = Vec.filled(places.len(), blank)
+    std.tasks.par_for_chunks_mut(mut more, 4096, { ci, mut part =>
+        for j in 0..part.len() {
+            let i = ci * 4096 + j
+            let c = blank
+            c.at = map.map(places[i])
+            c.normal = turn.turned(normals[i]).unit()
+            c.uv = m.uv[i]
+            if !m.uv2.is_empty() { c.uv2 = m.uv2[i] }
+            if !m.tangents.is_empty() {
+                let t = map.turned(v3(m.tangents[i][0], m.tangents[i][1], m.tangents[i][2])).unit()
+                c.tangent = [t.x, t.y, t.z, m.tangents[i][3]]
+            }
+            if !m.colors.is_empty() { c.color = m.colors[i] }
+            part[j] = c
+        }
+    })
+    for c in more {
+        s.corners.push(c)
+        s.places.push(c.at)
+    }
+    // A mirror image turns its triangles round.
+    let flip = map.size() < 0.0
+    for p in m.parts {
+        let finish = finishes[std.num.min(p.slot, finishes.len() - 1)]
+        s.batches.push(Batch { first: s.index.len() / 3, count: p.count, finish })
+        let casts = shadow && !(s.finishes[finish].clear && s.finishes[finish].opacity < 0.6)
+        for t in p.first..p.first + p.count {
+            let a = base.to_u32() + m.index[t * 3]
+            let b = base.to_u32() + m.index[t * 3 + if flip { 2 } else { 1 }]
+            let c = base.to_u32() + m.index[t * 3 + if flip { 1 } else { 2 }]
+            for k in [a, b, c] {
+                s.index.push(k)
+                if casts { s.casts.push(k) }
+            }
+        }
+    }
+}
+
+priv fn Stage.finish(mut s: Stage, f: Finish) -> u64 {
+    s.finishes.push(f)
+    s.finishes.len() - 1
+}
+
+/// Puts everything in a space in its place. Models have to be in the store already.
+fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts) -> Stage needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let s = Stage { corners: [], index: [], batches: [], finishes: [], places: [], casts: [] }
+    let since = store.clock
+    for item in space.items {
+        let face = space.materials[item.face]
+        let body = space.materials[item.body]
+        if item.form is .Model { path, size, animation, time } {
+            let .Some(at) = store.model_at(path) else { continue }
+            let m = store.models[at].model
+            let finishes: Vec<u64> = []
+            for own in m.materials {
+                let f = model_finish(own, at)
+                if item.painted { f.change(face) }
+                for n in item.named { if n.0 == own.name { f.change(space.materials[n.1]) } }
+                finishes.push(s.finish(f))
+            }
+            let map = item.place
+            if size > 0.0 {
+                let b = m.bounds
+                let long = b.hi.sub(b.lo).top()
+                let k = if long > 0.0 { size / long } else { 1.0 }
+                let mid = b.middle()
+                map = map.after(Map3 { x: v3(k, 0.0, 0.0), y: v3(0.0, k, 0.0), z: v3(0.0, 0.0, k), at: mid.mul(0.0 - k) })
+            }
+            let pose = m.pose(animation, time)
+            let places: Vec<V3> = []
+            let normals: Vec<V3> = []
+            for i in m.order {
+                let .Some(k) = m.nodes[i].mesh else { continue }
+                m.posed(pose, i, mut places, mut normals)
+                // A node that mirrors shows its triangles from behind.
+                if m.nodes[i].skin.is_none() && pose.maps[i].size() < 0.0 {
+                    let mesh = m.meshes[k].mesh
+                    let own = Mesh { places: [], normals: [], uv: mesh.uv.clone(), uv2: mesh.uv2.clone(), tangents: mesh.tangents.clone(), colors: mesh.colors.clone(), index: mesh.index.clone(), parts: mesh.parts.clone() }
+                    for t in 0..own.index.len() / 3 {
+                        let b = own.index[t * 3 + 1]
+                        own.index[t * 3 + 1] = own.index[t * 3 + 2]
+                        own.index[t * 3 + 2] = b
+                    }
+                    s.add(own, places, normals, map, finishes, item.shadow)?
+                } else {
+                    s.add(m.meshes[k].mesh, places, normals, map, finishes, item.shadow)?
+                }
+            }
+            continue
+        }
+        let .Some(k) = store.shape(item.form, item.painted, mut fonts)? else { continue }
+        let finishes: Vec<u64> = []
+        if item.form is .Drawing { .. } {
+            for c in store.meshes[k].colors {
+                let f = finish_of(body, false)
+                if !item.painted { f.color = v3(linear(c.r), linear(c.g), linear(c.b)) }
+                f.opacity *= c.a
+                f.clear = f.opacity < 0.999
+                finishes.push(s.finish(f))
+            }
+        } else {
+            let f = finish_of(face, true)
+            // A flat thing is seen from both sides.
+            f.two_sided = item.form is .Plane { .. }
+            finishes.push(s.finish(f))
+            finishes.push(s.finish(finish_of(body, false)))
+        }
+        let m = store.meshes[k].mesh
+        if finishes.is_empty() { continue }
+        s.add(m, m.places, m.normals, item.place, finishes, item.shadow)?
+    }
+    store.trim(since)
+    s
+}

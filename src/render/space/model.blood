@@ -1,0 +1,316 @@
+/// Models from files: nodes, meshes, materials and animations, and the pose they have at a time.
+namespace mf.space
+
+/// A texture's place in a material: which set of places it uses, and how those are moved.
+@derive(Copy)
+pub struct MapUse {
+    pub texture: u64
+    pub second: bool = false
+    pub wrap_u: Wrap = .Repeat
+    pub wrap_v: Wrap = .Repeat
+    /// u' = a u + b v + e, v' = c u + d v + f
+    pub a: f32 = 1.0
+    pub b: f32 = 0.0
+    pub c: f32 = 0.0
+    pub d: f32 = 1.0
+    pub e: f32 = 0.0
+    pub f: f32 = 0.0
+}
+
+pub struct ModelMaterial {
+    pub name: str
+    pub color: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub opacity: f32 = 1.0
+    pub metal: f32 = 1.0
+    pub roughness: f32 = 1.0
+    pub emission: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub coat: f32 = 0.0
+    pub color_map: Option<MapUse> = .None
+    pub metal_map: Option<MapUse> = .None
+    pub normal_map: Option<MapUse> = .None
+    pub occlusion_map: Option<MapUse> = .None
+    pub emission_map: Option<MapUse> = .None
+    pub normal_scale: f32 = 1.0
+    pub occlusion: f32 = 1.0
+    /// Alpha below this is a hole.
+    pub cutoff: Option<f32> = .None
+    pub blend: bool = false
+    pub two_sided: bool = false
+    pub unlit: bool = false
+}
+
+pub struct ModelNode {
+    pub parent: Option<u64> = .None
+    pub at: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub turn: Quat = Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+    pub size: V3 = V3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// In place of the three above.
+    pub matrix: Option<Map3> = .None
+    pub mesh: Option<u64> = .None
+    pub skin: Option<u64> = .None
+    pub weights: Vec<f32> = []
+}
+
+/// How far each point moves when a morph target is fully on.
+pub struct MorphTarget { pub places: Vec<V3>, pub normals: Vec<V3> }
+
+pub struct ModelMesh {
+    pub mesh: Mesh
+    /// Four joints for each point, and how much each pulls. Or empty.
+    pub joints: Vec<[u32; 4]> = []
+    pub pulls: Vec<[f32; 4]> = []
+    pub targets: Vec<MorphTarget> = []
+    pub weights: Vec<f32> = []
+}
+
+pub struct ModelSkin { pub joints: Vec<u64>, pub inverse: Vec<Map3> }
+
+@derive(Copy, Eq)
+pub enum ChannelKind { Move, Turn, Size, Weights }
+@derive(Copy, Eq)
+pub enum ChannelMode { Line, Step, Cubic }
+
+pub struct ModelChannel {
+    pub node: u64
+    pub kind: ChannelKind
+    pub mode: ChannelMode
+    pub times: Vec<f32>
+    /// `width` numbers for each time, or three times as many for a cubic one.
+    pub values: Vec<f32>
+    pub width: u64
+}
+
+pub struct ModelAnimation { pub name: str, pub length: f32, pub channels: Vec<ModelChannel> }
+
+pub struct Model {
+    pub nodes: Vec<ModelNode>
+    /// The nodes that are shown, each after the one it hangs on.
+    pub order: Vec<u64>
+    pub meshes: Vec<ModelMesh>
+    pub materials: Vec<ModelMaterial>
+    pub textures: Vec<Texture>
+    pub skins: Vec<ModelSkin>
+    pub animations: Vec<ModelAnimation>
+    /// The box around it before it moves.
+    pub bounds: Box3 = Box3 { lo: V3 { x: 0.0, y: 0.0, z: 0.0 }, hi: V3 { x: 0.0, y: 0.0, z: 0.0 } }
+}
+
+pub fn Model.triangles(m: Model) -> u64 {
+    let n: u64 = 0
+    for i in m.order { if m.nodes[i].mesh is .Some(k) { n += m.meshes[k].mesh.triangles() } }
+    n
+}
+
+/// A channel's numbers at a time.
+/// Whether a mesh uses the material at `slot`.
+pub fn Model.shows(m: Model, slot: u64) -> bool {
+    for k in m.meshes { for p in k.mesh.parts { if p.slot == slot { return true } } }
+    false
+}
+
+/// Whether what has the material at `slot` says where a texture goes on it.
+pub fn Model.has_places(m: Model, slot: u64) -> bool {
+    for k in m.meshes {
+        for p in k.mesh.parts {
+            if p.slot != slot { continue }
+            for i in p.first * 3..(p.first + p.count) * 3 {
+                let uv = k.mesh.uv[k.mesh.index[i].to_u64()]
+                if uv[0] != 0.0 || uv[1] != 0.0 { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn ModelChannel.at(c: ModelChannel, time: f32, mut out: Vec<f32>) {
+    let n = c.times.len()
+    let w = c.width
+    out.clear()
+    let stride = if c.mode is .Cubic { 3 * w } else { w }
+    let mid = if c.mode is .Cubic { w } else { 0 }
+    if time <= c.times[0] || n == 1 {
+        for i in 0..w { out.push(c.values[mid + i]) }
+        return
+    }
+    if time >= c.times[n - 1] {
+        for i in 0..w { out.push(c.values[(n - 1) * stride + mid + i]) }
+        return
+    }
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if c.times[m] <= time { lo = m } else { hi = m }
+    }
+    let span = std.f32.max(c.times[hi] - c.times[lo], 1e-9)
+    let k = (time - c.times[lo]) / span
+    match c.mode {
+        .Step => for i in 0..w { out.push(c.values[lo * w + i]) }
+        .Line => if c.kind is .Turn {
+            let a = Quat { x: c.values[lo * 4], y: c.values[lo * 4 + 1], z: c.values[lo * 4 + 2], w: c.values[lo * 4 + 3] }.unit()
+            let b = Quat { x: c.values[hi * 4], y: c.values[hi * 4 + 1], z: c.values[hi * 4 + 2], w: c.values[hi * 4 + 3] }.unit()
+            let q = a.towards(b, k)
+            for v in [q.x, q.y, q.z, q.w] { out.push(v) }
+        } else {
+            for i in 0..w { out.push(c.values[lo * w + i] + (c.values[hi * w + i] - c.values[lo * w + i]) * k) }
+        }
+        .Cubic => {
+            let k2 = k * k
+            let k3 = k2 * k
+            for i in 0..w {
+                let p = c.values[lo * stride + w + i]
+                let m0 = c.values[lo * stride + 2 * w + i] * span
+                let q = c.values[hi * stride + w + i]
+                let m1 = c.values[hi * stride + i] * span
+                out.push((2.0 * k3 - 3.0 * k2 + 1.0) * p + (k3 - 2.0 * k2 + k) * m0 + (3.0 * k2 - 2.0 * k3) * q + (k3 - k2) * m1)
+            }
+        }
+    }
+}
+
+/// Where the nodes of a model are at a time, and how far its morph targets are on.
+struct Pose { maps: Vec<Map3>, weights: Vec<Vec<f32>> }
+
+fn Model.pose(m: Model, animation: Option<u64>, time: f32) -> Pose {
+    let at: Vec<V3> = []
+    let turn: Vec<Quat> = []
+    let size: Vec<V3> = []
+    let weights: Vec<Vec<f32>> = []
+    let moved: Vec<bool> = Vec.filled(m.nodes.len(), false)
+    for n in m.nodes {
+        at.push(n.at)
+        turn.push(n.turn)
+        size.push(n.size)
+        weights.push(n.weights.clone())
+    }
+    if animation is .Some(a) {
+        if a < m.animations.len() {
+            let v: Vec<f32> = []
+            for c in m.animations[a].channels {
+                c.at(time, mut v)
+                match c.kind {
+                    .Move => at[c.node] = v3(v[0], v[1], v[2])
+                    .Turn => turn[c.node] = Quat { x: v[0], y: v[1], z: v[2], w: v[3] }.unit()
+                    .Size => size[c.node] = v3(v[0], v[1], v[2])
+                    .Weights => weights[c.node] = v.clone()
+                }
+                if !(c.kind is .Weights) { moved[c.node] = true }
+            }
+        }
+    }
+    let maps: Vec<Map3> = Vec.filled(m.nodes.len(), SAME)
+    for i in m.order {
+        let own = if m.nodes[i].matrix is .Some(x) { if moved[i] { placed(at[i], turn[i], size[i]) } else { x } } else { placed(at[i], turn[i], size[i]) }
+        maps[i] = if m.nodes[i].parent is .Some(p) { maps[p].after(own) } else { own }
+    }
+    Pose { maps, weights }
+}
+
+/// The places and normals of a node's mesh in a pose, in the model's space.
+fn Model.posed(m: Model, p: Pose, node: u64, mut places: Vec<V3>, mut normals: Vec<V3>) {
+    let .Some(k) = m.nodes[node].mesh else { return }
+    let s = m.meshes[k]
+    places = s.mesh.places.clone()
+    normals = s.mesh.normals.clone()
+    let weights: view Vec<f32> = if p.weights[node].is_empty() { s.weights } else { p.weights[node] }
+    for t in 0..std.num.min(s.targets.len(), weights.len()) {
+        let w = weights[t]
+        if w == 0.0 { continue }
+        let target = s.targets[t]
+        for i in 0..target.places.len() { places[i] = places[i].add(target.places[i].mul(w)) }
+        for i in 0..target.normals.len() { normals[i] = normals[i].add(target.normals[i].mul(w)) }
+    }
+    if m.nodes[node].skin is .Some(at) {
+        if !s.joints.is_empty() {
+            let skin = m.skins[at]
+            let bones: Vec<Map3> = []
+            for j in 0..skin.joints.len() { bones.push(p.maps[skin.joints[j]].after(skin.inverse[j])) }
+            for i in 0..places.len() {
+                let at_sum = v3(0.0, 0.0, 0.0)
+                let normal = v3(0.0, 0.0, 0.0)
+                let total: f32 = 0.0
+                for j in 0..4u64 {
+                    let w = s.pulls[i][j]
+                    if w == 0.0 { continue }
+                    let b = bones[s.joints[i][j].to_u64()]
+                    at_sum = at_sum.add(b.map(places[i]).mul(w))
+                    normal = normal.add(b.turned(normals[i]).mul(w))
+                    total += w
+                }
+                if total > 1e-6 {
+                    places[i] = at_sum.mul(1.0 / total)
+                    normals[i] = normal.unit()
+                }
+            }
+            return
+        }
+    }
+    let map = p.maps[node]
+    let turn = map.for_normals()
+    for i in 0..places.len() {
+        places[i] = map.map(places[i])
+        normals[i] = turn.turned(normals[i]).unit()
+    }
+}
+
+/// Finds the box around the model in its first pose.
+pub fn Model.measure(mut m: Model) {
+    let pose = m.pose(.None, 0.0)
+    let b = Box3.none()
+    let places: Vec<V3> = []
+    let normals: Vec<V3> = []
+    for i in m.order {
+        if m.nodes[i].mesh.is_none() { continue }
+        m.posed(pose, i, mut places, mut normals)
+        for q in places { if q.is_finite() { b = b.with(q) } }
+    }
+    if !b.is_none() { m.bounds = b }
+}
+
+/// Adds normals to a mesh that has none: each point's from the triangles around it.
+pub fn Mesh.add_normals(mut m: Mesh) {
+    let sum: Vec<V3> = Vec.filled(m.places.len(), v3(0.0, 0.0, 0.0))
+    for i in 0..m.index.len() / 3 {
+        let a = m.index[i * 3].to_u64()
+        let b = m.index[i * 3 + 1].to_u64()
+        let c = m.index[i * 3 + 2].to_u64()
+        let n = m.places[b].sub(m.places[a]).cross(m.places[c].sub(m.places[a]))
+        for k in [a, b, c] { sum[k] = sum[k].add(n) }
+    }
+    m.normals = []
+    for n in sum { m.normals.push(n.unit()) }
+}
+
+/// Adds the way u grows at each point, for a normal map.
+pub fn Mesh.add_tangents(mut m: Mesh, second: bool) {
+    let n = m.places.len()
+    let across: Vec<V3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let up: Vec<V3> = Vec.filled(n, v3(0.0, 0.0, 0.0))
+    let uv: view Vec<[f32; 2]> = if second && !m.uv2.is_empty() { m.uv2 } else { m.uv }
+    let out: Vec<[f32; 4]> = []
+    for i in 0..m.index.len() / 3 {
+        let k: [u64; 3] = [m.index[i * 3].to_u64(), m.index[i * 3 + 1].to_u64(), m.index[i * 3 + 2].to_u64()]
+        let e = m.places[k[1]].sub(m.places[k[0]])
+        let f = m.places[k[2]].sub(m.places[k[0]])
+        let du = uv[k[1]][0] - uv[k[0]][0]
+        let dv = uv[k[1]][1] - uv[k[0]][1]
+        let gu = uv[k[2]][0] - uv[k[0]][0]
+        let gv = uv[k[2]][1] - uv[k[0]][1]
+        let det = du * gv - gu * dv
+        if !(det.abs() > 1e-20) { continue }
+        let s: f32 = if det > 0.0 { 1.0 } else { -1.0 }
+        let a = e.mul(gv).sub(f.mul(dv)).mul(s)
+        // Up in the picture is where v gets smaller.
+        let b = e.mul(gu).sub(f.mul(du)).mul(s)
+        for j in k {
+            across[j] = across[j].add(a)
+            up[j] = up[j].add(b)
+        }
+    }
+    for i in 0..n {
+        let normal = m.normals[i]
+        let t = across[i].sub(normal.mul(normal.dot(across[i]))).unit(normal.frame().0)
+        out.push([t.x, t.y, t.z, if normal.cross(t).dot(up[i]) < 0.0 { -1.0 } else { 1.0 }])
+    }
+    m.tangents = out
+}

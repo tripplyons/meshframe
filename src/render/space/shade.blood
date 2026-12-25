@@ -1,0 +1,328 @@
+/// What a place on a surface looks like: microfacet reflections (GGX) of lights and of the sky, soft light on
+/// what is not metal, shadows, and a tone curve that leaves plain colors as they are.
+namespace mf.space
+
+/// All that shading reads.
+struct Scene {
+    stage: Stage
+    sky: Sky
+    sky_kept: bool
+    exposure: f32
+    eye: V3
+    lights: Vec<Light>
+    /// For each light, and last for the sun of the sky.
+    shadows: Vec<ShadowSet>
+    around: ShadowSet
+    rows: Vec<EyeRows>
+    screens: Vec<Texture>
+    floor: Option<Floor>
+    ball: Ball
+    curves: Curves
+    shade_map: FloorMap
+}
+
+/// How dark the floor is: once around the things on it, and once as far as it goes, with fewer places.
+struct FloorMap { near: Vec<f32>, far: Vec<f32> }
+
+/// How far each goes, in radii of the ball around the things, and how many places it has across.
+priv const NEAR_REACH: f32 = 1.3
+priv const NEAR_SIDE: i64 = 256
+priv const FAR_SIDE: i64 = 128
+
+/// How much light reaches a place, which does not change much from one pixel to the next.
+@derive(Copy)
+struct Reached { at: V3, normal: V3, open: f32, lights: [f32; 9] }
+
+fn Reached.none() -> Reached { Reached { at: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 0.0), open: 0.0, lights: [0.0; 9] } }
+
+/// A color as the frame will have it, in linear light and not multiplied by alpha, and alpha.
+@derive(Copy)
+struct Shaded { color: V3, alpha: f32 }
+
+fn Scene.texture(s: Scene, models: Vec<KeptModel>, r: MapRef) -> view Texture {
+    if r.model is .Some(m) { models[m].model.textures[r.use.texture] } else { s.screens[r.use.texture] }
+}
+
+/// The point of a triangle that is shaded, with how its texture places move from pixel to pixel.
+@derive(Copy)
+struct Spot {
+    at: V3
+    normal: V3
+    tangent: [f32; 4]
+    color: [f32; 4]
+    uv: [f32; 2]
+    foot: Footprint
+    uv2: [f32; 2]
+    foot2: Footprint
+    /// Seen from behind.
+    back: bool
+}
+
+fn Scene.read(s: Scene, models: Vec<KeptModel>, r: MapRef, p: Spot) -> [f32; 4] {
+    let u = r.use
+    let uv = if u.second { p.uv2 } else { p.uv }
+    let f = if u.second { p.foot2 } else { p.foot }
+    let foot = Footprint { ux: u.a * f.ux + u.b * f.vx, vx: u.c * f.ux + u.d * f.vx, uy: u.a * f.uy + u.b * f.vy, vy: u.c * f.uy + u.d * f.vy }
+    s.texture(models, r).sample(u.a * uv[0] + u.b * uv[1] + u.e, u.c * uv[0] + u.d * uv[1] + u.f, foot, u.wrap_u, u.wrap_v)
+}
+
+/// Whether a place of a surface with holes is there.
+fn Scene.solid(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot) -> bool {
+    let .Some(cut) = f.cutoff else { return true }
+    let a = f.opacity * p.color[3]
+    if f.color_map is .Some(m) { a *= s.read(models, m, p)[3] }
+    a >= cut
+}
+
+/// The share of light that a smooth surface sends straight back, by how flat the view is.
+@inline
+priv fn fresnel(f0: V3, c: f32) -> V3 {
+    let k = 1.0 - c
+    let k5 = k * k * k * k * k
+    v3(f0.x + (1.0 - f0.x) * k5, f0.y + (1.0 - f0.y) * k5, f0.z + (1.0 - f0.z) * k5)
+}
+
+/// Reflection of light from one direction.
+priv fn glint(n: V3, v: V3, l: V3, rough: f32, f0: V3) -> V3 {
+    let h = v.add(l).unit()
+    let nl = std.f32.max(n.dot(l), 0.0)
+    let nv = std.f32.max(n.dot(v), 1e-3)
+    let nh = std.f32.max(n.dot(h), 0.0)
+    let a = rough * rough
+    let a2 = a * a
+    let q = nh * nh * (a2 - 1.0) + 1.0
+    let d = a2 / std.f32.max(q * q, 1e-9)
+    let g = 0.5 / std.f32.max(nl * (nv * nv * (1.0 - a2) + a2).sqrt() + nv * (nl * nl * (1.0 - a2) + a2).sqrt(), 1e-5)
+    fresnel(f0, std.f32.max(v.dot(h), 0.0)).mul(d * g)
+}
+
+/// How much of the sky's reflection a rough surface keeps, as a scale and an offset for its color (after Karis).
+@inline
+priv fn sky_share(rough: f32, nv: f32) -> (f32, f32) {
+    let r0 = 1.0 - rough
+    let r1 = 0.0425 - 0.0275 * rough
+    let r2 = 1.04 - 0.572 * rough
+    let r3 = 0.022 * rough - 0.04
+    let a = std.f32.min(r0 * r0, (-9.28 * nv).exp2()) * r0 + r1
+    (r2 - 1.04 * a, r3 + 1.04 * a)
+}
+
+/// Khronos' neutral tone curve: colors below 0.8 stay as they are, and brighter ones bend towards white.
+fn tone(c: V3) -> V3 {
+    let low = std.f32.min(c.x, std.f32.min(c.y, c.z))
+    let off = if low < 0.08 { low - 6.25 * low * low } else { 0.04 }
+    let out = v3(c.x - off, c.y - off, c.z - off)
+    let peak = out.top()
+    let start: f32 = 0.76
+    if peak < start { return out }
+    let d = 1.0 - start
+    let now = 1.0 - d * d / (peak + d - start)
+    out = out.mul(now / peak)
+    let g = 1.0 - 1.0 / (0.15 * (peak - now) + 1.0)
+    out.mix(v3(now, now, now), g)
+}
+
+/// `known` is what a pixel close by found out about the light.
+fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached) -> Shaded {
+    let v = s.eye.sub(p.at).unit()
+    let n = p.normal.unit()
+    if p.back { n = n.mul(-1.0) }
+    if f.floor { return s.shade_floor(p.at) }
+    let color = f.color.times(v3(p.color[0], p.color[1], p.color[2]))
+    let alpha = f.opacity * p.color[3]
+    let shown = v3(0.0, 0.0, 0.0)
+    if f.color_map is .Some(m) {
+        let t = s.read(models, m, p)
+        let c = v3(s.curves.light(t[0]), s.curves.light(t[1]), s.curves.light(t[2]))
+        if !f.drawn {
+            color = color.times(c)
+            alpha *= t[3]
+        } else if f.glows {
+            shown = c.mul(t[3])
+            color = color.mul(1.0 - t[3])
+        } else {
+            color = color.mix(c, t[3])
+        }
+    }
+    let emission = f.emission
+    if f.emission_map is .Some(m) {
+        let t = s.read(models, m, p)
+        emission = emission.times(v3(s.curves.light(t[0]), s.curves.light(t[1]), s.curves.light(t[2])))
+    }
+    if f.unlit { return Shaded { color: color.add(emission).add(shown), alpha } }
+    let metal = f.metal
+    let rough = f.roughness
+    if f.metal_map is .Some(m) {
+        let t = s.read(models, m, p)
+        rough *= t[1]
+        metal *= t[2]
+    }
+    let hollow: f32 = 1.0
+    if f.occlusion_map is .Some(m) { hollow = 1.0 + f.occlusion * (s.read(models, m, p)[0] - 1.0) }
+    let flat = n
+    if f.normal_map is .Some(m) {
+        let t = s.read(models, m, p)
+        let across = v3(p.tangent[0], p.tangent[1], p.tangent[2])
+        let up = n.cross(across).mul(p.tangent[3])
+        if p.back { across = across.mul(-1.0) }
+        let x = (t[0] * 2.0 - 1.0) * f.normal_scale
+        let y = (t[1] * 2.0 - 1.0) * f.normal_scale
+        n = across.mul(x).add(up.mul(y)).add(n.mul(std.f32.max(t[2] * 2.0 - 1.0, 0.05))).unit(n)
+    }
+    // Between points, a normal can lean away from the viewer.
+    let facing = n.dot(v)
+    if facing < 0.02 { n = n.add(v.mul(0.02 - facing)).unit() }
+    let nv = clampf(n.dot(v), 0.0, 1.0)
+    rough = clampf(rough, 0.045, 1.0)
+    let f0 = v3(0.04, 0.04, 0.04).mix(color, metal)
+    let matte = color.mul(1.0 - metal)
+    let off = p.at.sub(known.at)
+    if known.normal.dot(flat) < 0.96 || off.dot(off) > size * size * 9.0 {
+        known = Reached { at: p.at, normal: flat, open: s.around.open(s.rows, p.at, flat), lights: [-1.0; 9] }
+    }
+    let open = known.open * hollow
+    // Light from all around.
+    let share = sky_share(rough, nv)
+    let kept = v3(f0.x * share.0 + share.1, f0.y * share.0 + share.1, f0.z * share.0 + share.1)
+    let all_kept = share.0 + share.1
+    // What a rough surface loses between its bumps comes back with its color.
+    let again = (1.0 - all_kept) / std.f32.max(all_kept, 0.05)
+    kept = kept.times(v3(1.0 + f0.x * again, 1.0 + f0.y * again, 1.0 + f0.z * again))
+    let falls = s.sky.falling(n)
+    let soft_light = matte.times(falls).times(v3(1.0 - kept.x, 1.0 - kept.y, 1.0 - kept.z)).mul(open)
+    let mirror = n.mul(2.0 * n.dot(v)).sub(v)
+    let blur = rough * rough * 1.2
+    let seen = s.sky.seen(mirror, blur)
+    if rough > 0.6 { seen = seen.mix(s.sky.falling(mirror), (rough - 0.6) * 1.8) }
+    seen = seen.mul(s.sky.shine)
+    // Corners reflect less of the sky, and smooth ones only when they are dark.
+    let corner = clampf((nv + open).pow((-16.0 * rough - 1.0).exp2()) - 1.0 + open, 0.0, 1.0)
+    let gloss = seen.times(kept).mul(corner)
+    // Lights, and the sun of the sky, whose reflection is a box of the sky already.
+    for i in 0..s.lights.len() + 1 {
+        let sun = i == s.lights.len()
+        let to = s.sky.sun_to
+        let c = s.sky.sun
+        if sun { if !s.sky_kept { break } } else {
+            let l = s.lights[i]
+            c = l.color
+            if l.kind is .Sun { to = l.at.sub(l.to).unit(v3(0.0, 1.0, 0.0)) } else {
+                let d = l.at.sub(p.at)
+                let far = d.dot(d)
+                to = d.unit()
+                c = c.mul(1.0 / std.f32.max(far, 1e-4))
+                if l.kind is .Spot {
+                    let off = clampf(to.dot(l.at.sub(l.to).unit(v3(0.0, 1.0, 0.0))), -1.0, 1.0).acos()
+                    let k = clampf((l.angle - off) / std.f32.max(l.angle * l.edge, 1e-4), 0.0, 1.0)
+                    c = c.mul(k * k * (3.0 - 2.0 * k))
+                }
+            }
+        }
+        let nl = n.dot(to)
+        if nl <= 0.0 || flat.dot(to) <= -0.1 || c.top() <= 1e-6 { continue }
+        let reach = known.lights[i]
+        if reach < 0.0 {
+            reach = s.shadows[i].reach(p.at, flat)
+            // A sharp edge is found anew for each pixel.
+            if s.shadows[i].spread > 0.0 { known.lights[i] = reach }
+        }
+        c = c.mul(nl * reach)
+        if c.top() <= 1e-6 { continue }
+        soft_light = soft_light.add(matte.times(c))
+        if !sun {
+            // A larger light has a softer reflection.
+            let l = s.lights[i]
+            let wide = if l.kind is .Sun { l.soft } else { l.soft / std.f32.max(l.at.sub(p.at).length(), 1e-3) }
+            gloss = gloss.add(glint(n, v, to, clampf((rough * rough + wide * 0.5).sqrt(), 0.09, 1.0), f0).times(c).mul(std.f32.PI))
+        }
+    }
+    if f.coat > 0.0 {
+        let k = fresnel(v3(0.04, 0.04, 0.04), std.f32.max(flat.dot(v), 0.0)).x * f.coat
+        let m = flat.mul(2.0 * flat.dot(v)).sub(v)
+        soft_light = soft_light.mul(1.0 - k)
+        gloss = gloss.mul(1.0 - k).add(s.sky.seen(m, 0.004).mul(k * corner))
+    }
+    if !f.clear { return Shaded { color: tone(soft_light.add(gloss).add(emission).mul(s.exposure)).add(shown), alpha: 1.0 } }
+    // Glass is clear, and what it reflects is not.
+    let body = soft_light.add(emission)
+    let lit = clampf(brightness(gloss) * s.exposure, 0.0, 1.0)
+    let whole = alpha + (1.0 - alpha) * lit
+    if whole < 1e-4 { return Shaded { color: v3(0.0, 0.0, 0.0), alpha: 0.0 } }
+    Shaded { color: tone(body.mul(alpha).add(gloss).mul(s.exposure / whole)).add(shown.mul(alpha / whole)), alpha: whole }
+}
+
+/// The floor shows how much light is missing.
+priv fn Scene.shade_floor(s: Scene, at: V3) -> Shaded {
+    let .Some(f) = s.floor else { return Shaded { color: v3(0.0, 0.0, 0.0), alpha: 0.0 } }
+    let x = (at.x - s.ball.at.x) / s.ball.r
+    let z = (at.z - s.ball.at.z) / s.ball.r
+    // It ends far away without an edge.
+    let k = clampf((1.0 - (x * x + z * z).sqrt() / FLOOR_REACH) * 3.0, 0.0, 1.0)
+    let inside = clampf((NEAR_REACH - std.f32.max(x.abs(), z.abs())) * 5.0, 0.0, 1.0)
+    let dark: f32 = 0.0
+    if inside > 0.0 { dark += inside * read_floor(s.shade_map.near, NEAR_SIDE, NEAR_REACH, x, z) }
+    if inside < 1.0 { dark += (1.0 - inside) * read_floor(s.shade_map.far, FAR_SIDE, FLOOR_REACH, x, z) }
+    Shaded { color: v3(linear(f.color.r), linear(f.color.g), linear(f.color.b)), alpha: clampf(dark * k * f.strength * f.color.a, 0.0, 1.0) }
+}
+
+priv fn read_floor(map: Vec<f32>, side: i64, reach: f32, x: f32, z: f32) -> f32 {
+    let end = (side - 1).to_f32()
+    let u = clampf((x / reach * 0.5 + 0.5) * end, 0.0, end - 0.001)
+    let v = clampf((z / reach * 0.5 + 0.5) * end, 0.0, end - 0.001)
+    let i = u.to_i64()
+    let j = v.to_i64()
+    let ku = u - i.to_f32()
+    let kv = v - j.to_f32()
+    let at = (j * side + i).to_u64()
+    let down = at + side.to_u64()
+    (map[at] * (1.0 - ku) + map[at + 1] * ku) * (1.0 - kv) + (map[down] * (1.0 - ku) + map[down + 1] * ku) * kv
+}
+
+/// Works out how dark the floor at height `y` is.
+fn Scene.map_floor(mut s: Scene, y: f32) needs { std.tasks.Tasks } {
+    let near = s.floor_part(y, NEAR_SIDE, NEAR_REACH)
+    let far = s.floor_part(y, FAR_SIDE, FLOOR_REACH)
+    s.shade_map = FloorMap { near, far }
+}
+
+priv fn Scene.floor_part(s: Scene, y: f32, side: i64, reach: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled((side * side).to_u64(), 0.0)
+    let step = 2.0 * reach * s.ball.r / (side - 1).to_f32()
+    std.tasks.par_for_chunks_mut(mut out, side.to_u64() * 4, { ci, mut part =>
+        for i in 0..part.len() {
+            let row = ci * 4 + i / side.to_u64()
+            let x = (i % side.to_u64()).to_f32()
+            part[i] = s.missing(v3(s.ball.at.x - reach * s.ball.r + x * step, y, s.ball.at.z - reach * s.ball.r + row.to_f32() * step))
+        }
+    })
+    out
+}
+
+/// The share of light that does not get to a place on the floor.
+priv fn Scene.missing(s: Scene, at: V3) -> f32 {
+    let n = v3(0.0, 1.0, 0.0)
+    let all: f32 = 1e-6
+    let got: f32 = 0.0
+    if s.sky_kept {
+        let k = brightness(s.sky.falling(n))
+        all += k
+        got += k * s.around.open(s.rows, at, n)
+        let q = brightness(s.sky.sun) * std.f32.max(n.dot(s.sky.sun_to), 0.0)
+        all += q
+        got += q * s.shadows[s.lights.len()].reach(at, n)
+    }
+    for i in 0..s.lights.len() {
+        let l = s.lights[i]
+        let d = if l.kind is .Sun { l.at.sub(l.to) } else { l.at.sub(at) }
+        let k = brightness(l.color) * std.f32.max(n.dot(d.unit(v3(0.0, 1.0, 0.0))), 0.0)
+        if !(l.kind is .Sun) { k /= std.f32.max(d.dot(d), 1e-4) }
+        if l.kind is .Spot { if clampf(d.unit().dot(l.at.sub(l.to).unit()), -1.0, 1.0).acos() > l.angle { continue } }
+        if !(k > 0.0) { continue }
+        all += k
+        got += k * s.shadows[i].reach(at, n)
+    }
+    1.0 - got / all
+}
+
+/// How far the floor goes, in radii of the ball around the things on it.
+const FLOOR_REACH: f32 = 6.0

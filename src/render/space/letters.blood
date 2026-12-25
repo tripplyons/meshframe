@@ -1,0 +1,240 @@
+/// Text and SVG drawings with depth.
+namespace mf.space
+
+/// Straight lines for a curve that is this many times as long as the size of a letter.
+priv const FINE: f64 = 260.0
+
+/// A letter's outline in parts of its size, with y up, and how far the next one is.
+priv fn letter(mut fonts: mf.render.Fonts, face: u64, cp: u32) -> (f64, Vec<Vec<P2>>) needs { mf.native.Ft } {
+    let out: Vec<Vec<P2>> = []
+    let ops: Vec<f64> = Vec.filled(2048, 0.0)
+    let n = mf.native.Ft.outline(fonts.faces[face].handle, cp, mut ops)
+    if n > ops.len().to_i64() {
+        ops = Vec.filled(n.to_u64(), 0.0)
+        n = mf.native.Ft.outline(fonts.faces[face].handle, cp, mut ops)
+    }
+    if n < 1 || n > ops.len().to_i64() { return (0.0, out) }
+    let end = n.to_u64()
+    let i: u64 = 1
+    let line: Vec<P2> = []
+    while i < end {
+        // 0 moves, 1 is a line, 2 and 3 are curves with one and two points between their ends.
+        let kind = ops[i].to_u64()
+        let count = std.num.max(kind, 1)
+        if kind > 3 || i + count * 2 >= end { break }
+        let p: [P2; 3] = [P2 { x: 0.0, y: 0.0 }; 3]
+        for k in 0..count { p[k] = P2 { x: ops[i + 1 + k * 2], y: ops[i + 2 + k * 2] } }
+        i += 1 + count * 2
+        if kind == 0 {
+            if line.len() > 2 { out.push(line) }
+            line = [p[0]]
+            continue
+        }
+        if kind == 1 || line.is_empty() {
+            line.push(p[0])
+            continue
+        }
+        let from = line[line.len() - 1]
+        let c = if kind == 3 { p[1] } else { p[0] }
+        let to = p[count - 1]
+        let long = std.f64.hypot(p[0].x - from.x, p[0].y - from.y) + std.f64.hypot(c.x - p[0].x, c.y - p[0].y) + std.f64.hypot(to.x - c.x, to.y - c.y)
+        let steps = mf.core.clamp((long * FINE).sqrt().ceil(), 2.0, 32.0).to_u64()
+        for j in 1..steps + 1 {
+            let t = j.to_f64() / steps.to_f64()
+            let u = 1.0 - t
+            line.push(if kind == 3 {
+                P2 { x: u * u * u * from.x + 3.0 * u * u * t * p[0].x + 3.0 * u * t * t * c.x + t * t * t * to.x, y: u * u * u * from.y + 3.0 * u * u * t * p[0].y + 3.0 * u * t * t * c.y + t * t * t * to.y }
+            } else {
+                P2 { x: u * u * from.x + 2.0 * u * t * c.x + t * t * to.x, y: u * u * from.y + 2.0 * u * t * c.y + t * t * to.y }
+            })
+        }
+    }
+    if line.len() > 2 { out.push(line) }
+    (ops[0], out)
+}
+
+/// The most letters of one text.
+priv const MAX_LETTERS: u64 = 400
+
+/// Lines of text around the middle: between the ends of the widest line, and between the capitals of the first
+/// line and the baseline of the last.
+fn text_mesh(mut fonts: mf.render.Fonts, face: u64, text: str, size: f32, depth: f32, bevel: f32, align: f32, tracking: f32) -> Mesh needs { mf.native.Ft } fails { SpaceError } {
+    let m = Mesh.new()
+    let widths: Vec<f64> = [0.0]
+    // Each letter once, though it may be there many times.
+    let shapes: Vec<Mesh> = []
+    let known: Map<u64, u64> = Map.new()
+    let set: Vec<(u64, u64, f64)> = []
+    let x: f64 = 0.0
+    let count: u64 = 0
+    for cp in text.chars() {
+        if cp == 10 {
+            widths.push(0.0)
+            x = 0.0
+            continue
+        }
+        count += 1
+        if count > MAX_LETTERS { fail space_error("a text with depth can have $MAX_LETTERS letters") }
+        let at = shapes.len()
+        if known.get_view(cp.to_u64()) is .Some(old) { at = old.to_owned() }
+        if at == shapes.len() {
+            let l = letter(mut fonts, face, cp)
+            for i in 0..l.1.len() { for j in 0..l.1[i].len() { l.1[i][j] = P2 { x: l.1[i][j].x * size.to_f64(), y: l.1[i][j].y * size.to_f64() } } }
+            let solid = extruded(clean_outline(l.1, true)?, depth, bevel, 5)
+            // How far the next letter is goes with the shape.
+            solid.uv2 = [[l.0.to_f32(), 0.0]]
+            shapes.push(solid)
+            known.insert(cp.to_u64(), at)
+        }
+        set.push((at, widths.len() - 1, x))
+        x += (shapes[at].uv2[0][0] + tracking).to_f64() * size.to_f64()
+        widths[widths.len() - 1] = x - (tracking * size).to_f64()
+    }
+    let widest: f64 = 0.0
+    for w in widths { widest = std.f64.max(widest, w) }
+    let cap = fonts.cap_height(face, size)
+    let down = (widths.len() - 1).to_f32() * size * 1.1
+    for s in set {
+        let left = (widest - widths[s.1]) * align.to_f64() - widest / 2.0
+        m.append(shapes[s.0], v3((left + s.2).to_f32(), down / 2.0 - cap / 2.0 - s.1.to_f32() * size * 1.1, 0.0))
+    }
+    in_slots(mut m)
+    m.spread()
+    m
+}
+
+/// Joins parts of one slot, so that there are few of them.
+priv fn in_slots(mut m: Mesh) {
+    let most: u64 = 0
+    for p in m.parts { most = std.num.max(most, p.slot) }
+    let index: Vec<u32> = []
+    let parts: Vec<MeshPart> = []
+    for slot in 0..most + 1 {
+        let first = index.len() / 3
+        for p in m.parts { if p.slot == slot { for i in p.first * 3..(p.first + p.count) * 3 { index.push(m.index[i]) } } }
+        if index.len() / 3 > first { parts.push(MeshPart { first, count: index.len() / 3 - first, slot }) }
+    }
+    m.index = index
+    m.parts = parts
+}
+
+/// The shapes of an SVG, each a little in front of the one below it. `colors` gets one for each slot. Gradients
+/// become colors of the points, unless the SVG is `plain`.
+fn drawing_mesh(mut fonts: mf.render.Fonts, path: str, size: f32, depth: f32, bevel: f32, plain: bool, mut colors: Vec<mf.core.Color>) -> Mesh needs { mf.render.FontFiles } fails { SpaceError } {
+    let pic = mf.render.load_svg(path, mut fonts, 4.0) catch { mf.render.PathError { message } => fail space_error(message) }
+    let m = Mesh.new()
+    let k = size.to_f64() / std.f64.max(pic.w, pic.h)
+    let layer: u64 = 0
+    let tinted = false
+    let tints: Vec<[f32; 4]> = []
+    for s in pic.shapes {
+        // Its outline, whether it is the stroke, and the rule for what is inside.
+        let solids: Vec<(Vec<Vec<P2>>, bool, bool)> = []
+        if s.fill.color.a > 0.0 {
+            let c: Vec<Vec<P2>> = []
+            for o in s.path.contours { c.push(o.points.map { p => P2 { x: (p.x - pic.w / 2.0) * k, y: (pic.h / 2.0 - p.y) * k } }) }
+            solids.push((c, false, s.fill_rule != "evenodd"))
+        }
+        if s.stroke.color.a > 0.0 && s.stroke_width > 0.0 {
+            let c: Vec<Vec<P2>> = []
+            let line = s.stroke_line() catch { mf.render.PathError { message } => fail space_error(message) }
+            for o in line.contours { stroke(o.points.map { p => P2 { x: (p.x - pic.w / 2.0) * k, y: (pic.h / 2.0 - p.y) * k } }, o.closed, s.stroke_width * k / 2.0, s.linecap, s.linejoin, s.miter_limit, mut c) }
+            solids.push((c, true, true))
+        }
+        for one in solids {
+            // Without a step, shapes that lie on one another would share their front.
+            let extra = size * 0.0015 * layer.to_f32()
+            let solid = extruded(clean_outline(one.0, one.2)?, depth + extra * 2.0, bevel, 5)
+            if solid.index.is_empty() { continue }
+            m.append(solid, v3(0.0, 0.0, 0.0), 0)
+            for i in 0..m.parts.len() { if i + solid.parts.len() >= m.parts.len() { m.parts[i].slot = colors.len() } }
+            let ink: view mf.render.SvgPaint = if one.1 { s.stroke } else { s.fill }
+            let even = ink.is_plain()
+            tinted = tinted || !even
+            colors.push(if even { mf.core.Color { r: ink.color.r, g: ink.color.g, b: ink.color.b, a: ink.color.a * s.opacity.to_f32() } } else { mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: s.opacity.to_f32() } })
+            while tints.len() < m.places.len() {
+                let p = m.places[tints.len()]
+                let c = if even { mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } } else { ink.at(p.x.to_f64() / k + pic.w / 2.0, pic.h / 2.0 - p.y.to_f64() / k) }
+                tints.push([linear(c.r), linear(c.g), linear(c.b), 1.0])
+            }
+            layer += 1
+        }
+    }
+    if colors.is_empty() { fail space_error("it has no shapes to give depth") }
+    if tinted && !plain { m.colors = tints }
+    in_slots(mut m)
+    m.spread()
+    m
+}
+
+/// The outline of a line `r` to each side, which may cross itself, with the caps and joins that SVG names.
+priv fn stroke(points: Vec<P2>, ring: bool, r: f64, cap: str, join: str, miter: f64, mut out: Vec<Vec<P2>>) {
+    let line: Vec<P2> = []
+    for p in points { if line.is_empty() || std.f64.hypot(p.x - line[line.len() - 1].x, p.y - line[line.len() - 1].y) > r * 1e-6 { line.push(p) } }
+    if ring && line.len() > 1 { if std.f64.hypot(line[0].x - line[line.len() - 1].x, line[0].y - line[line.len() - 1].y) <= r * 1e-6 { let _ = line.try_pop() } }
+    let n = line.len()
+    let closed = ring && n > 2
+    if n == 0 || (n == 1 && cap == "butt") { return }
+    if n == 1 {
+        let c = line[0]
+        let dot: Vec<P2> = []
+        arc(c, P2 { x: r, y: 0.0 }, if cap == "round" { std.f64.TAU } else { 0.0 }, mut dot)
+        if cap == "square" { dot = [P2 { x: c.x - r, y: c.y - r }, P2 { x: c.x + r, y: c.y - r }, P2 { x: c.x + r, y: c.y + r }, P2 { x: c.x - r, y: c.y + r }] }
+        out.push(dot)
+        return
+    }
+    // There on the right side, and back on the other.
+    let edge: Vec<P2> = []
+    for back in 0..2u64 {
+        let at = line.clone()
+        if back == 1 { at.reverse() }
+        let parts = if closed { n } else { n - 1 }
+        for i in 0..parts {
+            let a = at[i]
+            let b = at[(i + 1) % n]
+            let o = off(a, b, r)
+            if i == 0 && !closed { edge.push(P2 { x: a.x + o.x, y: a.y + o.y }) }
+            if i + 1 == parts && !closed {
+                let end = P2 { x: b.x + o.x, y: b.y + o.y }
+                edge.push(end)
+                if cap == "round" { arc(b, o, std.f64.PI, mut edge) } else if cap == "square" {
+                    edge.push(P2 { x: end.x - o.y, y: end.y + o.x })
+                    edge.push(P2 { x: b.x - o.x - o.y, y: b.y - o.y + o.x })
+                }
+                continue
+            }
+            let c = at[(i + 2) % n]
+            let q = off(b, c, r)
+            let turn = (o.x * q.y - o.y * q.x).atan2(o.x * q.x + o.y * q.y)
+            let half = (turn / 2.0).cos()
+            // Where both sides meet, which is as far away as the bend is sharp.
+            let tip = P2 { x: b.x + (o.x + q.x) / 2.0 / std.f64.max(half * half, 1e-9), y: b.y + (o.y + q.y) / 2.0 / std.f64.max(half * half, 1e-9) }
+            let reach = r * (turn / 2.0).tan().abs()
+            let short = std.f64.min(std.f64.hypot(b.x - a.x, b.y - a.y), std.f64.hypot(c.x - b.x, c.y - b.y))
+            if turn.abs() < 0.35 && (turn > 0.0 || reach < short) {
+                edge.push(tip)
+                continue
+            }
+            edge.push(P2 { x: b.x + o.x, y: b.y + o.y })
+            if turn <= 0.0 { edge.push(b) } else if join == "round" { arc(b, o, turn, mut edge) } else if join != "bevel" && 1.0 / std.f64.max(half, 1e-9) <= miter { edge.push(tip) }
+            edge.push(P2 { x: b.x + q.x, y: b.y + q.y })
+        }
+        if closed { out.push(std.mem.replace(mut edge, [])) }
+    }
+    if !closed { out.push(edge) }
+}
+
+/// To the right of the way from `a` to `b`.
+priv fn off(a: P2, b: P2, r: f64) -> P2 {
+    let long = std.f64.max(std.f64.hypot(b.x - a.x, b.y - a.y), 1e-300)
+    P2 { x: (b.y - a.y) / long * r, y: (a.x - b.x) / long * r }
+}
+
+/// Points around `c` from `c + o` on, without the two ends.
+priv fn arc(c: P2, o: P2, turn: f64, mut out: Vec<P2>) {
+    let steps = std.f64.max(2.0, (turn.abs() / 0.2).ceil())
+    for i in 1..steps.to_u64() {
+        let a = turn * i.to_f64() / steps
+        out.push(P2 { x: c.x + o.x * a.cos() - o.y * a.sin(), y: c.y + o.x * a.sin() + o.y * a.cos() })
+    }
+}

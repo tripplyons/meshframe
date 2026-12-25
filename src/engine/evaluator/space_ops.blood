@@ -1,0 +1,138 @@
+/// Reads the spaces that a generator draws, in the order that `space.blood` in the library writes them.
+namespace mf.engine
+
+/// Numbers of a draw list, read one after another.
+struct OpReader {
+    ops: Vec<f64>
+    at: u64
+}
+
+fn OpReader.next(mut r: OpReader) -> f64 {
+    let v = if r.at < r.ops.len() { r.ops[r.at] } else { 0.0 }
+    r.at += 1
+    v
+}
+fn OpReader.small(mut r: OpReader) -> f32 { r.next().to_f32() }
+fn OpReader.count(mut r: OpReader) -> u64 { std.f64.max(0.0, r.next()).to_u64() }
+fn OpReader.flag(mut r: OpReader) -> bool { r.next() != 0.0 }
+fn OpReader.point(mut r: OpReader) -> mf.space.V3 {
+    let x = r.small()
+    let y = r.small()
+    mf.space.V3 { x, y, z: r.small() }
+}
+
+/// An sRGB color as light.
+priv fn OpReader.light(mut r: OpReader) -> mf.space.V3 {
+    let c = r.point()
+    mf.space.V3 { x: mf.space.linear(c.x), y: mf.space.linear(c.y), z: mf.space.linear(c.z) }
+}
+
+priv fn times(c: mf.space.V3, k: f32) -> mf.space.V3 { mf.space.V3 { x: c.x * k, y: c.y * k, z: c.z * k } }
+
+/// The path of a file that the script names.
+priv fn path_of(media: Vec<mf.model.MediaSource>, name: str) -> str {
+    for m in media { if m.name == name { return m.path.clone() } }
+    ""
+}
+
+/// One space without the drawings on its screens, for which `screens` gets where the numbers of each start
+/// and end. `co` has the texts of the draw list.
+fn read_space(mut r: OpReader, mut fonts: mf.render.Fonts, media: Vec<mf.model.MediaSource>, co: u64, order: u64, mut screens: Vec<(u64, u64)>) -> mf.space.Space needs { mf.native.Machine } fails { ScriptFailure } {
+    let at = mf.render.Picture { order, media: 0, x: r.small(), y: r.small(), w: r.small(), h: r.small(), turn: r.small(), opacity: r.small() }
+    let clipped = r.flag()
+    let clip = mf.render.Box4 { x0: r.small(), y0: r.small(), x1: r.small(), y1: r.small() }
+    if clipped { at.clip = .Some(clip) }
+    let camera = mf.space.Camera { eye: r.point(), target: r.point(), roll: r.small(), fov: r.small() }
+    let sky = mf.space.sky_at(r.next().to_i64())
+    let sky_strength = r.small()
+    let sky_turn = r.small()
+    let exposure = r.small()
+    let out = mf.space.Space { at, camera, sky, sky_strength, sky_turn, exposure, lights: [], materials: [], items: [], floor: .None, screens: [] }
+    if r.flag() {
+        let given = r.flag()
+        let y = r.small()
+        let strength = r.small()
+        let color = mf.core.Color { r: r.small(), g: r.small(), b: r.small(), a: 1.0 }
+        out.floor = .Some(mf.space.Floor { y: if given { .Some(y) } else { .None }, strength, color })
+    }
+    for _ in 0..r.count() {
+        let kind = r.next()
+        let from = r.point()
+        let to = r.point()
+        let color = r.light()
+        let strength = r.small()
+        out.lights.push(mf.space.Light {
+            kind: if kind == 0.0 { .Sun } else if kind == 1.0 { .Point } else { .Spot }, at: from, to, color: times(color, strength)
+            soft: r.small(), angle: r.small(), edge: r.small(), shadow: r.flag()
+        })
+    }
+    for _ in 0..r.count() {
+        out.screens.push(mf.space.Screen { w: r.small(), h: r.small(), cmds: [] })
+        let n = r.count()
+        screens.push((r.at, r.at + n))
+        r.at += n
+    }
+    for _ in 0..r.count() {
+        let m = mf.space.Material { given: r.next().to_u32(), color: r.light(), opacity: r.small(), metal: r.small(), roughness: r.small() }
+        let glow = r.light()
+        m.emission = times(glow, r.small())
+        m.coat = r.small()
+        m.screen = r.count()
+        m.glows = r.flag()
+        out.materials.push(m)
+    }
+    for _ in 0..r.count() {
+        let kind = r.next().to_i64()
+        let place = mf.space.Map3 { x: r.point(), y: r.point(), z: r.point(), at: r.point() }
+        let face = r.count()
+        let body = r.count()
+        let painted = r.flag()
+        let shadow = r.flag()
+        let named: Vec<(str, u64)> = []
+        let form: mf.space.Form = if kind == 1 {
+            .Box { w: r.small(), h: r.small(), d: r.small(), round: r.small(), corner: r.small() }
+        } else if kind == 2 {
+            .Sphere { r: r.small() }
+        } else if kind == 3 {
+            .Cylinder { r: r.small(), top: r.small(), h: r.small(), round: r.small() }
+        } else if kind == 4 {
+            .Torus { r: r.small(), thick: r.small() }
+        } else if kind == 5 {
+            .Plane { w: r.small(), h: r.small(), corner: r.small() }
+        } else if kind == 6 {
+            .Capsule { r: r.small(), h: r.small() }
+        } else if kind == 7 {
+            let first = r.next().to_i32()
+            let text = op_text(co, first)
+            let font = op_text(co, first + 1)
+            let weight = r.next().to_i64()
+            let id = fonts.find(font, weight, false) catch { mf.render.FontError { message } => fail ScriptFailure { message } }
+            .Text { text, face: id, size: r.small(), depth: r.small(), bevel: r.small(), align: r.small(), tracking: r.small() }
+        } else if kind == 8 {
+            let name = op_text(co, r.next().to_i32())
+            .Drawing { path: path_of(media, name), size: r.small(), depth: r.small(), bevel: r.small() }
+        } else {
+            let name = op_text(co, r.next().to_i32())
+            let size = r.small()
+            let animation = r.count()
+            let time = r.small()
+            for _ in 0..r.count() {
+                let part = op_text(co, r.next().to_i32())
+                named.push((part, r.count()))
+            }
+            .Model { path: path_of(media, name), size, animation: if animation > 0 { .Some(animation - 1) } else { .None }, time }
+        }
+        out.items.push(mf.space.Item { form, place, face, body, painted, named, shadow })
+    }
+    out
+}
+
+/// The files that the things in a space come from.
+fn space_files(v: mf.space.Space) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in v.items {
+        if item.form is .Model { path, .. } { if !out.contains(path) { out.push(path.clone()) } }
+        if item.form is .Drawing { path, .. } { if !out.contains(path) { out.push(path.clone()) } }
+    }
+    out
+}

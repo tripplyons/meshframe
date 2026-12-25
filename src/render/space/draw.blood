@@ -1,0 +1,504 @@
+/// Draws a space on the CPU, in tiles that threads share. Every pixel has eight samples. Which triangle each
+/// sample shows comes first, and then each triangle that a pixel shows is shaded once. The result does not
+/// depend on the order threads work in, and an export uses the same picture.
+namespace mf.space
+
+priv const TILE: i64 = 32
+priv const SAMPLES: u64 = 8
+priv const TILE_PIXELS: u64 = 1024
+
+/// Places of the samples in a pixel, from its middle.
+priv const SAMPLE_X: [f32; 8] = [0.0625, -0.0625, 0.3125, -0.1875, -0.3125, -0.4375, 0.1875, 0.4375]
+priv const SAMPLE_Y: [f32; 8] = [-0.1875, 0.1875, 0.0625, -0.3125, 0.3125, -0.0625, 0.4375, -0.4375]
+
+/// The largest view in pixels.
+pub const MAX_VIEW: i64 = 8192
+
+/// A triangle on the frame. Its three edges give how far a place is from each, as shares that sum to one.
+@derive(Copy)
+priv struct Tri {
+    edge: [[f64; 3]; 3]
+    /// One over the depth of each corner.
+    near: [f32; 3]
+    corner: [u32; 3]
+    finish: u32
+    back: bool
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+}
+
+/// Where a corner lies on the frame.
+@derive(Copy)
+priv struct Place { x: f64, y: f64, near: f32, depth: f32 }
+
+/// The camera's axes and how its picture is scaled.
+@derive(Copy)
+priv struct View {
+    eye: V3
+    right: V3
+    up: V3
+    back: V3
+    k: f64
+    cx: f64
+    cy: f64
+    near: f32
+}
+
+priv fn View.new(c: Camera, w: i64, h: i64, size: f32) -> View {
+    let back = c.eye.sub(c.target).unit()
+    let flat = v3(0.0, 1.0, 0.0).cross(back)
+    let right = flat.unit(v3(1.0, 0.0, 0.0))
+    let up = back.cross(right)
+    let co = c.roll.cos()
+    let si = c.roll.sin()
+    let r = right.mul(co).add(up.mul(si))
+    let u = up.mul(co).sub(right.mul(si))
+    let far = c.eye.sub(c.target).length()
+    View { eye: c.eye, right: r, up: u, back, k: h.to_f64() / 2.0 / (c.fov.to_f64() / 2.0).tan(), cx: w.to_f64() / 2.0, cy: h.to_f64() / 2.0, near: std.f32.max(std.f32.min(far, size) * 0.002, 1e-5) }
+}
+
+@inline
+priv fn View.place(v: View, p: V3) -> Place {
+    let d = p.sub(v.eye)
+    let depth = 0.0 - d.dot(v.back)
+    if !(depth > v.near) { return Place { x: 0.0, y: 0.0, near: 0.0, depth } }
+    let k = v.k / depth.to_f64()
+    Place { x: v.cx + d.dot(v.right).to_f64() * k, y: v.cy - d.dot(v.up).to_f64() * k, near: 1.0 / depth, depth }
+}
+
+/// Makes a triangle ready, or None when it shows nothing.
+priv fn tri_of(a: Place, b: Place, c: Place, corner: [u32; 3], finish: u32, two_sided: bool, w: i64, h: i64) -> Option<Tri> {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    // y goes down here, so what faces the viewer has a negative area.
+    if !(area.abs() > 1e-10) || !area.is_finite() { return .None }
+    let back = area > 0.0
+    if back && !two_sided { return .None }
+    let x0 = std.f64.min(a.x, std.f64.min(b.x, c.x)) - 0.5
+    let x1 = std.f64.max(a.x, std.f64.max(b.x, c.x)) + 0.5
+    let y0 = std.f64.min(a.y, std.f64.min(b.y, c.y)) - 0.5
+    let y1 = std.f64.max(a.y, std.f64.max(b.y, c.y)) + 0.5
+    if x1 < 0.0 || y1 < 0.0 || x0 > w.to_f64() || y0 > h.to_f64() { return .None }
+    let k = 1.0 / area
+    let edge: [[f64; 3]; 3] = [
+        [(b.y - c.y) * k, (c.x - b.x) * k, (b.x * c.y - b.y * c.x) * k]
+        [(c.y - a.y) * k, (a.x - c.x) * k, (c.x * a.y - c.y * a.x) * k]
+        [(a.y - b.y) * k, (b.x - a.x) * k, (a.x * b.y - a.y * b.x) * k]
+    ]
+    let left = std.f64.max(x0, 0.0).floor().to_i32()
+    let top = std.f64.max(y0, 0.0).floor().to_i32()
+    let right = std.f64.min(x1, w.to_f64() - 1.0).floor().to_i32()
+    let bottom = std.f64.min(y1, h.to_f64() - 1.0).floor().to_i32()
+    if left > right || top > bottom { return .None }
+    .Some(Tri { edge, near: [a.near, b.near, c.near], corner, finish, back, x0: left, y0: top, x1: right, y1: bottom })
+}
+
+priv fn Corner.mix(a: Corner, b: Corner, k: f32) -> Corner {
+    let out = a
+    out.at = a.at.mix(b.at, k)
+    out.normal = a.normal.mix(b.normal, k)
+    for i in 0..2u64 {
+        out.uv[i] = a.uv[i] + (b.uv[i] - a.uv[i]) * k
+        out.uv2[i] = a.uv2[i] + (b.uv2[i] - a.uv2[i]) * k
+    }
+    for i in 0..4u64 {
+        out.tangent[i] = a.tangent[i] + (b.tangent[i] - a.tangent[i]) * k
+        out.color[i] = a.color[i] + (b.color[i] - a.color[i]) * k
+    }
+    out.tangent[3] = a.tangent[3]
+    out
+}
+
+/// Triangles on the frame. Those that reach behind the camera are cut there, which adds corners.
+priv fn set_up(mut s: Stage, v: View, w: i64, h: i64) -> Vec<Tri> needs { std.tasks.Tasks } {
+    let places: Vec<Place> = Vec.filled(s.corners.len(), Place { x: 0.0, y: 0.0, near: 0.0, depth: 0.0 })
+    let corners: view Vec<Corner> = s.corners
+    std.tasks.par_for_chunks_mut(mut places, 4096, { ci, mut part => for j in 0..part.len() { part[j] = v.place(corners[ci * 4096 + j].at) } })
+    let out: Vec<Tri> = Vec.with_capacity<Tri>(s.index.len() / 6 + 16)
+    for bi in 0..s.batches.len() {
+        let batch = s.batches[bi]
+        let f = s.finishes[batch.finish]
+        // Both sides of glass are seen.
+        let two = f.two_sided
+        for t in batch.first..batch.first + batch.count {
+            let k: [u32; 3] = [s.index[t * 3], s.index[t * 3 + 1], s.index[t * 3 + 2]]
+            let p: [Place; 3] = [places[k[0].to_u64()], places[k[1].to_u64()], places[k[2].to_u64()]]
+            let seen: u64 = 0
+            for i in 0..3u64 { if p[i].near > 0.0 { seen += 1 } }
+            if seen == 0 { continue }
+            if seen == 3 {
+                if tri_of(p[0], p[1], p[2], k, batch.finish.to_u32(), two, w, h) is .Some(x) { out.push(x) }
+                continue
+            }
+            let line: Vec<u32> = []
+            for i in 0..3u64 {
+                let j = (i + 1) % 3
+                if p[i].near > 0.0 { line.push(k[i]) }
+                if (p[i].near > 0.0) != (p[j].near > 0.0) {
+                    let edge = v.near * 1.01
+                    let share = clampf((edge - p[i].depth) / (p[j].depth - p[i].depth), 0.0, 1.0)
+                    let c = s.corners[k[i].to_u64()].mix(s.corners[k[j].to_u64()], share)
+                    line.push(s.corners.len().to_u32())
+                    s.corners.push(c)
+                    places.push(v.place(c.at))
+                }
+            }
+            for i in 2..line.len() {
+                let q: [u32; 3] = [line[0], line[i - 1], line[i]]
+                if places[q[0].to_u64()].near <= 0.0 || places[q[1].to_u64()].near <= 0.0 || places[q[2].to_u64()].near <= 0.0 { continue }
+                if tri_of(places[q[0].to_u64()], places[q[1].to_u64()], places[q[2].to_u64()], q, batch.finish.to_u32(), two, w, h) is .Some(x) { out.push(x) }
+            }
+        }
+    }
+    out
+}
+
+/// Which triangles touch each tile, in order: tile i has `list[start[i]..start[i + 1]]`.
+priv struct Bins { start: Vec<u64>, list: Vec<u32> }
+
+priv fn bins_of(tris: Vec<Tri>, across: i64, down: i64) -> Bins {
+    let start: Vec<u64> = Vec.filled((across * down + 1).to_u64(), 0)
+    for t in tris { for y in t.y0.to_i64() / TILE..t.y1.to_i64() / TILE + 1 { for x in t.x0.to_i64() / TILE..t.x1.to_i64() / TILE + 1 { start[(y * across + x + 1).to_u64()] += 1 } } }
+    for i in 1..start.len() { start[i] += start[i - 1] }
+    let list: Vec<u32> = Vec.filled(start[start.len() - 1], 0)
+    let at = start.clone()
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for y in t.y0.to_i64() / TILE..t.y1.to_i64() / TILE + 1 {
+            for x in t.x0.to_i64() / TILE..t.x1.to_i64() / TILE + 1 {
+                let b = (y * across + x).to_u64()
+                list[at[b]] = i.to_u32()
+                at[b] += 1
+            }
+        }
+    }
+    Bins { start, list }
+}
+
+/// A clear surface over some samples of a pixel.
+@derive(Copy)
+priv struct Pane { pixel: u32, tri: u32, mask: u32, near: f32 }
+
+/// What a tile needs while it is drawn.
+priv struct Tile {
+    near: Vec<f32>
+    show: Vec<u32>
+    panes: Vec<Pane>
+    /// What was found out about the light in each square of 2 x 2 pixels.
+    known: Vec<Reached>
+}
+
+/// Finds the samples a triangle covers. Solid ones go into the tile, and clear ones into its list.
+@overflow(wrap)
+priv fn Tile.draw(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Vec<Tri>, id: u32, tx: i64, ty: i64, clear: bool) {
+    let t = tris[id.to_u64()]
+    let holes = scene.stage.finishes[t.finish.to_u64()].cutoff.is_some() && !clear
+    let sx = std.simd.f32x8.from_array(SAMPLE_X)
+    let sy = std.simd.f32x8.from_array(SAMPLE_Y)
+    let a: [f32; 3] = [0.0; 3]
+    let b: [f32; 3] = [0.0; 3]
+    let c: [f32; 3] = [0.0; 3]
+    let most: [f32; 3] = [0.0; 3]
+    let ox = tx.to_f64() + 0.5
+    let oy = ty.to_f64() + 0.5
+    for i in 0..3u64 {
+        a[i] = t.edge[i][0].to_f32()
+        b[i] = t.edge[i][1].to_f32()
+        c[i] = (t.edge[i][0] * ox + t.edge[i][1] * oy + t.edge[i][2]).to_f32()
+        most[i] = (a[i].abs() + b[i].abs()) * 0.45
+    }
+    let o0 = sx * std.simd.f32x8.splat(a[0]) + sy * std.simd.f32x8.splat(b[0])
+    let o1 = sx * std.simd.f32x8.splat(a[1]) + sy * std.simd.f32x8.splat(b[1])
+    let o2 = sx * std.simd.f32x8.splat(a[2]) + sy * std.simd.f32x8.splat(b[2])
+    // Nearness grows evenly over the frame.
+    let za = a[0] * t.near[0] + a[1] * t.near[1] + a[2] * t.near[2]
+    let zb = b[0] * t.near[0] + b[1] * t.near[1] + b[2] * t.near[2]
+    let zc = c[0] * t.near[0] + c[1] * t.near[1] + c[2] * t.near[2]
+    let oz = sx * std.simd.f32x8.splat(za) + sy * std.simd.f32x8.splat(zb)
+    let zero = std.simd.f32x8.splat(0.0)
+    let mine = std.simd.u32x8.splat(id + 1)
+    let from = std.num.max(t.x0.to_i64() - tx, 0)
+    let to = std.num.min(t.x1.to_i64() - tx, TILE - 1)
+    for y in std.num.max(t.y0.to_i64() - ty, 0)..std.num.min(t.y1.to_i64() - ty, TILE - 1) + 1 {
+        let fy = y.to_f32()
+        let lo = from.to_f32()
+        let hi = to.to_f32()
+        // Where the row meets the triangle, give or take a pixel.
+        for i in 0..3u64 {
+            let r = b[i] * fy + c[i] + most[i]
+            if a[i] > 1e-12 { lo = std.f32.max(lo, 0.0 - r / a[i] - 0.01) } else if a[i] < -1e-12 { hi = std.f32.min(hi, 0.0 - r / a[i] + 0.01) } else if r < 0.0 { hi = -1.0 }
+        }
+        if !(lo <= hi) { continue }
+        let first = lo.ceil().to_i64()
+        let last = hi.floor().to_i64()
+        for x in first..last + 1 {
+            let fx = x.to_f32()
+            let e0 = o0 + std.simd.f32x8.splat(a[0] * fx + b[0] * fy + c[0])
+            let e1 = o1 + std.simd.f32x8.splat(a[1] * fx + b[1] * fy + c[1])
+            let e2 = o2 + std.simd.f32x8.splat(a[2] * fx + b[2] * fy + c[2])
+            let z = oz + std.simd.f32x8.splat(za * fx + zb * fy + zc)
+            let pixel = (y * TILE + x).to_u64()
+            let at = pixel * SAMPLES
+            let old = std.simd.f32x8.load_slice(tile.near, at)
+            // The smallest share is below zero outside.
+            let least = std.simd.f32x8.min(e0, std.simd.f32x8.min(e1, e2))
+            let hit = std.simd.f32x8.select(least >= zero, z, zero) > old
+            let mask = hit.bitmask()
+            if mask == 0 { continue }
+            if clear {
+                tile.panes.push(Pane { pixel: pixel.to_u32(), tri: id, mask, near: za * fx + zb * fy + zc })
+                continue
+            }
+            if holes {
+                let q = scene.spot(t, mask, fx.to_f64() + ox, fy.to_f64() + oy)
+                if !scene.solid(models, scene.stage.finishes[t.finish.to_u64()], q) { continue }
+            }
+            std.simd.f32x8.store_slice(std.simd.f32x8.select(hit, z, old), mut tile.near, at)
+            std.simd.u32x8.store_slice(std.simd.u32x8.select(hit, mine, std.simd.u32x8.load_slice(tile.show, at)), mut tile.show, at)
+        }
+    }
+}
+
+/// The shares of a triangle's corners at a place on the frame, as they are in the space.
+@inline
+priv fn Tri.shares(t: Tri, x: f64, y: f64) -> [f32; 3] {
+    let a = ((t.edge[0][0] * x + t.edge[0][1] * y + t.edge[0][2]) * t.near[0].to_f64()).to_f32()
+    let b = ((t.edge[1][0] * x + t.edge[1][1] * y + t.edge[1][2]) * t.near[1].to_f64()).to_f32()
+    let c = ((t.edge[2][0] * x + t.edge[2][1] * y + t.edge[2][2]) * t.near[2].to_f64()).to_f32()
+    let k = 1.0 / (a + b + c)
+    [a * k, b * k, c * k]
+}
+
+/// The place that stands for the samples in `mask`: the middle of the pixel or, at an edge, that of the samples.
+priv fn Scene.spot(s: Scene, t: Tri, mask: u32, x: f64, y: f64) -> Spot {
+    let px = x
+    let py = y
+    if mask != 255 {
+        let sx: f32 = 0.0
+        let sy: f32 = 0.0
+        let n: f32 = 0.0
+        for i in 0..SAMPLES {
+            if mask >> i.to_u32() & 1 == 0 { continue }
+            sx += SAMPLE_X[i]
+            sy += SAMPLE_Y[i]
+            n += 1.0
+        }
+        px += (sx / n).to_f64()
+        py += (sy / n).to_f64()
+    }
+    let k = t.shares(px, py)
+    let a = s.stage.corners[t.corner[0].to_u64()]
+    let b = s.stage.corners[t.corner[1].to_u64()]
+    let c = s.stage.corners[t.corner[2].to_u64()]
+    let f = s.stage.finishes[t.finish.to_u64()]
+    let zero = Footprint { ux: 0.0, vx: 0.0, uy: 0.0, vy: 0.0 }
+    let out = Spot {
+        at: a.at.mul(k[0]).add(b.at.mul(k[1])).add(c.at.mul(k[2]))
+        normal: a.normal.mul(k[0]).add(b.normal.mul(k[1])).add(c.normal.mul(k[2]))
+        tangent: [0.0; 4], color: [1.0; 4], uv: [0.0; 2], foot: zero, uv2: [0.0; 2], foot2: zero, back: t.back
+    }
+    for i in 0..4u64 { out.color[i] = a.color[i] * k[0] + b.color[i] * k[1] + c.color[i] * k[2] }
+    if f.color_map.is_none() && f.metal_map.is_none() && f.normal_map.is_none() && f.occlusion_map.is_none() && f.emission_map.is_none() { return out }
+    let kx = t.shares(px + 1.0, py)
+    let ky = t.shares(px, py + 1.0)
+    let u: [f32; 4] = [0.0; 4]
+    let ux: [f32; 4] = [0.0; 4]
+    let uy: [f32; 4] = [0.0; 4]
+    let ca: [f32; 4] = [a.uv[0], a.uv[1], a.uv2[0], a.uv2[1]]
+    let cb: [f32; 4] = [b.uv[0], b.uv[1], b.uv2[0], b.uv2[1]]
+    let cc: [f32; 4] = [c.uv[0], c.uv[1], c.uv2[0], c.uv2[1]]
+    for i in 0..4u64 {
+        u[i] = ca[i] * k[0] + cb[i] * k[1] + cc[i] * k[2]
+        ux[i] = ca[i] * kx[0] + cb[i] * kx[1] + cc[i] * kx[2] - u[i]
+        uy[i] = ca[i] * ky[0] + cb[i] * ky[1] + cc[i] * ky[2] - u[i]
+    }
+    out.uv = [u[0], u[1]]
+    out.uv2 = [u[2], u[3]]
+    out.foot = Footprint { ux: ux[0], vx: ux[1], uy: uy[0], vy: uy[1] }
+    out.foot2 = Footprint { ux: ux[2], vx: ux[3], uy: uy[2], vy: uy[3] }
+    if f.normal_map.is_some() {
+        let g = v3(a.tangent[0], a.tangent[1], a.tangent[2]).mul(k[0]).add(v3(b.tangent[0], b.tangent[1], b.tangent[2]).mul(k[1])).add(v3(c.tangent[0], c.tangent[1], c.tangent[2]).mul(k[2])).unit()
+        out.tangent = [g.x, g.y, g.z, a.tangent[3]]
+    }
+    out
+}
+
+/// Shades a tile's pixels into its bytes.
+/// `size` is that of a pixel one unit away.
+priv fn Tile.finish(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Vec<Tri>, tx: i64, ty: i64, size: f32, mut out: [u8]) {
+    // Panes of one pixel together, the furthest first.
+    tile.panes.sort_by { a, b => if a.pixel != b.pixel { a.pixel.cmp(b.pixel) } else if a.near < b.near { .Less } else if a.near > b.near { .Greater } else { a.tri.cmp(b.tri) } }
+    let next: u64 = 0
+    for pixel in 0..TILE_PIXELS {
+        let at = pixel * SAMPLES
+        let end = next
+        while end < tile.panes.len() && tile.panes[end].pixel.to_u64() == pixel { end += 1 }
+        let x = tx.to_f64() + (pixel % TILE.to_u64()).to_f64() + 0.5
+        let y = ty.to_f64() + (pixel / TILE.to_u64()).to_f64() + 0.5
+        let square = (pixel / TILE.to_u64() / 2) * (TILE.to_u64() / 2) + pixel % TILE.to_u64() / 2
+        let left: u32 = 0
+        for i in 0..SAMPLES { if tile.show[at + i] != 0 { left |= 1u32 << i.to_u32() } }
+        if left == 0 && next == end { continue }
+        if left == 0 && end == next + 1 && tile.panes[next].mask == 255 {
+            // One clear thing and nothing else, as on most of a floor.
+            let t = tris[tile.panes[next].tri.to_u64()]
+            let q = scene.spot(t, 255, x, y)
+            let c = scene.shade(models, scene.stage.finishes[t.finish.to_u64()], q, size * q.at.sub(scene.eye).length(), mut tile.known[square])
+            next = end
+            let v: [f32; 4] = [scene.curves.frame(c.color.x) * c.alpha, scene.curves.frame(c.color.y) * c.alpha, scene.curves.frame(c.color.z) * c.alpha, c.alpha]
+            for i in 0..4u64 { out[pixel * 4 + i] = mf.render.to_byte(v[i] * 255.0) }
+            continue
+        }
+        // Colors multiplied by alpha, in linear light, for each sample.
+        let r: [f32; 8] = [0.0; 8]
+        let g: [f32; 8] = [0.0; 8]
+        let b: [f32; 8] = [0.0; 8]
+        let a: [f32; 8] = [0.0; 8]
+        let sum: [f32; 4] = [0.0; 4]
+        while left != 0 {
+            let i: u64 = 0
+            while left >> i.to_u32() & 1 == 0 { i += 1 }
+            let id = tile.show[at + i]
+            let mask: u32 = 0
+            for j in i..SAMPLES { if tile.show[at + j] == id { mask |= 1u32 << j.to_u32() } }
+            left = left & (255 ^ mask)
+            let t = tris[(id - 1).to_u64()]
+            let p = scene.spot(t, mask, x, y)
+            let c = scene.shade(models, scene.stage.finishes[t.finish.to_u64()], p, size * p.at.sub(scene.eye).length(), mut tile.known[square]).color
+            if next == end {
+                let n = mask.popcount().to_f32()
+                sum[0] += scene.curves.frame(c.x) * n
+                sum[1] += scene.curves.frame(c.y) * n
+                sum[2] += scene.curves.frame(c.z) * n
+                sum[3] += n
+                continue
+            }
+            for j in i..SAMPLES {
+                if mask >> j.to_u32() & 1 == 0 { continue }
+                r[j] = clampf(c.x, 0.0, 1.0)
+                g[j] = clampf(c.y, 0.0, 1.0)
+                b[j] = clampf(c.z, 0.0, 1.0)
+                a[j] = 1.0
+            }
+        }
+        if next < end {
+            for k in next..end {
+                let p = tile.panes[k]
+                let t = tris[p.tri.to_u64()]
+                let q = scene.spot(t, p.mask, x, y)
+                let c = scene.shade(models, scene.stage.finishes[t.finish.to_u64()], q, size * q.at.sub(scene.eye).length(), mut tile.known[square])
+                if c.alpha <= 0.0 { continue }
+                let w = c.alpha
+                for j in 0..SAMPLES {
+                    if p.mask >> j.to_u32() & 1 == 0 { continue }
+                    r[j] = clampf(c.color.x, 0.0, 1.0) * w + r[j] * (1.0 - w)
+                    g[j] = clampf(c.color.y, 0.0, 1.0) * w + g[j] * (1.0 - w)
+                    b[j] = clampf(c.color.z, 0.0, 1.0) * w + b[j] * (1.0 - w)
+                    a[j] = w + a[j] * (1.0 - w)
+                }
+            }
+            for j in 0..SAMPLES {
+                if a[j] <= 0.0 { continue }
+                let k = 1.0 / a[j]
+                sum[0] += scene.curves.frame(r[j] * k) * a[j]
+                sum[1] += scene.curves.frame(g[j] * k) * a[j]
+                sum[2] += scene.curves.frame(b[j] * k) * a[j]
+                sum[3] += a[j]
+            }
+            next = end
+        }
+        for i in 0..4u64 { out[pixel * 4 + i] = mf.render.to_byte(sum[i] * 255.0 / SAMPLES.to_f32()) }
+    }
+}
+
+/// Draws a space `w` x `h` pixels large. `screens` has its drawings as textures, and models are in the store.
+pub fn SpaceStore.draw(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, move screens: Vec<Texture>, w: i64, h: i64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let out = mf.render.Image.new(w, h)
+    if out.is_empty() { return out }
+    if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
+    let stage = store.stage(space, mut fonts)?
+    if stage.corners.is_empty() { return out }
+    let b = Box3.none()
+    for i in stage.casts { b = b.with(stage.places[i.to_u64()]) }
+    let all = Box3.none()
+    for p in stage.places { all = all.with(p) }
+    if b.is_none() { b = all }
+    if !b.lo.is_finite() || !b.hi.is_finite() { return out }
+    let r: f32 = 0.0
+    let mid = b.middle()
+    for i in stage.casts { r = std.f32.max(r, stage.places[i.to_u64()].sub(mid).length()) }
+    let ball = Ball { at: mid, r: std.f32.max(r * 1.01, 1e-4) }
+    let floor_y: Option<f32> = .None
+    if space.floor is .Some(f) {
+        let y = f.y ?? (all.lo.y - ball.r * 0.0005)
+        stage.lay_floor(y, ball)
+        floor_y = .Some(y)
+    }
+    let sky = Sky.new(space.sky, space.sky_strength, space.sky_turn)
+    let lights = space.lights.clone()
+    let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
+    let kept = space.sky_strength > 0.0
+    lights.push(sun)
+    let shadows: Vec<ShadowSet> = []
+    for i in 0..lights.len() {
+        let l = lights[i]
+        if (i + 1 == lights.len() && !kept) || !l.shadow || stage.casts.is_empty() { shadows.push(ShadowSet.none()) } else { shadows.push(shadows_of(l, ball, lights.len() > 2, stage.places, stage.casts)) }
+    }
+    let _ = lights.try_pop()
+    let around = if kept { shadows_around(sky, ball, space.floor.is_some(), stage.places, stage.casts) } else { ShadowSet.none() }
+    let view = View.new(space.camera, w, h, ball.r)
+    let tris = set_up(mut stage, view, w, h)
+    let rows = around.rows()
+    let scene = Scene { stage, sky, sky_kept: kept, exposure: space.exposure, eye: space.camera.eye, lights, shadows, around, rows, screens, floor: space.floor, ball, curves: Curves.new(), shade_map: FloorMap { near: [], far: [] } }
+    if floor_y is .Some(y) { scene.map_floor(y) }
+    let size = (1.0 / view.k).to_f32()
+    let across = (w + TILE - 1) / TILE
+    let down = (h + TILE - 1) / TILE
+    let bins = bins_of(tris, across, down)
+    // Tiles lie one after another here, so that each thread has its own.
+    let each = TILE_PIXELS * 4
+    let tiles: Vec<u8> = Vec.zeroed_u8(each * (across * down).to_u64())
+    let models: view Vec<KeptModel> = store.models
+    std.tasks.par_for_chunks_mut(mut tiles, each, { i, mut part =>
+        let first = bins.start[i]
+        let last = bins.start[i + 1]
+        if first < last {
+            let tx = (i.to_i64() % across) * TILE
+            let ty = (i.to_i64() / across) * TILE
+            let tile = Tile { near: Vec.filled(TILE_PIXELS * SAMPLES, 0.0), show: Vec.filled(TILE_PIXELS * SAMPLES, 0), panes: [], known: Vec.filled(TILE_PIXELS / 4, Reached.none()) }
+            for pass in 0..2u64 {
+                for k in first..last {
+                    let id = bins.list[k]
+                    let clear = scene.stage.finishes[tris[id.to_u64()].finish.to_u64()].clear
+                    if clear == (pass == 1) { tile.draw(scene, models, tris, id, tx, ty, clear) }
+                }
+            }
+            tile.finish(scene, models, tris, tx, ty, size, mut part)
+        }
+    })
+    let line = (w * 4).to_u64()
+    std.tasks.par_for_chunks_mut(mut out.px, line * TILE.to_u64(), { row, mut part =>
+        for y in 0..part.len() / line {
+            for x in 0..across.to_u64() {
+                let from = (row * across.to_u64() + x) * each + y * TILE.to_u64() * 4
+                let to = y * line + x * TILE.to_u64() * 4
+                let n = std.num.min(TILE.to_u64() * 4, line - x * TILE.to_u64() * 4)
+                for k in 0..n { part[to + k] = tiles[from + k] }
+            }
+        }
+    })
+    out
+}
+
+/// Adds the floor: a square around what stands on it.
+priv fn Stage.lay_floor(mut s: Stage, y: f32, ball: Ball) {
+    let r = ball.r * FLOOR_REACH
+    let base = s.corners.len().to_u32()
+    for q in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        s.corners.push(Corner { at: v3(ball.at.x + q.0 * r, y, ball.at.z + q.1 * r), normal: v3(0.0, 1.0, 0.0), uv: [0.0; 2], uv2: [0.0; 2], tangent: [0.0; 4], color: [1.0; 4] })
+    }
+    s.finishes.push(Finish { color: v3(0.0, 0.0, 0.0), opacity: 1.0, metal: 0.0, roughness: 1.0, emission: v3(0.0, 0.0, 0.0), coat: 0.0, clear: true, floor: true })
+    s.batches.push(Batch { first: s.index.len() / 3, count: 2, finish: s.finishes.len() - 1 })
+    for i in [0u32, 1, 2, 0, 2, 3] { s.index.push(base + i) }
+}
