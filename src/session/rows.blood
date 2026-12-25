@@ -1,0 +1,359 @@
+/// Tables with a row of param values for each video: reading them, choosing rows, and trying each on.
+namespace mf.session
+
+/// Problems of a table to list before saying how many more there are.
+priv const MOST_ROW_PROBLEMS: u64 = 20
+
+priv struct RowTable {
+    columns: Vec<str>
+    /// Cells by column. An empty cell has no key.
+    rows: Vec<mf.core.Json>
+}
+
+/// A row of a table, and the project that its values make.
+struct Variant {
+    /// From 1, in the whole table.
+    number: u64
+    /// Its name for people, which may be empty.
+    name: str
+    /// All its cells.
+    cells: mf.core.Json
+    /// The values of all params of the script.
+    values: mf.core.Json
+    project: mf.model.Project
+    /// Why the script stopped with these values, or empty.
+    failure: str
+}
+
+/// `row 3 (Grace)`
+fn row_title(number: u64, name: str) -> str { if name.is_empty() { "row $number" } else { "row $number (${quote_text(name)})" } }
+
+priv fn read_table(path: str) -> RowTable needs { std.sys.Fs } fails { mf.model.EditError } {
+    let kind = std.text.lower(extension(path))
+    if kind != ".csv" && kind != ".tsv" && kind != ".json" { fail bad("rows reads .csv, .tsv and .json files, not ${file_name(path)}") }
+    let source = read_source(path)?
+    if kind != ".json" {
+        // As text, so that 007 and 9.90 stay as they are for params that are texts.
+        let t = try { mf.core.read_csv(source, false)? } catch { mf.core.BadCsv { message } => fail bad("$path: $message") }
+        return RowTable { columns: t.columns, rows: t.rows }
+    }
+    if source.starts_with("\u{feff}") { source = source[3..].clone() }
+    let whole = try { mf.core.Json.parse(source)? } catch { mf.core.BadJson { message } => fail bad("$path: $message") }
+    let list = if whole.is_object() { own(whole.get("rows")) } else { whole }
+    let .List(items) = list else { fail bad("$path: needs a list of rows, or an object with a list named rows") }
+    let out = RowTable { columns: [], rows: [] }
+    for i in 0..items.len() {
+        let .Object(o) = items[i] else { fail bad("$path: row ${i + 1} is not an object with the columns' names as keys") }
+        let row = mf.core.Json.object()
+        for k in 0..o.keys.len() {
+            if !out.columns.contains(o.keys[k]) { out.columns.push(o.keys[k].clone()) }
+            if o.values[k].is_null() { continue }
+            let odd = odd_value(o.values[k])
+            if !odd.is_empty() { fail bad("$path: row ${i + 1}: ${o.keys[k]} $odd") }
+            row.set(o.keys[k], o.values[k].clone())
+        }
+        out.rows.push(row)
+    }
+    out
+}
+
+/// `3` or `2-5`, or none.
+priv fn row_range(s: str) -> Option<(u64, u64)> {
+    let parts = s.split("-")
+    if parts.len() > 2 { return .None }
+    let ends: Vec<u64> = []
+    for p in parts {
+        let digits = p.trim().clone()
+        if digits.is_empty() || digits.len() > 9 { return .None }
+        for i in 0..digits.len() { if !mf.core.is_digit(digits.byte(i)) { return .None } }
+        ends.push((try std.num.parse_u64(digits)).ok() ?? 0)
+    }
+    .Some((ends[0], ends[ends.len() - 1]))
+}
+
+/// The rows that `only` names, counted from 0: numbers, ranges, and COLUMN=VALUE. A row is in when any
+/// of them fits.
+fn chosen_rows(only: str, columns: Vec<str>, rows: Vec<mf.core.Json>) -> Vec<u64> fails { mf.model.EditError } {
+    // A comma can also be part of a value.
+    let parts: Vec<str> = []
+    for piece in only.split(",") {
+        let named = if (try piece.find("=")).ok() is .Some(eq) { columns.contains(piece[0..eq].trim().clone()) } else { false }
+        let last = parts.len()
+        if named || row_range(piece).is_some() || last == 0 || (try parts[last - 1].find("=")).ok().is_none() { parts.push(piece.clone()) }
+        else { parts[last - 1] = "${parts[last - 1]},$piece" }
+    }
+    let picked: Vec<bool> = Vec.filled(rows.len(), false)
+    for part in parts {
+        if row_range(part) is .Some(r) {
+            if r.0 < 1 || r.1 < r.0 || r.1 > rows.len() { fail bad("only: no row ${part.trim()}; the table has rows 1 to ${rows.len()}") }
+            for i in r.0..r.1 + 1 { picked[i - 1] = true }
+            continue
+        }
+        let .Some(eq) = (try part.find("=")).ok() else { fail bad("only takes row numbers, ranges and COLUMN=VALUE, such as 3, 2-5, or name=Grace; not '${part.trim()}'") }
+        let column = part[0..eq].trim().clone()
+        let value = part[eq + 1..].trim().clone()
+        if !columns.contains(column) { fail bad("only: no column '$column'; the table has ${std.text.join(columns, ", ")}") }
+        let any = false
+        for i in 0..rows.len() {
+            if rows[i].get(column) is .Some(v) { if value_words(v) == value { picked[i] = true; any = true } }
+        }
+        if !any { fail bad("only: no row has '$value' as its $column") }
+    }
+    [i for i in 0..rows.len() if picked[i]]
+}
+
+/// Tries each chosen row of the table in `rows` on, and gives the projects they make. Fails with a list
+/// when a column is no param or a value does not fit one, so that nothing is drawn before all is well.
+fn Session.variants(mut s: Session, a: mf.core.Json, cwd: str) -> Vec<Variant> needs { mf.native.Machine } fails { mf.model.EditError } {
+    let path = absolute_path(arg_text(a, "rows"))
+    let table = read_table(path)?
+    if table.rows.is_empty() { fail bad("$path has no rows") }
+    let chosen = if a.get("only") is .Some(v) {
+        let words = if v is .List(items) { std.text.join([value_words(i) for i in items], ",") } else { value_words(v) }
+        chosen_rows(words, table.columns, table.rows)?
+    } else { [i for i in 0..table.rows.len()] }
+    let left_out: Vec<str> = []
+    let all_left_out = false
+    if a.get("ignoreColumns") is .Some(v) {
+        left_out = name_list(v, "ignoreColumns")?
+        all_left_out = left_out.contains("*")
+        for n in left_out { if n != "*" && !table.columns.contains(n) { fail bad("ignoreColumns: no column '$n'; the table has ${std.text.join(table.columns, ", ")}") } }
+    }
+    let folder = s.project.folder.clone()
+    let from = std.path.parent(path) ?? ""
+    let shared = s.given_values(a, cwd, folder)?
+    s.sync()
+    let brought = s.script_files()
+    // A param may be declared only with some values, so a name counts when any run knows it.
+    let known = s.evaluator.script.param_names()
+    let unknown: Vec<str> = []
+    let wrong: Vec<str> = []
+    let out: Vec<Variant> = []
+    let kept = s.project.clone()
+    for i in chosen {
+        let values = shared.clone()
+        let given = shared.clone()
+        if table.rows[i] is .Object(o) {
+            for k in 0..o.keys.len() {
+                if left_out.contains(o.keys[k]) { continue }
+                values.set(o.keys[k], placed(o.values[k], from, folder))
+                given.set(o.keys[k], o.values[k].clone())
+            }
+        }
+        let f = s.fit(kept, brought, values)
+        let name = name_of_row(table.rows[i], f.params)
+        for w in f.wrong { wrong.push("${row_title(i + 1, name)}: $w") }
+        for p in f.params { if !known.contains(p.text_or("name", "")) { known.push(p.text_or("name", "")) } }
+        for n in f.unknown { if !unknown.contains(n) { unknown.push(n.clone()) } }
+        out.push(Variant { number: i + 1, name, cells: table.rows[i].clone(), values: named_values(f.params, given), project: s.project.clone(), failure: f.failure })
+    }
+    s.take_off(kept)
+    // With an error in every row the script may not have come to its params.
+    let ran = out.any { v => v.failure.is_empty() }
+    let lost: Vec<str> = []
+    if ran {
+        for n in table.columns {
+            // A column without a value in these rows is as wrong as one with.
+            if known.contains(n) || left_out.contains(n) || all_left_out { continue }
+            lost.push("column '$n' is no param of the script, which has ${if known.is_empty() { "none" } else { std.text.join(known, ", ") }}; rename it, or leave it out with ignoreColumns=$n")
+        }
+        for n in unknown { if shared.has(n) && !known.contains(n) { lost.push(mf.engine.unknown_param(n, known)) } }
+    }
+    for w in wrong { lost.push(w.clone()) }
+    if lost.is_empty() { return out }
+    fail bad(problem_list(lost))
+}
+
+/// The first problems of a table, each on a line of its own.
+fn problem_list(all: Vec<str>) -> str {
+    if all.len() == 1 { return "nothing was drawn: ${all[0]}" }
+    let out = "nothing was drawn; ${all.len()} problems:"
+    for i in 0..std.num.min(all.len(), MOST_ROW_PROBLEMS) { out.push("\n  ${all[i]}") }
+    if all.len() > MOST_ROW_PROBLEMS { out.push("\n  and ${all.len() - MOST_ROW_PROBLEMS} more") }
+    out
+}
+
+/// What to call a row: its `name`, or else its value for the first param with words that it has one for.
+priv fn name_of_row(cells: mf.core.Json, params: Vec<mf.core.Json>) -> str {
+    if cells.get("name") is .Some(v) { return value_words(v) }
+    for p in params {
+        let kind = p.text_or("kind", "")
+        if kind == "bool" || kind == "number" || kind == "color" { continue }
+        if cells.get(p.text_or("name", "")) is .Some(v) { return value_words(v) }
+    }
+    ""
+}
+
+/// Shows a variant until `take_off`.
+fn Session.show_variant(mut s: Session, v: Variant) needs { mf.native.Machine } {
+    s.project = v.project.clone()
+    s.evaluator.clear_runtime_errors()
+    s.try_on()
+}
+
+// ---- looking at all of them ----
+
+/// The times of `time`: a number, or several in a list or with commas between.
+priv fn sheet_moments(v: mf.core.Json, fps: f64) -> Vec<f64> fails { mf.model.EditError } {
+    let items: Vec<mf.core.Json> = match v {
+        .List(list) => list.clone()
+        .Text(s) => [text(p) for p in split_names(s)]
+        _ => [v.clone()]
+    }
+    let out: Vec<f64> = []
+    for i in items {
+        let t: Option<f64> = if i.is_number() { i.as_num() } else { mf.core.parse_time(plain(i).trim(), fps) }
+        let .Some(at) = t else { fail bad("time needs seconds, or several such as 1,2.5; not '${plain(i)}'") }
+        if at < 0.0 { fail bad("time must be 0 or more") }
+        out.push(at)
+    }
+    if out.is_empty() { fail bad("time is empty") }
+    out
+}
+
+/// A picture in the middle of a box of another size.
+priv fn boxed(img: mf.render.Image, w: i64, h: i64) -> mf.render.Image {
+    if img.w == w && img.h == h { return img.clone() }
+    let out = mf.render.Image.new(w, h)
+    let i: u64 = 0
+    while i < out.px.len() {
+        for c in 0..3u64 { out.px[i + c] = 26 }
+        out.px[i + 3] = 255
+        i += 4
+    }
+    let n = (img.w * 4).to_u64()
+    for y in 0..img.h {
+        let from = img.at(0, y)
+        let to = out.at((w - img.w) / 2, y + (h - img.h) / 2)
+        out.px.copy_from_slice(to, img.px[from..from + n], 0, n)
+        // A frame is premultiplied and stands on black.
+        let k = to + 3
+        while k < to + n {
+            out.px[k] = 255
+            k += 4
+        }
+    }
+    out
+}
+
+/// A label that fits under a frame `w` pixels wide.
+priv fn short_label(s: str, end: str, w: i64) -> str {
+    // Letters are about half as wide as the label is high, and that is a twentieth of the frame.
+    let px = mf.core.clamp(w.to_f64() / 20.0, 11.0, 18.0)
+    let room = std.num.max(8, (w.to_f64() / (px * 0.56)).to_i64() - end.len().to_i64() - 2).to_u64()
+    let line = s.replace("\n", " ")
+    let chars: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        if chars + 1 >= room { return "${line[0..at]}…$end" }
+        at += 1
+        while at < line.len() && !line.is_char_boundary(at) { at += 1 }
+        chars += 1
+    }
+    "$line$end"
+}
+
+/// A sheet with each row's frame at each time, and the row's name under it.
+fn Session.sheet_rows(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let allowed: Vec<str> = ["path", "rows", "only", "ignoreColumns", "params", "time", "width", "columns"]
+    if a is .Object(o) { for k in o.keys { if !allowed.contains(k) { fail bad("a sheet of rows has no '$k'; it takes ${std.text.join(allowed, ", ")}") } } }
+    let w = a.int_or("width", 320)
+    if w < 16 || w > 4096 { fail bad("width must be 16 to 4096") }
+    let all = s.variants(a, cwd)?
+    let moments: Vec<f64> = if a.get("time") is .Some(v) { sheet_moments(v, all[0].project.settings.fps)? } else { [] }
+    let per = std.num.max(1, moments.len())
+    if all.len() * per > 400 { fail bad("a sheet holds at most 400 frames, and this is ${all.len() * per}; choose rows with only") }
+    // Videos of several shapes share a square, and one shape has its own.
+    let first = all[0].project.settings
+    let mixed = all.any { v => v.project.settings.width * first.height != v.project.settings.height * first.width }
+    let frames: Vec<mf.render.SheetCell> = []
+    let info = mf.core.Json.list()
+    let errors = mf.core.Json.list()
+    let kept = s.project.clone()
+    let late = ""
+    for v in all {
+        s.show_variant(v)
+        let st = v.project.settings
+        let tall = mixed && st.height > st.width
+        let fw = if tall { scaled(w, st.width, st.height) } else { w }
+        let fh = if tall { w } else { scaled(w, st.height, st.width) }
+        let total = s.evaluator.project.duration()
+        let times: Vec<f64> = if moments.is_empty() { [total * 0.6] } else { moments.clone() }
+        for given in times {
+            let t = snap(given, st.fps)
+            if t >= total && total > 0.0 { late = "time ${mf.core.shortest(given)} is past the end of ${row_title(v.number, v.name)}, which is ${mf.core.fixed(total, 2)} s long" }
+            if !late.is_empty() { break }
+            let end = if moments.len() > 1 { "  ${mf.core.shortest(given)} s" } else { "" }
+            let title = "${if v.failure.is_empty() { "" } else { "error in " }}${v.number}${if v.name.is_empty() { "" } else { "  ${v.name}" }}"
+            frames.push(mf.render.SheetCell { frame: s.render_frame(t, fw, fh), label: short_label(title, end, w) })
+            info.push(obj([("row", mf.core.Json.count(v.number)), ("name", text(v.name)), ("time", .Num(t)), ("values", v.values.clone())]))
+            if s.errors_at(t) is .List(found) {
+                for e in found {
+                    let j = e.clone()
+                    j.set("row", mf.core.Json.count(v.number))
+                    j.put_text("name", v.name)
+                    j.put_num("time", t)
+                    errors.push(j)
+                }
+            }
+        }
+        if !late.is_empty() { break }
+    }
+    s.take_off(kept)
+    if !late.is_empty() { fail bad(late) }
+    let box_w: i64 = 0
+    let box_h: i64 = 0
+    for c in frames {
+        box_w = std.num.max(box_w, c.frame.w)
+        box_h = std.num.max(box_h, c.frame.h)
+    }
+    let cells = [mf.render.SheetCell { frame: boxed(c.frame, box_w, box_h), label: c.label.clone() } for c in frames]
+    let columns = a.int_or("columns", if per > 1 { per.to_i64() } else { mf.render.square_columns(cells.len().to_i64(), box_w, box_h) })
+    let (sheet, layout) = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
+    let path = arg_text(a, "path")
+    write_png(path, sheet)?
+    obj([
+        ("path", text(path)), ("width", .Int(sheet.w)), ("height", .Int(sheet.h)), ("columns", .Int(layout.columns)), ("rows", .Int(layout.rows)),
+        ("cells", info), ("errors", errors),
+    ])
+}
+
+/// Checks every row. The reply has the issues of all, each with its row, and how many each row has.
+fn Session.check_rows(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let all = s.variants(a, cwd)?
+    let issues = mf.core.Json.list()
+    let rows = mf.core.Json.list()
+    let totals = mf.core.Json.object()
+    let counted: Vec<str> = ["errors", "warnings", "ignored", "more", "samples"]
+    let kept = s.project.clone()
+    let failed: Option<mf.model.EditError> = .None
+    for v in all {
+        s.show_variant(v)
+        let found = match try s.check(a) {
+            .Ok(j) => j
+            .Err(why) => {
+                failed = .Some(why)
+                break
+            }
+        }
+        if found.get("issues") is .Some(.List(list)) {
+            for i in list {
+                let j = i.clone()
+                // `name` is the clip's.
+                j.set("row", mf.core.Json.count(v.number))
+                j.put_text("rowName", v.name)
+                issues.push(j)
+            }
+        }
+        for k in counted { totals.put_int(k, totals.int_or(k, 0) + found.int_or(k, 0)) }
+        rows.push(obj([
+            ("row", mf.core.Json.count(v.number)), ("name", text(v.name)), ("values", v.values.clone()),
+            ("errors", .Int(found.int_or("errors", 0))), ("warnings", .Int(found.int_or("warnings", 0))),
+        ]))
+    }
+    s.take_off(kept)
+    if failed is .Some(why) { fail bad(why.message) }
+    totals.set("issues", issues)
+    totals.set("rows", rows)
+    totals
+}

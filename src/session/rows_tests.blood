@@ -1,0 +1,289 @@
+/// Params of a script, and videos, sheets and checks for the rows of a table.
+namespace mf.session
+
+/// A small card: its size, its length and its color follow from the params.
+priv const CARD: str = r#"
+local name = mf.param('name', 'Ada', {about = 'Who it is for'})
+local color = mf.param('color', '#ff0000')
+local size = mf.param('format', 'wide', {choices = {'wide', 'tall'}})
+local beats = mf.param('beats', 1, {min = 1, max = 40, whole = true})
+local stop = mf.param('stop', false)
+mf.project{width = size == 'wide' and 64 or 36, height = size == 'wide' and 36 or 64, fps = 10}
+if stop then error('no card for ' .. name) end
+mf.scene({name = 'card', duration = beats * 0.5, color = color, camera = false}, function(s) end)
+"#
+
+priv fn put(dir: str, name: str, contents: str) needs { std.sys.Fs } {
+    let wrote = try std.sys.Fs.write("$dir/$name", std.bytes.of_str(contents))
+    assert wrote is .Ok(_)
+}
+
+/// A session with the card built in `dir`.
+priv fn card_session(dir: str) -> Session needs { mf.native.Machine } {
+    put(dir, "card.lua", CARD)
+    let s = Session.new()
+    let _ = done(mut s, "build $dir/card.lua width=64 frames=1")
+    s
+}
+
+/// The statuses in a reply or a manifest, in order.
+priv fn statuses(j: mf.core.Json) -> str {
+    let out: Vec<str> = []
+    if j.get("rows") is .Some(.List(rows)) { for r in rows { out.push("${r.int_or("row", 0)} ${r.text_or("status", "")}") } }
+    std.text.join(out, ", ")
+}
+
+priv fn manifest_in(dir: str) -> mf.core.Json needs { std.sys.Fs } {
+    let j = try mf.core.Json.parse((try read_source("$dir/manifest.json")).ok() ?? "")
+    assert j is .Ok(_)
+    j.ok() ?? .Null
+}
+
+/// The value of a param now.
+priv fn value_of(mut s: Session, name: str) -> str needs { mf.native.Machine } {
+    let r = done(mut s, "params")
+    if r.get("params") is .Some(.List(list)) { for p in list { if p.text_or("name", "") == name { return value_words(own(p.get("value"))) } } }
+    "none"
+}
+
+test "pairs of params keep commas that belong to a value" {
+    let j = read_pairs("name=Quill, the Second, color=#fff000,size=3")?
+    assert j == mf.core.Json.parse("{\"name\":\"Quill, the Second\",\"color\":\"#fff000\",\"size\":\"3\"}")?
+    assert (try read_pairs("a=1,a=2")) is .Err(_)
+    assert (try read_pairs("nothing")) is .Err(_)
+}
+
+test "names from values stay in their folder" {
+    assert safe_name("../../evil/x") == "-..-evil-x"
+    assert safe_name("a:b\u{7}*?") == "a-b---"
+    assert safe_name("..") == "" && safe_name(" Zoë. ") == "Zoë"
+    assert safe_name("é".repeat(200)).len() <= 120
+    let values = mf.core.Json.parse("{\"name\":\"../up\",\"none\":\"\",\"size\":3}")?
+    assert fill_name("/out/{index}-{name}/{size}.mov", values, 4)? == "/out/4--up/3.mov"
+    assert (try fill_name("/out/{none}.mp4", values, 1)) is .Err(_)
+    assert (try fill_name("/out/{other}.mp4", values, 1)) is .Err(_)
+    assert partial_path("/out/a.b.mov") == "/out/.a.b.partial.mov"
+}
+
+test "a build keeps the values it gets, as one undo step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_params") { dir =>
+            let s = card_session(dir)
+            assert s.project.settings.width == 64 && value_of(mut s, "name") == "Ada"
+            assert !mf.model.project_to_json(s.project).has("params")
+            let built = "build $dir/card.lua width=64 frames=1"
+            let _ = done(mut s, "$built params='name=Grace, format=tall, beats=4'")
+            assert s.project.settings.width == 36 && s.evaluator.project.duration() == 2.0 && value_of(mut s, "name") == "Grace"
+            // A bad value leaves the project as it was.
+            let before = mf.model.project_to_json(s.project).dump()
+            assert error_of(mut s, "$built params=beats=50").contains("beats needs a whole number")
+            assert error_of(mut s, "$built params=nme=B").contains("no param 'nme'")
+            assert mf.model.project_to_json(s.project).dump() == before
+            let _ = done(mut s, "save $dir/b.mfproj")
+            let _ = done(mut s, "undo")
+            assert s.project.settings.width == 64 && value_of(mut s, "name") == "Ada"
+            let _ = done(mut s, "redo")
+            assert value_of(mut s, "name") == "Grace"
+            let _ = done(mut s, "open $dir/b.mfproj")
+            assert value_of(mut s, "name") == "Grace" && s.project.settings.width == 36
+            // Values for one command go over the kept ones, and a table starts from the defaults.
+            assert done(mut s, "frame $dir/a.png time=0 params=beats=2").int_or("width", 0) == 36
+            put(dir, "t.csv", "name\nA\n")
+            let rows = try s.variants(obj([("rows", text("$dir/t.csv"))]), "")
+            assert rows is .Ok(_)
+            for v in rows.ok() ?? [] { assert v.project.settings.width == 64 }
+            let _ = done(mut s, "frame $dir/a.png time=0")
+            // Without values it goes back to the defaults.
+            let _ = done(mut s, built)
+            assert value_of(mut s, "name") == "Ada" && s.project.settings.width == 64
+            s.close()
+        }?
+    }
+}
+
+test "values for one command change nothing in the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_params") { dir =>
+            let s = card_session(dir)
+            let before = mf.model.project_to_json(s.project).dump()
+            let revision = s.revision
+            let steps = s.undo_labels().len()
+            put(dir, "v.json", "{\"format\":\"tall\",\"color\":\"#0000ff\"}")
+            assert done(mut s, "frame $dir/a.png time=0.2 params=@$dir/v.json").int_or("height", 0) == 64
+            assert done(mut s, "frame $dir/a.png time=0.2").int_or("height", 0) == 36
+            let _ = done(mut s, "sheet $dir/a.png count=1 width=64 params='{\"beats\":3}'")
+            let _ = done(mut s, "check params=beats=3")
+            let wrong = error_of(mut s, "frame $dir/a.png time=0 params='format=round,beats=1.5,color=red'")
+            assert wrong.contains("format needs one of wide, tall, not 'round'") && wrong.contains("beats needs a whole number") && wrong.contains("color needs a color")
+            assert error_of(mut s, "check params=nme=B") == "no param 'nme'; the script has name, color, format, beats, stop"
+            assert error_of(mut s, "check params='{\"name\":{}}'").contains("name holds an object")
+            assert mf.model.project_to_json(s.project).dump() == before && s.revision == revision && s.undo_labels().len() == steps
+            s.close()
+        }?
+    }
+}
+
+test "a param is declared once, with a value that it can take" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_params") { dir =>
+            let s = Session.new()
+            let bad_scripts: Vec<str> = [
+                "mf.param('a', 1) mf.param('a', 2)", "mf.param('a', 5, {max = 3})", "mf.param('a', 'x', {choices = {'y'}})",
+                "mf.param('a', 1, {kind = 'colour'})", "mf.param('a', 1, {least = 3})", "mf.param('index', 1)", "mf.param('a')",
+            ]
+            for source in bad_scripts {
+                put(dir, "bad.lua", source)
+                let r = done(mut s, "params $dir/bad.lua")
+                assert r.has("error")
+            }
+            // The same again is fine: a file that is required twice does so.
+            put(dir, "ok.lua", "assert(mf.param('a', 1) == mf.param('a', 1)) assert(#mf.param('l', {'x', 'y'}) == 2)")
+            assert !done(mut s, "params $dir/ok.lua").has("error")
+            s.close()
+        }?
+    }
+}
+
+test "a table with something wrong in it draws nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let s = card_session(dir)
+            put(dir, "kind.csv", "name,beats\nA,1\nB,2\nC,many\n")
+            put(dir, "column.csv", "name,shoe\nA,42\nB,\n")
+            put(dir, "same.csv", "name\nA/b\na:B\n")
+            put(dir, "rows.json", "{\"rows\":[{\"name\":\"A\"},{\"name\":\"B\",\"beats\":2}]}")
+            let export = "export '$dir/out/{name}.mp4' wait=true"
+            assert error_of(mut s, "$export rows=$dir/kind.csv").contains("row 3 (C): beats needs a whole number")
+            assert error_of(mut s, "$export rows=$dir/column.csv").contains("column 'shoe' is no param")
+            assert error_of(mut s, "$export rows=$dir/same.csv").contains("would both be")
+            assert error_of(mut s, "export '$dir/out/{nme}.mp4' rows=$dir/rows.json").contains("the path has {nme}")
+            assert error_of(mut s, "$export rows=$dir/rows.json only=3") == "only: no row 3; the table has rows 1 to 2"
+            assert error_of(mut s, "$export only=1").contains("add rows=FILE")
+            assert !exists("$dir/out")
+            // A manifest of something else stays.
+            put(dir, "manifest.json", "{\"name\":\"mine\"}")
+            assert error_of(mut s, "export '$dir/{name}.mp4' rows=$dir/rows.json").contains("is not from a batch export")
+            s.close()
+        }?
+    }
+}
+
+@tag("slow")
+test "each row of a table becomes a video, and a row that fails stops no other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let s = card_session(dir)
+            let before = mf.model.project_to_json(s.project).dump()
+            put(dir, "t.csv", "name,color,format,stop\n\"Quill, \"\"Q\"\"\nthe Second\",#00ff00,,\nZoë,,tall,\nBad,,,true\n名前,#0000ff,wide,false\n")
+            let r = done(mut s, "export '$dir/out/{index}-{name}.mp4' rows=$dir/t.csv wait=true")
+            assert statuses(r) == "1 done, 2 done, 3 failed, 4 done" && r.int_or("failed", 0) == 1 && r.bool_or("finished", false)
+            assert exists("$dir/out/1-Quill, -Q--the Second.mp4") && exists("$dir/out/2-Zoë.mp4") && exists("$dir/out/4-名前.mp4") && !exists("$dir/out/3-Bad.mp4")
+            let m = manifest_in("$dir/out")
+            assert statuses(m) == "1 done, 2 done, 3 failed, 4 done"
+            assert m.dump().contains("no card for Bad") && m.dump().contains("\"output\":\"2-Zoë.mp4\"")
+            assert mf.model.project_to_json(s.project).dump() == before
+            // The files there are skipped, and the row without one is tried again.
+            let again = done(mut s, "export '$dir/out/{index}-{name}.mp4' rows=$dir/t.csv wait=true skipExisting=true")
+            assert statuses(again) == "1 skipped, 2 skipped, 3 failed, 4 skipped"
+            // One row, chosen by its value; the manifest keeps the others.
+            let one = done(mut s, "export '$dir/out/{index}-{name}.mp4' rows=$dir/t.csv wait=true only=name=Zoë")
+            assert statuses(one) == "2 done"
+            assert statuses(manifest_in("$dir/out")) == "1 skipped, 2 done, 3 failed, 4 skipped"
+            s.close()
+        }?
+    }
+}
+
+@tag("slow")
+test "a frame with a row's values looks as the row's video does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let s = card_session(dir)
+            put(dir, "t.csv", "name,color,format\nA,#20a040,tall\n")
+            let _ = done(mut s, "export '$dir/{name}.mp4' rows=$dir/t.csv wait=true")
+            let kept = s.project.clone()
+            let all = try s.variants(obj([("rows", text("$dir/t.csv"))]), "")
+            assert all is .Ok(_)
+            for v in all.ok() ?? [] {
+                s.show_variant(v)
+                let drawn = s.render_frame(0.2, 36, 64)
+                let opened = try mf.media.VideoDecoder.open("$dir/A.mp4", 36, 64)
+                let .Ok(video) = opened else { assert false; break }
+                let .Some(shown) = video.frame_at(0.2) else { assert false; break }
+                assert shown.w == 36 && shown.h == 64
+                let a = drawn.at(18, 32)
+                let b = shown.at(18, 32)
+                for c in 0..3u64 { assert (drawn.px[a + c].to_i64() - shown.px[b + c].to_i64()).abs() <= 6 }
+                assert drawn.px[a + 1] > 140 && drawn.px[a] < 60
+            }
+            s.take_off(kept)
+            s.close()
+        }?
+    }
+}
+
+@tag("slow")
+test "a batch that is canceled or cut off goes on where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let s = card_session(dir)
+            put(dir, "t.csv", "name,beats\nA,1\nB,40\nC,1\n")
+            let export = "export '$dir/out/{name}.mp4' rows=$dir/t.csv motionBlur=8"
+            let _ = done(mut s, export)
+            assert error_of(mut s, export) == "an export is already running"
+            let turns: i64 = 0
+            while !exists("$dir/out/A.mp4") && turns < 100000 {
+                let _ = s.tick()
+                turns += 1
+            }
+            assert !done(mut s, "export.status").bool_or("finished", true)
+            let _ = done(mut s, "export.cancel")
+            let r = done(mut s, "export.status")
+            assert r.bool_or("canceled", false) && statuses(r) == "1 done, 2 canceled, 3 canceled"
+            assert statuses(manifest_in("$dir/out")) == "1 done, 2 canceled, 3 canceled" && !exists("$dir/out/B.mp4")
+            // What a crash leaves: half a file under the name of an unfinished one.
+            put("$dir/out", ".B.partial.mp4", "half")
+            let next = done(mut s, "$export skipExisting=true wait=true")
+            assert statuses(next) == "1 skipped, 2 done, 3 done" && !exists("$dir/out/.B.partial.mp4")
+            s.close()
+        }?
+    }
+}
+
+test "a sheet and a check go through the rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let s = card_session(dir)
+            put(dir, "t.csv", "name,format,stop\nA,wide,\nB,tall,\nC,,true\n")
+            let sheet = done(mut s, "sheet $dir/v.png rows=$dir/t.csv time=0.1,0.3 only=1-2 width=64")
+            assert sheet.int_or("columns", 0) == 2 && sheet.int_or("rows", 0) == 2
+            if sheet.get("cells") is .Some(.List(cells)) { assert cells.len() == 4 && cells[2].text_or("name", "") == "B" } else { assert false }
+            assert error_of(mut s, "sheet $dir/v.png rows=$dir/t.csv time=9 only=1").contains("past the end of row 1 (A)")
+            let found = done(mut s, "check rows=$dir/t.csv")
+            assert found.int_or("errors", 0) == 1 && found.dump().contains("\"rowName\":\"C\"")
+            s.close()
+        }?
+    }
+}
+
+test "a file in a table starts from the table's folder" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal } {
+        std.test.with_temp_dir("mf_rows") { dir =>
+            let made = try std.sys.Fs.make_dir_all("$dir/data")
+            assert made is .Ok(_)
+            let square = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><rect width='9' height='9'/></svg>"
+            put(dir, "a.svg", square)
+            put("$dir/data", "b.svg", square)
+            put(dir, "p.lua", "local p = mf.param('pic', 'a.svg', {kind = 'file'})\nmf.project{width = 64, height = 36, fps = 10}\nlocal i = mf.import(p)\nmf.scene({name = p, duration = 1}, function(s) s:image(i, {w = 20}) end)")
+            put("$dir/data", "t.csv", "pic\nb.svg\n\n")
+            put("$dir/data", "gone.csv", "pic\nc.svg\n")
+            let s = Session.new()
+            let _ = done(mut s, "build $dir/p.lua width=64 frames=1")
+            let found = done(mut s, "check rows=$dir/data/t.csv")
+            assert found.int_or("errors", 1) == 0
+            assert error_of(mut s, "check rows=$dir/data/gone.csv").contains("no file at $dir/data/c.svg")
+            assert s.project.media.len() == 1 && value_of(mut s, "pic") == "a.svg"
+            s.close()
+        }?
+    }
+}

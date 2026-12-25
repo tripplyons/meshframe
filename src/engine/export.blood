@@ -95,6 +95,9 @@ pub struct ExportJob {
     cache: mf.media.MediaCache = mf.media.MediaCache.new(EXPORT_CACHE)
     mixer: Mixer = Mixer.new()
     renderer: FrameRenderer = FrameRenderer.new()
+    /// Keeps decoded media and what was measured of songs for the next export, until `rest`.
+    pub keeps: bool = false
+    levels: mf.audio.Levels = mf.audio.Levels.new()
     start_at: f64 = 0.0
     end_at: f64 = 0.0
 }
@@ -117,11 +120,13 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.started += 1
     j.measured_lufs = std.f64.NAN
     j.applied_gain = 0.0
-    if !is_mp4(j.options.path) && !std.text.lower(j.options.path).ends_with(".wav") {
-        j.end_with("export path must end in .mp4 or .wav")
+    let refused = path_problem(j.options.path)
+    if !refused.is_empty() {
+        j.end_with(refused)
         return
     }
     let e = Evaluator.new()
+    if j.keeps { std.mem.swap(mut e.levels, mut j.levels) }
     e.set_project(p)
     // Script clips count toward the default end.
     j.end_at = if j.options.end < 0.0 { e.project.duration() } else { j.options.end }
@@ -141,6 +146,18 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
         .Open
     }
     j.evaluator = .Some(e)
+}
+
+/// Why no export can go to a path, by its name, or empty.
+pub fn path_problem(path: str) -> str {
+    if is_mp4(path) || std.text.lower(path).ends_with(".wav") { "" } else { "export path must end in .mp4 or .wav" }
+}
+
+/// Lets go of what `keeps` held on to.
+pub fn ExportJob.rest(mut j: ExportJob) needs { mf.native.Machine } {
+    j.keeps = false
+    j.levels = mf.audio.Levels.new()
+    if !j.running { j.cache.clear() }
 }
 
 priv fn is_mp4(path: str) -> bool { std.text.lower(path).ends_with(".mp4") }
@@ -163,12 +180,15 @@ priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machi
         _ => {}
     }
     if wrote && !error.is_empty() { let _ = try std.sys.Fs.remove(j.options.path) }
-    if move j.evaluator is .Some(e) { e.close() }
+    if move j.evaluator is .Some(e) {
+        if j.keeps { std.mem.swap(mut e.levels, mut j.levels) }
+        e.close()
+    }
     j.evaluator = .None
     j.mixer.reset()
     j.mixer = Mixer.new()
     j.renderer.clear()
-    j.cache.clear()
+    if !j.keeps { j.cache.clear() }
     j.error = error.clone()
     j.finished = true
     j.running = false
