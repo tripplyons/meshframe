@@ -317,6 +317,9 @@ license() {
     license ffmpeg LICENSE.md COPYING.LGPLv2.1
     license freetype LICENSE.TXT docs/FTL.TXT
   fi
+  # Compiled from native/harfbuzz, so there is no download.
+  printf '\n%s\n\nharfbuzz\nhttps://github.com/harfbuzz/harfbuzz\n\n' "$(printf '=%.0s' {1..80})"
+  cat "$root/native/harfbuzz/COPYING"
   license luajit COPYRIGHT
   license libpng LICENSE
   license brotli LICENSE

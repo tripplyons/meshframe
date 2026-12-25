@@ -81,6 +81,7 @@ Times inside a scene start from the scene, and `x`, `y` from the middle of the f
   strength, size, and shadow for the whole video, and a scene or a shape can override them.
 - **A few ways to move, used well.** Each effect and transition needs a cause. The rest are plain cuts.
 - **Set your own colors and typeface.** `meshframe-cli fonts` lists what is installed.
+- **Any language and emoji work**, with other fonts for what yours lacks; see [Languages and emoji](references/scenes.md#languages-and-emoji).
 - **Use only facts the user gave you.** No made-up numbers, customers, or quotes.
 
 ## Make it impressive

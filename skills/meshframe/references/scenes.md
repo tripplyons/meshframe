@@ -322,6 +322,36 @@ text. It takes `x`, `y` (moves), `scale`, `turn`, `opacity`, `color`, and `effec
 their numbers in every frame. `enter`, `exit`, `effects`, and the other options still apply to the whole text. Several
 elements need no `parts`: make them in a loop and use its number in `at`, `x`, or an effect.
 
+### Languages and emoji
+
+Any language and emoji work in every text: elements, `g:text`, code, terminals and SVG files.
+
+```lua
+s:title('مرحبا بالعالم')
+s:title('नमस्ते 👋🏽', {font = 'Futura, Kohinoor Devanagari Bold, sans'})   -- each letter from the first font that has it
+```
+
+- **Fonts.** A letter comes from the first font of the `font` list that has it, then from an installed one in about the
+  same weight, always the same one. Name your own for a script that matters to the design. Emoji come from Apple Color
+  Emoji unless the list has another color font. Chinese characters look Japanese in a text with kana and Korean in
+  one with hangul, otherwise simplified Chinese. For other forms name the font: `'PingFang TC'`.
+- **Missing letters.** A letter that no font has is drawn as a box with a question mark. `build` and `check` list it as
+  `missing-glyph`, and an export under `problems`. Icons at private code points only come from the fonts in the list.
+- **Shaping.** Kerning, ligatures, joined Arabic, and Indic and Thai clusters are as the font has them. `tracking` turns
+  ligatures off, and leaves joined scripts and Devanagari, Bengali and Gurmukhi as they are.
+- **Right to left.** Arabic and Hebrew run from the right, also mixed with Latin words and numbers. A line's direction is
+  that of its first letter with one. `align` stays as you set it: use `align = 'right'` for a right-to-left column.
+- **Line breaks.** `wrap` also breaks between Chinese and Japanese characters, but not before `。」` or after `「`, and
+  between the words of Thai, Lao, Khmer and Burmese. Korean breaks at its spaces.
+- **Letters and words.** `by = 'letter'` and `parts` count what a reader sees as one letter: `é`, `स्ते`, `👨‍👩‍👧`, and also a
+  ligature. Joined Arabic letters come as a whole word, except with `'type'`. `by = 'word'` takes each Chinese or
+  Japanese character, and each Thai word. Parts come in the order of reading, so Arabic arrives from the right.
+- **Emoji.** `color`, `color2` and `highlight` leave them as they are, except for how opaque they are. `opacity`, effects,
+  `outline` and mattes work. Their pictures are 160 px, so they look soft at much more than 300 px.
+- **Code and terminals.** Chinese, Japanese and Korean letters and emoji take two columns. Lines always start at the left.
+
+Text does not run from top to bottom.
+
 ## Shapes and drawing
 
 ```lua
@@ -538,7 +568,9 @@ There, `pivot` is in the SVG's units too, and `x` and `y` are in pixels.
 Text in an SVG is drawn with the fonts of this computer, so it can stay text. A `<text>` is one shape. When a `<tspan>`
 in it looks different, the text is a group and each stretch a shape, both under their `id`. The first font of
 `font-family` that is installed is used; it can also name a font file beside the SVG (`font-family="Brand.ttf, sans-serif"`),
-which is the same everywhere. More than 100 letters make several shapes. Text on a path, underlines, filters,
+which is the same everywhere. More than 100 letters make several shapes, and each emoji is one of its own.
+[Languages and emoji](#languages-and-emoji) work as elsewhere, but as in browsers a text only runs from the right with
+`direction="rtl"`, and then `text-anchor="start"` is its right end. Text on a path, underlines, filters,
 and embedded images are errors.
 
 ## Data

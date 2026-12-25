@@ -133,8 +133,9 @@ argument with its type and description. Add `--json` for the same as JSON.
    sampled time (`script`, `expression`), gaps with no video, clips past the
    end of their media, missing and unused media, clips hidden under an opaque
    full-frame clip, black frames, text off the frame or close to its edge,
-   overlapping text, clipping, and loudness or true peak off target
-   (`lufs=-14`, `truePeak=-1`). It samples every `step` seconds (default 0.5)
+   overlapping text, letters that no installed font has (`missing-glyph`),
+   clipping, and loudness or true peak off target (`lufs=-14`,
+   `truePeak=-1`). It samples every `step` seconds (default 0.5)
    and at clip edges. Fix errors; judge warnings against what the user asked
    for (a fade to black is intentional).
 5. Run `export out.mp4 wait=true` if the user wants a video, and fix the
@@ -172,8 +173,8 @@ from the same specs the commands use, so read it instead of guessing names.
     overflow, `stretch` fills it exactly, and `none` keeps one source pixel
     per project pixel.
   - Text clips: `align` (`left`, `center`, `right`) places shorter lines in
-    the block. `wrap` breaks lines at spaces to fit a width in pixels (0
-    for none). `lineHeight` multiplies the line spacing. `outline` (pixels)
+    the block. `wrap` breaks lines to fit a width in pixels (0 for none), at
+    spaces, and where Chinese, Japanese and Thai may break without them. `lineHeight` multiplies the line spacing. `outline` (pixels)
     and `outlineColor` draw a border around the glyphs. `text.measure` takes
     the same `wrap`, `lineHeight`, and `outline` and returns the lines.
   - Video clips share `x`, `y` (pixels from the frame center; +y is down),

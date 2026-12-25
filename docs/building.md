@@ -1,7 +1,8 @@
 # Building meshframe
 
 meshframe is written in [Blood](https://github.com/anomalyco/blood) and uses
-LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.22.
+LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.22. HarfBuzz, which shapes text, is in `native/harfbuzz` and is
+compiled into the program, so there is nothing to install for it. It makes the first build take about 10 seconds.
 
 ## Build from source
 
@@ -117,13 +118,28 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/session` | Sessions, checks, the socket server and its client |
 | `src/session/commands` | The commands and how their arguments are read |
 | `src/native` | Bindings for the C libraries and Metal |
-| `native` | C glue for FFmpeg, FreeType, and a few LuaJIT calls |
-| `scripts` | The build with the libraries inside, and what keeps many agents from overloading a machine |
+| `native` | C glue for FFmpeg, FreeType, HarfBuzz, and a few LuaJIT calls, and tables of Unicode |
+| `native/harfbuzz` | The part of HarfBuzz that is compiled in |
+| `scripts` | The build with the libraries inside, what keeps many agents from overloading a machine, and what wrote the files of HarfBuzz and Unicode |
 
 FFmpeg and FreeType pass data in large structs that Blood would have to
 declare field by field for each library version, so `native` wraps them in
 small C functions. Metal has no such glue: `src/native/metal.blood` calls it
 through the Objective-C runtime.
+
+## Text
+
+`src/render/shape.blood` makes a line of text into placed glyphs: it splits the text into letters as Unicode does
+(`characters.blood`), orders both directions (`bidi.blood`), finds a font for each letter, and shapes each stretch with
+HarfBuzz. All that measures, wraps, splits or draws text uses that line, so they agree. Text is rasterized on the CPU,
+also for exports.
+
+- `scripts/vendor-harfbuzz.sh` fetches a pinned release of HarfBuzz and keeps only the files that are compiled.
+- `scripts/unicode-tables.py` writes `native/unicode_tables.c` from Unicode's files.
+
+The build runs neither. The order of both directions and the split into letters pass all of Unicode's own tests
+(`BidiTest`, `BidiCharacterTest`, `GraphemeBreakTest`, version 17). Thai, Lao, Khmer and Burmese words come from macOS;
+on Linux those scripts only get simple breaks.
 
 ## Rendering
 
