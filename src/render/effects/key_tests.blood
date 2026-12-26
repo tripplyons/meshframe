@@ -1,0 +1,276 @@
+/// Keys, cleanups and light from behind, on the CPU and against the GPU.
+namespace mf.render
+
+priv fn one_color(w: i64, h: i64, p: [u8; 4]) -> Image {
+    let img = Image.new(w, h)
+    fill_bytes(mut img, p)
+    img
+}
+
+priv fn patch(mut img: Image, x0: i64, y0: i64, x1: i64, y1: i64, p: [u8; 4]) {
+    for y in y0..y1 { for x in x0..x1 { for c in 0..4u64 { img.px[img.at(x, y) + c] = p[c] } } }
+}
+
+priv fn pixel_at(img: Image, x: i64, y: i64) -> [u8; 4] {
+    let i = img.at(x, y)
+    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+}
+
+/// A step on a picture of this size, with settings as text and number.
+priv fn key_step(kind: str, w: i64, h: i64, numbers: Vec<(str, f64)>, texts: Vec<(str, str)> = [], color: str = "") -> EffectStep {
+    let p = mf.core.Params.new()
+    if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
+    for v in numbers { p.set(v.0, .Number(v.1)) }
+    for v in texts { p.set(v.0, .Text(v.1.clone())) }
+    if mf.core.parse_color(color) is .Some(c) { p.set("color", .Color(c)) }
+    effect_step(kind, p, 1.0, PixelBox { w: w.to_f64(), h: h.to_f64() })
+}
+
+priv const SCREEN: [u8; 4] = [0, 177, 64, 255]
+
+test "a key clears its color up to the border and leaves other hues and grays as they are" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let img = one_color(60, 40, SCREEN)
+        let kept: Vec<[u8; 4]> = [[255, 255, 255, 255], [128, 128, 128, 255], [0, 0, 0, 255], [220, 40, 30, 255], [230, 180, 150, 255], [250, 220, 0, 255], [30, 60, 200, 255]]
+        for i in 0..kept.len() { patch(mut img, 6 + i.to_i64() * 7, 10, 10 + i.to_i64() * 7, 30, kept[i]) }
+        for spill in [0.0f64, 1.0] {
+            let out = img.clone()
+            apply_effect(mut out, key_step("chroma_key", 60, 40, [("spill", spill)]))
+            for at in [(0i64, 0i64), (59, 0), (0, 39), (59, 39), (30, 2)] { assert pixel_at(out, at.0, at.1) == [0, 0, 0, 0] }
+            for i in 0..kept.len() { assert "$spill $i ${pixel_at(out, 8 + i.to_i64() * 7, 20) == kept[i]}" == "$spill $i true" }
+        }
+        // A screen in less light goes too, and with a hard edge there is nothing between.
+        let shades = one_color(60, 8, [0, 0, 0, 0])
+        for x in 0..60i64 { patch(mut shades, x, 0, x + 1, 8, [(x * 4).to_u8(), (177 * x / 59).to_u8(), (64 * x / 59).to_u8(), 255]) }
+        apply_effect(mut shades, key_step("chroma_key", 60, 8, [("softness", 0.0)]))
+        for i in 0..shades.px.len() / 4 { assert shades.px[i * 4 + 3] == 0 || shades.px[i * 4 + 3] == 255 }
+        let dim = one_color(8, 8, [2, 140, 50, 255])
+        apply_effect(mut dim, key_step("chroma_key", 8, 8, []))
+        assert pixel_at(dim, 3, 3)[3] == 0
+    }
+}
+
+test "half of a screen is half clear, with the color of what is in front" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        // White glass in front of blue and of green.
+        let screens: Vec<(str, [u8; 4])> = [("#00b140", [128, 216, 160, 255]), ("#1040e0", [136, 160, 240, 255])]
+        for s in screens {
+            let img = one_color(12, 12, s.1)
+            apply_effect(mut img, key_step("chroma_key", 12, 12, [("tolerance", 0.0), ("softness", 1.0)], [], s.0))
+            let p = pixel_at(img, 5, 5)
+            for c in 0..4u64 { assert "${s.0} ${(p[c].to_i64() - 128).abs() <= 3}" == "${s.0} true" }
+        }
+        // The same pixel keeps its green without the removal of spill.
+        let raw = one_color(12, 12, screens[0].1)
+        apply_effect(mut raw, key_step("chroma_key", 12, 12, [("tolerance", 0.0), ("softness", 1.0), ("spill", 0.0)]))
+        assert pixel_at(raw, 5, 5)[1] > pixel_at(raw, 5, 5)[0] + 30
+        // Green light on gray stays light.
+        let lit = one_color(12, 12, [120, 135, 122, 255])
+        apply_effect(mut lit, key_step("chroma_key", 12, 12, []))
+        let q = pixel_at(lit, 5, 5)
+        assert q[3] == 255 && (q[1].to_i64() - q[0].to_i64()).abs() <= 3 && q[0] > 120
+    }
+}
+
+test "a key leaves clear pixels clear, and shows its mask in gray" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let img = Image.new(40, 20)
+        patch(mut img, 10, 0, 20, 20, [120, 120, 120, 128])
+        patch(mut img, 20, 0, 30, 20, [0, 88, 32, 128])
+        let out = img.clone()
+        apply_effect(mut out, key_step("chroma_key", 40, 20, []))
+        for x in [0i64, 9, 30, 39, 25] { assert pixel_at(out, x, 10) == [0, 0, 0, 0] }
+        assert pixel_at(out, 14, 10) == [120, 120, 120, 128]
+        let mask = img.clone()
+        apply_effect(mut mask, key_step("chroma_key", 40, 20, [], [("view", "mask")]))
+        assert pixel_at(mask, 2, 10) == [0, 0, 0, 0] && pixel_at(mask, 14, 10) == [128, 128, 128, 128] && pixel_at(mask, 25, 10) == [0, 0, 0, 128]
+    }
+}
+
+test "keys take settings out of range as the nearest, and no gray" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        for gray in ["#000", "#fff", "#808080", "#7f8880"] { assert key_step("chroma_key", 8, 8, [], [], gray) is .Nothing }
+        assert has_hue(mf.core.Color { r: 0.27, g: 0.33, b: 0.4 }) && !has_hue(mf.core.Color.gray(0.4))
+        let img = one_color(20, 10, SCREEN)
+        patch(mut img, 0, 0, 10, 10, [90, 90, 90, 255])
+        for v in [-5.0f64, 9.0, std.f64.NAN, std.f64.INFINITY] {
+            for name in ["tolerance", "softness", "spill", "smooth"] {
+                let out = img.clone()
+                apply_effect(mut out, key_step("chroma_key", 20, 10, [(name.clone(), v)]))
+                assert "$name $v ${pixel_at(out, 2, 5) == [90, 90, 90, 255]}" == "$name $v true"
+            }
+            for name in ["black", "white", "shrink", "feather", "specks", "holes"] {
+                let out = img.clone()
+                apply_effect(mut out, key_step("matte_cleanup", 20, 10, [(name.clone(), v)]))
+                assert out.px.len() == img.px.len()
+            }
+        }
+        assert key_step("matte_cleanup", 8, 8, []) is .Nothing && key_step("light_wrap", 8, 8, [("strength", -1.0)]) is .Nothing
+    }
+}
+
+/// A square of one color from 20 to 60, in a clear picture of 80 x 80.
+priv fn red_square(p: [u8; 4]) -> Image {
+    let img = Image.new(80, 80)
+    patch(mut img, 20, 20, 60, 60, p)
+    img
+}
+
+test "a cleanup moves, softens and fills alpha without new colors" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let red: [u8; 4] = [200, 40, 0, 255]
+        let less = red_square(red)
+        apply_effect(mut less, key_step("matte_cleanup", 80, 80, [("shrink", 3.0)]))
+        assert pixel_at(less, 22, 40) == [0, 0, 0, 0] && pixel_at(less, 23, 40) == red && pixel_at(less, 56, 40) == red && pixel_at(less, 57, 40)[3] == 0
+        let half = red_square(red)
+        apply_effect(mut half, key_step("matte_cleanup", 80, 80, [("shrink", 0.5)]))
+        assert (pixel_at(half, 20, 40)[3].to_i64() - 128).abs() <= 1 && pixel_at(half, 21, 40) == red
+        // Round at the corners.
+        let more = red_square(red)
+        apply_effect(mut more, key_step("matte_cleanup", 80, 80, [("shrink", -10.0)]))
+        let p = pixel_at(more, 10, 40)
+        assert p[3] == 255 && (p[0].to_i64() - 200).abs() <= 3 && (p[1].to_i64() - 40).abs() <= 1 && p[2] == 0
+        assert pixel_at(more, 9, 40)[3] == 0 && pixel_at(more, 11, 11)[3] == 0 && pixel_at(more, 14, 14)[3] == 255
+        let soft = red_square(red)
+        apply_effect(mut soft, key_step("matte_cleanup", 80, 80, [("feather", 8.0)]))
+        assert (pixel_at(soft, 20, 40)[3].to_i64() - 140).abs() < 12 && pixel_at(soft, 40, 40) == red && pixel_at(soft, 2, 2) == [0, 0, 0, 0]
+        for img in [more, soft] {
+            for i in 0..img.px.len() / 4 {
+                let a = img.px[i * 4 + 3].to_i64()
+                // The same red everywhere.
+                assert (img.px[i * 4].to_i64() - a * 200 / 255).abs() <= 4 && (img.px[i * 4 + 1].to_i64() - a * 40 / 255).abs() <= 4 && img.px[i * 4 + 2] <= 2
+            }
+        }
+        // An edge of the picture is no edge of what it shows.
+        let full = one_color(40, 40, red)
+        apply_effect(mut full, key_step("matte_cleanup", 40, 40, [("shrink", 6.0), ("feather", 6.0)]))
+        assert full == one_color(40, 40, red)
+    }
+}
+
+test "a cleanup cuts at its points, and takes away specks and holes" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let img = Image.new(120, 100)
+        patch(mut img, 0, 0, 120, 100, [10, 10, 10, 20])
+        patch(mut img, 40, 20, 100, 80, [200, 200, 200, 230])
+        patch(mut img, 68, 48, 72, 52, [0, 0, 0, 0])
+        patch(mut img, 6, 50, 10, 54, [180, 180, 180, 200])
+        // A hair that hangs on.
+        patch(mut img, 36, 40, 40, 41, [200, 200, 200, 230])
+        let out = img.clone()
+        apply_effect(mut out, key_step("matte_cleanup", 120, 100, [("black", 0.1), ("white", 0.9), ("specks", 4.0), ("holes", 4.0)]))
+        assert pixel_at(out, 2, 2) == [0, 0, 0, 0] && pixel_at(out, 8, 52) == [0, 0, 0, 0]
+        assert pixel_at(out, 50, 30)[3] == 255 && pixel_at(out, 70, 50)[3] == 255 && pixel_at(out, 70, 50)[0] > 200 && pixel_at(out, 38, 40)[3] == 255
+        // Points that meet or cross cut hard.
+        for white in [0.5f64, 0.2] {
+            let hard = img.clone()
+            apply_effect(mut hard, key_step("matte_cleanup", 120, 100, [("black", 0.5), ("white", white)]))
+            for i in 0..hard.px.len() / 4 { assert hard.px[i * 4 + 3] == 0 || hard.px[i * 4 + 3] == 255 }
+        }
+        let mask = img.clone()
+        apply_effect(mut mask, key_step("matte_cleanup", 120, 100, [], [("view", "mask")]))
+        assert pixel_at(mask, 2, 2) == [20, 20, 20, 255] && pixel_at(mask, 50, 30) == [230, 230, 230, 255]
+    }
+}
+
+test "light from behind wraps the edge, and nothing or black adds none" {
+    provide { std.tasks.PoolTasks, std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        let img = red_square([40, 40, 40, 255])
+        let step = key_step("light_wrap", 80, 80, [("radius", 10.0), ("strength", 1.0)])
+        for below in [Image.new(80, 80), one_color(80, 80, [0, 0, 0, 255]), Image.new(9, 9)] {
+            let out = img.clone()
+            apply_effect(mut out, step, [below.clone()])
+            assert out == img
+        }
+        // Without what is below there is nothing to do.
+        let none = img.clone()
+        apply_effect(mut none, step)
+        assert none == img
+        let out = img.clone()
+        apply_effect(mut out, step, [one_color(80, 80, [255, 128, 0, 255])])
+        assert pixel_at(out, 20, 40)[0] > 125 && pixel_at(out, 20, 40)[1] > 70 && pixel_at(out, 20, 40)[2] == 40
+        assert pixel_at(out, 24, 40)[0] < pixel_at(out, 20, 40)[0] && pixel_at(out, 40, 40) == [40, 40, 40, 255] && pixel_at(out, 10, 40) == [0, 0, 0, 0]
+        // An opaque picture leaves no light free, whatever is around the part that holds it.
+        let p = mf.core.Params.new()
+        for v in [("held", 1.0f64), ("strength", 1.0), ("radius", 10.0)] { p.set(v.0, .Number(v.1)) }
+        let held = effect_step("light_wrap", p, 1.0, PixelBox { x: 20.0, y: 20.0, w: 40.0, h: 40.0 })
+        let whole = img.clone()
+        apply_effect(mut whole, held, [one_color(80, 80, [255, 255, 255, 255])])
+        assert whole == img
+    }
+}
+
+/// Something in front of a screen in uneven light, with noise and blocks of color as video has them.
+priv fn filmed(w: i64, h: i64) -> Image {
+    let img = Image.new(w, h)
+    for y in 0..h { for x in 0..w {
+        let i = img.at(x, y)
+        let dim = 0.8 + 0.2 * x.to_f32() / w.to_f32()
+        let far = std.f32.hypot((x - w / 2).to_f32(), (y - h / 2).to_f32())
+        // Color steps every two pixels, and light at each.
+        let blocky = std.f32.hypot((x / 2 * 2 - w / 2).to_f32(), (y / 2 * 2 - h / 2).to_f32())
+        let inside = unit32((40.0 - far) / 6.0)
+        let hue = unit32((40.0 - blocky) / 6.0)
+        let noise = ((x * 7919 + y * 104729) % 9).to_f32() - 4.0
+        let light = 100.0 * dim * (1.0 - inside) + 170.0 * inside
+        img.px[i] = to_byte(light + 40.0 * hue - 100.0 * dim * (1.0 - hue) + noise)
+        img.px[i + 1] = to_byte(light + 76.0 * dim * (1.0 - hue) - 10.0 * hue + noise)
+        img.px[i + 2] = to_byte(light - 36.0 * dim * (1.0 - hue) - 30.0 * hue + noise)
+        img.px[i + 3] = 255
+    } }
+    img
+}
+
+/// Four settings of each, alone and in a row, on whole pictures and on ones with room around them.
+test "keys, cleanups and light from behind match between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
+        let g = Gpu.new()
+        let w: i64 = 200
+        let h: i64 = 140
+        let below = Image.new(w, h)
+        for y in 0..h { for x in 0..w { patch(mut below, x, y, x + 1, y + 1, [((x * 3) % 256).to_u8(), ((y * 5) % 256).to_u8(), 90, 255]) } }
+        let clear = Image.new(w, h)
+        draw_layer(mut clear, filmed(140, 90), Placement { cx: 100.0, cy: 70.0 }, 0.8, .Normal)
+        let key = key_step("chroma_key", w, h, [])
+        let chains: Vec<Vec<EffectStep>> = [
+            [key.clone()]
+            [key_step("chroma_key", w, h, [("tolerance", 0.1), ("softness", 0.3), ("spill", 0.4), ("smooth", 0.0)])]
+            [key_step("chroma_key", w, h, [("smooth", 5.5), ("softness", 1.0)], [("view", "mask")])]
+            [key_step("chroma_key", w, h, [], [], "#d0a080")]
+            [key.clone(), key_step("matte_cleanup", w, h, [("black", 0.1), ("white", 0.8), ("shrink", 1.5), ("feather", 3.0)])]
+            [key.clone(), key_step("matte_cleanup", w, h, [("shrink", -7.3)])]
+            [key.clone(), key_step("matte_cleanup", w, h, [("specks", 6.0), ("holes", 9.0), ("feather", 0.6)])]
+            [key.clone(), key_step("matte_cleanup", w, h, [("shrink", -2.0)], [("view", "mask")])]
+            [key.clone(), key_step("light_wrap", w, h, [("radius", 12.0)])]
+            [key.clone(), key_step("light_wrap", w, h, [("radius", 90.0), ("strength", 1.0)])]
+            [key.clone(), key_step("matte_cleanup", w, h, [("shrink", 1.0), ("feather", 2.0)]), key_step("light_wrap", w, h, []), key_step("invert", w, h, [])]
+        ]
+        let p = mf.core.Params.new()
+        for v in [("held", 1.0f64), ("strength", 0.8), ("radius", 14.0), ("shrink", 4.0), ("feather", 5.0)] { p.set(v.0, .Number(v.1)) }
+        let box = PixelBox { x: 30.0, y: 25.0, w: 140.0, h: 90.0 }
+        chains.push([key.clone(), effect_step("matte_cleanup", p, 1.0, box), effect_step("light_wrap", p, 1.0, box)])
+        p.set("view", .Text("mask"))
+        chains.push([key.clone(), effect_step("matte_cleanup", p, 1.0, box)])
+        for src in [filmed(w, h), clear] {
+            for i in 0..chains.len() {
+                if !g.begin() { return }
+                let on = g.upload(src)
+                let maps: Vec<Surface> = []
+                if g.upload(below) is .Some(m) { maps.push(m) }
+                if on is .Some(s) { on = .Some(g.apply_effects(s, chains[i], maps)) }
+                let .Some(f) = g.submit(on) else { return }
+                let gpu = Image.new(w, h)
+                assert g.finish(f, mut gpu.px)
+                let cpu = src.clone()
+                apply_chain(mut cpu, chains[i], [below.clone()])
+                let most: i64 = 0
+                let changed: i64 = 0
+                for k in 0..cpu.px.len() {
+                    most = std.num.max(most, (cpu.px[k].to_i64() - gpu.px[k].to_i64()).abs())
+                    if cpu.px[k] != src.px[k] { changed += 1 }
+                }
+                assert "$i ${most <= 4} $most ${changed > 500}" == "$i true $most true"
+            }
+        }
+    }
+}

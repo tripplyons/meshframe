@@ -710,6 +710,132 @@ kernel void bloom_add(device uchar4* img [[buffer(0)]], device const uchar4* lig
     img[index] = uchar4(clamp(float4(c.rgb + l.rgb, a) + 0.5f, 0.0f, 255.0f));
 }
 
+// See key.blood for these.
+struct KeyParams {
+    uint4 sizes;
+    float4 color;
+    float4 one;
+    float4 two;
+    float4 rest;
+    float4 props;
+};
+kernel void key_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant KeyParams& p [[buffer(2)]],
+                      uint2 tid [[thread_position_in_grid]]) {
+    const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
+    int2 size = int2(p.sizes.xy), xy = int2(tid + corner(p.sizes.z));
+    uchar4 raw = src[xy.y * size.x + xy.x];
+    if (raw.a == 0) {
+        dst[xy.y * size.x + xy.x] = raw;
+        return;
+    }
+    float4 c = unpack(raw);
+    c.rgb /= c.a;
+    float light = dot(c.rgb, luma), reach = p.props.z + 1, sum = 0, most = 0;
+    float2 near = 0;
+    int n = int(p.props.z);
+    int2 lo = max(xy - n, 0), hi = min(xy + n, size - 1);
+    for (int y = lo.y; y <= hi.y; ++y) for (int x = lo.x; x <= hi.x; ++x) {
+        int2 d = int2(x, y) - xy;
+        float far = float(d.x * d.x + d.y * d.y) / (reach * reach);
+        if (far >= 1) continue;
+        float4 q = unpack(src[y * size.x + x]);
+        float off = (dot(q.rgb, luma) - light * q.a) / p.props.w, like = 1 / (1 + off * off);
+        float weight = (1 - far) * (1 - far) * like * like;
+        float2 has = float2(dot(q.rgb, p.one.rgb), dot(q.rgb, p.two.rgb));
+        near += has * weight;
+        sum += q.a * weight;
+        if (min(has.x, has.y) > most * q.a) most = min(has.x, has.y) / q.a;
+    }
+    float share = min(near.x, near.y) / sum, span = p.props.x - p.props.y;
+    float keep = span < 0.0001f ? (share < p.props.x ? 1 : 0) : clamp((p.props.x - share) / span, 0.0f, 1.0f);
+    float a = c.a * keep;
+    if (p.sizes.w != 0) {
+        dst[xy.y * size.x + xy.x] = uchar4(pack(float4(a)).rgb, raw.a);
+        return;
+    }
+    float own = clamp(min(dot(c.rgb, p.one.rgb), dot(c.rgb, p.two.rgb)), 0.0f, 1.0f);
+    float through = min(own, 1 - keep), shine = own - through;
+    float3 hue = p.color.rgb - p.color.w, clean = (c.rgb - through * p.color.rgb - shine * hue) / max(1 - through, 0.004f);
+    float dark = clamp(2 - 2 * light / p.color.w, 0.0f, 1.0f);
+    clean = clamp(clean - max(0.0f, dot(clean, p.rest.rgb)) * clamp(max(share * 3, most * 1.5f * dark), 0.0f, 1.0f) * hue, 0.0f, 1.0f);
+    dst[xy.y * size.x + xy.x] = pack(float4(mix(c.rgb, clean, p.two.w) * a, a));
+}
+
+struct MatteParams {
+    uint4 sizes;
+    float4 props;
+};
+// The passes of a cleanup, by p.sizes.z. Bit 0 of p.sizes.w is for growing and bit 1 for along rows.
+kernel void matte_image(device const uchar4* src [[buffer(0)]], device const uchar4* other [[buffer(1)]], device uchar4* dst [[buffer(2)]],
+                        constant MatteParams& p [[buffer(3)]], constant float* weights [[buffer(4)]], uint2 tid [[thread_position_in_grid]]) {
+    int2 size = int2(p.sizes.xy), xy = int2(tid);
+    int index = xy.y * size.x + xy.x;
+    uint kind = p.sizes.z;
+    bool up = (p.sizes.w & 1) != 0, along = (p.sizes.w & 2) != 0;
+    uchar was = src[index].a, now = was;
+    if (kind == 0) {
+        float v = float(was) / 255.0f, span = weights[0] - p.props.x;
+        now = pack(float4(span < 0.004f ? (v > p.props.x ? 1.0f : 0.0f) : clamp((v - p.props.x) / span, 0.0f, 1.0f))).a;
+    } else if (kind == 1) {
+        int n = int(p.props.x), at = along ? xy.x : xy.y, last = (along ? size.x : size.y) - 1, stride = along ? 1 : size.x;
+        for (int i = max(at - n, 0); i <= min(at + n, last); ++i) {
+            uchar v = src[index + (i - at) * stride].a;
+            now = up ? max(now, v) : min(now, v);
+        }
+    } else if (kind == 2) {
+        now = up ? max(was, other[index].a) : min(was, other[index].a);
+    } else if (kind == 3) {
+        if (other[index].a != was) {
+            int n = int(ceil(p.props.x));
+            int2 lo = max(xy - n, 0), hi = min(xy + n, size - 1);
+            float best = 0;
+            for (int y = lo.y; y <= hi.y; ++y) for (int x = lo.x; x <= hi.x; ++x) {
+                int2 d = int2(x, y) - xy;
+                float v = float(src[y * size.x + x].a);
+                best = max(best, (up ? v : 255 - v) * clamp(p.props.x + 1 - sqrt(float(d.x * d.x + d.y * d.y)), 0.0f, 1.0f));
+            }
+            now = uchar((up ? best : 255 - best) + 0.5f);
+        }
+    } else if (kind == 4) {
+        int n = int(p.props.x);
+        float sum = 0;
+        for (int k = -n; k <= n; ++k) {
+            int2 at = clamp(xy + (along ? int2(k, 0) : int2(0, k)), 0, size - 1);
+            sum += float(src[at.y * size.x + at.x].a) * weights[abs(k)];
+        }
+        now = uchar(clamp(sum + 0.5f, 0.0f, 255.0f));
+    } else if (kind == 5) {
+        dst[index] = uchar4(was, was, was, 255);
+        return;
+    } else if (kind == 6) {
+        dst[index] = was == 0 ? src[index] : uchar4(clamp(float4(src[index]) * 255.0f / float(was) + 0.5f, 0.0f, 255.0f));
+        return;
+    }
+    dst[index] = uchar4(now);
+}
+kernel void matte_apply(device const uchar4* src [[buffer(0)]], device const uchar4* alpha [[buffer(1)]], device const uchar4* donor [[buffer(2)]],
+                        device uchar4* dst [[buffer(3)]], constant uint4& p [[buffer(4)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.x + xy.x;
+    float4 c = float4(src[index]), near = float4(donor[index]);
+    float now = float(alpha[index].a);
+    if (now < c.a) c = float4(c.rgb * now / c.a, now);
+    else if (now > c.a && near.a > 0) c = float4(min(now, c.rgb + (now - c.a) * near.rgb / near.a), now);
+    dst[index] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
+}
+
+kernel void wrap_light(device const uchar4* src [[buffer(0)]], device const uchar4* below [[buffer(1)]], device uchar4* light [[buffer(2)]],
+                       constant uint4& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.x + xy.x;
+    light[index] = uchar4(clamp(float4(below[index]) * (1 - float(src[index].a) / 255.0f) + 0.5f, 0.0f, 255.0f));
+}
+kernel void wrap_add(device uchar4* img [[buffer(0)]], device const uchar4* light [[buffer(1)]], constant uint4& p [[buffer(2)]],
+                     uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.x + xy.x;
+    float4 c = float4(img[index]);
+    c.rgb += max(0.0f, c.a - c.rgb) * float3(light[index].rgb) / 255.0f * as_type<float>(p.z);
+    img[index] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
+}
+
 struct WarpParams {
     uint4 sizes;
     float p[12];

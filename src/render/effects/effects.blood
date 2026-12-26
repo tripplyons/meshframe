@@ -24,6 +24,9 @@ pub fn effect_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64, la
         // Far enough to cross a frame, also for something small.
         return std.f64.min(reach.0, std.f64.max(std.f64.max(w, h) * 2.0, 2200.0 * unit)).ceil().to_i64() + 2
     }
+    if (kind == "matte_cleanup" || kind == "light_wrap") && !(layer is .Loose) { return 0 }
+    if kind == "matte_cleanup" { return if read_cleanup(p, unit, .None) is .Some(c) { c.growth() } else { 0 } }
+    if kind == "light_wrap" { return 3 * std.num.max(1, box_radius(p.num("radius", 24.0) * unit)) }
     if kind == "glow" { return (1.5 * std.f64.max(0.0, p.num("radius", 40.0)) * unit).ceil().to_i64() + 1 }
     if kind != "drop_shadow" {
         let reach = warp_margin(kind, p, unit, w, h)
@@ -54,6 +57,9 @@ pub enum EffectStep {
     Shadow(Shadow)
     Bloom(Bloom)
     Warp(Warp)
+    Key(Key)
+    Cleanup(Cleanup)
+    Wrap(Wrap)
     /// One that the script wrote.
     Shader(ShaderStep)
     /// What follows changes a copy of the picture, or of what the chain began with.
@@ -190,10 +196,23 @@ pub fn effect_step(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, o
     } else if kind == "glow" {
         let gain = std.f64.max(0.0, p.num("intensity", 0.8)).to_f32()
         if gain > 0.0 { return .Bloom(Bloom { threshold: p.num("threshold", 0.0).to_f32(), blur: std.num.max(1, box_radius(p.num("radius", 40.0) * unit)), gain }) }
+    } else if kind == "chroma_key" {
+        if read_key(p, unit) is .Some(k) { return .Key(k) }
+    } else if kind == "matte_cleanup" {
+        if read_cleanup(p, unit, held_to(p, content)) is .Some(c) { return .Cleanup(c) }
+    } else if kind == "light_wrap" {
+        let strength = mf.core.clamp(p.num("strength", 0.6), 0.0, 1.0).to_f32()
+        if strength > 0.0 { return .Wrap(Wrap { blur: std.num.max(1, box_radius(p.num("radius", 24.0) * unit)), strength, below: map_at(p) ?? 0, hold: held_to(p, content) }) }
     } else if read_warp(kind, p, unit, content, origin) is .Some(w) {
         return .Warp(w)
     }
     .Nothing
+}
+
+/// The part of an image that is a picture, when there is room around it that is not.
+priv fn held_to(p: mf.core.Params, box: PixelBox) -> Option<Bounds> {
+    if p.num("held", 0.0) == 0.0 { return .None }
+    .Some(Bounds { x0: box.x.to_i64(), y0: box.y.to_i64(), x1: (box.x + box.w).to_i64(), y1: (box.y + box.h).to_i64() })
 }
 
 /// Runs an effect on the CPU, in place.
@@ -208,6 +227,9 @@ pub fn apply_effect(mut img: Image, step: EffectStep, maps: Vec<Image> = []) nee
         .Bloom(b) => bloom_image(mut img, b)
         // Without its map, an effect changes nothing.
         .Warp(w) => if w.map is .Some(k) { if k < maps.len() { warp_image(mut img, w, maps[k]) } } else { warp_image(mut img, w, Image.new(0, 0)) }
+        .Key(k) => key_image(mut img, k)
+        .Cleanup(c) => clean_image(mut img, c)
+        .Wrap(w) => if w.below < maps.len() { wrap_image(mut img, w, maps[w.below]) }
         .Shader(s) => run_shader(mut img, s, maps)
         // These need the rest of the chain.
         .Branch { .. } | .Merge(_) => ()
@@ -289,6 +311,20 @@ pub fn chain_reach(steps: Vec<EffectStep>) -> ChainReach {
                 }
                 marks = marks || w.kind is .Split || w.kind is .Streak || w.kind is .Wave || w.kind is .Glitch || w.kind is .Relief || w.kind is .Mosaic
                 r.holes = r.holes || far.is_none() || w.kind is .Halftone || w.kind is .Stipple || w.kind is .Outline
+            }
+            .Key(k) => {
+                r.x += k.reach.ceil().to_i64()
+                r.y += k.reach.ceil().to_i64()
+                r.holes = true
+            }
+            .Cleanup(c) => {
+                r.x += c.reach()
+                r.y += c.reach()
+                r.holes = true
+            }
+            .Wrap(w) => {
+                r.x += 3 * w.blur
+                r.y += 3 * w.blur
             }
             // It may look anywhere and leave anything.
             .Shader(_) => {
