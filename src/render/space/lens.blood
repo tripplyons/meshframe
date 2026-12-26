@@ -141,22 +141,23 @@ fn spread_light(c: V3) -> V3 {
 
 /// How near the solid things are that the middle of the lens sees: for each pixel the nearest and the furthest sample, and
 /// then those of 2 x 2, 4 x 4 and more pixels. `whole` is as `furthest`, but 0 where one thing ends before another.
-priv struct Front { w: i64, h: i64, nearest: Vec<Vec<f32>>, furthest: Vec<Vec<f32>>, whole: Vec<Vec<f32>> }
+/// `middle` is how near the surface is in the middle of each pixel, the furthest one when there are several.
+priv struct Front { w: i64, h: i64, nearest: Vec<Vec<f32>>, furthest: Vec<Vec<f32>>, whole: Vec<Vec<f32>>, middle: Vec<f32> }
 
 /// How often pixels are put together. Tiles are 32 pixels wide, so that all halves are whole.
 priv const HALVES: u64 = 5
 
-/// `tiles` has two numbers for each pixel, tile after tile.
+/// `tiles` has three numbers for each pixel, tile after tile.
 priv fn Front.new(tiles: Vec<f32>, lens: Lens, across: i64, down: i64) -> Front needs { std.tasks.Tasks } {
     let w = across * TILE
     let h = down * TILE
-    let out = Front { w, h, nearest: [], furthest: [], whole: [] }
-    for k in 0..3u64 {
+    let out = Front { w, h, nearest: [], furthest: [], whole: [], middle: [] }
+    for k in 0..4u64 {
         let first: Vec<f32> = Vec.filled((w * h).to_u64(), 0.0)
         std.tasks.par_for_chunks_mut(mut first, (w * TILE).to_u64(), { row, mut part =>
             for i in 0..part.len() {
                 let x = i.to_i64() % w
-                if k == 2 {
+                if k == 3 {
                     // The surface goes on where discs do not change much from one pixel to the next.
                     let at = row * (w * TILE).to_u64() + i
                     let least = out.furthest[0][at]
@@ -172,9 +173,13 @@ priv fn Front.new(tiles: Vec<f32>, lens: Lens, across: i64, down: i64) -> Front 
                     part[i] = if (near - least) * lens.k > 1.5 { 0.0 } else { least }
                     continue
                 }
-                part[i] = tiles[((row.to_i64() * across + x / TILE) * TILE * TILE + i.to_i64() / w * TILE + x % TILE).to_u64() * 2 + k]
+                part[i] = tiles[((row.to_i64() * across + x / TILE) * TILE * TILE + i.to_i64() / w * TILE + x % TILE).to_u64() * 3 + k]
             }
         })
+        if k == 2 {
+            out.middle = first
+            continue
+        }
         let all: Vec<Vec<f32>> = [first]
         for level in 1..HALVES + 1 {
             let lw = w >> level.to_i64()
@@ -216,13 +221,31 @@ priv fn Front.around(f: Front, back: Vec<Vec<f32>>, x: i64, y: i64, far: i64, un
     (near, least)
 }
 
-/// Whether any place on the lens sees what lies at a pixel with this nearness, past what is in front of it there. From the
-/// edge of the lens, the two move against each other by as much as their discs differ.
-priv fn Front.shows(f: Front, lens: Lens, x: i64, y: i64, near: f32) -> bool {
+/// How near the plane of a triangle is at the middle of a pixel.
+@inline
+priv fn Tri.level(t: Tri, x: i64, y: i64) -> f32 {
+    let px = x.to_f64() + 0.5
+    let py = y.to_f64() + 0.5
+    let sum: f64 = 0.0
+    for i in 0..3u64 { sum += (t.edge[i][0] * px + t.edge[i][1] * py + t.edge[i][2]) * t.near[i].to_f64() }
+    sum.to_f32()
+}
+
+/// Whether any place on the lens sees what a triangle shows at a pixel with this nearness, past what is in front of it
+/// there. From the edge of the lens, the two move against each other by as much as their discs differ.
+priv fn Front.shows(f: Front, lens: Lens, t: Tri, x: i64, y: i64, near: f32) -> bool {
     let at = (y * f.w + x).to_u64()
-    if near * 1.0001 >= f.furthest[0][at] { return true }
+    if t.level(x, y) * 1.00005 >= f.middle[at] { return true }
     let front = f.nearest[0][at]
     let reach = std.f32.min(lens.k * (front - near), lens.most * 2.0) * 1.5 + 1.0
+    if reach <= 4.0 {
+        // Two surfaces may lie closely one over the other, and both lean away. So compare them place by place.
+        let far = reach.ceil().to_i64()
+        for j in std.num.max(y - far, 0)..std.num.min(y + far, f.h - 1) + 1 {
+            for i in std.num.max(x - far, 0)..std.num.min(x + far, f.w - 1) + 1 { if t.level(i, j) * 1.00005 >= f.middle[(j * f.w + i).to_u64()] { return true } }
+        }
+        return false
+    }
     // It shows past an edge where what is in front ends, also when the ground there comes a little nearer.
     let past = (near + front) / 2.0
     f.around(f.furthest, x, y, reach.ceil().to_i64(), past).1 <= past
@@ -270,7 +293,7 @@ priv fn SliceTile.shade(mut out: SliceTile, mut tile: Tile, scene: Scene, models
             let t = tris[(id - 1).to_u64()]
             let p = scene.spot(t, mask, x, y)
             let near = scene.view.place(p.at).near
-            if !front.shows(lens, x.to_i64(), y.to_i64(), near) { continue }
+            if !front.shows(lens, t, x.to_i64(), y.to_i64(), near) { continue }
             if !any {
                 any = true
                 out.solid = Vec.filled(TILE_PIXELS * 4, 0.0)
@@ -305,7 +328,7 @@ priv fn SliceTile.shade(mut out: SliceTile, mut tile: Tile, scene: Scene, models
             next += 1
             let t = tris[p.tri.to_u64()]
             let q = scene.spot(t, p.mask, x, y)
-            if !front.shows(lens, x.to_i64(), y.to_i64(), p.near) { continue }
+            if !front.shows(lens, t, x.to_i64(), y.to_i64(), p.near) { continue }
             let c = scene.shade(models, scene.stage.finishes[t.finish.to_u64()], q, size * q.at.sub(scene.eye).length(), mut tile.known[square])
             if c.alpha < 0.001 { continue }
             let l = spread_light(c.color)
@@ -525,8 +548,8 @@ priv fn Lens.span(l: Lens, t: Tri, tx: i64, ty: i64) -> (u32, u32) {
 fn Scene.through(scene: Scene, models: Vec<KeptModel>, lens: Lens, tris: Vec<Tri>, bins: Bins, across: i64, down: i64, mut out: mf.render.Image) needs { std.tasks.Tasks } {
     let slices = lens.limits.len() + 1
     let size = (1.0 / scene.view.k).to_f32()
-    let seen: Vec<f32> = Vec.filled((across * down).to_u64() * TILE_PIXELS * 2, 0.0)
-    std.tasks.par_for_chunks_mut(mut seen, TILE_PIXELS * 2, { i, mut part =>
+    let seen: Vec<f32> = Vec.filled((across * down).to_u64() * TILE_PIXELS * 3, 0.0)
+    std.tasks.par_for_chunks_mut(mut seen, TILE_PIXELS * 3, { i, mut part =>
         let first = bins.start[i]
         let last = bins.start[i + 1]
         if first < last {
@@ -537,8 +560,17 @@ fn Scene.through(scene: Scene, models: Vec<KeptModel>, lens: Lens, tris: Vec<Tri
             }
             for p in 0..TILE_PIXELS {
                 let z = std.simd.f32x8.load_slice(tile.near, p * SAMPLES)
-                part[p * 2] = std.simd.f32x8.reduce_max(z)
-                part[p * 2 + 1] = std.simd.f32x8.reduce_min(z)
+                part[p * 3] = std.simd.f32x8.reduce_max(z)
+                let least = std.simd.f32x8.reduce_min(z)
+                part[p * 3 + 1] = least
+                if least <= 0.0 { continue }
+                let middle = std.f32.INFINITY
+                for j in 0..SAMPLES {
+                    let id = tile.show[p * SAMPLES + j]
+                    if j > 0 && id == tile.show[p * SAMPLES + j - 1] { continue }
+                    middle = std.f32.min(middle, tris[(id - 1).to_u64()].level((i.to_i64() % across) * TILE + p.to_i64() % TILE, (i.to_i64() / across) * TILE + p.to_i64() / TILE))
+                }
+                part[p * 3 + 2] = middle
             }
         }
     })
