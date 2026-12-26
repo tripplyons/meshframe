@@ -1,0 +1,828 @@
+/// Decides how each macroblock is coded, and makes its levels and what a decoder will show of it.
+namespace mf.h264
+
+// Places in the memory that each row of macroblocks has for itself.
+priv const TRIAL: u64 = 0
+priv const OTHER: u64 = 256
+priv const COLOR: u64 = 512
+priv const RING: u64 = 768
+priv const NUMBERS: u64 = 1024
+priv const SECOND: u64 = 2048
+priv const SECOND_COLOR: u64 = 2304
+priv const THIRD: u64 = 2560
+priv const SCRATCH: u64 = 4096
+
+// Tables made once: scales by QP modulo 6, and how many bits a vector's difference takes.
+priv const QUANT4_AT: u64 = 0
+priv const SCALE4_AT: u64 = 384
+priv const QUANT8_AT: u64 = 768
+priv const SCALE8_AT: u64 = 2304
+priv const BITS_AT: u64 = 3840
+/// The least that a coefficient must be to count, by its place, for blocks of 16 and of 64: in macroblocks
+/// predicted from around them, and from other frames.
+priv const FLOOR_INTRA4: u64 = 12032
+priv const FLOOR_INTRA8: u64 = 12096
+priv const FLOOR_INTER4: u64 = 12352
+priv const FLOOR_INTER8: u64 = 12416
+priv const TABLES: u64 = 12672
+
+/// How the means of blocks are rounded, out of 1 << 15 for a whole step.
+priv const ROUND_INTRA: i32 = 10922
+priv const ROUND_INTER: i32 = 7600
+
+/// Work on one macroblock.
+struct Block {
+    x: i64
+    y: i64
+    record: u64
+    levels: u64
+    scratch: u64
+    qp: i32
+    /// What a bit costs in units of difference, times 16.
+    lambda: i32
+    /// Addresses of its pixels in the source and in what is made.
+    source: u64
+    made: u64
+    left: bool
+    above: bool
+    /// How far vectors may go, in whole pixels.
+    low_x: i32
+    low_y: i32
+    high_x: i32
+    high_y: i32
+}
+
+/// 16 times the square root of the usual weight of bits against squared error, by QP.
+priv const LAMBDA: [i32; 52] = [
+    4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 23, 25, 29, 32, 36, 40, 45, 51, 57, 64, 72, 81, 91, 102, 114, 128, 144,
+    161, 181, 203, 228, 256, 287, 323, 362, 406, 456, 512, 575, 645, 724, 813, 912, 1024, 1149, 1290, 1448,
+]
+
+/// The floor of the lowest frequency, of 1 << 15, and how much it rises with each step to higher ones.
+priv const INTRA_FLOOR: i32 = 21300
+priv const INTRA_RISE: i32 = 300
+priv const INTER_FLOOR: i32 = 22300
+priv const INTER_RISE: i32 = 400
+
+@overflow(wrap)
+priv fn fill_tables(at: u64) needs { std.Unsafe } {
+    for i in 0u64..96u64 {
+        put(at + QUANT4_AT + i * 4, QUANT4[i])
+        put(at + SCALE4_AT + i * 4, SCALE4[i])
+    }
+    for i in 0u64..384u64 {
+        put(at + QUANT8_AT + i * 4, QUANT8[i])
+        put(at + SCALE8_AT + i * 4, SCALE8[i])
+    }
+    for y in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let far = (x + y).to_i32()
+            if x < 4 && y < 4 {
+                put(at + FLOOR_INTRA4 + (y * 4 + x) * 4, INTRA_FLOOR + INTRA_RISE * far * 2)
+                put(at + FLOOR_INTER4 + (y * 4 + x) * 4, INTER_FLOOR + INTER_RISE * far * 2)
+            }
+            put(at + FLOOR_INTRA8 + (y * 8 + x) * 4, INTRA_FLOOR + INTRA_RISE * far)
+            put(at + FLOOR_INTER8 + (y * 8 + x) * 4, INTER_FLOOR + INTER_RISE * far)
+        }
+    }
+    for i in 0u64..8192u64 {
+        let bits: u8 = 1
+        let v = i
+        while v > 0 {
+            bits += 2
+            v = v >> 1
+        }
+        put(at + BITS_AT + i, bits)
+    }
+}
+
+/// The cost of a vector next to the expected one.
+@inline(always)
+@overflow(wrap)
+fn Block.cost(b: Block, f: Frame, mv: i32, guess: i32) -> i32 needs { std.Unsafe } {
+    let x = u8_at(f.tables + BITS_AT + least(size_of(vx(mv) - vx(guess)), 8191).to_u64())
+    let y = u8_at(f.tables + BITS_AT + least(size_of(vy(mv) - vy(guess)), 8191).to_u64())
+    (b.lambda * (x + y)) >> 4
+}
+
+/// A vector kept inside of what may be used, in quarter pixels.
+@inline(always)
+@overflow(wrap)
+fn Block.limit(b: Block, mv: i32) -> i32 { vector(within(vx(mv), b.low_x * 4, b.high_x * 4), within(vy(mv), b.low_y * 4, b.high_y * 4)) }
+
+/// A part of a macroblock and where to look for it.
+@derive(Copy)
+priv struct Part { x: i32, y: i32, w: u64, h: u64, guess: i32 }
+
+/// Compares a part with the one that a vector in whole pixels points at.
+@inline(always)
+@overflow(wrap)
+fn Block.at_whole(b: Block, f: Frame, from: Planes, p: Part, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    let px = b.x.to_i32() * 16 + p.x
+    let py = b.y.to_i32() * 16 + p.y
+    let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
+    let there = on(from.y, (py + y).to_i64() * f.stride.to_i64() + (px + x).to_i64())
+    sad(src, f.stride, there, f.stride, p.w, p.h) + b.cost(f, vector(x * 4, y * 4), p.guess)
+}
+
+/// Compares a part with the one that a vector points at, by what the difference takes to code.
+@inline(always)
+@overflow(wrap)
+fn Block.at_quarter(b: Block, f: Frame, from: Planes, p: Part, mv: i32) -> i32 needs { std.Unsafe } {
+    let px = b.x.to_i32() * 16 + p.x
+    let py = b.y.to_i32() * 16 + p.y
+    let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
+    let at = (py + (vy(mv) >> 2)).to_i64() * f.stride.to_i64() + (px + (vx(mv) >> 2)).to_i64()
+    let (one, two) = sources(from, at, f.stride, (vy(mv) & 3) * 4 + (vx(mv) & 3))
+    let d = if two == 0 { satd(src, f.stride, one, f.stride, p.w, p.h) } else {
+        move_luma(b.scratch + OTHER, 16, from, f.stride, px, py, mv, p.w, p.h)
+        satd(src, f.stride, b.scratch + OTHER, 16, p.w, p.h)
+    }
+    d + b.cost(f, mv, p.guess)
+}
+
+/// Finds a good vector for a part, beginning with `starts`. Returns it and its cost.
+@overflow(wrap)
+fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i32, i32) needs { std.Unsafe } {
+    let bx: i32 = 0
+    let by: i32 = 0
+    let best = b.at_whole(f, from, p, 0, 0)
+    for s in starts {
+        let m = b.limit(s)
+        let x = (vx(m) + 2) >> 2
+        let y = (vy(m) + 2) >> 2
+        if x == bx && y == by || x == 0 && y == 0 { continue }
+        let c = b.at_whole(f, from, p, x, y)
+        if c < best {
+            best = c
+            bx = x
+            by = y
+        }
+    }
+    // Hexagons as long as they lead somewhere, then the eight around.
+    if best > b.lambda >> 1 {
+        let round = 0
+        let reach: i32 = if p.w == 16 && p.h == 16 { 24 } else { 6 }
+        let last: i32 = -1
+        while round < reach {
+            let hit: i32 = -1
+            let cx = bx
+            let cy = by
+            for k in 0i32..6i32 {
+                // Those behind the last step are known.
+                if last >= 0 {
+                    let turn = (k - last + 6) % 6
+                    if turn != 0 && turn != 1 && turn != 5 { continue }
+                }
+                let x = cx + HEX_X[k.to_u64()]
+                let y = cy + HEX_Y[k.to_u64()]
+                if x < b.low_x || x > b.high_x || y < b.low_y || y > b.high_y { continue }
+                let c = b.at_whole(f, from, p, x, y)
+                if c < best {
+                    best = c
+                    bx = x
+                    by = y
+                    hit = k
+                }
+            }
+            if hit < 0 { break }
+            last = hit
+            round += 1
+        }
+        let cx = bx
+        let cy = by
+        for k in 0u64..8u64 {
+            let x = cx + SQUARE_X[k]
+            let y = cy + SQUARE_Y[k]
+            if x < b.low_x || x > b.high_x || y < b.low_y || y > b.high_y { continue }
+            let c = b.at_whole(f, from, p, x, y)
+            if c < best {
+                best = c
+                bx = x
+                by = y
+            }
+        }
+    }
+    // Halves, then quarters.
+    let mv = vector(bx * 4, by * 4)
+    let cost = b.at_quarter(f, from, p, mv)
+    let exact = b.limit(p.guess)
+    if exact != mv {
+        let c = b.at_quarter(f, from, p, exact)
+        if c < cost {
+            cost = c
+            mv = exact
+        }
+    }
+    for step in [2i32, 1i32] {
+        for _ in 0..2 {
+            let hx = vx(mv)
+            let hy = vy(mv)
+            let moved = false
+            for k in 0u64..4u64 {
+                let x = hx + CROSS_X[k] * step
+                let y = hy + CROSS_Y[k] * step
+                if x < b.low_x * 4 || x > b.high_x * 4 || y < b.low_y * 4 || y > b.high_y * 4 { continue }
+                let m = vector(x, y)
+                let c = b.at_quarter(f, from, p, m)
+                if c < cost {
+                    cost = c
+                    mv = m
+                    moved = true
+                }
+            }
+            if !moved { break }
+        }
+    }
+    (mv, cost)
+}
+
+priv const HEX_X: [i32; 6] = [2, 1, -1, -2, -1, 1]
+priv const HEX_Y: [i32; 6] = [0, 2, 2, 0, -2, -2]
+priv const SQUARE_X: [i32; 8] = [1, 0, -1, 0, 1, 1, -1, -1]
+priv const SQUARE_Y: [i32; 8] = [0, 1, 0, -1, 1, -1, 1, -1]
+priv const CROSS_X: [i32; 4] = [1, 0, -1, 0]
+priv const CROSS_Y: [i32; 4] = [0, 1, 0, -1]
+
+/// Puts levels in raster order at `from` into scan order. Returns what they are worth: 9 or more unless
+/// they are a few ones far apart, which cost more bits than they do good.
+@overflow(wrap)
+priv fn arrange(to: u64, from: u64, n: u64, first: u64) -> i32 needs { std.Unsafe } {
+    let worth: i32 = 0
+    let run: i32 = 0
+    for i in first..n {
+        let v = get<i16>(from + (if n == 16 { SCAN4[i & 15] } else { SCAN8[i & 63] }).to_u64() * 2)
+        put(to + i * 2, v)
+        if v == 0 { run += 1 } else {
+            if v > 1 || v < -1 { worth += 9 } else {
+                let r = if n == 64 { run >> 2 } else { run }
+                worth += if r == 0 { 3 } else if r < 3 { 2 } else if r < 6 { 1 } else { 0 }
+            }
+            run = 0
+        }
+    }
+    worth
+}
+
+/// Codes the difference of luma from a prediction in rows 16 apart, and makes the result.
+@overflow(wrap)
+fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsafe } {
+    let qp = b.qp
+    let six = (qp % 6).to_u64()
+    let numbers = b.scratch + NUMBERS
+    let some: u32 = 0
+    let parts: u32 = 0
+    let worth: i32 = 0
+    for q in 0u64..4u64 {
+        let ox = (q & 1) * 8
+        let oy = (q >> 1) * 8
+        let src = b.source + oy * f.stride + ox
+        let p = from + oy * 16 + ox
+        let c = numbers + q * 128
+        let to = b.levels + q * 128
+        if whole {
+            difference8(c, src, f.stride, p, 16)
+            if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTER8, qp) {
+                let w = arrange(to, c, 64, 0)
+                if w >= 4 {
+                    parts |= 1u32 << q.to_u32()
+                    worth += w
+                }
+            }
+        } else {
+            difference4(c, src, f.stride, p, 16)
+            let mine: u32 = 0
+            let w: i32 = 0
+            for n in 0u64..4u64 {
+                if quantize16(c + n * 32, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTER4, qp) {
+                    w += arrange(to + n * 32, c + n * 32, 16, 0)
+                    mine |= 1u32 << RASTER[q * 4 + n].to_u32()
+                }
+            }
+            if w >= 4 {
+                parts |= 1u32 << q.to_u32()
+                some |= mine
+                worth += w
+            }
+        }
+    }
+    if worth < 6 {
+        parts = 0
+        some = 0
+    }
+    if whole { for q in 0u64..4u64 { if (parts >> q.to_u32()) & 1 != 0 { some |= 0x33u32 << ((q & 1) * 2 + (q >> 1) * 8).to_u32() } } }
+    for q in 0u64..4u64 {
+        let ox = (q & 1) * 8
+        let oy = (q >> 1) * 8
+        let to = b.made + oy * f.stride + ox
+        let p = from + oy * 16 + ox
+        let c = numbers + q * 128
+        if (parts >> q.to_u32()) & 1 == 0 { copy8(to, f.stride, p, 16, 8) } else if whole {
+            restore64(c, f.tables + SCALE8_AT + six * 256, qp)
+            rebuild8(to, f.stride, p, 16, c)
+        } else {
+            for n in 0u64..4u64 { restore16(c + n * 32, f.tables + SCALE4_AT + six * 64, qp) }
+            rebuild4(to, f.stride, p, 16, c)
+        }
+    }
+    put(b.record + LUMA, parts.to_u8())
+    put(b.record + WHOLE, if whole && parts != 0 { 1u8 } else { 0u8 })
+    put(b.record + SOME, (get<u32>(b.record + SOME) & 0xffff0000) | some)
+}
+
+/// Codes the difference of chroma from the prediction at COLOR, U with V 8 to its right.
+@overflow(wrap)
+fn Block.code_chroma(b: Block, f: Frame, intra: bool) needs { std.Unsafe } {
+    let qp = chroma_qp(b.qp)
+    let six = (qp % 6).to_u64()
+    let k = qp / 6
+    let round = if intra { ROUND_INTRA } else { ROUND_INTER }
+    let half = f.stride / 2
+    let numbers = b.scratch + NUMBERS
+    let some: u32 = 0
+    let means: u32 = 0
+    let offset = b.y.to_u64() * 8 * half + b.x.to_u64() * 8
+    let worth: i32 = 0
+    for p in 0u64..2u64 {
+        let c = numbers + p * 128
+        difference4(c, (if p == 0 { f.source.u } else { f.source.v }) + offset, half, b.scratch + COLOR + p * 8, 16)
+        let v0 = get<i16>(c).to_i32()
+        let v1 = get<i16>(c + 32).to_i32()
+        let v2 = get<i16>(c + 64).to_i32()
+        let v3 = get<i16>(c + 96).to_i32()
+        let sums = [v0 + v1 + v2 + v3, v0 - v1 + v2 - v3, v0 + v1 - v2 - v3, v0 - v1 - v2 + v3]
+        let scale = QUANT4[six * 16]
+        let lv: [i32; 4] = [0; 4]
+        let any: i32 = 0
+        for i in 0u64..4u64 {
+            let a = (size_of(sums[i]) * scale + (round << (k + 1))) >> (16 + k)
+            lv[i] = if sums[i] < 0 { -a } else { a }
+            put(b.levels + (CHROMA_MEANS + p * 4 + i) * 2, lv[i].to_i16())
+            any |= a
+        }
+        if any != 0 { means |= 2u32 << p.to_u32() }
+        for i in 0u64..4u64 {
+            put(c + i * 32, 0i16)
+            if quantize16(c + i * 32, f.tables + QUANT4_AT + six * 64, f.tables + (if intra { FLOOR_INTRA4 } else { FLOOR_INTER4 }), qp) {
+                worth += arrange(b.levels + (CHROMA_REST + (p * 4 + i) * 16) * 2, c + i * 32, 16, 1)
+                some |= 1u32 << (p * 4 + i).to_u32()
+            }
+        }
+        // The means, as a decoder gets them back.
+        let back = [lv[0] + lv[1] + lv[2] + lv[3], lv[0] - lv[1] + lv[2] - lv[3], lv[0] + lv[1] - lv[2] - lv[3], lv[0] - lv[1] - lv[2] + lv[3]]
+        for i in 0u64..4u64 { put(b.scratch + NUMBERS + 512 + (p * 4 + i) * 4, ((back[i] * SCALE4[six * 16] * 16) << k) >> 5) }
+    }
+    if worth < 5 { some = 0 }
+    for p in 0u64..2u64 {
+        let c = numbers + p * 128
+        let to = (if p == 0 { f.made.u } else { f.made.v }) + offset
+        let from = b.scratch + COLOR + p * 8
+        let mine = (some >> (p * 4).to_u32()) & 15
+        if mine == 0 && (means >> (p + 1).to_u32()) & 1 == 0 {
+            copy8(to, half, from, 16, 8)
+            continue
+        }
+        for i in 0u64..4u64 {
+            if (mine >> i.to_u32()) & 1 != 0 { restore16(c + i * 32, f.tables + SCALE4_AT + six * 64, qp) } else { put(c + i * 32, [0i16; 16]) }
+            put(c + i * 32, get<i32>(numbers + 512 + (p * 4 + i) * 4).to_i16())
+        }
+        rebuild4(to, half, from, 16, c)
+    }
+    put(b.record + CHROMA, if some != 0 { 2u8 } else if means != 0 { 1u8 } else { 0u8 })
+    put(b.record + MEANS, ((get<u8>(b.record + MEANS).to_u32() & 1) | means).to_u8())
+    put(b.record + SOME, (get<u32>(b.record + SOME) & 0xffff) | (some << 16))
+}
+
+/// Codes a 16x16 macroblock from the prediction at TRIAL.
+@overflow(wrap)
+fn Block.code_16(b: Block, f: Frame) needs { std.Unsafe } {
+    let qp = b.qp
+    let k = qp / 6
+    let six = (qp % 6).to_u64()
+    let from = b.scratch + TRIAL
+    let numbers = b.scratch + NUMBERS
+    let v: [i32; 16] = [0; 16]
+    let some: u32 = 0
+    for q in 0u64..4u64 {
+        let ox = (q & 1) * 8
+        let oy = (q >> 1) * 8
+        difference4(numbers + q * 128, b.source + oy * f.stride + ox, f.stride, from + oy * 16 + ox, 16)
+    }
+    for n in 0u64..16u64 {
+        let c = numbers + n * 32
+        let i = RASTER[n]
+        v[(i & 15).to_u64()] = get<i16>(c).to_i32()
+        put(c, 0i16)
+        if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
+            let _ = arrange(b.levels + n * 32, c, 16, 1)
+            some |= 1u32 << i.to_u32()
+        }
+    }
+    let t = hadamard16(v)
+    let lv: [i32; 16] = [0; 16]
+    let any: i32 = 0
+    for i in 0u64..16u64 {
+        // Half of the transform, as the standard's has twice the size.
+        let s = (size_of(t[i]) + 1) >> 1
+        let a = (s * QUANT4[six * 16] + (ROUND_INTRA << (k + 1))) >> (16 + k)
+        lv[i] = if t[i] < 0 { -a } else { a }
+        any |= a
+    }
+    for i in 0u64..16u64 { put(b.levels + (LUMA_MEANS + i) * 2, lv[SCAN4[i].to_u64() & 15].to_i16()) }
+    let back = hadamard16(lv)
+    for n in 0u64..16u64 {
+        let c = numbers + n * 32
+        let i = RASTER[n]
+        if (some >> i.to_u32()) & 1 != 0 { restore16(c, f.tables + SCALE4_AT + six * 64, qp) }
+        put(c, ((((back[(i & 15).to_u64()] * SCALE4[six * 16]) << k) + 2) >> 2).to_i16())
+    }
+    for q in 0u64..4u64 {
+        let ox = (q & 1) * 8
+        let oy = (q >> 1) * 8
+        rebuild4(b.made + oy * f.stride + ox, f.stride, from + oy * 16 + ox, 16, numbers + q * 128)
+    }
+    put(b.record + KIND, INTRA16)
+    put(b.record + LUMA, if some != 0 { 15u8 } else { 0u8 })
+    put(b.record + WHOLE, 0u8)
+    put(b.record + SOME, some)
+    put(b.record + MEANS, if any != 0 { 1u8 } else { 0u8 })
+    put(b.record + MODES, 0x0202020202020202u64)
+    put(b.record + MODES + 8, 0x0202020202020202u64)
+}
+
+/// Codes luma in blocks of 4 or 8, each predicted from those around it. Stops when the cost passes
+/// `limit`. Returns the cost.
+@overflow(wrap)
+fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.Unsafe } {
+    let qp = b.qp
+    let six = (qp % 6).to_u64()
+    let r = b.record
+    let left = if b.left { r - RECORD } else { 0u64 }
+    let above = if b.above { r - f.across.to_u64() * RECORD } else { 0u64 }
+    let c = b.scratch + NUMBERS
+    let ring = b.scratch + RING
+    let trial = b.scratch + TRIAL
+    let kept = b.scratch + OTHER
+    let some: u32 = 0
+    let parts: u32 = 0
+    let total = (b.lambda * (if n == 8 { 8 } else { 24 })) >> 4
+    let step = n * n / 16
+    let k: u64 = 0
+    while k < 16 {
+        let i = RASTER[k].to_u64()
+        let bx = i & 3
+        let by = i >> 2
+        let src = b.source + (by * f.stride + bx) * 4
+        let at = b.made + (by * f.stride + bx) * 4
+        let has_left = b.left || bx > 0
+        let has_above = b.above || by > 0
+        let corner = if bx > 0 && by > 0 { true } else if bx > 0 { b.above } else if by > 0 { b.left } else { b.left && b.above }
+        let wide = n / 4
+        let right = if by == 0 { b.above && (bx + wide < 4 || b.x + 1 < f.across) } else if bx + wide >= 4 { false } else if n == 8 { true } else { bx != 1 || (by & 1) == 0 }
+        gather(ring, at, f.stride, n, has_left, has_above, corner, right)
+        let guess = expected_mode(r, left, above, i)
+        let best = std.i32.MAX
+        let mode = MEAN
+        for m in 0i32..9i32 {
+            if !usable(m, has_left, has_above, corner) { continue }
+            around(trial, ring, n, m, has_left, has_above)
+            let d = (if n == 8 { satd_whole(src, f.stride, trial, 16) } else { satd4(src, f.stride, trial, 16) }) + ((b.lambda * (if m == guess { 1 } else { 4 })) >> 4)
+            if d < best {
+                best = d
+                mode = m
+                std.mem.swap(mut trial, mut kept)
+            }
+        }
+        total += best
+        if total >= limit { return total }
+        let to = b.levels + k * 32
+        if n == 8 {
+            put(r + MODES + i, [mode.to_u8(); 2])
+            put(r + MODES + i + 4, [mode.to_u8(); 2])
+            difference8(c, src, f.stride, kept, 16)
+            if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTRA8, qp) {
+                let _ = arrange(to, c, 64, 0)
+                some |= 0x33u32 << i.to_u32()
+                parts |= 1u32 << (k >> 2).to_u32()
+                restore64(c, f.tables + SCALE8_AT + six * 256, qp)
+                rebuild8(at, f.stride, kept, 16, c)
+            } else { copy8(at, f.stride, kept, 16, 8) }
+        } else {
+            put(r + MODES + i, mode.to_u8())
+            difference_one(c, src, f.stride, kept, 16)
+            if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
+                let _ = arrange(to, c, 16, 0)
+                some |= 1u32 << i.to_u32()
+                parts |= 1u32 << (k >> 2).to_u32()
+                restore16(c, f.tables + SCALE4_AT + six * 64, qp)
+                rebuild_one(at, f.stride, kept, 16, c)
+            } else { for y in 0u64..4u64 { put(at + f.stride * y, get<u32>(kept + 16 * y)) } }
+        }
+        k += step
+    }
+    put(r + KIND, if n == 8 { INTRA8 } else { INTRA4 })
+    put(r + WHOLE, if n == 8 { 1u8 } else { 0u8 })
+    put(r + LUMA, parts.to_u8())
+    put(r + SOME, some)
+    put(r + MEANS, 0u8)
+    total
+}
+
+/// Finds the best way to predict a 16x16 macroblock from the pixels around it, and leaves that at TRIAL.
+/// Returns its mode and cost.
+@overflow(wrap)
+fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe } {
+    let trial = b.scratch + TRIAL
+    let other = b.scratch + OTHER
+    let best = std.i32.MAX
+    let mode: i32 = MEAN
+    for m in 0i32..4i32 {
+        if !(match m {
+            0 => b.above
+            1 => b.left
+            2 => true
+            _ => b.left && b.above
+        }) { continue }
+        around16(other, b.made, f.stride, m, b.left, b.above)
+        let d = satd(b.source, f.stride, other, 16, 16, 16) + ((b.lambda * 4) >> 4)
+        if d < best {
+            best = d
+            mode = m
+            copy16(trial, 16, other, 16, 16)
+        }
+    }
+    (mode, best)
+}
+
+/// Codes a macroblock from the pixels around it. `whole` is the best 16x16 way and its cost.
+@overflow(wrap)
+fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe } {
+    let best = whole.1
+    let kind = INTRA16
+    // Flat macroblocks have nothing to win.
+    if best > (b.lambda * 12) >> 4 {
+        let eight = b.code_small(f, 8, best)
+        if eight < best {
+            best = eight
+            kind = INTRA8
+        }
+        let four = b.code_small(f, 4, best)
+        if four < best { kind = INTRA4 }
+        if kind == INTRA8 { let _ = b.code_small(f, 8, std.i32.MAX) }
+    }
+    if kind == INTRA16 {
+        around16(b.scratch + TRIAL, b.made, f.stride, whole.0, b.left, b.above)
+        put(b.record + MODE, whole.0.to_u8())
+        b.code_16(f)
+    }
+    let half = f.stride / 2
+    let offset = b.y.to_u64() * 8 * half + b.x.to_u64() * 8
+    let color = b.scratch + COLOR
+    let least_ = std.i32.MAX
+    let mode = 0
+    for m in 0i32..4i32 {
+        if m == 1 && !b.left || m == 2 && !b.above || m == 3 && !(b.left && b.above) { continue }
+        around_chroma(color, f.made.u + offset, half, m, b.left, b.above)
+        around_chroma(color + 8, f.made.v + offset, half, m, b.left, b.above)
+        let d = satd8(f.source.u + offset, half, color, 16) + satd8(f.source.v + offset, half, color + 8, 16) + ((b.lambda * (if m == 0 { 1 } else { 3 })) >> 4)
+        if d < least_ {
+            least_ = d
+            mode = m
+        }
+    }
+    around_chroma(color, f.made.u + offset, half, mode, b.left, b.above)
+    around_chroma(color + 8, f.made.v + offset, half, mode, b.left, b.above)
+    put(b.record + CHROMA_MODE, mode.to_u8())
+    b.code_chroma(f, true)
+}
+
+/// Predicts chroma for a part of `w` by `h` luma pixels, into `at` of the scratch memory.
+@overflow(wrap)
+fn Block.move_color(b: Block, f: Frame, from: Planes, at: u64, x: i32, y: i32, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+    let half = f.stride / 2
+    let to = b.scratch + at + (y * 8 + (x >> 1)).to_u64()
+    let px = b.x.to_i32() * 8 + (x >> 1)
+    let py = b.y.to_i32() * 8 + (y >> 1)
+    move_chroma(to, 16, from.u, half, px, py, mv, w / 2, h / 2)
+    move_chroma(to + 8, 16, from.v, half, px, py, mv, w / 2, h / 2)
+}
+
+/// Whether nothing would be left of the difference from the prediction at TRIAL and COLOR.
+@overflow(wrap)
+fn Block.nothing_left(b: Block, f: Frame) -> bool needs { std.Unsafe } {
+    let d = sad16(b.source, f.stride, b.scratch + TRIAL, 16, 16)
+    // A step of this QP on every pixel would show.
+    if d > b.lambda * 28 { return false }
+    let c = b.scratch + NUMBERS
+    let six = (b.qp % 6).to_u64()
+    if d > 0 {
+        for q in 0u64..4u64 {
+            let at = ((q >> 1) * f.stride + (q & 1)) * 8
+            difference8(c, b.source + at, f.stride, b.scratch + TRIAL + (q >> 1) * 128 + (q & 1) * 8, 16)
+            if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTER8, b.qp) { return false }
+        }
+    }
+    let half = f.stride / 2
+    let offset = b.y.to_u64() * 8 * half + b.x.to_u64() * 8
+    let qp = chroma_qp(b.qp)
+    let limit = (1 << (16 + qp / 6)) - (ROUND_INTER << (qp / 6 + 1))
+    for p in 0u64..2u64 {
+        let from = (if p == 0 { f.source.u } else { f.source.v }) + offset
+        if sad8(from, half, b.scratch + COLOR + p * 8, 16) == 0 { continue }
+        difference4(c, from, half, b.scratch + COLOR + p * 8, 16)
+        let sum: i32 = 0
+        for i in 0u64..4u64 {
+            sum += size_of(get<i16>(c + i * 32).to_i32())
+            put(c + i * 32, 0i16)
+        }
+        if sum * QUANT4[(qp % 6).to_u64() * 16] >= limit { return false }
+        for i in 0u64..4u64 { if quantize16(c + i * 32, f.tables + QUANT4_AT + (qp % 6).to_u64() * 64, f.tables + FLOOR_INTER4, qp) { return false } }
+    }
+    true
+}
+
+/// Notes what the parts are predicted from.
+@overflow(wrap)
+fn Block.keep(b: Block, m: Motion) needs { std.Unsafe } {
+    put(b.record + USES, m.uses)
+    put(b.record + VECTORS, m.first)
+    put(b.record + LATER + VECTORS, m.second)
+    put(b.record + MODES, 0x0202020202020202u64)
+    put(b.record + MODES + 8, 0x0202020202020202u64)
+    put(b.record + CHROMA_MODE, 0u8)
+}
+
+/// Takes the prediction at TRIAL and COLOR as it is.
+@overflow(wrap)
+fn Block.take(b: Block, f: Frame, m: Motion) needs { std.Unsafe } {
+    let half = f.stride / 2
+    let offset = b.y.to_u64() * 8 * half + b.x.to_u64() * 8
+    copy16(b.made, f.stride, b.scratch + TRIAL, 16, 16)
+    copy8(f.made.u + offset, half, b.scratch + COLOR, 16, 8)
+    copy8(f.made.v + offset, half, b.scratch + COLOR + 8, 16, 8)
+    // No levels, of any kind.
+    put(b.record, SKIP.to_u32())
+    put(b.record + SOME, 0u32)
+    put(b.record + MEANS, 0u8)
+    b.keep(m)
+}
+
+/// Codes what is left after the prediction at TRIAL and COLOR with the better transform. Returns whether
+/// there is anything.
+@overflow(wrap)
+fn Block.code_rest(b: Block, f: Frame) -> bool needs { std.Unsafe } {
+    let trial = b.scratch + TRIAL
+    let small: i32 = 0
+    let large: i32 = 0
+    for q in 0u64..4u64 {
+        let at = ((q >> 1) * f.stride + (q & 1)) * 8
+        let p = trial + (q >> 1) * 128 + (q & 1) * 8
+        small += satd8(b.source + at, f.stride, p, 16)
+        large += satd_whole(b.source + at, f.stride, p, 16)
+    }
+    put(b.record + SOME, 0u32)
+    put(b.record + MEANS, 0u8)
+    b.code_luma(f, trial, large <= small)
+    b.code_chroma(f, false)
+    (get<u8>(b.record + LUMA) | get<u8>(b.record + CHROMA)) != 0
+}
+
+/// Codes the macroblock from the pixels around it if that takes less than `cost`.
+@overflow(wrap)
+fn Block.try_intra(b: Block, f: Frame, cost: i32) -> bool needs { std.Unsafe } {
+    let around = b.best_16(f)
+    let intra = around.1 + b.lambda / 2
+    if intra >= cost * 2 { return false }
+    if intra >= cost {
+        let eight = b.code_small(f, 8, cost)
+        if eight < cost { intra = eight } else { intra = b.code_small(f, 4, cost) }
+        if intra >= cost { return false }
+    }
+    b.code_intra(f, around)
+    true
+}
+
+/// Decides on one macroblock and codes it.
+@overflow(wrap)
+priv fn decide(f: Frame, x: i64, y: i64) needs { std.Unsafe } {
+    let index = (y * f.across + x).to_u64()
+    let qp = u8_at(f.wanted + index)
+    let place = y.to_u64() * 16 * f.stride + x.to_u64() * 16
+    let px = x.to_i32() * 16
+    let py = y.to_i32() * 16
+    let w = f.across.to_i32() * 16
+    let h = f.down.to_i32() * 16
+    let b = Block {
+        x, y, record: f.record(x, y), levels: f.levels + index * LEVELS * 2, scratch: f.scratch + y.to_u64() * SCRATCH, qp, lambda: LAMBDA[qp.to_u64()]
+        source: f.source.y + place, made: f.made.y + place, left: x > 0, above: y > 0
+        low_x: most(0 - px - 22, -2000), low_y: most(0 - py - 22, 0 - f.reach), high_x: least(w - px + 5, 2000), high_y: least(h - py + 5, f.lag)
+    }
+    put(b.record + WANT, qp.to_u8())
+    put(b.record + FOLLOWS, 0u32)
+    if f.kind == ALONE { b.code_intra(f, b.best_16(f)) } else if f.kind == AFTER { b.decide_after(f, index) } else { b.decide_between(f, index) }
+}
+
+/// One vector into the frame before for the whole macroblock.
+@inline(always)
+priv fn all_from(mv: i32) -> Motion { Motion { uses: [1u8; 4], first: [mv; 4], second: [0; 4] } }
+
+/// Decides on a macroblock that can be predicted from the frame before.
+@overflow(wrap)
+fn Block.decide_after(b: Block, f: Frame, index: u64) needs { std.Unsafe } {
+    let x = b.x
+    let y = b.y
+    let px = x.to_i32() * 16
+    let py = y.to_i32() * 16
+    let r = b.record
+    let past = f.past
+    let skip = f.expect_skip(x, y)
+    let trial = b.scratch + TRIAL
+    if b.limit(skip) == skip {
+        move_luma(trial, 16, past, f.stride, px, py, skip, 16, 16)
+        b.move_color(f, past, COLOR, 0, 0, skip, 16, 16)
+        if b.nothing_left(f) {
+            b.take(f, all_from(skip))
+            return
+        }
+    }
+    // The whole macroblock, from the vectors of its neighbors and from how the small pictures move.
+    let guess = f.expect(0, x, y, WHOLE16, 0)
+    let far = f.since * 4
+    let here = stretch(get<i32>(f.moves + index * 4), far, 1)
+    let starts: [i32; 6] = [guess, f.near(0, x, y, -1, 0).1, f.near(0, x, y, 0, -1).1, f.near(0, x, y, 2, -1).1, here, here]
+    if y + 1 < f.down { starts[5] = stretch(get<i32>(f.moves + (index + f.across.to_u64()) * 4), far, 1) }
+    let (mv, cost) = b.search(f, past, Part { x: 0, y: 0, w: 16, h: 16, guess }, starts)
+    let kind = WHOLE16
+    let vectors = [mv, mv, mv, mv]
+    let bit = (b.lambda + 8) >> 4
+    if cost > bit * 24 + 64 {
+        // Four parts, each from where the whole one is.
+        put(r + KIND, QUARTERS)
+        put(r + USES, 0x01010101u32)
+        let own = [mv, mv, mv, mv]
+        let sum = bit * 6
+        for q in 0u64..4u64 {
+            let guess = f.expect(0, x, y, QUARTERS, q.to_i64())
+            let from = [mv, guess, if q > 0 { own[q - 1] } else { mv }]
+            let found = b.search(f, past, Part { x: (q & 1).to_i32() * 8, y: (q >> 1).to_i32() * 8, w: 8, h: 8, guess }, from)
+            own[q] = found.0
+            sum += found.1
+            put(r + VECTORS + q * 4, found.0)
+            if sum >= cost + bit * 8 { break }
+        }
+        if sum < cost + bit * 8 {
+            if sum < cost {
+                cost = sum
+                kind = QUARTERS
+                vectors = own
+            }
+            for shape in [WIDE, TALL] {
+                put(r + KIND, shape)
+                let across = shape == WIDE
+                let sum = bit * 2
+                let mine = own
+                for p in 0u64..2u64 {
+                    let guess = f.expect(0, x, y, shape, p.to_i64())
+                    let one = if across { p * 2 } else { p }
+                    let two = if across { p * 2 + 1 } else { p + 2 }
+                    let part = if across { Part { x: 0, y: p.to_i32() * 8, w: 16, h: 8, guess } } else { Part { x: p.to_i32() * 8, y: 0, w: 8, h: 16, guess } }
+                    let found = b.search(f, past, part, [own[one], own[two], mv])
+                    mine[one] = found.0
+                    mine[two] = found.0
+                    sum += found.1
+                    put(r + VECTORS + one * 4, found.0)
+                    put(r + VECTORS + two * 4, found.0)
+                    if sum >= cost { break }
+                }
+                if sum < cost {
+                    cost = sum
+                    kind = shape
+                    vectors = mine
+                }
+            }
+        }
+    }
+    if cost > bit * 16 + 128 && b.try_intra(f, cost) { return }
+    put(r + KIND, kind)
+    b.keep(Motion { uses: [1u8; 4], first: vectors, second: [0; 4] })
+    let (parts, w, h): (u64, u64, u64) = match kind {
+        3 => (1, 16, 16)
+        4 => (2, 16, 8)
+        5 => (2, 8, 16)
+        _ => (4, 8, 8)
+    }
+    for p in 0..parts {
+        let q = if kind == WIDE { p * 2 } else { p }
+        b.move_part(f, past, TRIAL, COLOR, q, vectors[q], w, h)
+    }
+    if !b.code_rest(f) && kind == WHOLE16 && mv == skip { put(r + KIND, SKIP) }
+}
+
+/// Predicts luma and chroma of a part that begins at the 8x8 part `q`.
+@overflow(wrap)
+fn Block.move_part(b: Block, f: Frame, from: Planes, luma: u64, color: u64, q: u64, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+    let ox = (q & 1).to_i32() * 8
+    let oy = (q >> 1).to_i32() * 8
+    move_luma(b.scratch + luma + (oy * 16 + ox).to_u64(), 16, from, f.stride, b.x.to_i32() * 16 + ox, b.y.to_i32() * 16 + oy, mv, w, h)
+    b.move_color(f, from, color, ox, oy, mv, w, h)
+}

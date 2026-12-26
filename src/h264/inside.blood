@@ -1,0 +1,89 @@
+/// What `Encoder` does to the memory that it shares with its threads. It calls these through `Cores`, so that
+/// it needs no unsafe code of its own.
+namespace mf.h264
+
+@export("mf_h264_tables")
+pub fn make_tables(at: u64) { provide { std.Unsafe } { fill_tables(at) } }
+
+/// Copies a picture, given as its Y, U and V planes one after the other, and makes the small one.
+@export("mf_h264_bring")
+@overflow(wrap)
+pub fn bring_picture(s: Seen, yuv: [u8], w: u64, h: u64) {
+    provide { std.Unsafe, Cores } {
+        let across = s.across.to_u64()
+        let down = s.down.to_u64()
+        bring(s.source.y, s.stride, yuv, 0, w, h, down * 16, across * 16)
+        bring(s.source.u, s.stride / 2, yuv, w * h, w / 2, h / 2, down * 8, across * 8)
+        bring(s.source.v, s.stride / 2, yuv, w * h * 5 / 4, w / 2, h / 2, down * 8, across * 8)
+        shrink(s)
+    }
+}
+
+@export("mf_h264_plan_look")
+pub fn plan_look(job: u64, s: Seen) {
+    provide { std.Unsafe } {
+        put(job, LOOK)
+        put(job + 8, s)
+    }
+}
+
+@export("mf_h264_plan_attempt")
+pub fn plan_attempt(job: u64, t: Trial) {
+    provide { std.Unsafe } {
+        put(job, ATTEMPT)
+        put(job + 8, t)
+    }
+}
+
+/// Also says that nothing of the frame is done yet.
+@export("mf_h264_plan_code")
+@overflow(wrap)
+pub fn plan_code(job: u64, f: Frame) {
+    provide { std.Unsafe } {
+        for y in 0..f.down.to_u64() { put(f.done + y * 128, 0i64) }
+        for at in [f.ready, f.settled, f.smoothed, f.size] { put(at, 0i64) }
+        put(job, CODE)
+        put(job + 8, f)
+    }
+}
+
+/// Sets the QP of each macroblock: finer where much of what comes depends on it, which `later` says unless it
+/// is 0, and coarser where there is much detail.
+@export("mf_h264_want")
+@overflow(wrap)
+pub fn want(f: Frame, s: Seen, later: u64, base: f64) {
+    provide { std.Unsafe } {
+        let finest = most(f.qp - 18, 0)
+        for i in 0..(f.across * f.down).to_u64() {
+            let q = base + get<i16>(s.detail + i * 2).to_f64() / 256.0 * 0.85
+            if later != 0 {
+                let alone = get<u16>(s.alone + i * 2).to_f64()
+                q -= 1.4 * std.f64.log2(1.0 + get<f32>(later + i * 4).to_f64() / alone)
+            }
+            put(f.wanted + i, within(q.round().to_i64().to_i32(), finest, 51).to_u8())
+        }
+    }
+}
+
+/// Nothing depends on any of `count` macroblocks yet.
+@export("mf_h264_forget")
+@overflow(wrap)
+pub fn forget(later: u64, count: u64) {
+    provide { std.Unsafe } { for i in 0..count { put(later + i * 4, 0.0f32) } }
+}
+
+@export("mf_h264_trace")
+pub fn trace(s: Seen, later: u64, out: u64) { provide { std.Unsafe } { trace_back(s, later, out) } }
+
+/// The sum of `count` numbers of 4 bytes that are `step` bytes apart.
+@export("mf_h264_sum")
+@overflow(wrap)
+pub fn sum(at: u64, count: u64, step: u64) -> u64 {
+    let sum: u64 = 0
+    provide { std.Unsafe } { for i in 0..count { sum += get<u32>(at + i * step).to_u64() } }
+    sum
+}
+
+/// The number at an address.
+@export("mf_h264_count")
+pub fn count(at: u64) -> u64 { provide { std.Unsafe } { get<u64>(at) } }

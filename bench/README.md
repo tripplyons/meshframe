@@ -27,6 +27,6 @@ bench/run.sh bin/standalone/meshframe-cli ../other/bin/standalone/meshframe-cli
 `run.sh` waits until no other command under `scripts/heavy.py` runs, and holds
 the rest back until it is done.
 
-On macOS, H.264 encoding uses VideoToolbox, which handles about 225 1080p frames
-per second on an M4 Pro. An export runs close to that, so faster rendering
-barely shortens it.
+H.264 encoding runs on all cores of the CPU. On an M3 Max it handles about 320 to
+400 1080p frames per second, and about 70 in 4K, where an export mostly waits for the GPU
+to draw. A whole export takes about 750 MB of memory at 1080p and 1.3 GB in 4K.

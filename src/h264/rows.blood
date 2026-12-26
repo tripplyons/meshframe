@@ -1,0 +1,138 @@
+/// What the encoder's threads do: a row of macroblocks of a frame at a time, from the decision to pixels
+/// that others can be predicted from, and the bytes of each frame. Several frames are on the way at once,
+/// each some rows behind those that it is predicted from.
+namespace mf.h264
+
+// What a job at an address is. That comes first, then what it works on.
+priv const LOOK: u64 = 0
+priv const ATTEMPT: u64 = 1
+priv const CODE: u64 = 2
+
+/// Room before the bytes of a frame for a `Pause`.
+priv const PAUSE: u64 = 1024
+
+/// How far a frame is that is done.
+priv const WHOLE_FRAME: i64 = 1 << 40
+
+/// Does one piece of a job, or as much of it as can be done now. Returns 0 when it is done. The threads of
+/// native/cores.c call this.
+@c_fn("mf_h264_work")
+pub fn work(job: u64, index: u64) -> u64 {
+    provide { std.Unsafe, Cores } {
+        let i = index.to_i64()
+        let done = match get<u64>(job) {
+            0 => { look(get<Seen>(job + 8), i); true }
+            1 => { attempt(get<Trial>(job + 8), i); true }
+            _ => {
+                let f = get<Frame>(job + 8)
+                if i < f.down { code_row(f, i) } else { write_slice(f) }
+            }
+        }
+        if done { 0 } else { 1 }
+    }
+}
+
+/// Whether a count is as far as it must be. If not, the piece must stop here for now.
+@inline(always)
+priv fn there(at: u64, need: i64) -> bool needs { std.Unsafe, Cores } {
+    if Cores.seen(at, need) >= need { return true }
+    Cores.park(at, need)
+    false
+}
+
+/// Decides on a row of macroblocks, each when the row above is two ahead, and finishes the row above.
+/// Returns whether all is done.
+@overflow(wrap)
+priv fn code_row(f: Frame, y: i64) -> bool needs { std.Unsafe, Cores } {
+    let above = f.done + (y - 1).to_u64() * 128
+    let mine = f.done + y.to_u64() * 128
+    let x = get<i64>(mine)
+    if x == 0 {
+        // Vectors reach this many rows of pixels down at most.
+        let need = y * 16 + 18 + f.lag.to_i64()
+        if f.kind != ALONE && !there(f.past_ready, need) || f.kind == BETWEEN && !there(f.next_ready, need) { return false }
+    }
+    let known: i64 = if y > 0 { 0 } else { f.across + 2 }
+    while x < f.across {
+        let need = std.num.min(x + 2, f.across)
+        if known < need {
+            known = Cores.seen(above, need)
+            if known < need {
+                // Some more, so as not to stop again at once.
+                Cores.park(above, std.num.min(x + 10, f.across))
+                return false
+            }
+        }
+        decide(f, x, y)
+        x += 1
+        Cores.reach(mine, x)
+    }
+    if !there(f.settled, y) { return false }
+    if get<i64>(f.settled) == y {
+        settle_qp(f, y)
+        Cores.reach(f.settled, y + 1)
+    }
+    if f.kind == BETWEEN { return true }
+    // Predictions within the frame need the pixels from before the filter, so that is a row behind.
+    if y > 0 {
+        if !there(f.smoothed, y - 1) { return false }
+        finish_row(f, y - 1)
+    }
+    if y + 1 == f.down { finish_row(f, y) }
+    true
+}
+
+/// Filters a row of macroblocks, and makes what other frames need of the rows of pixels that are final.
+@overflow(wrap)
+priv fn finish_row(f: Frame, y: i64) needs { std.Unsafe, Cores } {
+    for x in 0..f.across { smooth(f, x, y) }
+    let half = f.stride / 2
+    let w = f.across.to_u64() * 16
+    let h = f.down * 16
+    let edge = EDGE.to_u64()
+    let first = y == 0
+    let last = y + 1 == f.down
+    // The next row's filter changes three rows of this one, one of chroma.
+    let from = if first { 0 } else { y * 16 - 4 }
+    let to = if last { h } else { y * 16 + 12 }
+    widen(f.made.y, f.stride, w, edge, from, to)
+    widen(f.made.u, half, w / 2, edge / 2, from / 2, to / 2)
+    widen(f.made.v, half, w / 2, edge / 2, from / 2, to / 2)
+    if first {
+        for i in 1..=EDGE { repeat_row(f.made.y, f.stride, w, edge, 0, 0 - i) }
+        for i in 1..=EDGE / 2 { for c in [f.made.u, f.made.v] { repeat_row(c, half, w / 2, edge / 2, 0, 0 - i) } }
+    }
+    if last {
+        for i in 1..=EDGE { repeat_row(f.made.y, f.stride, w, edge, h - 1, h - 1 + i) }
+        for i in 1..=EDGE / 2 { for c in [f.made.u, f.made.v] { repeat_row(c, half, w / 2, edge / 2, h / 2 - 1, h / 2 - 1 + i) } }
+    }
+    halve(f.made, f.stride, f.across * 16, if first { 8 - EDGE } else { y * 16 - 8 }, if last { h + EDGE - 8 } else { y * 16 + 8 })
+    // In this order: once the next row may go on, it raises `ready` too, which must never fall back.
+    Cores.reach(f.ready, if last { WHOLE_FRAME } else { y * 16 + 8 })
+    Cores.reach(f.smoothed, y + 1)
+}
+
+/// How a slice was left that could not go on.
+@derive(Copy)
+priv struct Pause { coder: Coder, written: Written, y: i64 }
+
+/// Writes the macroblocks of a frame as they are decided. Returns whether all is done.
+@overflow(wrap)
+priv fn write_slice(f: Frame) -> bool needs { std.Unsafe, Cores } {
+    let p = if get<i64>(f.size) < 0 { get<Pause>(f.stream) } else { Pause { coder: Coder.new(f.stream + PAUSE, f.kind == ALONE, f.qp), written: Written { qp: f.qp, changed: false }, y: 0 } }
+    while p.y < f.down {
+        if Cores.seen(f.settled, p.y + 1) <= p.y {
+            put(f.stream, p)
+            put(f.size, -1i64)
+            Cores.park(f.settled, std.num.min(p.y + 4, f.down))
+            return false
+        }
+        for x in 0..f.across {
+            p.coder.macroblock(f, x, p.y, mut p.written)
+            p.coder.stop(p.y == f.down - 1 && x == f.across - 1)
+        }
+        p.y += 1
+    }
+    put(f.size, p.coder.finish().to_i64())
+    true
+}

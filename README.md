@@ -33,7 +33,7 @@ export PATH="$PWD/bin/standalone:$PATH"
 examples/demo.sh        # writes demo-out/demo.mp4
 ```
 
-The program has its libraries inside, FFmpeg and x264 among them, and runs on Macs
+The program has its libraries inside, FFmpeg among them, and runs on Macs
 without Homebrew. For other computers, see
 [Build from source](docs/building.md#build-from-source).
 

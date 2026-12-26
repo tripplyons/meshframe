@@ -1,0 +1,225 @@
+/// The deblocking filter of the standard, which takes the seams between blocks out of a finished frame.
+namespace mf.h264
+
+/// Filters 16 places along a seam. `p` and `q` are the pixels before and after it, from the seam outward.
+@inline(always)
+@overflow(wrap)
+priv fn smooth_luma(mut p: [[i16; 16]; 4], mut q: [[i16; 16]; 4], alpha: i16, beta: i16, soft: [i16; 16], strong: bool) {
+    let p0 = p[0]
+    let p1 = p[1]
+    let p2 = p[2]
+    let p3 = p[3]
+    let q0 = q[0]
+    let q1 = q[1]
+    let q2 = q[2]
+    let q3 = q[3]
+    let a = p0
+    let b = p1
+    let c = p2
+    let d = q0
+    let e = q1
+    let f = q2
+    for i in 0u64..16u64 {
+        let step = p0[i] - q0[i]
+        let on = step < alpha && -step < alpha && p1[i] - p0[i] < beta && p0[i] - p1[i] < beta && q1[i] - q0[i] < beta && q0[i] - q1[i] < beta && soft[i] >= 0
+        let ap = p2[i] - p0[i] < beta && p0[i] - p2[i] < beta
+        let aq = q2[i] - q0[i] < beta && q0[i] - q2[i] < beta
+        if strong {
+            let near = step < (alpha >> 2) + 2 && -step < (alpha >> 2) + 2
+            let s = p0[i] + q0[i]
+            let deep_p = near && ap
+            let deep_q = near && aq
+            let np0 = if deep_p { (p2[i] + 2 * p1[i] + 2 * s + q1[i] + 4) >> 3 } else { (2 * p1[i] + p0[i] + q1[i] + 2) >> 2 }
+            let nq0 = if deep_q { (q2[i] + 2 * q1[i] + 2 * s + p1[i] + 4) >> 3 } else { (2 * q1[i] + q0[i] + p1[i] + 2) >> 2 }
+            a[i] = if on { np0 } else { p0[i] }
+            d[i] = if on { nq0 } else { q0[i] }
+            b[i] = if on && deep_p { (p2[i] + p1[i] + s + 2) >> 2 } else { p1[i] }
+            e[i] = if on && deep_q { (q2[i] + q1[i] + s + 2) >> 2 } else { q1[i] }
+            c[i] = if on && deep_p { (2 * p3[i] + 3 * p2[i] + p1[i] + s + 4) >> 3 } else { p2[i] }
+            f[i] = if on && deep_q { (2 * q3[i] + 3 * q2[i] + q1[i] + s + 4) >> 3 } else { q2[i] }
+        } else {
+            let t = soft[i]
+            let tc = t + (if ap { 1i16 } else { 0i16 }) + (if aq { 1i16 } else { 0i16 })
+            let raw = ((q0[i] - p0[i]) * 4 + (p1[i] - q1[i]) + 4) >> 3
+            let move_ = if raw < -tc { -tc } else if raw > tc { tc } else { raw }
+            let half = (p0[i] + q0[i] + 1) >> 1
+            let rb = (p2[i] + half - 2 * p1[i]) >> 1
+            let re = (q2[i] + half - 2 * q1[i]) >> 1
+            let mb = if rb < -t { -t } else if rb > t { t } else { rb }
+            let me = if re < -t { -t } else if re > t { t } else { re }
+            let u = p0[i] + move_
+            let v = q0[i] - move_
+            a[i] = if on { if u < 0 { 0i16 } else if u > 255 { 255i16 } else { u } } else { p0[i] }
+            d[i] = if on { if v < 0 { 0i16 } else if v > 255 { 255i16 } else { v } } else { q0[i] }
+            b[i] = if on && ap { p1[i] + mb } else { p1[i] }
+            e[i] = if on && aq { q1[i] + me } else { q1[i] }
+        }
+    }
+    p[0] = a
+    p[1] = b
+    p[2] = c
+    q[0] = d
+    q[1] = e
+    q[2] = f
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn row16(at: u64) -> [i16; 16] needs { std.Unsafe } {
+    let v = get<[u8; 16]>(at)
+    let o: [i16; 16] = [0i16; 16]
+    for i in 0u64..16u64 { o[i] = v[i].to_i16() }
+    o
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn save16(at: u64, v: [i16; 16]) needs { std.Unsafe } {
+    let o: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { o[i] = v[i].to_u8() }
+    put(at, o)
+}
+
+/// A seam of luma that runs across, above the row at `at`.
+@inline(never)
+@overflow(wrap)
+priv fn smooth_across(at: u64, stride: u64, alpha: i32, beta: i32, soft: [i16; 16], strong: bool) needs { std.Unsafe } {
+    let p = [row16(at - stride), row16(at - stride * 2), row16(at - stride * 3), row16(at - stride * 4)]
+    let q = [row16(at), row16(at + stride), row16(at + stride * 2), row16(at + stride * 3)]
+    smooth_luma(mut p, mut q, alpha.to_i16(), beta.to_i16(), soft, strong)
+    for i in 0u64..(if strong { 3u64 } else { 2u64 }) {
+        save16(at - stride * (i + 1), p[i])
+        save16(at + stride * i, q[i])
+    }
+}
+
+/// A seam of luma that runs down, left of the column at `at`.
+@inline(never)
+@overflow(wrap)
+priv fn smooth_down(at: u64, stride: u64, alpha: i32, beta: i32, soft: [i16; 16], strong: bool) needs { std.Unsafe } {
+    let p: [[i16; 16]; 4] = [[0i16; 16]; 4]
+    let q: [[i16; 16]; 4] = [[0i16; 16]; 4]
+    for y in 0u64..16u64 {
+        let r = get<[u8; 8]>(at + stride * y - 4)
+        p[3][y] = r[0].to_i16()
+        p[2][y] = r[1].to_i16()
+        p[1][y] = r[2].to_i16()
+        p[0][y] = r[3].to_i16()
+        q[0][y] = r[4].to_i16()
+        q[1][y] = r[5].to_i16()
+        q[2][y] = r[6].to_i16()
+        q[3][y] = r[7].to_i16()
+    }
+    smooth_luma(mut p, mut q, alpha.to_i16(), beta.to_i16(), soft, strong)
+    for y in 0u64..16u64 { put(at + stride * y - 4, [p[3][y].to_u8(), p[2][y].to_u8(), p[1][y].to_u8(), p[0][y].to_u8(), q[0][y].to_u8(), q[1][y].to_u8(), q[2][y].to_u8(), q[3][y].to_u8()]) }
+}
+
+/// A seam of 8 chroma pixels. `along` steps from one place to the next and `over` across the seam.
+@inline(never)
+@overflow(wrap)
+priv fn smooth_chroma(at: u64, along: u64, over: u64, alpha: i32, beta: i32, soft: [i16; 16], strong: bool) needs { std.Unsafe } {
+    for i in 0u64..8u64 {
+        let t = soft[i * 2].to_i32()
+        if t < 0 { continue }
+        let a = at + along * i
+        let p1 = u8_at(a - over * 2)
+        let p0 = u8_at(a - over)
+        let q0 = u8_at(a)
+        let q1 = u8_at(a + over)
+        if size_of(p0 - q0) >= alpha || size_of(p1 - p0) >= beta || size_of(q1 - q0) >= beta { continue }
+        if strong {
+            put(a - over, ((2 * p1 + p0 + q1 + 2) >> 2).to_u8())
+            put(a, ((2 * q1 + q0 + p1 + 2) >> 2).to_u8())
+        } else {
+            let d = within(((q0 - p0) * 4 + (p1 - q1) + 4) >> 3, -(t + 1), t + 1)
+            put(a - over, within(p0 + d, 0, 255).to_u8())
+            put(a, within(q0 - d, 0, 255).to_u8())
+        }
+    }
+}
+
+/// How strongly to filter each quarter of a seam: 0 to 4, one byte each. `r` and `s` are the records on
+/// both sides, `a` the four blocks of `r` along it and `b` those of `s`.
+@inline(always)
+@overflow(wrap)
+priv fn strengths(r: u64, s: u64, a: u64, step: u64, b: u64, intra: bool, edge: bool) -> u32 needs { std.Unsafe } {
+    if intra { return if edge { 0x04040404 } else { 0x03030303 } }
+    let mine = get<u32>(r + SOME)
+    let other = get<u32>(s + SOME)
+    let o: u32 = 0
+    for i in 0u64..4u64 {
+        let m = a + step * i
+        let n = b + step * i
+        let k: u32 = if ((mine >> m.to_u32()) | (other >> n.to_u32())) & 1 != 0 { 2 } else {
+            let u = get<i32>(r + VECTORS + ((m >> 3) * 2 + ((m & 3) >> 1)) * 4)
+            let v = get<i32>(s + VECTORS + ((n >> 3) * 2 + ((n & 3) >> 1)) * 4)
+            if u != v && (size_of(vx(u) - vx(v)) >= 4 || size_of(vy(u) - vy(v)) >= 4) { 1 } else { 0 }
+        }
+        o |= k << (i * 8).to_u32()
+    }
+    o
+}
+
+/// The filter's limits at 16 places, -1 where it does nothing.
+@inline(always)
+@overflow(wrap)
+priv fn limits(strength: u32, qp: i32) -> [i16; 16] {
+    let o: [i16; 16] = [0i16; 16]
+    for i in 0u64..4u64 {
+        let k = (strength >> (i * 8).to_u32()) & 255
+        let t = if k == 0 { -1i16 } else { TC0[(qp * 4).to_u64() + (k & 3).to_u64()].to_i16() }
+        for j in 0u64..4u64 { o[i * 4 + j] = t }
+    }
+    o
+}
+
+@inline(always)
+priv fn chroma_qp(qp: i32) -> i32 { CHROMA_QP[qp.to_u64()].to_i32() }
+
+/// Filters the seams of one macroblock: the ones that run down from left to right, then those across.
+@overflow(wrap)
+priv fn smooth(f: Frame, x: i64, y: i64) needs { std.Unsafe } {
+    let r = f.record(x, y)
+    let kind = get<u8>(r + KIND)
+    let intra = is_intra(kind)
+    let whole = get<u8>(r + WHOLE) != 0
+    let qp = u8_at(r + QP)
+    let half = f.stride / 2
+    let luma = f.made.y + y.to_u64() * 16 * f.stride + x.to_u64() * 16
+    let u = f.made.u + y.to_u64() * 8 * half + x.to_u64() * 8
+    let v = f.made.v + y.to_u64() * 8 * half + x.to_u64() * 8
+    let plain = !intra && get<u32>(r + SOME) == 0 && (kind == SKIP || kind == WHOLE16)
+    for down in [true, false] {
+        for e in 0u64..4u64 {
+            let edge = e == 0
+            if edge && (if down { x == 0 } else { y == 0 }) { continue }
+            if !edge && (plain || whole && (e & 1) != 0) { continue }
+            let s = if !edge { r } else if down { r - RECORD } else { r - f.across.to_u64() * RECORD }
+            let any = intra || edge && is_intra(get<u8>(s + KIND))
+            let k = if down { strengths(r, s, e, 4, if edge { 3 } else { e - 1 }, any, edge) } else { strengths(r, s, e * 4, 1, if edge { 12 } else { e * 4 - 4 }, any, edge) }
+            if k == 0 { continue }
+            let other = u8_at(s + QP)
+            let q = (qp + other + 1) >> 1
+            let strong = k == 0x04040404
+            let alpha = ALPHA[q.to_u64()].to_i32()
+            if alpha != 0 {
+                let beta = BETA[q.to_u64()].to_i32()
+                let soft = limits(k, q)
+                if down { smooth_down(luma + e * 4, f.stride, alpha, beta, soft, strong) } else { smooth_across(luma + e * 4 * f.stride, f.stride, alpha, beta, soft, strong) }
+            }
+            if (e & 1) == 0 {
+                let c = (chroma_qp(qp) + chroma_qp(other) + 1) >> 1
+                let alpha = ALPHA[c.to_u64()].to_i32()
+                if alpha != 0 {
+                    let beta = BETA[c.to_u64()].to_i32()
+                    let soft = limits(k, c)
+                    let step = if down { e * 2 } else { e * 2 * half }
+                    let along = if down { half } else { 1 }
+                    let over = if down { 1 } else { half }
+                    smooth_chroma(u + step, along, over, alpha, beta, soft, strong)
+                    smooth_chroma(v + step, along, over, alpha, beta, soft, strong)
+                }
+            }
+        }
+    }
+}

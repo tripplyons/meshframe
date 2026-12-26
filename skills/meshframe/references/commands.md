@@ -323,9 +323,8 @@ Notes:
   `export.status`. `problems` in the reply lists what went wrong on the way,
   each once with the `time` it was first met: a file that cannot be drawn or
   played, a drawing function that failed, a denoise model that is missing.
-  The file is written all the same, without those parts. `crf` is 0 to 51 (0 to 63 for `.webm`), and lower means higher quality. On macOS
-  it sets VideoToolbox's constant quality, so the default of 18 gives files
-  about 1.5 times as large as x264 would at the same quality. Titled markers
+  The file is written all the same, without those parts. `crf` is 0 to 51 (0 to 63 for `.webm`), and lower means higher quality; the default is 18. For H.264,
+  each step up makes the file about an eighth smaller. Titled markers
   in the exported range become chapters of `.mp4`, `.mov` and `.webm`. `width=1280` alone keeps
   the video's shape and makes a quick preview. `motionBlur=16` averages 16
   moments within half of each frame, as a camera would, and takes a few times

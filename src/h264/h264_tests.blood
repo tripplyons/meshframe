@@ -1,0 +1,104 @@
+/// The encoder, whose files FFmpeg reads back.
+namespace mf.h264
+
+/// Frame `n` of a picture that moves, as Y, U and V planes. Every `cut` frames another one begins.
+priv fn moving(w: i64, h: i64, n: i64, cut: i64) -> Vec<u8> {
+    let scene = n / cut
+    let out = Vec.with_capacity<u8>((w * h * 3 / 2).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            // In a range where RGB can hold all colors: two waves that move past each other, and texture, which is another one in each scene.
+            let a = ((x - n * 2) * 3 & 255) - 128
+            let b = ((y + n) * 5 & 255) - 128
+            let u = (x + n * 3) / 4
+            let v = y / 4
+            let edge: i64 = (u * (7 + scene * 6) + v * (5 + scene * 3) + u * v * (scene + 1)) % 11 * 5
+            out.push((60 + (a * a + b * b) / 512 + edge).to_u8())
+        }
+    }
+    for c in 0..2i64 { for y in 0..h / 2 { for x in 0..w / 2 { out.push((128 + ((x + n + scene * 40) * (c + 1) / 2 + y) % 50 - 25).to_u8()) } } }
+    out
+}
+
+/// Codes `count` frames, all of which must come out.
+priv fn coded(w: i64, h: i64, crf: i64, count: i64, cut: i64) -> Vec<Packet> needs { Cores } {
+    let out: Vec<Packet> = []
+    let made = Encoder.new(w, h, (10u32, 1u32), crf)
+    assert made.is_some()
+    let .Some(e) = made else { return out }
+    for n in 0..count { for p in e.add(moving(w, h, n, cut)) { out.push(p.clone()) } }
+    for p in e.finish() { out.push(p.clone()) }
+    e.close()
+    assert out.len() == count.to_u64()
+    out
+}
+
+test "frames come in an order that a player can show, and begin anew at a cut" {
+    provide { Cores } {
+        let all = coded(160, 96, 23, 50, 27)
+        let seen = Vec.filled(50, false)
+        let keys: Vec<i64> = []
+        for i in 0..all.len() {
+            let p = all[i]
+            assert p.show >= i.to_i64() - 1 && !seen[p.show.to_u64()]
+            seen[p.show.to_u64()] = true
+            if p.key {
+                // Nothing after it is shown before it.
+                for q in all[i..] { assert q.show >= p.show }
+                keys.push(p.show)
+            }
+        }
+        // At the cut, and else every two seconds.
+        assert "$keys" == "[0, 20, 27, 47]"
+    }
+}
+
+test "the same pictures give the same bytes" {
+    provide { Cores } {
+        let one = coded(320, 176, 20, 24, 100)
+        let two = coded(320, 176, 20, 24, 100)
+        for i in 0..one.len() { assert one[i].bytes == two[i].bytes }
+    }
+}
+
+test "sizes that H.264 cannot have are errors" {
+    assert fits(2, 2) && fits(1920, 1080) && fits(16384, 2)
+    assert !fits(0, 2) && !fits(3, 2) && !fits(16386, 2)
+}
+
+/// Writes a movie and reads each frame back. Returns the largest mean error of a frame, in steps of 255.
+priv fn largest_error(path: str, w: i64, h: i64, crf: i64, count: i64, cut: i64) -> f64 needs { std.sys.Host, mf.native.Av, Cores, mf.native.Mem, std.tasks.Tasks } fails { mf.media.MediaError } {
+    let m = mf.media.Movie.open(mf.media.MovieOptions { path: path.clone(), container: "mp4", codec: "h264", width: w, height: h, fps: 10.0, sample_rate: 48000, crf, audio_bitrate: 128000 })?
+    let chunk = m.begin()?
+    for n in 0..count { m.picture(moving(w, h, n, cut), true, n)? }
+    m.sound(Vec.filled((chunk * 2).to_u64(), 0.0f32))?
+    m.finish()?
+    m.close()
+    let d = mf.media.VideoDecoder.open(path, w, h, 10.0)?
+    let worst: f64 = 0.0
+    for n in 0..count {
+        let .Some(img) = d.frame_at((n.to_f64() + 0.5) / 10.0) else { fail mf.media.MediaError { message: "$path has no frame $n" } }
+        let want = moving(w, h, n, cut)
+        let sum: f64 = 0.0
+        for i in 0..(w * h).to_u64() {
+            // Back to the Y of BT.709 with limited range.
+            let y = 16.0 + (img.px[i * 4].to_f64() * 0.2126 + img.px[i * 4 + 1].to_f64() * 0.7152 + img.px[i * 4 + 2].to_f64() * 0.0722) * 219.0 / 255.0
+            sum += (y - want[i].to_f64()).abs()
+        }
+        worst = std.f64.max(worst, sum / (w * h).to_f64())
+    }
+    d.close()
+    worst
+}
+
+test "what a player shows is close to what went in, at any size and quality" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Mem, Cores } {
+        std.test.with_temp_dir("mf_h264") { dir =>
+            // Any drift between frames adds up over these. The way to RGB and back alone makes an error of 1.7.
+            for (w, h, crf, count, cut, most_) in [(16i64, 16i64, 10i64, 25i64, 100i64, 2.0f64), (2, 2, 18, 5, 100, 9.0), (18, 34, 10, 30, 11, 2.0), (62, 130, 0, 12, 100, 2.0), (320, 180, 10, 30, 13, 2.0), (640, 98, 30, 25, 100, 6.0), (130, 62, 51, 12, 100, 40.0)] {
+                let error = largest_error("$dir/$w-$h.mp4", w, h, crf, count, cut)?
+                assert "${w}x$h at $crf: ${error < most_} $error" == "${w}x$h at $crf: true $error"
+            }
+        }?
+    }
+}

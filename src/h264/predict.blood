@@ -1,0 +1,335 @@
+/// Comparing blocks of pixels, and predicting them from another frame or from their neighbors.
+namespace mf.h264
+
+/// A frame with what lies between its pixels. All are the address of the pixel at 0, 0; pixels go on
+/// for `EDGE` on every side, half that for chroma.
+@repr(C) @derive(Copy)
+priv struct Planes {
+    y: u64
+    /// Half a pixel to the right, below, and both.
+    right: u64
+    below: u64
+    both: u64
+    u: u64
+    v: u64
+}
+
+priv const EDGE: i64 = 32
+
+@inline(always)
+@overflow(wrap)
+priv fn apart(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> {
+    let m = p < q
+    std.simd.u8x16.wrapping_sub(std.simd.u8x16.select(m, q, p), std.simd.u8x16.select(m, p, q))
+}
+
+/// Rounded means of two rows of pixels.
+@inline(always)
+@overflow(wrap)
+priv fn mean(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_sub(p | q, (p ^ q) >> 1) }
+
+/// The sum of absolute differences of 16 pixels by `rows`.
+@inline(never)
+@overflow(wrap)
+priv fn sad16(a: u64, sa: u64, b: u64, sb: u64, rows: u64) -> i32 needs { std.Unsafe } {
+    let t = std.simd.u32x4.splat(0)
+    let one = std.simd.u8x16.splat(1)
+    let p = a
+    let q = b
+    for _ in 0..rows {
+        t = std.simd.u8x16.udot(t, apart(get<simd<u8, 16>>(p), get<simd<u8, 16>>(q)), one)
+        p += sa
+        q += sb
+    }
+    std.simd.u32x4.reduce_add(t).to_i32()
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sad8(a: u64, sa: u64, b: u64, sb: u64) -> i32 needs { std.Unsafe } {
+    let t = std.simd.u32x4.splat(0)
+    let first = std.simd.u8x16.from_array([1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    for y in 0u64..8u64 { t = std.simd.u8x16.udot(t, apart(get<simd<u8, 16>>(a + sa * y), get<simd<u8, 16>>(b + sb * y)), first) }
+    std.simd.u32x4.reduce_add(t).to_i32()
+}
+
+/// The sum of squared differences of 16 pixels by `rows`.
+@inline(never)
+@overflow(wrap)
+priv fn ssd16(a: u64, sa: u64, b: u64, sb: u64, rows: u64) -> i32 needs { std.Unsafe } {
+    let t = std.simd.u32x4.splat(0)
+    for y in 0..rows {
+        let d = apart(get<simd<u8, 16>>(a + sa * y), get<simd<u8, 16>>(b + sb * y))
+        t = std.simd.u8x16.udot(t, d, d)
+    }
+    std.simd.u32x4.reduce_add(t).to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sizes(v: simd<i16, 8>) -> simd<i16, 8> {
+    let z = std.simd.i16x8.splat(0)
+    std.simd.i16x8.select(v < z, z - v, v)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn total(v: simd<i16, 8>) -> i32 { std.simd.i32x4.reduce_add(std.simd.i16x8.madd(v, std.simd.i16x8.splat(1))) }
+
+@inline(always)
+@overflow(wrap)
+priv fn spread4(r: Four) -> Four {
+    let s = r.a + r.b
+    let d = r.a - r.b
+    let t = r.c + r.d
+    let e = r.c - r.d
+    Four { a: s + t, b: d + e, c: s - t, d: d - e }
+}
+
+@inline(always)
+priv fn larger(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> { std.simd.i16x8.select(x < y, y, x) }
+
+/// Half the sums of the absolute values that `spread4` would leave, as |a + b| + |a - b| is twice the
+/// larger one.
+@inline(always)
+@overflow(wrap)
+priv fn spread_sum(r: Four) -> simd<i16, 8> { larger(sizes(r.a + r.b), sizes(r.c + r.d)) + larger(sizes(r.a - r.b), sizes(r.c - r.d)) }
+
+/// Half the sum of the absolute values of an 8x8 part's difference after 4x4 Hadamard transforms, which
+/// tells better than the plain sum how many bits it takes.
+@inline(never)
+@overflow(wrap)
+priv fn satd8(a: u64, sa: u64, b: u64, sb: u64) -> i32 needs { std.Unsafe } { satd_of(less_rows(a, sa, b, sb)) }
+
+/// The same against the mean of two parts, whose rows are both `sb` apart.
+@inline(never)
+@overflow(wrap)
+priv fn satd8_mean(a: u64, sa: u64, b: u64, c: u64, sb: u64) -> i32 needs { std.Unsafe } {
+    satd_of(Eight {
+        a: less_mean(a, b, c), b: less_mean(a + sa, b + sb, c + sb), c: less_mean(a + sa * 2, b + sb * 2, c + sb * 2), d: less_mean(a + sa * 3, b + sb * 3, c + sb * 3)
+        e: less_mean(a + sa * 4, b + sb * 4, c + sb * 4), f: less_mean(a + sa * 5, b + sb * 5, c + sb * 5), g: less_mean(a + sa * 6, b + sb * 6, c + sb * 6), h: less_mean(a + sa * 7, b + sb * 7, c + sb * 7)
+    })
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn less_mean(a: u64, b: u64, c: u64) -> simd<i16, 8> needs { std.Unsafe } { wide8(a) - ((wide8(b) + wide8(c) + std.simd.i16x8.splat(1)) >> 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn satd_of(r: Eight) -> i32 {
+    let x = spread_sum(turn4(spread4(Four { a: r.a, b: r.b, c: r.c, d: r.d })))
+    let y = spread_sum(turn4(spread4(Four { a: r.e, b: r.f, c: r.g, d: r.h })))
+    total(x + y)
+}
+
+/// The same for one 4x4 block.
+@inline(never)
+@overflow(wrap)
+priv fn satd4(a: u64, sa: u64, b: u64, sb: u64) -> i32 needs { std.Unsafe } {
+    let z = std.simd.i16x8.splat(0)
+    let r = Four {
+        a: low_halves(less8(a, b), z), b: low_halves(less8(on(a, sa.to_i64()), on(b, sb.to_i64())), z)
+        c: low_halves(less8(row(a, sa, 2), row(b, sb, 2)), z), d: low_halves(less8(row(a, sa, 3), row(b, sb, 3)), z)
+    }
+    total(spread_sum(turn4(spread4(r))))
+}
+
+/// Like `satd8` with one 8x8 transform, for comparing with it.
+@inline(never)
+@overflow(wrap)
+priv fn satd_whole(a: u64, sa: u64, b: u64, sb: u64) -> i32 needs { std.Unsafe } {
+    let r = turn8(spread8(less_rows(a, sa, b, sb)))
+    let x = spread_sum(Four { a: r.a + r.e, b: r.b + r.f, c: r.c + r.g, d: r.d + r.h })
+    let y = spread_sum(Four { a: r.a - r.e, b: r.b - r.f, c: r.c - r.g, d: r.d - r.h })
+    (total(x) + total(y) + 1) >> 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn spread8(r: Eight) -> Eight {
+    let p = spread4(Four { a: r.a + r.e, b: r.b + r.f, c: r.c + r.g, d: r.d + r.h })
+    let q = spread4(Four { a: r.a - r.e, b: r.b - r.f, c: r.c - r.g, d: r.d - r.h })
+    Eight { a: p.a, b: p.b, c: p.c, d: p.d, e: q.a, f: q.b, g: q.c, h: q.d }
+}
+
+/// `satd8` over a part of 8 or 16 pixels each way.
+@overflow(wrap)
+priv fn satd(a: u64, sa: u64, b: u64, sb: u64, w: u64, h: u64) -> i32 needs { std.Unsafe } {
+    let t: i32 = 0
+    let y: u64 = 0
+    while y < h {
+        t += satd8(a + sa * y, sa, b + sb * y, sb)
+        if w == 16 { t += satd8(a + sa * y + 8, sa, b + sb * y + 8, sb) }
+        y += 8
+    }
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sad(a: u64, sa: u64, b: u64, sb: u64, w: u64, h: u64) -> i32 needs { std.Unsafe } {
+    if w == 16 { return sad16(a, sa, b, sb, h) }
+    if h == 16 { return sad8(a, sa, b, sb) + sad8(row(a, sa, 8), sa, row(b, sb, 8), sb) }
+    sad8(a, sa, b, sb)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy16(to: u64, st: u64, a: u64, sa: u64, rows: u64) needs { std.Unsafe } {
+    for y in 0..rows { put(to + st * y, get<simd<u8, 16>>(a + sa * y)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn copy8(to: u64, st: u64, a: u64, sa: u64, rows: u64) needs { std.Unsafe } {
+    for y in 0..rows { put(to + st * y, get<u64>(a + sa * y)) }
+}
+
+/// The two planes whose mean is what a vector's quarter pixels point at, or one and 0. `at` is the
+/// offset of the whole pixel.
+@inline(always)
+@overflow(wrap)
+priv fn sources(p: Planes, at: i64, stride: u64, quarter: i32) -> (u64, u64) {
+    let s = stride.to_i64()
+    match quarter {
+        0 => (on(p.y, at), 0u64)
+        1 => (on(p.y, at), on(p.right, at))
+        2 => (on(p.right, at), 0u64)
+        3 => (on(p.right, at), on(p.y, at + 1))
+        4 => (on(p.y, at), on(p.below, at))
+        5 => (on(p.right, at), on(p.below, at))
+        6 => (on(p.right, at), on(p.both, at))
+        7 => (on(p.right, at), on(p.below, at + 1))
+        8 => (on(p.below, at), 0u64)
+        9 => (on(p.below, at), on(p.both, at))
+        10 => (on(p.both, at), 0u64)
+        11 => (on(p.both, at), on(p.below, at + 1))
+        12 => (on(p.below, at), on(p.y, at + s))
+        13 => (on(p.below, at), on(p.right, at + s))
+        14 => (on(p.both, at), on(p.right, at + s))
+        _ => (on(p.below, at + 1), on(p.right, at + s))
+    }
+}
+
+/// Predicts a luma part 8 or 16 wide at x, y moved by `mv` into `to`.
+@inline(never)
+@overflow(wrap)
+priv fn move_luma(to: u64, st: u64, p: Planes, stride: u64, x: i32, y: i32, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+    let at = (y + (vy(mv) >> 2)).to_i64() * stride.to_i64() + (x + (vx(mv) >> 2)).to_i64()
+    let (a, b) = sources(p, at, stride, (vy(mv) & 3) * 4 + (vx(mv) & 3))
+    if w == 16 {
+        if b == 0 { copy16(to, st, a, stride, h) } else {
+            for r in 0..h { put(to + st * r, mean(get<simd<u8, 16>>(a + stride * r), get<simd<u8, 16>>(b + stride * r))) }
+        }
+    } else if b == 0 { copy8(to, st, a, stride, h) } else {
+        for r in 0..h {
+            let o = std.simd.u8x16.to_array(mean(get<simd<u8, 16>>(a + stride * r), get<simd<u8, 16>>(b + stride * r)))
+            put(to + st * r, [o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]])
+        }
+    }
+}
+
+/// Predicts a chroma part 4 or 8 wide, whose place is in chroma pixels.
+@inline(never)
+@overflow(wrap)
+priv fn move_chroma(to: u64, st: u64, from: u64, stride: u64, x: i32, y: i32, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+    let a = on(from, (y + (vy(mv) >> 3)).to_i64() * stride.to_i64() + (x + (vx(mv) >> 3)).to_i64())
+    let dx = (vx(mv) & 7).to_i16()
+    let dy = (vy(mv) & 7).to_i16()
+    if w == 8 && dx == 0 && dy == 0 {
+        copy8(to, st, a, stride, h)
+        return
+    }
+    let ka = std.simd.i16x8.splat((8 - dx) * (8 - dy))
+    let kb = std.simd.i16x8.splat(dx * (8 - dy))
+    let kc = std.simd.i16x8.splat((8 - dx) * dy)
+    let kd = std.simd.i16x8.splat(dx * dy)
+    let i = wide8(a)
+    let j = wide8(a + 1)
+    for r in 0..h {
+        let k = wide8(a + stride * (r + 1))
+        let l = wide8(a + stride * (r + 1) + 1)
+        let v = std.simd.i16x8.to_array((ka * i + kb * j + kc * k + kd * l + std.simd.i16x8.splat(32)) >> 6)
+        let o: [u8; 8] = [0u8; 8]
+        for n in 0u64..8u64 { o[n] = v[n].to_u8() }
+        if w == 8 { put(to + st * r, o) } else { put(to + st * r, [o[0], o[1], o[2], o[3]]) }
+        i = k
+        j = l
+    }
+}
+
+/// Leaves the mean of two parts 16 or 8 wide, in rows 16 apart, at the first.
+@inline(always)
+@overflow(wrap)
+priv fn blend(to: u64, with: u64, w: u64, h: u64) needs { std.Unsafe } {
+    for y in 0..h {
+        let o = mean(get<simd<u8, 16>>(to + y * 16), get<simd<u8, 16>>(with + y * 16))
+        if w == 16 { put(to + y * 16, o) } else {
+            let v = std.simd.u8x16.to_array(o)
+            if w == 8 { put(to + y * 16, [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]) } else { put(to + y * 16, [v[0], v[1], v[2], v[3]]) }
+        }
+    }
+}
+
+/// Fills in what lies between the pixels of rows `from` to `to` of a frame `w` wide. The rows around them
+/// must be there.
+@overflow(wrap)
+priv fn halve(p: Planes, stride: u64, w: i64, from: i64, to: i64) needs { std.Unsafe } {
+    let s = stride.to_i64()
+    let left = 8 - EDGE
+    for y in from..to {
+        let at = on(p.y, y * s)
+        let x = left
+        while x < w + EDGE - 8 {
+            let q = on(at, x)
+            // The six rows around, unrounded, for 16 pixels and the five more that `both` needs.
+            let a = get<[u8; 24]>(on(q, 0 - 2 * s - 2))
+            let b = get<[u8; 24]>(on(q, 0 - s - 2))
+            let c = get<[u8; 24]>(on(q, 0 - 2))
+            let d = get<[u8; 24]>(on(q, s - 2))
+            let e = get<[u8; 24]>(on(q, 2 * s - 2))
+            let f = get<[u8; 24]>(on(q, 3 * s - 2))
+            let t: [i16; 24] = [0i16; 24]
+            for i in 0u64..24u64 { t[i] = a[i].to_i16() + f[i].to_i16() - 5 * (b[i].to_i16() + e[i].to_i16()) + 20 * (c[i].to_i16() + d[i].to_i16()) }
+            let r: [u8; 16] = [0u8; 16]
+            let v: [u8; 16] = [0u8; 16]
+            let m: [u8; 16] = [0u8; 16]
+            for i in 0u64..16u64 { r[i] = std.num.clamp((c[i].to_i16() + c[i + 5].to_i16() - 5 * (c[i + 1].to_i16() + c[i + 4].to_i16()) + 20 * (c[i + 2].to_i16() + c[i + 3].to_i16()) + 16) >> 5, 0i16, 255i16).to_u8() }
+            for i in 0u64..16u64 { v[i] = std.num.clamp((t[i + 2] + 16) >> 5, 0i16, 255i16).to_u8() }
+            for i in 0u64..16u64 { m[i] = std.num.clamp((t[i].to_i32() + t[i + 5].to_i32() - 5 * (t[i + 1].to_i32() + t[i + 4].to_i32()) + 20 * (t[i + 2].to_i32() + t[i + 3].to_i32()) + 512) >> 10, 0, 255).to_u8() }
+            put(on(p.right, y * s + x), r)
+            put(on(p.below, y * s + x), v)
+            put(on(p.both, y * s + x), m)
+            x += 16
+        }
+    }
+}
+
+/// Repeats the pixels at the sides of a plane outward.
+@overflow(wrap)
+priv fn widen(at: u64, stride: u64, w: u64, edge: u64, from: i64, to: i64) needs { std.Unsafe } {
+    for y in from..to {
+        let r = on(at, y * stride.to_i64())
+        let a = std.simd.u8x16.splat(get<u8>(r))
+        let b = std.simd.u8x16.splat(get<u8>(r + w - 1))
+        let i: u64 = 0
+        while i < edge {
+            put(r - edge + i, a)
+            put(r + w + i, b)
+            i += 16
+        }
+    }
+}
+
+/// Copies a row of a plane with its sides, up or down.
+@overflow(wrap)
+priv fn repeat_row(at: u64, stride: u64, w: u64, edge: u64, from: i64, to: i64) needs { std.Unsafe } {
+    let a = on(at, from * stride.to_i64()) - edge
+    let b = on(at, to * stride.to_i64()) - edge
+    let i: u64 = 0
+    while i < w + edge * 2 {
+        put(b + i, get<simd<u8, 16>>(a + i))
+        i += 16
+    }
+}

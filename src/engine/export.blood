@@ -51,9 +51,8 @@ priv struct NextFrame {
 priv const AHEAD: u64 = 2
 
 /// Where frames go.
-@derive(Copy)
 priv enum Sink {
-    Movie(u64)
+    Movie(mf.media.Movie)
     Gif(u64)
     Images
 }
@@ -63,7 +62,7 @@ priv struct Video {
     fps: f64
     /// The encoder takes the planes that the GPU makes.
     planes: bool
-    /// Samples in one encoder frame.
+    /// Samples in one encoder frame. 0 when the file holds no sound.
     chunk: i64
     w: i64
     h: i64
@@ -218,11 +217,34 @@ priv fn ExportJob.rate(j: ExportJob, e: Evaluator) -> f64 {
     if j.options.fps > 0.0 { j.options.fps } else if j.output.kind is .Gif { std.f64.min(usual, GIF_FPS) } else { usual }
 }
 
-priv fn Sink.close(s: Sink) needs { mf.native.Av } {
-    match s {
-        .Movie(h) => mf.native.Av.enc_close(h)
+priv fn Sink.close(move s: Sink) needs { mf.native.Av, mf.h264.Cores } {
+    match move s {
+        .Movie(m) => m.close()
         .Gif(h) => mf.native.Av.gif_close(h)
         .Images => ()
+    }
+}
+
+/// Completes the file. Returns where frames went, to be closed, and an error message or an empty string.
+priv fn Sink.finish(move s: Sink) -> (Sink, str) needs { mf.native.Av, mf.h264.Cores } {
+    match move s {
+        .Movie(m) => {
+            let done = try m.finish()
+            (Sink.Movie(m), said(done))
+        }
+        .Gif(h) => {
+            let err = Vec.zeroed_u8(512)
+            (Sink.Gif(h), if mf.native.Av.gif_finish(h, mut err) == 0 { mf.native.from_c(err) } else { "" })
+        }
+        .Images => (Sink.Images, "")
+    }
+}
+
+/// The message of an error, or an empty string.
+priv fn said(r: Result<(), mf.media.MediaError>) -> str {
+    match r {
+        .Ok(_) => ""
+        .Err(why) => why.message.clone()
     }
 }
 
@@ -247,12 +269,13 @@ priv fn ExportJob.end_with(mut j: ExportJob, error: str) needs { mf.native.Machi
     let wrote = false
     match stage {
         .Video(m) => {
-            m.sink.close()
+            let numbered = m.sink is .Images
+            std.mem.replace(mut m.sink, Sink.Images).close()
             while (try m.ahead.remove(0)).ok() is .Some(f) {
                 let next = f
                 j.renderer.discard(next.frame)
             }
-            if m.sink is .Images {
+            if numbered {
                 if !error.is_empty() { for i in 0..m.index { let _ = try std.sys.Fs.remove(mf.media.numbered_path(j.options.path, i + 1)) } }
             } else {
                 wrote = true
@@ -357,17 +380,16 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
         }
         .Video(m) => {
             let more = try j.video_step(mut e, mut m)
-            let sink = m.sink
-            j.stage = .Video(m)
-            if more? { return false }
-            let err = Vec.zeroed_u8(512)
-            let ok = match sink {
-                .Movie(h) => mf.native.Av.enc_finish(h, mut err)
-                .Gif(h) => mf.native.Av.gif_finish(h, mut err)
-                .Images => 1
+            // The stage goes back first, so that whatever fails here closes the file.
+            let error = ""
+            if more is .Ok(false) {
+                let (sink, why) = std.mem.replace(mut m.sink, Sink.Images).finish()
+                m.sink = sink
+                error = why
             }
-            if ok == 0 { fail ExportError { message: mf.native.from_c(err) } }
-            return true
+            j.stage = .Video(m)
+            if !error.is_empty() { fail ExportError { message: error } }
+            return !more?
         }
     }
     false
@@ -455,34 +477,28 @@ priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.n
     m.w = w / 2 * 2
     m.h = h / 2 * 2
     // Encoders and the GPU both take a while to start.
-    let o = j.options
-    let out = j.output
-    let opened: (u64, str) = scope {
-        let task = fork { open_movie(path, out, o, m.w, m.h, fps, rate) }
+    let o = mf.media.MovieOptions {
+        path: j.options.path.clone(), container: j.output.name.clone(), codec: j.output.codec.clone(), alpha: j.options.alpha, width: m.w, height: m.h, fps
+        sample_rate: rate, crf: j.output.crf, audio_bitrate: j.options.audio_bitrate
+    }
+    let opened: Result<mf.media.Movie, mf.media.MediaError> = scope {
+        let task = fork { try mf.media.Movie.open(o) }
         j.renderer.prepare()
         task.join_ok()
     }
-    let handle = opened.0
-    if handle == 0 { fail ExportError { message: opened.1 } }
-    m.sink = .Movie(handle)
-    m.planes = mf.native.Av.enc_planes(handle) == 1
-    for c in mf.model.chapters_in(e.project, j.start_at, j.end_at) {
-        mf.native.Av.enc_chapter(handle, (c.start * 1000.0).round().to_i64(), (c.end * 1000.0).round().to_i64(), mf.native.c_text(c.title))
-    }
-    m.chunk = mf.native.Av.enc_begin(handle, path, mut err).to_i64()
-    if m.chunk == 0 {
-        j.stage = .Video(m)
-        fail ExportError { message: mf.native.from_c(err) }
+    let movie = try { opened? } catch { e => fail ExportError { message: e.message } }
+    m.planes = movie.planes
+    for c in mf.model.chapters_in(e.project, j.start_at, j.end_at) { movie.chapter(c.start, c.end, c.title) }
+    let begun = try movie.begin()
+    m.sink = .Movie(movie)
+    match begun {
+        .Ok(chunk) => { m.chunk = chunk }
+        .Err(why) => {
+            j.stage = .Video(m)
+            fail ExportError { message: why.message }
+        }
     }
     .Video(m)
-}
-
-/// The handle, or 0 and an error message.
-priv fn open_movie(path: Vec<u8>, out: Output, o: ExportOptions, w: i64, h: i64, fps: f64, rate: i64) -> (u64, str) needs { mf.native.Av } {
-    let err = Vec.zeroed_u8(512)
-    let alpha: i32 = if o.alpha { 1 } else { 0 }
-    let handle = mf.native.Av.enc_open(path, mf.native.c_text(out.name), mf.native.c_text(out.codec), alpha, w.to_i32(), h.to_i32(), fps, rate.to_i32(), out.crf.to_i32(), o.audio_bitrate.to_i32(), mut err)
-    (handle, mf.native.from_c(err))
 }
 
 priv fn ExportJob.append(j: ExportJob, bytes: std.bytes.Bytes) needs { mf.native.Machine } fails { ExportError } {
@@ -520,7 +536,7 @@ priv fn ExportJob.produce(mut j: ExportJob, mut e: Evaluator, mut m: Video) need
     let total = (m.frames.to_f64() / fps * rate).round().to_i64()
     let until = std.num.min(total, ((n + 1).to_f64() / fps * rate).round().to_i64())
     let audio: Vec<f32> = []
-    while m.sink is .Movie(_) && m.audio_done < until {
+    while m.chunk > 0 && m.audio_done < until {
         let len = std.num.min(m.chunk, total - m.audio_done)
         let buf: Vec<f32> = Vec.filled((len * 2).to_u64(), 0.0)
         j.mix(mut e, j.start_at + m.audio_done.to_f64() / rate, mut buf)
@@ -551,22 +567,30 @@ priv fn write_image(path: str, pixels: Vec<u8>, w: i64, h: i64, alpha: bool) -> 
 
 /// Encodes a frame and its audio. `path` is that of an image, and `shape` its size and whether it keeps
 /// its alpha. Returns an error message, or an empty string.
-priv fn encode(sink: Sink, chunk: i64, index: i64, image: VideoFrame, audio: Vec<f32>, path: str, shape: (i64, i64, bool)) -> str needs { mf.native.Av, std.sys.Fs } {
-    let err = Vec.zeroed_u8(512)
-    let handle: u64 = 0
-    match sink {
-        .Images => return write_image(path, image.px, shape.0, shape.1, shape.2)
-        .Gif(h) => return if mf.native.Av.gif_frame(h, image.px, mut err) == 0 { mf.native.from_c(err) } else { "" }
-        .Movie(h) => { handle = h }
+priv fn encode(mut sink: Sink, chunk: i64, index: i64, image: VideoFrame, audio: Vec<f32>, path: str, shape: (i64, i64, bool)) -> str needs { mf.native.Av, mf.h264.Cores, std.sys.Fs } {
+    match move std.mem.replace(mut sink, Sink.Images) {
+        .Images => write_image(path, image.px, shape.0, shape.1, shape.2)
+        .Gif(h) => {
+            sink = .Gif(h)
+            let err = Vec.zeroed_u8(512)
+            if mf.native.Av.gif_frame(h, image.px, mut err) == 0 { mf.native.from_c(err) } else { "" }
+        }
+        .Movie(m) => {
+            let done = try add_to(mut m, chunk, index, image, audio)
+            sink = .Movie(m)
+            said(done)
+        }
     }
-    if mf.native.Av.enc_video(handle, image.px, if image.planes { 1 } else { 0 }, index, mut err) == 0 { return mf.native.from_c(err) }
+}
+
+priv fn add_to(mut m: mf.media.Movie, chunk: i64, index: i64, image: VideoFrame, audio: Vec<f32>) needs { mf.native.Av, mf.h264.Cores } fails { mf.media.MediaError } {
+    m.picture(image.px, image.planes, index)?
     let at: u64 = 0
     while at < audio.len() {
         let to = std.num.min(audio.len(), at + chunk.to_u64() * 2)
-        if mf.native.Av.enc_audio(handle, audio[at..to], mut err) == 0 { return mf.native.from_c(err) }
+        m.sound(audio[at..to])?
         at = to
     }
-    ""
 }
 
 /// Encodes one frame while later ones render. Returns whether more remain.
@@ -574,19 +598,20 @@ priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -
     if m.ahead.is_empty() { j.produce(mut e, mut m) }
     let .Ok(now) = try m.ahead.remove(0) else { return false }
     let index = m.index
-    let sink = m.sink
     let chunk = m.chunk
-    let path = if sink is .Images { mf.media.numbered_path(j.options.path, index + 1) } else { "" }
+    let path = if m.sink is .Images { mf.media.numbered_path(j.options.path, index + 1) } else { "" }
     let shape = (m.w, m.h, j.options.alpha)
     let audio = now.audio
     let image = j.renderer.finish_video(mut e, mut j.cache, now.frame)
     e.note_shaders()
     j.note_errors(e, j.start_at + index.to_f64() / e.project.settings.fps)
+    let held = std.sync.Mutex.new(std.mem.replace(mut m.sink, Sink.Images))
     let error: str = scope {
-        let task = fork { encode(sink, chunk, index, image, audio, path, shape) }
+        let task = fork { held.with { mut sink => encode(mut sink, chunk, index, image, audio, path, shape) } }
         while m.next < m.frames && m.ahead.len() < AHEAD { j.produce(mut e, mut m) }
         task.join_ok()
     }
+    m.sink = std.sync.Mutex.into_inner(move held)
     if !error.is_empty() { fail ExportError { message: error } }
     m.index += 1
     j.fraction = m.index.to_f64() / m.frames.to_f64()

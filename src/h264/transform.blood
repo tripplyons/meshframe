@@ -1,0 +1,384 @@
+/// The integer transforms of the standard and quantization, on eight rows of eight values at a time.
+namespace mf.h264
+
+/// The even lanes of two vectors, one after the other, and the odd ones.
+@inline(always)
+@overflow(wrap)
+priv fn evens(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn odds(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7]])
+}
+
+/// The same for pairs of lanes.
+@inline(always)
+@overflow(wrap)
+priv fn even_pairs(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn odd_pairs(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low_halves(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn high_halves(x: simd<i16, 8>, y: simd<i16, 8>) -> simd<i16, 8> {
+    let a = std.simd.i16x8.to_array(x)
+    let b = std.simd.i16x8.to_array(y)
+    std.simd.i16x8.from_array([a[4], a[5], a[6], a[7], b[4], b[5], b[6], b[7]])
+}
+
+/// Four rows of two 4x4 blocks next to each other.
+@derive(Copy)
+priv struct Four { a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8> }
+
+/// Eight rows of an 8x8 block.
+@derive(Copy)
+priv struct Eight {
+    a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8>
+    e: simd<i16, 8>, f: simd<i16, 8>, g: simd<i16, 8>, h: simd<i16, 8>
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn turn4(r: Four) -> Four {
+    let a = evens(r.a, r.b)
+    let b = odds(r.a, r.b)
+    let c = evens(r.c, r.d)
+    let d = odds(r.c, r.d)
+    Four { a: even_pairs(a, c), b: even_pairs(b, d), c: odd_pairs(a, c), d: odd_pairs(b, d) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn turn8(r: Eight) -> Eight {
+    let p = turn4(Four { a: r.a, b: r.b, c: r.c, d: r.d })
+    let q = turn4(Four { a: r.e, b: r.f, c: r.g, d: r.h })
+    Eight {
+        a: low_halves(p.a, q.a), b: low_halves(p.b, q.b), c: low_halves(p.c, q.c), d: low_halves(p.d, q.d)
+        e: high_halves(p.a, q.a), f: high_halves(p.b, q.b), g: high_halves(p.c, q.c), h: high_halves(p.d, q.d)
+    }
+}
+
+/// Eight pixels as wider numbers. Reads eight more, which every place that pixels are in has room for.
+@inline(always)
+priv fn wide8(at: u64) -> simd<i16, 8> needs { std.Unsafe } {
+    let v = std.simd.i16x16.to_array(std.simd.i16x16.widen_u8(get<simd<u8, 16>>(at)))
+    std.simd.i16x8.from_array([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+}
+
+/// The difference of two rows of eight pixels.
+@inline(always)
+@overflow(wrap)
+priv fn less8(a: u64, b: u64) -> simd<i16, 8> needs { std.Unsafe } { wide8(a) - wide8(b) }
+
+@inline(always)
+@overflow(wrap)
+priv fn less_rows(a: u64, sa: u64, b: u64, sb: u64) -> Eight needs { std.Unsafe } {
+    Eight {
+        a: less8(a, b), b: less8(a + sa, b + sb), c: less8(a + sa * 2, b + sb * 2), d: less8(a + sa * 3, b + sb * 3)
+        e: less8(a + sa * 4, b + sb * 4), f: less8(a + sa * 5, b + sb * 5), g: less8(a + sa * 6, b + sb * 6), h: less8(a + sa * 7, b + sb * 7)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward4(r: Four) -> Four {
+    let s = r.a + r.d
+    let d = r.a - r.d
+    let t = r.b + r.c
+    let e = r.b - r.c
+    Four { a: s + t, b: d + d + e, c: s - t, d: d - e - e }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn inverse4(r: Four) -> Four {
+    let s = r.a + r.c
+    let d = r.a - r.c
+    let e = (r.b >> 1) - r.d
+    let t = r.b + (r.d >> 1)
+    Four { a: s + t, b: d + e, c: d - e, d: s - t }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward8(r: Eight) -> Eight {
+    let s07 = r.a + r.h
+    let s16 = r.b + r.g
+    let s25 = r.c + r.f
+    let s34 = r.d + r.e
+    let d07 = r.a - r.h
+    let d16 = r.b - r.g
+    let d25 = r.c - r.f
+    let d34 = r.d - r.e
+    let a0 = s07 + s34
+    let a1 = s16 + s25
+    let a2 = s07 - s34
+    let a3 = s16 - s25
+    let a4 = d16 + d25 + (d07 + (d07 >> 1))
+    let a5 = d07 - d34 - (d25 + (d25 >> 1))
+    let a6 = d07 + d34 - (d16 + (d16 >> 1))
+    let a7 = d16 - d25 + (d34 + (d34 >> 1))
+    Eight {
+        a: a0 + a1, b: a4 + (a7 >> 2), c: a2 + (a3 >> 1), d: a5 + (a6 >> 2)
+        e: a0 - a1, f: a6 - (a5 >> 2), g: (a2 >> 1) - a3, h: (a4 >> 2) - a7
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn inverse8(r: Eight) -> Eight {
+    let a0 = r.a + r.e
+    let a2 = r.a - r.e
+    let a4 = (r.c >> 1) - r.g
+    let a6 = r.c + (r.g >> 1)
+    let b0 = a0 + a6
+    let b2 = a2 + a4
+    let b4 = a2 - a4
+    let b6 = a0 - a6
+    let a1 = r.f - r.d - r.h - (r.h >> 1)
+    let a3 = r.b + r.h - r.d - (r.d >> 1)
+    let a5 = r.h - r.b + r.f + (r.f >> 1)
+    let a7 = r.d + r.f + r.b + (r.b >> 1)
+    let b1 = a1 + (a7 >> 2)
+    let b7 = a7 - (a1 >> 2)
+    let b3 = a3 + (a5 >> 2)
+    let b5 = (a3 >> 2) - a5
+    Eight { a: b0 + b7, b: b2 + b5, c: b4 + b3, d: b6 + b1, e: b6 - b1, f: b4 - b3, g: b2 - b5, h: b0 - b7 }
+}
+
+/// Coefficients of an 8x8 part: one block of 64, or four 4x4 blocks of 16, each in raster order.
+@inline(always)
+@overflow(wrap)
+priv fn save4(at: u64, x: Four, y: Four) needs { std.Unsafe } {
+    put(at, low_halves(x.a, x.b))
+    put(at + 16, low_halves(x.c, x.d))
+    put(at + 32, high_halves(x.a, x.b))
+    put(at + 48, high_halves(x.c, x.d))
+    put(at + 64, low_halves(y.a, y.b))
+    put(at + 80, low_halves(y.c, y.d))
+    put(at + 96, high_halves(y.a, y.b))
+    put(at + 112, high_halves(y.c, y.d))
+}
+
+/// Transforms the difference of two 8x8 parts as four 4x4 blocks.
+@inline(never)
+@overflow(wrap)
+priv fn difference4(to: u64, a: u64, sa: u64, b: u64, sb: u64) needs { std.Unsafe } {
+    let r = less_rows(a, sa, b, sb)
+    let x = forward4(turn4(forward4(Four { a: r.a, b: r.b, c: r.c, d: r.d })))
+    let y = forward4(turn4(forward4(Four { a: r.e, b: r.f, c: r.g, d: r.h })))
+    save4(to, turn4(x), turn4(y))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn difference8(to: u64, a: u64, sa: u64, b: u64, sb: u64) needs { std.Unsafe } {
+    put(to, turn8(forward8(turn8(forward8(less_rows(a, sa, b, sb))))))
+}
+
+/// Adds a row of differences, still times 64, to eight pixels.
+@inline(always)
+@overflow(wrap)
+priv fn add_row(to: u64, p: u64, v: simd<i16, 8>) needs { std.Unsafe } {
+    let r = std.simd.i16x8.to_array(((v + std.simd.i16x8.splat(32)) >> 6) + wide8(p))
+    let o: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { o[i] = std.num.clamp(r[i], 0i16, 255i16).to_u8() }
+    put(to, o)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_rows(to: u64, st: u64, p: u64, sp: u64, r: Eight) needs { std.Unsafe } {
+    add_row(to, p, r.a)
+    add_row(to + st, p + sp, r.b)
+    add_row(to + st * 2, p + sp * 2, r.c)
+    add_row(to + st * 3, p + sp * 3, r.d)
+    add_row(to + st * 4, p + sp * 4, r.e)
+    add_row(to + st * 5, p + sp * 5, r.f)
+    add_row(to + st * 6, p + sp * 6, r.g)
+    add_row(to + st * 7, p + sp * 7, r.h)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn load4(at: u64) -> Four needs { std.Unsafe } {
+    let a = get<simd<i16, 8>>(at)
+    let b = get<simd<i16, 8>>(at + 16)
+    let c = get<simd<i16, 8>>(at + 32)
+    let d = get<simd<i16, 8>>(at + 48)
+    Four { a: low_halves(a, c), b: high_halves(a, c), c: low_halves(b, d), d: high_halves(b, d) }
+}
+
+/// Adds what four 4x4 blocks of coefficients make to a prediction.
+@inline(never)
+@overflow(wrap)
+priv fn rebuild4(to: u64, st: u64, p: u64, sp: u64, c: u64) needs { std.Unsafe } {
+    let x = inverse4(turn4(inverse4(turn4(load4(c)))))
+    let y = inverse4(turn4(inverse4(turn4(load4(c + 64)))))
+    add_rows(to, st, p, sp, Eight { a: x.a, b: x.b, c: x.c, d: x.d, e: y.a, f: y.b, g: y.c, h: y.d })
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rebuild8(to: u64, st: u64, p: u64, sp: u64, c: u64) needs { std.Unsafe } {
+    add_rows(to, st, p, sp, inverse8(turn8(inverse8(turn8(get<Eight>(c))))))
+}
+
+/// The difference of one 4x4 block, transformed.
+@inline(never)
+@overflow(wrap)
+priv fn difference_one(to: u64, a: u64, sa: u64, b: u64, sb: u64) needs { std.Unsafe } {
+    let z = std.simd.i16x8.splat(0)
+    let r = Four {
+        a: low_halves(less8(a, b), z), b: low_halves(less8(a + sa, b + sb), z)
+        c: low_halves(less8(a + sa * 2, b + sb * 2), z), d: low_halves(less8(a + sa * 3, b + sb * 3), z)
+    }
+    let x = turn4(forward4(turn4(forward4(r))))
+    put(to, low_halves(x.a, x.b))
+    put(to + 16, low_halves(x.c, x.d))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rebuild_one(to: u64, st: u64, p: u64, sp: u64, c: u64) needs { std.Unsafe } {
+    let a = get<simd<i16, 8>>(c)
+    let b = get<simd<i16, 8>>(c + 16)
+    let r = inverse4(turn4(inverse4(turn4(Four { a: low_halves(a, a), b: high_halves(a, a), c: low_halves(b, b), d: high_halves(b, b) }))))
+    let v: [i16; 16] = [0i16; 16]
+    let x = std.simd.i16x8.to_array(low_halves(r.a, r.b))
+    let y = std.simd.i16x8.to_array(low_halves(r.c, r.d))
+    for i in 0u64..8u64 {
+        v[i] = (x[i] + 32) >> 6
+        v[i + 8] = (y[i] + 32) >> 6
+    }
+    for y in 0u64..4u64 {
+        let q = get<[u8; 4]>(p + sp * y)
+        let o: [u8; 4] = [0u8; 4]
+        for i in 0u64..4u64 { o[i] = std.num.clamp(q[i].to_i16() + v[y * 4 + i], 0i16, 255i16).to_u8() }
+        put(to + st * y, o)
+    }
+}
+
+/// Quantizes 16 coefficients in place. Below what `floor` has for its place, of 1 << 15 for a whole step,
+/// one becomes 0: a 1 takes more bits than it is worth, and more so where most are 0. Others are rounded,
+/// down a little more often than up. Returns whether any is left.
+@inline(never)
+@overflow(wrap)
+priv fn quantize16(c: u64, scale: u64, floor: u64, qp: i32) -> bool needs { std.Unsafe } {
+    let shift = 15 + qp / 6
+    let round = 13763 << (qp / 6)
+    let v = get<[i16; 16]>(c)
+    let m = get<[i32; 16]>(scale)
+    let f = get<[i32; 16]>(floor)
+    let o: [i16; 16] = [0i16; 16]
+    let any: i32 = 0
+    for i in 0u64..16u64 {
+        let x = v[i].to_i32()
+        let w = size_of(x) * m[i]
+        let a = if w < f[i] << (qp / 6) { 0 } else { (w + round) >> shift }
+        o[i] = (if x < 0 { -a } else { a }).to_i16()
+        any |= a
+    }
+    put(c, o)
+    any != 0
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn quantize64(c: u64, scale: u64, floor: u64, qp: i32) -> bool needs { std.Unsafe } {
+    let shift = 16 + qp / 6
+    let round = 13763 << (qp / 6 + 1)
+    let v = get<[i16; 64]>(c)
+    let m = get<[i32; 64]>(scale)
+    let f = get<[i32; 64]>(floor)
+    let o: [i16; 64] = [0i16; 64]
+    let any: i32 = 0
+    for i in 0u64..64u64 {
+        let x = v[i].to_i32()
+        let w = size_of(x) * m[i]
+        let a = if w < f[i] << (qp / 6 + 1) { 0 } else { (w + round) >> shift }
+        o[i] = (if x < 0 { -a } else { a }).to_i16()
+        any |= a
+    }
+    put(c, o)
+    any != 0
+}
+
+/// The coefficients that a decoder makes of 16 levels.
+@inline(never)
+@overflow(wrap)
+priv fn restore16(c: u64, scale: u64, qp: i32) needs { std.Unsafe } {
+    let v = get<[i16; 16]>(c)
+    let m = get<[i32; 16]>(scale)
+    let o: [i16; 16] = [0i16; 16]
+    let k = qp / 6
+    for i in 0u64..16u64 { o[i] = ((v[i].to_i32() * m[i]) << k).to_i16() }
+    put(c, o)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn restore64(c: u64, scale: u64, qp: i32) needs { std.Unsafe } {
+    let v = get<[i16; 64]>(c)
+    let m = get<[i32; 64]>(scale)
+    let o: [i16; 64] = [0i16; 64]
+    let k = qp / 6
+    // Times 16 for the flat matrix and shifted back by 6, rounded when that loses bits.
+    for i in 0u64..64u64 { o[i] = ((((v[i].to_i32() * m[i]) << k) + 2) >> 2).to_i16() }
+    put(c, o)
+}
+
+/// The 4x4 transform of the 16 means of a macroblock, for both ways.
+@inline(always)
+@overflow(wrap)
+priv fn hadamard16(v: [i32; 16]) -> [i32; 16] {
+    let t: [i32; 16] = [0; 16]
+    let o: [i32; 16] = [0; 16]
+    for i in 0u64..4u64 {
+        let s = v[i] + v[i + 12]
+        let d = v[i] - v[i + 12]
+        let u = v[i + 4] + v[i + 8]
+        let e = v[i + 4] - v[i + 8]
+        t[i] = s + u
+        t[i + 4] = d + e
+        t[i + 8] = s - u
+        t[i + 12] = d - e
+    }
+    for i in 0u64..4u64 {
+        let k = i * 4
+        let s = t[k] + t[k + 3]
+        let d = t[k] - t[k + 3]
+        let u = t[k + 1] + t[k + 2]
+        let e = t[k + 1] - t[k + 2]
+        o[k] = s + u
+        o[k + 1] = d + e
+        o[k + 2] = s - u
+        o[k + 3] = d - e
+    }
+    o
+}

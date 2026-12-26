@@ -4,7 +4,7 @@ meshframe is written in [Blood](https://github.com/anomalyco/blood) and uses
 LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.24. HarfBuzz, which shapes text, is in `native/harfbuzz` and is
 compiled into the program, so there is nothing to install for it. It makes the first build take about 10 seconds.
 
-On a Mac with Apple silicon, use the [standalone program](#build-one-file-that-needs-nothing-else), with x264. The
+On a Mac with Apple silicon, use the [standalone program](#build-one-file-that-needs-nothing-else). The
 examples and benchmarks run that one unless told otherwise, so build it again after a change. The build from
 source below is for the tests, which use Homebrew's libraries, and for other computers. To run the examples with
 it, set `MESHFRAME_CLI=bin/meshframe-cli`.
@@ -53,28 +53,12 @@ FFmpeg has only these parts, which the lists in the script name one by one:
 | Sound | AAC, MP3, Opus, Vorbis, FLAC, ALAC, PCM, AC-3, E-AC-3, DTS, TrueHD, WMA, WavPack, APE, TTA, AMR, GSM, Speex, ADPCM |
 | Files | MP4, MOV, MKV, WebM, AVI, MXF, MPEG-TS and PS, ASF, FLV, WAV, AIFF, CAF, MP3, OGG, FLAC, numbered images |
 
-It writes H.264 (VideoToolbox, or x264), HEVC and HEVC with alpha (VideoToolbox), MPEG-4 Part 2,
-ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with and without alpha (libvpx),
-AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. PNG and GIF are written by meshframe itself.
-Both variants have all of these, but for x264.
+It writes HEVC and HEVC with alpha (VideoToolbox), ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with
+and without alpha (libvpx), AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. H.264, PNG and GIF are written by
+meshframe itself.
 
 Files of other kinds, mostly from old games and devices, need the ordinary
 program. So do AVS, VVC, and RealVideo.
-
-### With or without x264
-
-Exports use the Mac's H.264 encoder (VideoToolbox). x264 is there for when that
-one refuses: frames larger than 4096x2304, a Mac without the encoder, such as
-most virtual machines, or an encoder that is busy.
-
-- By default the script downloads x264 and puts it into the program, and exports
-  are as with the ordinary one. x264 is not part of meshframe, whose own code is
-  under the MIT license. If you give the program to others, the GPL applies to
-  the whole of it.
-- `scripts/build-standalone.sh --lgpl` leaves x264 out and writes to
-  `bin/standalone-lgpl`. When VideoToolbox refuses, the export is MPEG-4 Part 2,
-  which is larger or looks worse, and which many players and browsers do not
-  play. The other formats are the same in both.
 
 [Third-party material](third-party.md) says what each asks of you when you give
 the program to others.
@@ -122,8 +106,9 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/render/lottie` | Lottie files: reading and drawing |
 | `src/render/space` | Things with depth: shapes, letters, light, shadows, and drawing them |
 | `src/audio` | Audio effects, loudness and silence analysis |
-| `src/media` | Decoding, caches, scene cuts, transcription |
+| `src/media` | Decoding, writing movies, caches, scene cuts, transcription |
 | `src/media/gltf` | 3D models: reading glTF files |
+| `src/h264` | The [H.264 encoder](#h264) |
 | `src/engine` | Lua, the reactive graph, mixing, export |
 | `src/engine/evaluator` | Properties over time, and what scripts declare and draw |
 | `src/engine/frames` | Frames: what clips show, where, and the layers kept between frames |
@@ -131,7 +116,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/session` | Sessions, checks, the socket server and its client |
 | `src/session/commands` | The commands and how their arguments are read |
 | `src/native` | Bindings for the C libraries and Metal |
-| `native` | C glue for FFmpeg, FreeType, HarfBuzz, and a few LuaJIT calls, and tables of Unicode |
+| `native` | C glue for FFmpeg, FreeType, HarfBuzz, and a few LuaJIT calls, the threads of the H.264 encoder, and tables of Unicode |
 | `native/harfbuzz` | The part of HarfBuzz that is compiled in |
 | `scripts` | The build with the libraries inside, what keeps many agents from overloading a machine, and what wrote the files of HarfBuzz and Unicode |
 
@@ -139,6 +124,32 @@ FFmpeg and FreeType pass data in large structs that Blood would have to
 declare field by field for each library version, so `native` wraps them in
 small C functions. Metal has no such glue: `src/native/metal.blood` calls it
 through the Objective-C runtime.
+
+## H.264
+
+`src/h264` is an encoder of its own, written from the text of the standard. All H.264 exports use it, at any size
+and on any computer; FFmpeg only puts its frames into the file, next to the sound.
+
+- It writes High profile: 8 bits, 4:2:0, CABAC, both transforms, vectors in quarter pixels, two frames to predict from,
+  and up to three frames in a row that are predicted from both sides. Frames that stand alone come every two seconds and
+  at cuts.
+- `encoder.blood` takes pictures and gives out frames. It looks up to 16 pictures ahead, on pictures of half the size
+  (`ahead.blood`): for cuts, for how many frames to put between two others, and for which macroblocks much depends on
+  later, which get more bits.
+- `rows.blood` is what the threads do. Rows of macroblocks follow each other two macroblocks apart, and a frame begins as
+  soon as the rows that it needs of the ones before are done, so that several are on the way at once. A row that has to
+  wait is put aside, and its thread does something else. The same pictures always give the same bytes.
+- `decide.blood` and `between.blood` choose how to predict each macroblock, `cabac.blood` writes it down, and
+  `smooth.blood` is the filter for the seams between blocks.
+- The threads share the memory of their frames, which Blood's own tasks may not do. `native/cores.c` has the threads, and
+  `inside.blood` all that the encoder's safe part has done to that memory.
+
+What a decoder shows must be what the encoder predicted from, or errors add up from frame to frame. With `check` set, the
+encoder returns what it made of each frame, to compare with a decoder that leaves out the filter where nothing depends on
+it: `ffmpeg -skip_loop_filter noref`.
+
+It runs on the CPU. The GPU turns frames into the planes that it takes. Searching for motion on the GPU too would save at
+most 8% of the encoder's time, and exports of large pictures already wait for the GPU.
 
 ## Text
 

@@ -1,0 +1,124 @@
+/// Writes movies: H.264 from `mf.h264`, the other codecs and the sound from FFmpeg, which puts all of them
+/// into the file.
+namespace mf.media
+
+/// What a movie is to be.
+pub struct MovieOptions {
+    pub path: str
+    /// The container: mp4, mov or webm.
+    pub container: str
+    /// h264, hevc, prores, prores4444 or vp9.
+    pub codec: str
+    pub alpha: bool = false
+    /// Both even.
+    pub width: i64
+    pub height: i64
+    pub fps: f64
+    pub sample_rate: i64
+    /// Quality: lower is better.
+    pub crf: i64
+    pub audio_bitrate: i64
+}
+
+/// A file that is being written. `begin` comes before frames and sound, and `close` after everything.
+pub struct Movie {
+    handle: u64
+    path: str
+    /// For H.264.
+    coder: Option<mf.h264.Encoder>
+    /// Frames of H.264 in the file.
+    wrote: i64 = 0
+    /// Bytes in the planes of a frame.
+    size: u64
+    /// Whether `picture` takes the planes that the GPU makes.
+    pub planes: bool
+}
+
+pub fn Movie.open(o: MovieOptions) -> Movie needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
+    let coder: Option<mf.h264.Encoder> = .None
+    let head: Vec<u8> = []
+    if o.codec == "h264" {
+        if !mf.h264.fits(o.width, o.height) { fail MediaError { message: "H.264 pictures have sides of 2 to ${mf.h264.LONGEST} pixels, not ${o.width}x${o.height}" } }
+        let rate = [0u32, 0u32]
+        mf.native.Av.enc_rate(o.fps, mut rate)
+        let .Some(e) = mf.h264.Encoder.new(o.width, o.height, (rate[0], rate[1]), o.crf) else { fail MediaError { message: "there is not enough memory for H.264 at ${o.width}x${o.height}" } }
+        head.push_bytes(e.head())
+        coder = .Some(e)
+    }
+    let err = Vec.zeroed_u8(512)
+    let handle = mf.native.Av.enc_open(
+        mf.native.c_text(o.path), mf.native.c_text(o.container), mf.native.c_text(o.codec), if o.alpha { 1 } else { 0 }, o.width.to_i32(), o.height.to_i32()
+        o.fps, o.sample_rate.to_i32(), o.crf.to_i32(), o.audio_bitrate.to_i32(), head, mut err
+    )
+    if handle == 0 {
+        if move coder is .Some(e) { e.close() }
+        fail MediaError { message: mf.native.from_c(err) }
+    }
+    let planes = mf.native.Av.enc_planes(handle) == 1
+    Movie { handle, path: o.path.clone(), coder, size: (o.width * o.height * 3 / 2).to_u64(), planes }
+}
+
+/// Adds a chapter, before `begin`. Times are in seconds.
+pub fn Movie.chapter(m: Movie, start: f64, end: f64, title: str) needs { mf.native.Av } {
+    mf.native.Av.enc_chapter(m.handle, (start * 1000.0).round().to_i64(), (end * 1000.0).round().to_i64(), mf.native.c_text(title))
+}
+
+/// Writes the header. Returns how many samples `sound` takes at most.
+pub fn Movie.begin(m: Movie) -> i64 needs { mf.native.Av } fails { MediaError } {
+    let err = Vec.zeroed_u8(512)
+    let chunk = mf.native.Av.enc_begin(m.handle, mf.native.c_text(m.path), mut err)
+    if chunk <= 0 { fail MediaError { message: mf.native.from_c(err) } }
+    chunk.to_i64()
+}
+
+/// Adds a frame: the Y, U and V planes one after the other, or premultiplied RGBA.
+pub fn Movie.picture(mut m: Movie, px: [u8], planes: bool, index: i64) needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
+    let err = Vec.zeroed_u8(512)
+    if m.coder.is_none() {
+        if mf.native.Av.enc_video(m.handle, px, if planes { 1 } else { 0 }, index, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+        return
+    }
+    let made: Vec<u8> = []
+    if !planes {
+        made = Vec.zeroed_u8(m.size)
+        if mf.native.Av.enc_to_planes(m.handle, px, mut made, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+    } else if px.len() < m.size { fail MediaError { message: "the frame is too small" } }
+    let .Some(e) = std.mem.replace(mut m.coder, .None) else { return }
+    let done = if planes { e.add(px) } else { e.add(made) }
+    m.coder = .Some(e)
+    m.put(done)?
+}
+
+/// Puts frames of H.264 into the file.
+priv fn Movie.put(mut m: Movie, packets: Vec<mf.h264.Packet>) needs { mf.native.Av } fails { MediaError } {
+    let err = Vec.zeroed_u8(512)
+    for p in packets {
+        // No frame is shown before it is decoded when each is decoded one place early.
+        if mf.native.Av.enc_packet(m.handle, p.bytes, p.show, m.wrote - 1, if p.key { 1 } else { 0 }, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+        m.wrote += 1
+    }
+}
+
+/// Adds interleaved stereo, at most what `begin` returned.
+pub fn Movie.sound(m: Movie, stereo: [f32]) needs { mf.native.Av } fails { MediaError } {
+    let err = Vec.zeroed_u8(512)
+    if mf.native.Av.enc_audio(m.handle, stereo, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+}
+
+/// Writes what is left and the end of the file.
+pub fn Movie.finish(mut m: Movie) needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
+    if std.mem.replace(mut m.coder, .None) is .Some(e) {
+        let coder = e
+        let done = coder.finish()
+        m.coder = .Some(coder)
+        m.put(done)?
+    }
+    let err = Vec.zeroed_u8(512)
+    if mf.native.Av.enc_finish(m.handle, mut err) == 0 { fail MediaError { message: mf.native.from_c(err) } }
+}
+
+/// Lets go of the file, finished or not.
+pub fn Movie.close(move m: Movie) needs { mf.native.Av, mf.h264.Cores } {
+    if move m.coder is .Some(e) { e.close() }
+    mf.native.Av.enc_close(m.handle)
+}

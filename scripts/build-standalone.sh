@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Builds a meshframe-cli that needs nothing but macOS, with its libraries inside:
 #
-#   scripts/build-standalone.sh [--lgpl]
+#   scripts/build-standalone.sh
 #
 # Writes bin/standalone/meshframe-cli and licenses.txt, which goes wherever the program goes.
-# With --lgpl it leaves out x264, writes to bin/standalone-lgpl, and the GPL does not apply.
 #
 # Downloads and builds go to .standalone, as Blood reads every folder without a dot. Each library
 # is built once for its version and options. MESHFRAME_JOBS sets how many compilers run at a time,
@@ -16,13 +15,8 @@ work="$root/.standalone"
 jobs="${MESHFRAME_JOBS:-6}"
 export MACOSX_DEPLOYMENT_TARGET=13.0
 
-gpl=1
 out="$root/bin/standalone"
-case "${1:-}" in
-  "") ;;
-  --lgpl) gpl=0 out="$root/bin/standalone-lgpl" ;;
-  *) echo "usage: scripts/build-standalone.sh [--lgpl]" >&2; exit 2 ;;
-esac
+(( $# == 0 )) || { echo "usage: scripts/build-standalone.sh" >&2; exit 2; }
 
 [[ "$(uname -sm)" == "Darwin arm64" ]] || { echo "this script is for Macs with Apple silicon" >&2; exit 1; }
 for tool in blood meson ninja pkg-config; do
@@ -44,8 +38,6 @@ mkdir -p "$work/downloads" "$work/src" "$work/deps" "$work/logs" "$work/pkgconfi
 
 ffmpeg_url=https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
 ffmpeg_sum=1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433
-x264_url=https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.bz2
-x264_sum=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 dav1d_url=https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.bz2
 dav1d_sum=afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9
 libvpx_url=https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz
@@ -133,12 +125,6 @@ build_libopus() {
   make -j"$jobs" install
 }
 
-# Its exports are 8-bit 4:2:0.
-build_x264() {
-  ./configure --prefix="$prefix" --enable-static --enable-pic --disable-cli --bit-depth=8 --chroma-format=420
-  make -j"$jobs" install-lib-static
-}
-
 ffmpeg_decoders=(
   # Video
   h264 hevc vp8 vp9 libvpx_vp8 libvpx_vp9 libdav1d prores prores_raw mpeg4 mpeg2video mpeg1video h263 h263p
@@ -166,15 +152,15 @@ ffmpeg_demuxers=(
   image_png_pipe image_ppm_pipe image_psd_pipe image_qoi_pipe image_sgi_pipe image_tiff_pipe image_webp_pipe
 )
 
-# What exports are written with. meshframe writes PNG and GIF itself.
+# What exports are written with. meshframe writes H.264, PNG and GIF itself.
 ffmpeg_encoders=(
-  h264_videotoolbox hevc_videotoolbox mpeg4 prores_videotoolbox prores_ks libvpx_vp9
+  hevc_videotoolbox prores_videotoolbox prores_ks libvpx_vp9
   aac aac_at libopus pcm_s24le
 )
 ffmpeg_muxers=(mp4 mov webm)
 
 build_ffmpeg() {
-  local decoders demuxers encoders muxers known name extra=()
+  local decoders demuxers encoders muxers known name
   # configure only warns about a name it does not know.
   known=" $(./configure --list-decoders | tr -s '[:space:]' ' ') $(./configure --list-demuxers | tr -s '[:space:]' ' ') "
   for name in "${ffmpeg_decoders[@]}" "${ffmpeg_demuxers[@]}"; do
@@ -188,13 +174,12 @@ build_ffmpeg() {
   demuxers="$(IFS=,; echo "${ffmpeg_demuxers[*]}")"
   encoders="$(IFS=,; echo "${ffmpeg_encoders[*]}")"
   muxers="$(IFS=,; echo "${ffmpeg_muxers[*]}")"
-  if (( gpl )); then extra=(--enable-gpl --enable-libx264 --enable-encoder=libx264); fi
   ./configure --prefix="$prefix" --cc="$CC" --pkg-config-flags=--static --enable-static --disable-shared --enable-pic \
     --disable-autodetect --disable-programs --disable-doc --disable-avdevice --disable-network --disable-debug \
     --enable-zlib --enable-videotoolbox --enable-audiotoolbox --enable-libdav1d --enable-libvpx --enable-libopus \
     --disable-everything --enable-protocol=file --enable-decoder="$decoders" --enable-demuxer="$demuxers" \
     --enable-parsers --enable-muxer="$muxers" --enable-encoder="$encoders" \
-    --enable-filter=abuffer,abuffersink,aresample,aformat,arnndn ${extra[@]+"${extra[@]}"}
+    --enable-filter=abuffer,abuffersink,aresample,aformat,arnndn
   make -j"$jobs" install
 }
 
@@ -210,7 +195,7 @@ plan() {
   key="$(
     { echo "$work ${!sum} $MACOSX_DEPLOYMENT_TARGET $compiler ${uses[*]-}"
       declare -f "build_$name"
-      if [[ "$name" == ffmpeg ]]; then echo "$gpl ${ffmpeg_decoders[*]} ${ffmpeg_demuxers[*]} ${ffmpeg_encoders[*]} ${ffmpeg_muxers[*]}"; fi
+      if [[ "$name" == ffmpeg ]]; then echo "${ffmpeg_decoders[*]} ${ffmpeg_demuxers[*]} ${ffmpeg_encoders[*]} ${ffmpeg_muxers[*]}"; fi
     } | shasum -a 256 | cut -c1-12
   )"
   eval "dir_$name=\$work/deps/$name-$key"
@@ -250,12 +235,7 @@ plan freetype libpng brotli
 plan dav1d
 plan libvpx
 plan libopus
-if (( gpl )); then
-  plan x264
-  plan ffmpeg dav1d libvpx libopus x264
-else
-  plan ffmpeg dav1d libvpx libopus
-fi
+plan ffmpeg dav1d libvpx libopus
 
 # The system's zlib, which comes without a file for pkg-config.
 printf '%s\n' "Name: zlib" "Description: zlib" "Version: 1.2.12" "Libs: -lz" > "$work/pkgconfig/zlib.pc"
@@ -265,7 +245,7 @@ all=$jobs
 jobs=$(( all > 3 ? all / 3 : 1 ))
 ( build luajit; build brotli; build libpng; build freetype ) & first=$!
 ( build libvpx; build libopus ) & second=$!
-( build dav1d; if (( gpl )); then build x264; fi ) & third=$!
+build dav1d & third=$!
 failed=0
 for job in $first $second $third; do wait "$job" || failed=1; done
 (( failed == 0 )) || exit 1
@@ -288,7 +268,6 @@ for name in "${libraries[@]}"; do
 done
 
 libs='"dav1d", "vpx", "opus", "png16", "brotlidec", "z", "hvf"'
-if (( gpl )); then libs="\"x264\", $libs"; fi
 frameworks='"AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"'
 awk -v libs="$libs" -v frameworks="$frameworks" '
   /^ *macos: Link/ { mac = 1 }
@@ -331,14 +310,8 @@ license() {
   cat "$root/LICENSE"
   printf '\n%s\n\n' "$(printf '=%.0s' {1..80})"
   cat "$root/docs/third-party.md"
-  if (( gpl )); then
-    license ffmpeg LICENSE.md COPYING.GPLv2
-    license x264 AUTHORS
-    license freetype LICENSE.TXT
-  else
-    license ffmpeg LICENSE.md COPYING.LGPLv2.1
-    license freetype LICENSE.TXT docs/FTL.TXT
-  fi
+  license ffmpeg LICENSE.md COPYING.LGPLv2.1
+  license freetype LICENSE.TXT docs/FTL.TXT
   # Compiled from native/harfbuzz, so there is no download.
   printf '\n%s\n\nharfbuzz\nhttps://github.com/harfbuzz/harfbuzz\n\n' "$(printf '=%.0s' {1..80})"
   cat "$root/native/harfbuzz/COPYING"

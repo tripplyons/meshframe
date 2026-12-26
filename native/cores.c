@@ -1,0 +1,192 @@
+// Threads for src/h264, which share the memory of its frames. Blood's own tasks may not touch memory that
+// others write. Only the threads and what they do next are here; the work itself is in src/h264/rows.blood.
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
+#ifdef __aarch64__
+#define PAUSE() __asm__ volatile("isb")
+#else
+#define PAUSE() __asm__ volatile("pause")
+#endif
+
+// In src/h264/rows.blood: does one piece of the job at an address. Returns 0 when it is done, and else
+// goes on where it stopped when called again, after what it gave to `mf_cores_park` has come true.
+uint64_t mf_h264_work(uint64_t job, uint64_t index);
+
+enum { JOBS = 256, THREADS = 256, PARKED = 192 };
+
+typedef struct {
+    uint64_t at, count, next, left;
+} Job;
+
+typedef struct {
+    Job *job;
+    uint64_t index, age, at;
+    int64_t need;
+} Piece;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t more, done;
+    Job jobs[2][JOBS]; // Rings of jobs, the urgent ones first.
+    uint64_t first[2], end[2], taken;
+    Piece parked[PARKED + THREADS]; // Pieces that wait for others, the oldest first.
+    int waiting, threads, stop;
+    pthread_t thread[THREADS];
+} Cores;
+
+static _Thread_local uint64_t park_at;
+static _Thread_local int64_t park_need;
+
+static int64_t count_at(uint64_t at) { return atomic_load_explicit((_Atomic int64_t *)(uintptr_t)at, memory_order_acquire); }
+
+// Finds what to do next: an urgent piece, the oldest one that can go on, or the next new one.
+static int choose(Cores *c, Piece *out) {
+    for (int k = 0; k < 2; ++k) {
+        if (k == 1) {
+            for (int i = 0; i < c->waiting; ++i) {
+                if (count_at(c->parked[i].at) < c->parked[i].need) continue;
+                *out = c->parked[i];
+                memmove(&c->parked[i], &c->parked[i + 1], (size_t)(--c->waiting - i) * sizeof(Piece));
+                return 1;
+            }
+            if (c->waiting >= PARKED) return 0;
+        }
+        for (uint64_t i = c->first[k]; i < c->end[k]; ++i) {
+            Job *j = &c->jobs[k][i % JOBS];
+            if (j->next == j->count) continue;
+            *out = (Piece){j, j->next++, c->taken++, 0, 0};
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void *serve(void *context) {
+    Cores *c = context;
+    int idle = 0;
+    pthread_mutex_lock(&c->lock);
+    for (;;) {
+        Piece p;
+        if (!choose(c, &p)) {
+            if (c->stop) break;
+            if (!c->waiting) {
+                pthread_cond_wait(&c->more, &c->lock);
+                continue;
+            }
+            // Others are at work on what the parked pieces need.
+            pthread_mutex_unlock(&c->lock);
+            if (++idle < 64) {
+                for (int i = 0; i < 64; ++i) PAUSE();
+            } else usleep(50);
+            pthread_mutex_lock(&c->lock);
+            continue;
+        }
+        idle = 0;
+        pthread_mutex_unlock(&c->lock);
+        uint64_t more = mf_h264_work(p.job->at, p.index);
+        pthread_mutex_lock(&c->lock);
+        if (more) {
+            p.at = park_at;
+            p.need = park_need;
+            int i = c->waiting++;
+            for (; i > 0 && c->parked[i - 1].age > p.age; --i) c->parked[i] = c->parked[i - 1];
+            c->parked[i] = p;
+        } else if (--p.job->left == 0) {
+            for (int k = 0; k < 2; ++k)
+                while (c->first[k] < c->end[k] && !c->jobs[k][c->first[k] % JOBS].left) ++c->first[k];
+            pthread_cond_broadcast(&c->done);
+        }
+    }
+    pthread_mutex_unlock(&c->lock);
+    return NULL;
+}
+
+void mf_cores_close(uint64_t cores) {
+    Cores *c = (Cores *)(uintptr_t)cores;
+    pthread_mutex_lock(&c->lock);
+    c->stop = 1;
+    pthread_cond_broadcast(&c->more);
+    pthread_mutex_unlock(&c->lock);
+    for (int i = 0; i < c->threads; ++i) pthread_join(c->thread[i], NULL);
+    pthread_cond_destroy(&c->more);
+    pthread_cond_destroy(&c->done);
+    pthread_mutex_destroy(&c->lock);
+    free(c);
+}
+
+// Starts a thread for each core. Returns 0 when none can be had.
+uint64_t mf_cores_open(void) {
+    Cores *c = calloc(1, sizeof *c);
+    if (!c) return 0;
+    pthread_mutex_init(&c->lock, NULL);
+    pthread_cond_init(&c->more, NULL);
+    pthread_cond_init(&c->done, NULL);
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    if (n > THREADS) n = THREADS;
+    pthread_attr_t how;
+    pthread_attr_init(&how);
+    pthread_attr_setstacksize(&how, 1 << 20);
+#ifdef __APPLE__
+    pthread_attr_set_qos_class_np(&how, QOS_CLASS_USER_INITIATED, 0);
+#endif
+    while (c->threads < n && !pthread_create(&c->thread[c->threads], &how, serve, c)) ++c->threads;
+    pthread_attr_destroy(&how);
+    if (!c->threads) {
+        mf_cores_close((uint64_t)(uintptr_t)c);
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)c;
+}
+
+// Adds a job of `count` pieces. Returns its number.
+uint64_t mf_cores_queue(uint64_t cores, uint64_t at, uint64_t count, int64_t urgent) {
+    Cores *c = (Cores *)(uintptr_t)cores;
+    int k = urgent ? 0 : 1;
+    pthread_mutex_lock(&c->lock);
+    while (c->end[k] - c->first[k] == JOBS) pthread_cond_wait(&c->done, &c->lock);
+    uint64_t number = c->end[k]++;
+    c->jobs[k][number % JOBS] = (Job){at, count, 0, count};
+    pthread_cond_broadcast(&c->more);
+    pthread_mutex_unlock(&c->lock);
+    return number * 2 + (uint64_t)k;
+}
+
+// Waits until a job is done.
+void mf_cores_finish(uint64_t cores, uint64_t number) {
+    Cores *c = (Cores *)(uintptr_t)cores;
+    int k = number & 1;
+    number /= 2;
+    pthread_mutex_lock(&c->lock);
+    while (number >= c->first[k] && c->jobs[k][number % JOBS].left) pthread_cond_wait(&c->done, &c->lock);
+    pthread_mutex_unlock(&c->lock);
+}
+
+// Says how far something has come whose count is at `at`.
+void mf_cores_reach(uint64_t at, int64_t done) {
+    atomic_store_explicit((_Atomic int64_t *)(uintptr_t)at, done, memory_order_release);
+}
+
+// The count at `at`, after a moment for it to come to `need`.
+int64_t mf_cores_seen(uint64_t at, int64_t need) {
+    int64_t done;
+    for (int tries = 0; (done = count_at(at)) < need && tries < 100; ++tries) PAUSE();
+    return done;
+}
+
+// Says that the piece which this thread works on can go on when the count at `at` is `need`.
+void mf_cores_park(uint64_t at, int64_t need) {
+    park_at = at;
+    park_need = need;
+}
+
+void mf_cores_copy_in(uint64_t to, const uint8_t *from, uint64_t n) { memcpy((void *)(uintptr_t)to, from, n); }
+
+void mf_cores_copy_out(uint8_t *to, uint64_t from, uint64_t n) { memcpy(to, (const void *)(uintptr_t)from, n); }

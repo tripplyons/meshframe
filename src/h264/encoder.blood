@@ -1,0 +1,611 @@
+/// An H.264 encoder: High profile, 8-bit 4:2:0, at constant quality. It keeps every core busy:
+/// rows of macroblocks follow each other two apart, and a frame begins when the rows that it looks at in others
+/// are done. Written from the text of the standard.
+namespace mf.h264
+
+/// Bits put together one after the other.
+priv struct Bits { bytes: Vec<u8>, held: u32 = 0, count: u32 = 0 }
+
+@overflow(wrap)
+fn Bits.add(mut b: Bits, v: u32, n: u32) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        b.held = (b.held << 1) | ((v >> i) & 1)
+        b.count += 1
+        if b.count == 8 {
+            b.bytes.push(b.held.to_u8())
+            b.held = 0
+            b.count = 0
+        }
+    }
+}
+
+/// An Exp-Golomb number.
+@overflow(wrap)
+fn Bits.number(mut b: Bits, v: u32) {
+    let n: u32 = 0
+    while ((v + 1) >> (n + 1)) != 0 { n += 1 }
+    b.add(0, n)
+    b.add(v + 1, n + 1)
+}
+
+@overflow(wrap)
+fn Bits.signed(mut b: Bits, v: i32) { b.number((if v > 0 { v * 2 - 1 } else { -2 * v }).to_u32()) }
+
+/// Closes with a one and zeros up to a whole byte.
+fn Bits.close(mut b: Bits) {
+    b.add(1, 1)
+    while b.count != 0 { b.add(0, 1) }
+}
+
+/// Appends a unit to `out` after its length, with 3s in it so that no start code shows up inside.
+@overflow(wrap)
+priv fn wrap_unit(mut out: Vec<u8>, head: u8, body: Vec<u8>) {
+    let at = out.len()
+    out.reserve(body.len() + body.len() / 64 + 16)
+    for _ in 0..4 { out.push(0u8) }
+    out.push(head)
+    let zeros: u64 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        // Most rows of 16 have no zero at all.
+        if zeros == 0 && i + 16 <= body.len() && !std.simd.boolx16.any(std.simd.u8x16.load_slice(body, i) == std.simd.u8x16.splat(0)) {
+            i += 16
+            continue
+        }
+        let v = body[i]
+        if zeros >= 2 && v <= 3 {
+            out.push_bytes(body[from..i])
+            out.push(3u8)
+            from = i
+            zeros = 0
+        }
+        zeros = if v == 0 { zeros + 1 } else { 0 }
+        i += 1
+    }
+    out.push_bytes(body[from..])
+    let n = out.len() - at - 4
+    for k in 0u64..4u64 { out[at + k] = ((n >> (24 - k * 8)) & 255).to_u8() }
+}
+
+/// The most macroblocks in a second and in a frame, and frames of the size kept, by level.
+priv const LEVELS_OF: [(u32, u64, u64); 19] = [
+    (10, 1485, 99), (11, 3000, 396), (12, 6000, 396), (13, 11880, 396), (20, 11880, 396), (21, 19800, 792), (22, 20250, 1620)
+    (30, 40500, 1620), (31, 108000, 3600), (32, 216000, 5120), (40, 245760, 8192), (42, 522240, 8704), (50, 589824, 22080)
+    (51, 983040, 36864), (52, 2073600, 36864), (60, 4177920, 139264), (61, 8355840, 139264), (62, 16711680, 139264), (62, 0xffffffff, 0xffffffff),
+]
+
+/// The longest side that a picture may have.
+pub const LONGEST: i64 = 16384
+
+/// The most frames between two others in a row.
+priv const MOST_BETWEEN: i64 = 3
+/// How many frames can be on the way: those that others are predicted from, and the rest.
+priv const ANCHORS: u64 = 6
+priv const REST: u64 = 10
+/// How many trials are made at once.
+priv const TRIALS: u64 = 9
+
+/// Codes pictures as H.264. Pictures go in one after the other; frames come out some pictures later, in
+/// the order that a player needs them.
+pub struct Encoder {
+    /// Size of the pictures.
+    w: i64
+    h: i64
+    crf: i32
+    /// How much coarser frames are at this rate, before what others depend on is made finer.
+    base: f64
+    /// Frames from one that stands alone to the next.
+    every: i64
+    /// The memory that everything is in, and the threads.
+    memory: u64
+    cores: u64
+    /// What the threads see of each frame on the way and of each picture that is kept.
+    frames: Vec<Frame>
+    seen: Vec<Seen>
+    /// The number of each picture's job, and the sums of its costs once they are known.
+    looks: Vec<u64>
+    trials: u64
+    /// How much depends on each macroblock, for two pictures.
+    later: u64
+    other: u64
+    /// How many pictures to look ahead.
+    ahead: i64
+    /// How many pictures came, how many of them have a frame, and the last with one that stands alone.
+    came: i64
+    coded: i64
+    key: i64
+    flights: Vec<Flight>
+    /// The place of the last frame that others are predicted from, and those used last.
+    anchor: u64
+    anchor_before: u64
+    rest: u64
+    /// The picture of that last frame.
+    last: i64
+    /// Frames since the last that stands alone which others are predicted from, and all such ones so far.
+    number: u32
+    keys: u32
+    head: Vec<u8>
+    /// Return what was made of each frame too, to compare with a player.
+    pub check: bool
+}
+
+/// A frame that the threads work on.
+priv struct Flight {
+    /// The picture, counted from the first.
+    show: i64
+    place: u64
+    /// Places that it is predicted from.
+    past: u64
+    next: u64
+    job: u64
+    kind: u8
+    qp: i32
+    /// What its header says.
+    number: u32
+    order: u32
+    keys: u32
+}
+
+/// A frame as it goes into a file.
+pub struct Packet {
+    /// Units, each after its length in 4 bytes.
+    pub bytes: Vec<u8>
+    /// Decoding can begin here.
+    pub key: bool
+    /// Which picture this is, counted from the first. Frames come in the order to decode them, in which none
+    /// is more than one place later than in the order to show them.
+    pub show: i64
+    /// With `Encoder.check`: what a player shows, as Y, U and V planes. Frames that nothing is predicted from
+    /// miss the filter for the seams between blocks, which only a player applies.
+    pub shown: Vec<u8>
+}
+
+priv fn sequence(w: i64, h: i64, across: i64, down: i64, level: u32, rate: (u32, u32)) -> Vec<u8> {
+    let b = Bits { bytes: [] }
+    b.add(100, 8)
+    b.add(0, 8)
+    b.add(level, 8)
+    b.number(0)
+    b.number(1)
+    b.number(0)
+    b.number(0)
+    b.add(0, 2)
+    // Frame numbers of 8 bits, places in the order to show of 16, and two frames to keep.
+    b.number(4)
+    b.number(0)
+    b.number(12)
+    b.number(2)
+    b.add(0, 1)
+    b.number((across - 1).to_u32())
+    b.number((down - 1).to_u32())
+    b.add(3, 2)
+    let right = (across * 16 - w) / 2
+    let below = (down * 16 - h) / 2
+    if right > 0 || below > 0 {
+        b.add(1, 1)
+        b.number(0)
+        b.number(right.to_u32())
+        b.number(0)
+        b.number(below.to_u32())
+    } else { b.add(0, 1) }
+    // Colors as in BT.709, the timing, and that a frame waits for one other at most.
+    b.add(1, 1)
+    b.add(0, 2)
+    b.add(1, 1)
+    b.add(5, 3)
+    b.add(0, 1)
+    b.add(1, 1)
+    for _ in 0..3 { b.add(1, 8) }
+    b.add(0, 1)
+    b.add(1, 1)
+    b.add(rate.1, 32)
+    b.add(rate.0 * 2, 32)
+    b.add(1, 1)
+    b.add(0, 3)
+    b.add(1, 1)
+    b.add(1, 1)
+    b.number(0)
+    b.number(0)
+    b.number(16)
+    b.number(16)
+    b.number(1)
+    b.number(2)
+    b.close()
+    b.bytes
+}
+
+priv fn picture() -> Vec<u8> {
+    let b = Bits { bytes: [] }
+    b.number(0)
+    b.number(0)
+    b.add(1, 1)
+    b.add(0, 1)
+    b.number(0)
+    b.number(0)
+    b.number(0)
+    b.add(0, 3)
+    b.number(0)
+    b.number(0)
+    b.number(0)
+    b.add(4, 3)
+    // With the 8x8 transform.
+    b.add(1, 1)
+    b.add(0, 1)
+    b.number(0)
+    b.close()
+    b.bytes
+}
+
+/// Whether pictures of this size can be coded.
+pub fn fits(w: i64, h: i64) -> bool { w >= 2 && h >= 2 && w <= LONGEST && h <= LONGEST && w % 2 == 0 && h % 2 == 0 }
+
+/// `rate` is the number of frames in a second as a fraction. `crf` is from 0, the best, to 51. Returns nothing
+/// when there is no memory for pictures of this size.
+@overflow(wrap)
+pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder> needs { Cores } requires fits(w, h) {
+    let across = (w + 15) / 16
+    let down = (h + 15) / 16
+    let rows = down.to_u64()
+    let count = across.to_u64() * rows
+    let fps = std.num.clamp(rate.0.to_f64() / std.num.max(rate.1, 1u32).to_f64(), 1.0, 1000.0)
+    let level: u32 = 62
+    let reach: i32 = 500
+    for l in LEVELS_OF {
+        // Neither side may be longer than the square root of 8 times the most macroblocks.
+        if count.to_f64() * fps <= l.1.to_f64() && count <= l.2 && (across * across).to_u64() <= l.2 * 8 && (down * down).to_u64() <= l.2 * 8 {
+            level = l.0
+            reach = if l.0 <= 10 { 60 } else if l.0 <= 20 { 124 } else if l.0 <= 30 { 250 } else { 500 }
+            break
+        }
+    }
+    let lag = most(least(down.to_i32() * 4, reach), 64)
+    // Fewer for large pictures, whose memory would be too much.
+    let ahead = std.num.clamp((160000 / count).to_i64(), 4, 16)
+    let pictures = (ahead + MOST_BETWEEN + 1).to_u64() + 12
+    let edge = EDGE.to_u64()
+    let stride = (across.to_u64() * 16 + edge * 2 + 63) / 64 * 64
+    let high = rows * 16 + edge * 2
+    let plane = stride * high
+    let half = plane / 4
+    let inside = edge * stride + edge
+    let small = edge / 2 * (stride / 2) + edge / 2
+    let rim = RIM.to_u64()
+    let narrow = across.to_u64() * 8 + rim * 2
+    let little = narrow * (rows * 8 + rim * 2)
+    let places = ANCHORS + REST
+
+    // All memory, piece by piece from its start, which is where it is counted from first.
+    let at = Room { next: 0 }
+    let tables = at.take(TABLES)
+    let trials = at.take(TRIALS * (512 + rows * 4))
+    let later = at.take(count * 4)
+    let other = at.take(count * 4)
+    let kept = at.take(pictures * (align(plane + 64) + align(half * 2 + 64) + align(little + 64) + align(count * 10) + align(rows * 8) + 512))
+    let own = align(count * RECORD) + align(count * LEVELS * 2) + align(count) + align(rows * SCRATCH) + align(rows * 128) + 1024 + align(count * 1536 + 8192) + align(half * 2 + 64)
+    let anchors = at.take(ANCHORS * (own + align(plane * 4 + 64)))
+    let rest = at.take(REST * (own + align(plane + 64)))
+    let memory = Cores.calloc(1, at.next + 256)
+    if memory == 0 { return .None }
+    let cores = Cores.open()
+    if cores == 0 {
+        Cores.free(memory)
+        return .None
+    }
+    let base = align(memory + 1)
+    Cores.tables(base + tables)
+
+    let seen = Vec.with_capacity<Seen>(pictures)
+    let p = Room { next: base + kept }
+    for _ in 0..pictures {
+        let y = p.take(plane + 64) + inside
+        let u = p.take(half * 2 + 64) + small
+        let few = p.take(little + 64) + rim * narrow + rim
+        let costs = p.take(count * 10)
+        let sums = p.take(rows * 8)
+        let _ = p.take(512)
+        seen.push(Seen {
+            source: Planes { y, right: y, below: y, both: y, u, v: u + half }, across, down, stride, small: few, narrow, before: 0
+            alone: costs, from: costs + count * 2, moves: costs + count * 4, detail: costs + count * 8, sums
+        })
+    }
+    let frames = Vec.with_capacity<Frame>(places)
+    for i in 0..places {
+        let p = Room { next: if i < ANCHORS { base + anchors + i * (own + align(plane * 4 + 64)) } else { base + rest + (i - ANCHORS) * (own + align(plane + 64)) } }
+        let records = p.take(count * RECORD)
+        let levels = p.take(count * LEVELS * 2)
+        let wanted = p.take(count)
+        let scratch = p.take(rows * SCRATCH)
+        let done = p.take(rows * 128)
+        let marks = p.take(1024)
+        let stream = p.take(count * 1536 + 8192)
+        let u = p.take(half * 2 + 64) + small
+        let y = p.take(plane + 64) + inside
+        // Only the first places have what lies between pixels.
+        let made = Planes { y, right: y + plane, below: y + plane * 2, both: y + plane * 3, u, v: u + half }
+        frames.push(Frame {
+            across, down, stride, source: made, made, past: made, next: made, records, levels, next_records: records
+            moves: 0, since: 1, until: 1, wanted, tables: base + tables, scratch, kind: ALONE, qp: 26, reach, lag
+            ready: marks, settled: marks + 128, smoothed: marks + 256, done, past_ready: marks, next_ready: marks, stream, size: marks + 384
+        })
+    }
+
+    let one = Vec.with_capacity<u8>(128)
+    let two = Vec.with_capacity<u8>(64)
+    wrap_unit(mut one, 0x67, sequence(w, h, across, down, level, rate))
+    wrap_unit(mut two, 0x68, picture())
+    // The two units in the form that MP4 files begin with.
+    let head: Vec<u8> = [1u8, 100u8, 0u8, level.to_u8(), 0xffu8, 0xe1u8]
+    head.push_bytes(one[2..])
+    head.push(1u8)
+    head.push_bytes(two[2..])
+    head.append_copy([0xfdu8, 0xf8u8, 0xf8u8, 0u8])
+    .Some(Encoder {
+        w, h, crf: crf.to_i32(), base: 4.4 + 2.4 * std.f64.log2(fps * 0.04), every: std.num.max(1, (fps * 2.0).to_i64()), memory, cores
+        frames, seen, looks: Vec.filled(pictures, 0u64), trials: base + trials, later: base + later, other: base + other, ahead
+        came: 0, coded: 0, key: 0, flights: [], anchor: 0, anchor_before: 0, rest: 0, last: 0, number: 0, keys: 0, head, check: false
+    })
+}
+
+/// Hands out memory from one end.
+priv struct Room { next: u64 }
+
+@overflow(wrap)
+priv fn Room.take(mut r: Room, n: u64) -> u64 {
+    let at = r.next
+    r.next += align(n)
+    at
+}
+
+@overflow(wrap)
+priv fn align(n: u64) -> u64 { (n + 127) / 128 * 128 }
+
+/// What a player must know before the first frame, as MP4 files hold it (avcC).
+pub fn Encoder.head(e: Encoder) -> [u8] { e.head }
+
+/// Stops the threads and gives the memory back.
+pub fn Encoder.close(move e: Encoder) needs { Cores } {
+    for f in e.flights { Cores.finish(e.cores, f.job) }
+    for l in e.looks { Cores.finish(e.cores, l) }
+    Cores.close(e.cores)
+    Cores.free(e.memory)
+}
+
+/// Takes the next picture, given as its Y, U and V planes one after the other. Returns the frames that are
+/// done, which are of pictures from some time ago.
+@overflow(wrap)
+pub fn Encoder.add(mut e: Encoder, yuv: [u8]) -> Vec<Packet> needs { Cores } requires yuv.len() >= (e.w * e.h * 3 / 2).to_u64() {
+    let out: Vec<Packet> = []
+    // Its place must no longer be read.
+    while e.came - e.oldest() >= e.seen.len().to_i64() { e.land(mut out) }
+    let i = e.came.to_u64() % e.seen.len()
+    let s = e.seen[i]
+    s.before = if e.came > 0 { e.seen[(e.came - 1).to_u64() % e.seen.len()].small } else { 0 }
+    Cores.bring(s, yuv, e.w.to_u64(), e.h.to_u64())
+    e.seen[i] = s
+    let down = s.down.to_u64()
+    let job = s.sums + align(down * 8)
+    Cores.plan_look(job, s)
+    e.looks[i] = Cores.queue(e.cores, job, down, 1)
+    e.came += 1
+    while e.came - e.coded > e.ahead + MOST_BETWEEN { e.launch(mut out) }
+    out
+}
+
+/// Returns the frames of all pictures that are left.
+pub fn Encoder.finish(mut e: Encoder) -> Vec<Packet> needs { Cores } {
+    let out: Vec<Packet> = []
+    while e.coded < e.came { e.launch(mut out) }
+    while e.flights.len() > 0 { e.land(mut out) }
+    out
+}
+
+/// The first picture that is still read: one before the next to be coded, or one of a frame on the way.
+@overflow(wrap)
+priv fn Encoder.oldest(e: Encoder) -> i64 {
+    let o = e.coded - 1
+    for f in e.flights { o = std.num.min(o, f.show) }
+    o
+}
+
+@inline(always)
+priv fn Encoder.see(e: Encoder, t: i64) -> Seen { e.seen[t.to_u64() % e.seen.len()] }
+
+/// What a picture costs alone and from the one before, in every other row of macroblocks.
+@overflow(wrap)
+priv fn Encoder.costs(e: Encoder, t: i64) -> (u64, u64) needs { Cores } {
+    Cores.finish(e.cores, e.looks[t.to_u64() % e.seen.len()])
+    let s = e.see(t)
+    let rows = (s.down.to_u64() + 1) / 2
+    (Cores.sum(s.sums, rows, 16), Cores.sum(s.sums + 4, rows, 16))
+}
+
+/// Whether a picture must stand alone when the last that does is `key`: after some time, or when little is
+/// left of the one before.
+@overflow(wrap)
+priv fn Encoder.stands_alone(e: Encoder, t: i64, key: i64) -> bool needs { Cores } {
+    if t == 0 || t - key >= e.every { return true }
+    let (alone, from) = e.costs(t)
+    let s = e.see(t)
+    // Little detail is no sign of a cut, nor is noise, which differs from the picture before every time.
+    if alone <= (s.across * ((s.down + 1) / 2)).to_u64() * 24 { return false }
+    let (alone_before, from_before) = e.costs(t - 1)
+    let part = from.to_f64() / alone.to_f64()
+    part >= 0.92 - 0.25 * (t - key).to_f64() / e.every.to_f64() && (t - 1 == key || part >= 1.25 * from_before.to_f64() / alone_before.to_f64())
+}
+
+/// Begins the next frame that others are predicted from, and those between it and the last one.
+@overflow(wrap)
+priv fn Encoder.launch(mut e: Encoder, mut out: Vec<Packet>) needs { Cores } {
+    let t = e.coded
+    if e.stands_alone(t, e.key) {
+        e.key = t
+        e.number = 0
+        e.keys += 1
+        e.send(t, ALONE, t, mut out)
+        e.coded += 1
+        return
+    }
+    let most_: i64 = 1
+    while most_ <= MOST_BETWEEN && t + most_ < e.came && !e.stands_alone(t + most_, e.key) { most_ += 1 }
+    let n = e.run(t, most_)
+    let last = t + n - 1
+    e.send(last, AFTER, t - 1, mut out)
+    for k in t..last { e.send(k, BETWEEN, t - 1, mut out) }
+    e.coded += n
+}
+
+/// How many of the next pictures, `most_` at most, go into one run that ends with a frame predicted from the
+/// one before it: as many as make a picture cost least.
+@overflow(wrap)
+priv fn Encoder.run(e: Encoder, t: i64, most_: i64) -> i64 needs { Cores } {
+    if most_ == 1 { return 1 }
+    let jobs: Vec<u64> = []
+    for n in 2..=most_ {
+        jobs.push(e.attempt_at(jobs.len(), t + n - 1, n, 0))
+        for k in 1..n { jobs.push(e.attempt_at(jobs.len(), t + k - 1, k, n - k)) }
+    }
+    for j in jobs { Cores.finish(e.cores, j) }
+    let best = e.costs(t).1 * 60
+    let run: i64 = 1
+    let i: u64 = 0
+    for n in 2..=most_ {
+        // Frames between others are made coarser, so they cost less than it seems.
+        let sum = e.attempted(i) * 5
+        i += 1
+        for _ in 1..n {
+            sum += e.attempted(i) * 4
+            i += 1
+        }
+        let each = sum * 12 / n.to_u64()
+        if each < best {
+            best = each
+            run = n
+        }
+    }
+    run
+}
+
+/// Begins to find out what picture `t` costs from `since` pictures before, and `until` after if not 0.
+@overflow(wrap)
+priv fn Encoder.attempt_at(e: Encoder, i: u64, t: i64, since: i64, until: i64) -> u64 needs { Cores } {
+    let s = e.see(t)
+    let at = e.trials + i * align(512 + s.down.to_u64() * 4)
+    Cores.plan_attempt(at, Trial {
+        across: s.across, down: s.down, narrow: s.narrow, small: s.small, past: e.see(t - since).small, next: if until > 0 { e.see(t + until).small } else { 0 }
+        moves: s.moves, since: since.to_i32(), until: until.to_i32(), alone: s.alone, sums: at + 512
+    })
+    Cores.queue(e.cores, at, (s.down.to_u64() + 1) / 2, 1)
+}
+
+@overflow(wrap)
+priv fn Encoder.attempted(e: Encoder, i: u64) -> u64 needs { Cores } {
+    let down = e.seen[0].down.to_u64()
+    Cores.sum(e.trials + i * align(512 + down * 4) + 512, (down + 1) / 2, 4)
+}
+
+/// Hands the frame of picture `t` to the threads. `past` is the picture that it is predicted from.
+@overflow(wrap)
+priv fn Encoder.send(mut e: Encoder, t: i64, kind: u8, past: i64, mut out: Vec<Packet>) needs { Cores } {
+    let place = if kind == BETWEEN { ANCHORS + (e.rest + 1) % REST } else { (e.anchor + 1) % ANCHORS }
+    while std.Vec.any(e.flights, { f => f.place == place || f.past == place || f.next == place }) { e.land(mut out) }
+    let s = e.see(t)
+    let f = e.frames[place]
+    f.source = s.source
+    f.moves = s.moves
+    f.kind = kind
+    let base = e.crf.to_f64() + e.base + (if kind == ALONE { -3.0 } else if kind == BETWEEN { 1.3 } else { 0.0 })
+    f.qp = within(base.round().to_i64().to_i32(), 0, 51)
+    let before = if kind == BETWEEN { e.anchor_before } else { e.anchor }
+    let past_frame = e.frames[before]
+    f.past = past_frame.made
+    f.past_ready = past_frame.ready
+    f.since = (t - past).to_i32()
+    let next = e.anchor
+    if kind == BETWEEN {
+        let n = e.frames[next]
+        f.next = n.made
+        f.next_ready = n.ready
+        f.next_records = n.records
+        f.until = (e.last - t).to_i32()
+    }
+    e.want(t, f, base)
+    let job = f.size + 128
+    Cores.plan_code(job, f)
+    e.frames[place] = f
+    e.flights.push(Flight { show: t, place, past: before, next, job: Cores.queue(e.cores, job, f.down.to_u64() + 1, 0), kind, qp: f.qp, number: e.number, order: ((t - e.key) * 2).to_u32() & 0xffff, keys: e.keys })
+    if kind == BETWEEN { e.rest = place - ANCHORS } else {
+        e.anchor_before = e.anchor
+        e.anchor = place
+        e.last = t
+        e.number += 1
+    }
+}
+
+/// What was made of a frame, as Y, U and V planes.
+@overflow(wrap)
+priv fn Encoder.shown(e: Encoder, f: Frame) -> Vec<u8> needs { Cores } {
+    let out = Vec.with_capacity<u8>((e.w * e.h * 3 / 2).to_u64())
+    for (from, half) in [(f.made.y, 1u64), (f.made.u, 2u64), (f.made.v, 2u64)] {
+        for y in 0..e.h.to_u64() / half {
+            let n = e.w.to_u64() / half
+            let line = Vec.zeroed_u8(n)
+            Cores.gather(mut line, from + y * (f.stride / half), n)
+            out.append_copy(line)
+        }
+    }
+    out
+}
+
+/// Sets the QP of each macroblock from what the pictures ahead make of it.
+priv fn Encoder.want(mut e: Encoder, t: i64, f: Frame, base: f64) needs { Cores } {
+    // Nothing depends on a frame between others.
+    if f.kind == BETWEEN {
+        Cores.want(f, e.see(t), 0, base)
+        return
+    }
+    Cores.forget(e.later, (f.across * f.down).to_u64())
+    let k = std.num.min(t + e.ahead, e.came - 1)
+    while k > t {
+        Cores.finish(e.cores, e.looks[k.to_u64() % e.seen.len()])
+        Cores.trace(e.see(k), e.later, e.other)
+        std.mem.swap(mut e.later, mut e.other)
+        k -= 1
+    }
+    Cores.want(f, e.see(t), e.later, base)
+}
+
+/// Waits for the first frame on the way and puts it into a packet.
+@overflow(wrap)
+priv fn Encoder.land(mut e: Encoder, mut out: Vec<Packet>) needs { Cores } {
+    let .Ok(g) = try e.flights.remove(0) else { return }
+    Cores.finish(e.cores, g.job)
+    let f = e.frames[g.place]
+    let b = Bits { bytes: [] }
+    b.number(0)
+    b.number(if g.kind == ALONE { 7 } else if g.kind == AFTER { 5 } else { 6 })
+    b.number(0)
+    b.add(g.number & 255, 8)
+    if g.kind == ALONE { b.number(g.keys & 1) }
+    b.add(g.order, 16)
+    if g.kind == ALONE { b.add(0, 2) } else {
+        // Vectors that nothing says follow from those around. As many frames as usual, in the usual order.
+        if g.kind == BETWEEN { b.add(8, 4) } else { b.add(0, 3) }
+        b.number(0)
+    }
+    b.signed(g.qp - 26)
+    b.number(0)
+    b.number(0)
+    b.number(0)
+    while b.count != 0 { b.add(1, 1) }
+    let n = Cores.count(f.size)
+    let start = b.bytes.len()
+    let body = Vec.filled(start + n, 0u8)
+    for i in 0..start { body[i] = b.bytes[i] }
+    Cores.gather(mut body[start..], f.stream + PAUSE, n)
+    let bytes = Vec.with_capacity<u8>(n + n / 64 + 64)
+    wrap_unit(mut bytes, if g.kind == ALONE { 0x65 } else if g.kind == AFTER { 0x61 } else { 0x01 }, body)
+    out.push(Packet { bytes, key: g.kind == ALONE, show: g.show, shown: if e.check { e.shown(f) } else { [] } })
+}

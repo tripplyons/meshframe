@@ -1,0 +1,297 @@
+/// Looking ahead at pictures of half the size: how much each part changes, how it moves, and how much of
+/// what comes later depends on it, which says where bits do the most good.
+namespace mf.h264
+
+/// Room around the small pictures.
+priv const RIM: i64 = 16
+
+/// What the search on small pictures finds for each macroblock: the cost of coding it alone and from the
+/// picture before, 2 bytes each, its vector in half pixels of the small picture, and how much its detail
+/// changes the QP, in 256ths.
+@repr(C) @derive(Copy)
+priv struct Seen {
+    source: Planes
+    /// Its size in macroblocks, and the rows of its pixels.
+    across: i64
+    down: i64
+    stride: u64
+    /// The small picture, and how far apart its rows are.
+    small: u64
+    narrow: u64
+    /// The small picture before, or 0.
+    before: u64
+    alone: u64
+    from: u64
+    moves: u64
+    detail: u64
+    /// Sums of both costs for each row, 4 bytes each.
+    sums: u64
+}
+
+/// Compares what a run of pictures would cost with frames predicted from both sides and without.
+@repr(C) @derive(Copy)
+priv struct Trial {
+    across: i64
+    down: i64
+    narrow: u64
+    /// The picture, and those it is predicted from; the second is 0 when there is only one.
+    small: u64
+    past: u64
+    next: u64
+    /// Vectors of the picture and how many pictures they are to be stretched over, both ways.
+    moves: u64
+    since: i32
+    until: i32
+    alone: u64
+    sums: u64
+}
+
+/// Copies a plane into the source, and repeats its last pixels past the edges.
+@overflow(wrap)
+priv fn bring(to: u64, stride: u64, yuv: [u8], from: u64, w: u64, h: u64, rows: u64, full: u64) needs { std.Unsafe, Cores } {
+    for y in 0..rows {
+        let line = from + std.num.min(y, h - 1) * w
+        let at = to + y * stride
+        Cores.copy(at, yuv[line..line + w], w)
+        let last = yuv[line + w - 1]
+        for x in w..full { put(at + x, last) }
+    }
+}
+
+/// Makes the small picture, each pixel the mean of four, with a rim.
+@overflow(wrap)
+priv fn shrink(s: Seen) needs { std.Unsafe } {
+    let w = s.across.to_u64() * 8
+    let h = s.down.to_u64() * 8
+    let rim = RIM.to_u64()
+    for y in 0..h {
+        let a = s.source.y + y * 2 * s.stride
+        let to = s.small + y * s.narrow
+        let x: u64 = 0
+        while x < w {
+            let p = get<[u8; 32]>(a + x * 2)
+            let q = get<[u8; 32]>(a + s.stride + x * 2)
+            let o: [u8; 16] = [0u8; 16]
+            for i in 0u64..16u64 { o[i] = ((p[i * 2].to_u16() + p[i * 2 + 1].to_u16() + q[i * 2].to_u16() + q[i * 2 + 1].to_u16() + 2) >> 2).to_u8() }
+            put(to + x, o)
+            x += 16
+        }
+        put(to - rim, std.simd.u8x16.splat(get<u8>(to)))
+        put(to + w, std.simd.u8x16.splat(get<u8>(to + w - 1)))
+    }
+    for i in 1u64..=rim {
+        repeat_row(s.small, s.narrow, w, rim, 0, 0 - i.to_i64())
+        repeat_row(s.small, s.narrow, w, rim, h.to_i64() - 1, (h + i).to_i64() - 1)
+    }
+}
+
+/// How much finer or coarser a macroblock should be for its detail, in 256ths of a QP: errors hide where
+/// there is much of it.
+@overflow(wrap)
+priv fn detail(at: u64, stride: u64) -> i16 needs { std.Unsafe } {
+    let sum = std.simd.u32x4.splat(0)
+    let squares = std.simd.u32x4.splat(0)
+    let one = std.simd.u8x16.splat(1)
+    for y in 0u64..16u64 {
+        let v = get<simd<u8, 16>>(at + y * stride)
+        sum = std.simd.u8x16.udot(sum, v, one)
+        squares = std.simd.u8x16.udot(squares, v, v)
+    }
+    let s = std.simd.u32x4.reduce_add(sum).to_u64()
+    let energy = std.simd.u32x4.reduce_add(squares).to_u64() - s * s / 256
+    ((std.f64.log2(energy.to_f64() + 128.0) - 14.4) * 256.0).to_i64().to_i16()
+}
+
+/// The cost of 8x8 small pixels predicted from their neighbors: the best of the mean, up and across.
+@overflow(wrap)
+priv fn cost_alone(at: u64, stride: u64) -> i32 needs { std.Unsafe } {
+    let up = get<[u8; 8]>(at - stride)
+    let t: i32 = 8
+    for i in 0u64..8u64 { t += up[i].to_i32() + u8_at(at + stride * i - 1) }
+    let flat = satd8_near(at, stride, std.simd.i16x8.splat((t >> 4).to_i16()), false)
+    let above = satd8_near(at, stride, wide8(at - stride), false)
+    let side = satd8_near(at, stride, std.simd.i16x8.splat(0), true)
+    least(flat, least(above, side))
+}
+
+/// Like `satd8`, against rows that are all `line`, or with `across` against the pixel left of each.
+@inline(always)
+@overflow(wrap)
+priv fn satd8_near(at: u64, stride: u64, line: simd<i16, 8>, across: bool) -> i32 needs { std.Unsafe } {
+    let r = Eight {
+        a: wide8(at), b: wide8(row(at, stride, 1)), c: wide8(row(at, stride, 2)), d: wide8(row(at, stride, 3))
+        e: wide8(row(at, stride, 4)), f: wide8(row(at, stride, 5)), g: wide8(row(at, stride, 6)), h: wide8(row(at, stride, 7))
+    }
+    let q = if across {
+        Eight {
+            a: before(at), b: before(row(at, stride, 1)), c: before(row(at, stride, 2)), d: before(row(at, stride, 3))
+            e: before(row(at, stride, 4)), f: before(row(at, stride, 5)), g: before(row(at, stride, 6)), h: before(row(at, stride, 7))
+        }
+    } else { Eight { a: line, b: line, c: line, d: line, e: line, f: line, g: line, h: line } }
+    satd_of(Eight { a: r.a - q.a, b: r.b - q.b, c: r.c - q.c, d: r.d - q.d, e: r.e - q.e, f: r.f - q.f, g: r.g - q.g, h: r.h - q.h })
+}
+
+/// The pixel left of an address, eight times.
+@inline(always)
+priv fn before(at: u64) -> simd<i16, 8> needs { std.Unsafe } { std.simd.i16x8.splat(get<u8>(at - 1).to_i16()) }
+
+/// Finds where 8x8 small pixels at x, y come from in another picture. Vectors are in half pixels.
+/// Returns the vector and its cost.
+@overflow(wrap)
+priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, starts: [i32]) -> (i32, i32) needs { std.Unsafe } {
+    let low_x = (0 - x - 12).to_i32()
+    let low_y = (0 - y - 12).to_i32()
+    let high_x = (w - x + 3).to_i32()
+    let high_y = (h - y + 3).to_i32()
+    let base = on(from, y * stride.to_i64() + x)
+    let bx: i32 = 0
+    let by: i32 = 0
+    let best = sad8(at, stride, base, stride)
+    for s in starts {
+        let dx = within(vx(s) >> 1, low_x, high_x)
+        let dy = within(vy(s) >> 1, low_y, high_y)
+        if dx == bx && dy == by { continue }
+        let c = sad8(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride) + 4
+        if c < best {
+            best = c
+            bx = dx
+            by = dy
+        }
+    }
+    if best > 64 {
+        for step in [2i32, 1i32] {
+            for _ in 0..(if step == 2 { 8u64 } else { 2u64 }) {
+                let cx = bx
+                let cy = by
+                for k in 0u64..4u64 {
+                    let dx = cx + CROSS_X[k] * step
+                    let dy = cy + CROSS_Y[k] * step
+                    if dx < low_x || dx > high_x || dy < low_y || dy > high_y { continue }
+                    let c = sad8(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride) + 4
+                    if c < best {
+                        best = c
+                        bx = dx
+                        by = dy
+                    }
+                }
+                if bx == cx && by == cy { break }
+            }
+        }
+    }
+    let mv = vector(bx * 2, by * 2)
+    let cost = satd8(at, stride, on(base, by.to_i64() * stride.to_i64() + bx.to_i64()), stride)
+    if cost > 24 {
+        // Half of a small pixel, by the mean of two.
+        let one = on(base, by.to_i64() * stride.to_i64() + bx.to_i64())
+        for k in 0u64..4u64 {
+            let two = on(one, CROSS_Y[k].to_i64() * stride.to_i64() + CROSS_X[k].to_i64())
+            let c = satd8_mean(at, stride, one, two, stride)
+            if c < cost {
+                cost = c
+                mv = vector(bx * 2 + CROSS_X[k], by * 2 + CROSS_Y[k])
+            }
+        }
+    }
+    (mv, cost)
+}
+
+/// A vector made longer or shorter.
+@inline(always)
+@overflow(wrap)
+priv fn stretch(mv: i32, by: i32, of: i32) -> i32 { if by == of { mv } else { vector(within(vx(mv) * by / of, -16000, 16000), within(vy(mv) * by / of, -8000, 8000)) } }
+
+/// Looks at one row of macroblocks of a new picture.
+@overflow(wrap)
+priv fn look(s: Seen, y: i64) needs { std.Unsafe } {
+    let w = s.across * 8
+    let h = s.down * 8
+    let alone: u32 = 0
+    let from: u32 = 0
+    let left: i32 = 0
+    for x in 0..s.across {
+        let i = (y * s.across + x).to_u64()
+        put(s.detail + i * 2, detail(s.source.y + (y.to_u64() * s.stride + x.to_u64()) * 16, s.stride))
+        let at = s.small + (y.to_u64() * s.narrow + x.to_u64()) * 8
+        let a = least(cost_alone(at, s.narrow) + 5, 65535)
+        let b = a
+        let mv: i32 = 0
+        if s.before != 0 {
+            let found = seek(at, s.before, s.narrow, x * 8, y * 8, w, h, [left, 0])
+            left = found.0
+            if found.1 + 4 < a {
+                b = found.1 + 4
+                mv = found.0
+            }
+        }
+        put(s.alone + i * 2, a.to_u16())
+        put(s.from + i * 2, b.to_u16())
+        put(s.moves + i * 4, mv)
+        alone += a.to_u32()
+        from += b.to_u32()
+    }
+    put(s.sums + y.to_u64() * 8, [alone, from])
+}
+
+/// Adds up what a picture costs in a trial, for every other row.
+@overflow(wrap)
+priv fn attempt(t: Trial, k: i64) needs { std.Unsafe } {
+    let y = k * 2
+    let w = t.across * 8
+    let h = t.down * 8
+    let sum: u32 = 0
+    let left: i32 = 0
+    let right: i32 = 0
+    for x in 0..t.across {
+        let i = (y * t.across + x).to_u64()
+        let at = t.small + (y.to_u64() * t.narrow + x.to_u64()) * 8
+        let mv = get<i32>(t.moves + i * 4)
+        let cost = get<u16>(t.alone + i * 2).to_i32()
+        let a = seek(at, t.past, t.narrow, x * 8, y * 8, w, h, [stretch(mv, t.since, 1), left])
+        left = a.0
+        cost = least(cost, a.1 + 4)
+        if t.next != 0 && cost > 24 {
+            let b = seek(at, t.next, t.narrow, x * 8, y * 8, w, h, [stretch(mv, 0 - t.until, 1), right])
+            right = b.0
+            cost = least(cost, b.1 + 4)
+            let one = on(t.past, (y * 8 + (vy(a.0) >> 1).to_i64()) * t.narrow.to_i64() + x * 8 + (vx(a.0) >> 1).to_i64())
+            let two = on(t.next, (y * 8 + (vy(b.0) >> 1).to_i64()) * t.narrow.to_i64() + x * 8 + (vx(b.0) >> 1).to_i64())
+            cost = least(cost, satd8_mean(at, t.narrow, one, two, t.narrow) + 8)
+        }
+        sum += cost.to_u32()
+    }
+    put(t.sums + k.to_u64() * 4, sum)
+}
+
+/// Passes on what a picture gives to those after it, back to the one before. `later` has how much of the
+/// future depends on each macroblock of this picture, and `out` gets that for the one before.
+@overflow(wrap)
+priv fn trace_back(s: Seen, later: u64, out: u64) needs { std.Unsafe } {
+    let count = (s.across * s.down).to_u64()
+    for i in 0..count { put(out + i * 4, 0.0f32) }
+    for y in 0..s.down {
+        for x in 0..s.across {
+            let i = (y * s.across + x).to_u64()
+            let alone = get<u16>(s.alone + i * 2).to_f32()
+            let from = get<u16>(s.from + i * 2).to_f32()
+            if from >= alone { continue }
+            let amount = (alone + get<f32>(later + i * 4)) * (alone - from) / alone
+            let mv = get<i32>(s.moves + i * 4)
+            // In 16ths of a macroblock, over the four that it touches.
+            let px = x * 16 + vx(mv).to_i64()
+            let py = y * 16 + vy(mv).to_i64()
+            let fx = (px & 15).to_f32() / 16.0
+            let fy = (py & 15).to_f32() / 16.0
+            let cx = px >> 4
+            let cy = py >> 4
+            for k in 0i64..4i64 {
+                let tx = cx + (k & 1)
+                let ty = cy + (k >> 1)
+                if tx < 0 || ty < 0 || tx >= s.across || ty >= s.down { continue }
+                let part = (if (k & 1) == 0 { 1.0 - fx } else { fx }) * (if k < 2 { 1.0 - fy } else { fy })
+                if part == 0.0 { continue }
+                let at = out + (ty * s.across + tx).to_u64() * 4
+                put(at, get<f32>(at) + amount * part)
+            }
+        }
+    }
+}

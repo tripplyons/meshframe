@@ -447,7 +447,10 @@ typedef struct {
     SwrContext *swr;
     AVAudioFifo *fifo;
     uint8_t *px; // the frame as the encoder wants its alpha
-    int alpha, opened;
+    int w, h, alpha, opened;
+    // What the encoder takes. There is no venc for H.264, whose packets come from src/h264.
+    enum AVPixelFormat pixels;
+    AVRational rate;
     int64_t audio_pts;
 } Encoder;
 
@@ -477,12 +480,8 @@ typedef struct {
     enum AVPixelFormat pixels;
 } VideoChoice;
 
-// In the order they are tried. The media engine is about twice as fast as x264, so it comes first.
+// In the order they are tried. H.264 is not among them: src/h264 makes that.
 static const VideoChoice video_choices[] = {
-    {"h264", "h264_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
-    {"h264", "libx264", OPAQUE, AV_PIX_FMT_YUV420P},
-    {"h264", "h264", OPAQUE, AV_PIX_FMT_YUV420P},
-    {"h264", "mpeg4", OPAQUE, AV_PIX_FMT_YUV420P},
     {"hevc", "hevc_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
     {"hevc", "libx265", OPAQUE, AV_PIX_FMT_YUV420P},
     // VideoToolbox takes HEVC's colors as premultiplied, and says so in the file.
@@ -509,14 +508,14 @@ static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, 
     c->colorspace = AVCOL_SPC_BT709;
     c->color_primaries = AVCOL_PRI_BT709;
     c->color_trc = AVCOL_TRC_BT709;
-    if (!strcmp(vc->name, "libx264") || !strcmp(vc->name, "libx265")) {
+    if (!strcmp(vc->name, "libx265")) {
         c->max_b_frames = 2;
         av_opt_set(c->priv_data, "preset", "medium", 0);
         av_opt_set_double(c->priv_data, "crf", crf, 0);
-        if (!strcmp(vc->name, "libx265")) av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
-    } else if (!strcmp(vc->name, "h264_videotoolbox") || !strcmp(vc->name, "hevc_videotoolbox")) {
+        av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
+    } else if (!strcmp(vc->name, "hevc_videotoolbox")) {
         // Its B-frames come out with DTS after PTS, which the mp4 muxer rejects. Constant quality
-        // 116 - 2 * crf matches x264's PSNR at CRF 18.
+        // 116 - 2 * crf is about what crf means for the others.
         c->max_b_frames = 0;
         c->flags |= AV_CODEC_FLAG_QSCALE;
         c->global_quality = av_clip(116 - 2 * crf, 1, 100) * FF_QP2LAMBDA;
@@ -530,7 +529,7 @@ static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, 
         else av_opt_set(c->priv_data, "vendor", "apl0", 0);
         c->gop_size = 1;
         c->max_b_frames = 0;
-    } else if (!strcmp(vc->name, "libvpx-vp9")) {
+    } else {
         c->bit_rate = 0;
         av_opt_set_int(c->priv_data, "crf", crf, 0);
         av_opt_set(c->priv_data, "deadline", "good", 0);
@@ -542,9 +541,6 @@ static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, 
         // An altered reference frame is hidden, and the alpha next to it would be of another frame.
         if (choice->alpha) av_opt_set_int(c->priv_data, "auto-alt-ref", 0, 0);
         c->gop_size = FFMAX(1, (int)(av_q2d(rate) * 4));
-    } else {
-        c->max_b_frames = 2;
-        c->bit_rate = (int64_t)((double)w * h * av_q2d(rate) * 0.15);
     }
     if (c->codec_id == AV_CODEC_ID_HEVC) c->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players take no other
     if (m->oc->oformat->flags & AVFMT_GLOBALHEADER) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -600,10 +596,38 @@ static void add_name(char *list, size_t n, const char *name) {
     snprintf(list + at, n - at, "%s%s", at ? " and " : "", name);
 }
 
+// Describes a stream of H.264 that comes from outside.
+static void open_h264(Encoder *m, const uint8_t *head, size_t size) {
+    AVCodecParameters *p = m->vst->codecpar;
+    p->codec_type = AVMEDIA_TYPE_VIDEO;
+    p->codec_id = AV_CODEC_ID_H264;
+    p->width = m->w;
+    p->height = m->h;
+    p->format = AV_PIX_FMT_YUV420P;
+    p->framerate = m->rate;
+    p->profile = AV_PROFILE_H264_HIGH;
+    p->level = head[3];
+    p->video_delay = 1;
+    p->color_range = AVCOL_RANGE_MPEG;
+    p->color_space = AVCOL_SPC_BT709;
+    p->color_primaries = AVCOL_PRI_BT709;
+    p->color_trc = AVCOL_TRC_BT709;
+    p->chroma_location = AVCHROMA_LOC_LEFT;
+    p->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (!p->extradata) return;
+    memcpy(p->extradata, head, size);
+    p->extradata_size = (int)size;
+}
+
+// `head` is what a file says of H.264 before its first frame (avcC), and empty for others.
 // `muxer` is mp4, mov or webm, and `codec` h264, hevc, prores, prores4444 or vp9.
-Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int32_t alpha, int32_t w, int32_t h, double fps, int32_t rate, int32_t crf, int32_t bitrate, char *err, size_t n) {
+Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int32_t alpha, int32_t w, int32_t h, double fps, int32_t rate, int32_t crf, int32_t bitrate, const uint8_t *head, size_t head_size, char *err, size_t n) {
     Encoder *m = av_mallocz(sizeof *m);
     char missing[128] = "", refused[128] = "";
+    int own = !strcmp(codec, "h264");
+    m->w = w;
+    m->h = h;
+    m->pixels = AV_PIX_FMT_YUV420P;
     av_log_set_level(AV_LOG_ERROR);
     int rc = avformat_alloc_output_context2(&m->oc, NULL, muxer, path);
     if (rc < 0 || !m->oc) {
@@ -611,25 +635,24 @@ Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int
         goto fail;
     }
     m->pkt = av_packet_alloc();
-    AVRational r = av_d2q(fps, 100000);
-    for (size_t i = 0; i < sizeof video_choices / sizeof *video_choices && !m->venc; ++i) {
+    AVRational r = m->rate = av_d2q(fps, 100000); // as in mf_enc_rate
+    for (size_t i = 0; !own && i < sizeof video_choices / sizeof *video_choices && !m->venc; ++i) {
         const VideoChoice *choice = &video_choices[i];
         if (strcmp(choice->codec, codec) || !choice->alpha != !alpha) continue;
         const AVCodec *vc = avcodec_find_encoder_by_name(choice->name);
-        // "h264" stands for any other that there is.
-        if (!vc && !strcmp(choice->name, "h264")) vc = avcodec_find_encoder(AV_CODEC_ID_H264);
-        if (vc && open_video(m, choice, vc, w, h, r, crf)) m->alpha = choice->alpha;
+        if (vc && open_video(m, choice, vc, w, h, r, crf)) m->alpha = choice->alpha, m->pixels = choice->pixels;
         else if (vc) add_name(refused, sizeof refused, vc->name);
         else add_name(missing, sizeof missing, choice->name);
     }
-    if (!m->venc) {
-        const char *what = !strcmp(codec, "h264") ? "H.264" : !strcmp(codec, "vp9") ? "VP9" : strcmp(codec, "hevc") ? "ProRes" : alpha ? "HEVC with alpha" : "HEVC";
+    if (!own && !m->venc) {
+        const char *what = !strcmp(codec, "vp9") ? "VP9" : strcmp(codec, "hevc") ? "ProRes" : alpha ? "HEVC with alpha" : "HEVC";
         no_encoder(err, n, what, missing, refused);
         goto fail;
     }
     m->vst = avformat_new_stream(m->oc, NULL);
-    avcodec_parameters_from_context(m->vst->codecpar, m->venc);
-    m->vst->time_base = m->venc->time_base;
+    if (own) open_h264(m, head, head_size);
+    else avcodec_parameters_from_context(m->vst->codecpar, m->venc);
+    m->vst->time_base = av_inv_q(r);
     m->vst->avg_frame_rate = r;
     const char *aac[] = {"aac_at", "aac"}, *opus[] = {"libopus", "opus"}, *pcm[] = {"pcm_s24le", "pcm_s24le"};
     int webm = !strcmp(muxer, "webm"), uncompressed = !strncmp(codec, "prores", 6);
@@ -681,14 +704,14 @@ int32_t mf_enc_begin(Encoder *m, const char *path, char *err, size_t n) {
     int size = m->aenc->frame_size > 0 ? m->aenc->frame_size : 1024;
     AVFrame *v = m->vframe = av_frame_alloc(), *a = m->aframe = av_frame_alloc(), *s = m->rgba = av_frame_alloc();
     m->sws = sws_alloc_context();
-    if (m->alpha) m->px = av_malloc((size_t)m->venc->width * m->venc->height * 4);
+    if (m->alpha) m->px = av_malloc((size_t)m->w * m->h * 4);
     if (!v || !a || !s || !m->sws || (m->alpha && !m->px)) {
         set_err(err, n, "cannot allocate the color converter", "", 0);
         return 0;
     }
-    v->format = m->venc->pix_fmt;
-    v->width = s->width = m->venc->width;
-    v->height = s->height = m->venc->height;
+    v->format = m->pixels;
+    v->width = s->width = m->w;
+    v->height = s->height = m->h;
     av_frame_get_buffer(v, 0);
     v->colorspace = AVCOL_SPC_BT709;
     v->color_range = AVCOL_RANGE_MPEG;
@@ -730,37 +753,74 @@ static int send_frame(Encoder *m, AVCodecContext *enc, AVStream *st, AVFrame *fr
 }
 
 // Whether frames can come as the Y, U and V planes that the GPU makes.
-int32_t mf_enc_planes(Encoder *m) { return m->venc->pix_fmt == AV_PIX_FMT_YUV420P; }
+int32_t mf_enc_planes(Encoder *m) { return m->pixels == AV_PIX_FMT_YUV420P; }
+
+// Turns premultiplied RGBA into what the encoder takes, in m->vframe.
+static int convert(Encoder *m, const uint8_t *px, size_t size, char *err, size_t n) {
+    size_t w = (size_t)m->w, h = (size_t)m->h;
+    int rc = size < w * h * 4 ? AVERROR(EINVAL) : av_frame_make_writable(m->vframe);
+    if (rc >= 0 && m->alpha == STRAIGHT) {
+        if (!mf_straight(px, size, m->px, w * h * 4, m->w, m->h)) rc = AVERROR(ENOMEM);
+    } else if (rc >= 0 && m->alpha) {
+        memcpy(m->px, px, w * h * 4);
+        mf_whole_alpha(m->px, w * h * 4);
+    }
+    m->rgba->data[0] = m->alpha ? m->px : (uint8_t *)px;
+    m->rgba->linesize[0] = m->w * 4;
+    if (rc >= 0) rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
+    if (rc < 0) set_err(err, n, "cannot convert frame colors", "", rc);
+    return rc >= 0;
+}
+
+static const enum AVPixelFormat planar = AV_PIX_FMT_YUV420P;
 
 // `px` holds the Y, U and V planes one after the other when `planes` is not 0, else premultiplied RGBA.
 int32_t mf_enc_video(Encoder *m, const uint8_t *px, size_t size, int32_t planes, int64_t index, char *err, size_t n) {
-    size_t w = (size_t)m->rgba->width, h = (size_t)m->rgba->height;
-    if (size < (planes ? w * h * 3 / 2 : w * h * 4)) {
-        set_err(err, n, "the frame is too small", "", 0);
-        return 0;
-    }
-    int rc = av_frame_make_writable(m->vframe);
-    if (rc >= 0 && planes) {
-        const uint8_t *from[4] = {px, px + w * h, px + w * h * 5 / 4};
-        const int rows[4] = {(int)w, (int)w / 2, (int)w / 2};
-        av_image_copy(m->vframe->data, m->vframe->linesize, from, rows, AV_PIX_FMT_YUV420P, (int)w, (int)h);
-    } else if (rc >= 0) {
-        if (m->alpha == STRAIGHT) {
-            if (!mf_straight(px, size, m->px, w * h * 4, (int)w, (int)h)) rc = AVERROR(ENOMEM);
-        } else if (m->alpha) {
-            memcpy(m->px, px, w * h * 4);
-            mf_whole_alpha(m->px, w * h * 4);
+    if (planes) {
+        const uint8_t *from[4];
+        int rows[4];
+        int need = av_image_fill_arrays((uint8_t **)from, rows, px, planar, m->w, m->h, 1);
+        int rc = need < 0 || size < (size_t)need ? AVERROR(EINVAL) : av_frame_make_writable(m->vframe);
+        if (rc < 0) {
+            set_err(err, n, "cannot take the frame", "", rc);
+            return 0;
         }
-        m->rgba->data[0] = m->alpha ? m->px : (uint8_t *)px;
-        m->rgba->linesize[0] = (int)w * 4;
-        if (rc >= 0) rc = sws_scale_frame(m->sws, m->vframe, m->rgba);
-    }
-    if (rc < 0) {
-        set_err(err, n, "cannot convert frame colors", "", rc);
-        return 0;
-    }
+        av_image_copy(m->vframe->data, m->vframe->linesize, from, rows, planar, m->w, m->h);
+    } else if (!convert(m, px, size, err, n)) return 0;
     m->vframe->pts = index;
     return send_frame(m, m->venc, m->vst, m->vframe, err, n);
+}
+
+// Frames a second as a fraction, as files have it.
+void mf_enc_rate(double fps, uint32_t *out) {
+    AVRational r = av_d2q(fps, 100000);
+    out[0] = (uint32_t)r.num;
+    out[1] = (uint32_t)r.den;
+}
+
+// Turns premultiplied RGBA into the Y, U and V planes, one after the other.
+int32_t mf_enc_to_planes(Encoder *m, const uint8_t *px, size_t size, uint8_t *out, size_t room, char *err, size_t n) {
+    if (!convert(m, px, size, err, n)) return 0;
+    int rc = av_image_copy_to_buffer(out, (int)room, (const uint8_t *const *)m->vframe->data, m->vframe->linesize, planar, m->w, m->h, 1);
+    if (rc < 0) set_err(err, n, "cannot convert frame colors", "", rc);
+    return rc >= 0;
+}
+
+// Writes a frame of H.264. `show` and `decode` are its places in the order to show and to decode.
+int32_t mf_enc_packet(Encoder *m, const uint8_t *data, size_t size, int64_t show, int64_t decode, int32_t key, char *err, size_t n) {
+    int rc = av_new_packet(m->pkt, (int)size);
+    if (rc >= 0) {
+        memcpy(m->pkt->data, data, size);
+        m->pkt->pts = show;
+        m->pkt->dts = decode;
+        m->pkt->duration = 1;
+        if (key) m->pkt->flags |= AV_PKT_FLAG_KEY;
+        av_packet_rescale_ts(m->pkt, av_inv_q(m->rate), m->vst->time_base);
+        m->pkt->stream_index = m->vst->index;
+        rc = av_interleaved_write_frame(m->oc, m->pkt);
+    }
+    if (rc < 0) set_err(err, n, "cannot write packet", "", rc);
+    return rc >= 0;
 }
 
 // Sends what the resampler has made in whole frames, and at the end the rest.
@@ -815,7 +875,7 @@ int32_t mf_enc_audio(Encoder *m, const float *stereo, size_t samples, char *err,
 
 int32_t mf_enc_finish(Encoder *m, char *err, size_t n) {
     if (m->swr && !(resample(m, NULL, 0, err, n) && send_resampled(m, 1, err, n))) return 0;
-    if (!send_frame(m, m->venc, m->vst, NULL, err, n) || !send_frame(m, m->aenc, m->ast, NULL, err, n)) return 0;
+    if ((m->venc && !send_frame(m, m->venc, m->vst, NULL, err, n)) || !send_frame(m, m->aenc, m->ast, NULL, err, n)) return 0;
     int rc = av_write_trailer(m->oc);
     if (rc < 0) set_err(err, n, "cannot finish the file", "", rc);
     return rc >= 0;

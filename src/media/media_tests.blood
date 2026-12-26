@@ -1,37 +1,34 @@
 namespace mf.media
 
 /// A 1 s 64x36 clip at 10 fps whose picture turns from red to blue at 0.5 s, with a tone.
-priv fn write_clip(path: str) needs { mf.native.Av } {
-    let err = Vec.zeroed_u8(256)
-    let m = mf.native.Av.enc_open(mf.native.c_text(path), mf.native.c_text("mp4"), mf.native.c_text("h264"), 0, 64, 36, 10.0, 48000, 18, 128000, mut err)
-    assert m != 0
-    let size = mf.native.Av.enc_begin(m, mf.native.c_text(path), mut err)
-    assert size > 0
+priv fn write_clip(path: str) needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
+    let m = Movie.open(MovieOptions { path: path.clone(), container: "mp4", codec: "h264", width: 64, height: 36, fps: 10.0, sample_rate: 48000, crf: 18, audio_bitrate: 128000 })?
+    let size = m.begin()?
     for i in 0..10i64 {
         let img = mf.render.Image.new(64, 36)
         mf.render.fill(mut img, if i < 5 { mf.core.Color { r: 1.0 } } else { mf.core.Color { b: 1.0 } })
-        assert mf.native.Av.enc_video(m, img.px, 0, i, mut err) == 1
+        m.picture(img.px, false, i)?
     }
     let done: i64 = 0
     while done < 48000 {
-        let n = std.num.min(size.to_i64(), 48000 - done)
+        let n = std.num.min(size, 48000 - done)
         let s: Vec<f32> = []
         for i in 0..n {
             let v = (0.5 * (2.0 * std.f64.PI * 440.0 * (done + i).to_f64() / 48000.0).sin()).to_f32()
             s.push(v)
             s.push(v)
         }
-        assert mf.native.Av.enc_audio(m, s, mut err) == 1
+        m.sound(s)?
         done += n
     }
-    assert mf.native.Av.enc_finish(m, mut err) == 1
-    mf.native.Av.enc_close(m)
+    m.finish()?
+    m.close()
 }
 
 test "encoded media probes, decodes and has a cut" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}.mp4"
-        write_clip(path)
+        write_clip(path)?
         let m = probe_media(path)?
         assert m.kind is .Video && m.width == 64 && m.height == 36 && m.fps == 10.0 && m.has_audio
         assert (m.duration - 1.0).abs() < 0.05
@@ -57,7 +54,7 @@ test "encoded media probes, decodes and has a cut" {
 }
 
 test "numbered images are a video with alpha, and a gap is an error" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let base = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-"
         for i in [8i64, 9, 10, 12] {
             let img = mf.render.Image.new(8, 8)
@@ -84,7 +81,7 @@ test "numbered images are a video with alpha, and a gap is an error" {
 }
 
 test "a still picture in a format without a signature draws" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}.tga"
         // An 8 x 8 image of blue, green, and red bytes.
         let file: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 24, 0]
@@ -120,7 +117,7 @@ priv fn check_frames(path: str, times: Vec<f64>) needs { std.sys.Host, mf.native
 }
 
 test "frames without timestamps follow each other from the first" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         check_frames("src/media/testdata/bare.h264", [0.02, 1.27, 0.52, 1.98, 0.98])?
         let cuts = detect_cuts("src/media/testdata/bare.h264", 2.0, 0.01, 24.0)?
         assert cuts.len() == 47
@@ -128,7 +125,7 @@ test "frames without timestamps follow each other from the first" {
 }
 
 test "a seek in a file without an index finds the frame it is for" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         // Between the keyframes at 0 and 1 s, and at a frame before the second that comes after it in the file.
         check_frames("src/media/testdata/late.ts", [0.52, 0.98, 0.94, 0.1, 1.02, 0.6, 1.9, 0.02])?
         let d = VideoDecoder.open("src/media/testdata/late.ts", 64, 64)?
@@ -143,14 +140,15 @@ priv fn place_of(bytes: [u8], name: str) -> u64 {
 }
 
 test "after a damaged part there are no frames, whatever was shown before" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-damaged.mp4"
-        write_clip(path)
-        // The file without the contents of its later half.
+        write_clip(path)?
+        // The file with the contents of its first quarter alone. Frames are not stored in the order that they show in,
+        // so one from much later can come before those around it.
         let bytes = std.sys.Fs.read(path)?
         let from = place_of(bytes, "mdat") + 4
         let to = place_of(bytes, "moov") - 4
-        for i in (from + to) / 2..to { bytes[i] = 0 }
+        for i in from + (to - from) / 4..to { bytes[i] = 0 }
         std.sys.Fs.write(path, bytes)?
         let d = VideoDecoder.open(path, 64, 64)?
         assert d.frame_at(0.05).is_some() && d.frame_at(0.95).is_none()
@@ -161,7 +159,7 @@ test "after a damaged part there are no frames, whatever was shown before" {
 }
 
 test "files that do not say how long they are get measured" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let bare = probe_media("src/media/testdata/bare.h264")?
         assert bare.kind is .Video && (bare.duration - 2.0).abs() < 1e-6 && (bare.fps - 24.0).abs() < 1e-6
         let still = probe_media("src/media/testdata/still.avif")?

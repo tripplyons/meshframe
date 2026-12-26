@@ -1,0 +1,73 @@
+/// Memory that the encoder's threads share. Rows of macroblocks are worked on at the same time and read
+/// what is above them, which slices of one owner cannot express, so frames are plain addresses here.
+/// Everything outside `mf.h264` sees only `Encoder`, whose sizes all of these stay within.
+namespace mf.h264
+
+/// Memory from the C library, threads that may share it (native/cores.c), and what `Encoder` has done to
+/// that memory by the functions in inside.blood.
+pub shareable extern service Cores {
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn copy(to: u64, @ptr from: [u8], n: u64) = "mf_cores_copy_in"
+    fn gather(@ptr mut to: [u8], from: u64, n: u64) = "mf_cores_copy_out"
+    fn open() -> u64 = "mf_cores_open"
+    fn close(cores: u64) = "mf_cores_close"
+    fn queue(cores: u64, job: u64, count: u64, urgent: i64) -> u64 = "mf_cores_queue"
+    fn finish(cores: u64, number: u64) = "mf_cores_finish"
+    fn reach(at: u64, done: i64) = "mf_cores_reach"
+    fn seen(at: u64, need: i64) -> i64 = "mf_cores_seen"
+    fn park(at: u64, need: i64) = "mf_cores_park"
+    fn tables(at: u64) = "mf_h264_tables"
+    fn bring(s: Seen, yuv: [u8], w: u64, h: u64) = "mf_h264_bring"
+    fn plan_look(job: u64, s: Seen) = "mf_h264_plan_look"
+    fn plan_attempt(job: u64, t: Trial) = "mf_h264_plan_attempt"
+    fn plan_code(job: u64, f: Frame) = "mf_h264_plan_code"
+    fn want(f: Frame, s: Seen, later: u64, base: f64) = "mf_h264_want"
+    fn forget(later: u64, count: u64) = "mf_h264_forget"
+    fn trace(s: Seen, later: u64, out: u64) = "mf_h264_trace"
+    fn sum(at: u64, count: u64, step: u64) -> u64 = "mf_h264_sum"
+    fn count(at: u64) -> u64 = "mf_h264_count"
+}
+
+@inline(always)
+priv fn get<T: std.Copy>(at: u64) -> T needs { std.Unsafe } { std.ffi.Ptr.read(std.ffi.Ptr.from_raw<T>(at)) }
+
+@inline(always)
+priv fn put<T: std.Copy>(at: u64, move v: T) needs { std.Unsafe } { std.ffi.MutPtr.write(std.ffi.MutPtr.from_raw<T>(at), move v) }
+
+/// The address `n` bytes on, back when negative.
+@inline(always)
+@overflow(wrap)
+priv fn on(at: u64, n: i64) -> u64 { at + n.to_u64() }
+
+@inline(always)
+@overflow(wrap)
+priv fn row(at: u64, stride: u64, y: u64) -> u64 { at + stride * y }
+
+@inline(always)
+priv fn u8_at(at: u64) -> i32 needs { std.Unsafe } { get<u8>(at).to_i32() }
+
+@inline(always)
+priv fn least(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+
+@inline(always)
+priv fn most(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+@inline(always)
+priv fn within(v: i32, lo: i32, hi: i32) -> i32 { least(most(v, lo), hi) }
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of(v: i32) -> i32 { if v < 0 { -v } else { v } }
+
+/// A motion vector in quarter pixels, as one number.
+@inline(always)
+@overflow(wrap)
+priv fn vector(x: i32, y: i32) -> i32 { (x & 0xffff) | (y << 16) }
+
+@inline(always)
+@overflow(wrap)
+priv fn vx(v: i32) -> i32 { (v << 16) >> 16 }
+
+@inline(always)
+priv fn vy(v: i32) -> i32 { v >> 16 }

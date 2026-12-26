@@ -168,8 +168,7 @@ them into the program, unchanged.
 
 | Library | Version | License | Used for |
 | --- | --- | --- | --- |
-| [FFmpeg](https://ffmpeg.org) | 9.1 | LGPL 2.1 or later; GPL 2 or later with x264 | Media files, resampling, `denoise` |
-| [x264](https://www.videolan.org/developers/x264.html) | r3222 (`b35605a`) | GPL 2 or later | H.264 when VideoToolbox refuses; not with `--lgpl` |
+| [FFmpeg](https://ffmpeg.org) | 9.1 | LGPL 2.1 or later | Media files, resampling, `denoise` |
 | [dav1d](https://code.videolan.org/videolan/dav1d) | 1.5.5 | BSD 2-clause | AV1 |
 | [libvpx](https://github.com/webmproject/libvpx) | 1.17.0 | BSD 3-clause | Reading VP8 and VP9 with alpha, writing VP9 |
 | [Opus](https://opus-codec.org) | 1.6.1 | BSD 3-clause | Sound of `.webm` exports |
@@ -183,14 +182,7 @@ page, and the license of each. Whoever gets the program must get that file too.
 
 ### Giving the program to others
 
-With x264 (the default), the GPL applies to the whole program:
-
-- Offer the source of everything in it under the GPL: meshframe, these
-  libraries, and the build script.
-- meshframe's own code stays under the MIT license, which allows this.
-
-Without x264 (`--lgpl`), the GPL does not apply, but FFmpeg's license asks for
-this, because it is linked statically:
+FFmpeg's license asks for this, because it is linked statically:
 
 - Say that the program uses FFmpeg under the LGPL, and include that license.
 - Offer the source of FFmpeg as it was built: the release and the options in the
