@@ -1,0 +1,245 @@
+/// Speeds that change, freezes and playing backwards, from commands and scripts to pictures and sound.
+namespace mf.session
+
+/// Writes 20 pictures, each 10 lighter than the one before it, to play at 10 a second.
+priv fn write_steps(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    for i in 0..20i64 {
+        let img = mf.render.Image.new(16, 16)
+        for k in 0..img.px.len() { img.px[k] = if k % 4 == 3 { 255 } else { (i * 10 + 20).to_u8() } }
+        std.sys.Fs.write("$dir/${if i < 10 { "0" } else { "" }}$i.png", mf.render.encode_png(img)?)?
+    }
+}
+
+/// Writes two seconds of a tone of 400 Hz at 16 kHz.
+priv fn write_sound(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("RIFF")
+    b.push_u32_le(36 + 64000)
+    b.push_str("WAVEfmt ")
+    for v in [16u32, 65537, 16000, 32000, 1048578] { b.push_u32_le(v) }
+    b.push_str("data")
+    b.push_u32_le(64000)
+    for i in 0..32000u64 {
+        let n = ((i.to_f64() * 2.0 * std.f64.PI * 400.0 / 16000.0).cos() * 16000.0 + 65536.0).to_u32() & 65535
+        b.push_byte((n & 255).to_u8())
+        b.push_byte((n >> 8).to_u8())
+    }
+    std.sys.Fs.write(path, b.into_vec())?
+}
+
+priv fn put_script(dir: str, text: str) needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write("$dir/a.lua", std.bytes.of_str(text))
+    assert done.is_ok()
+}
+
+/// Which of the pictures shows at a time.
+priv fn step_at(mut s: Session, t: f64) -> i64 needs { mf.native.Machine } {
+    let img = s.render_frame(t, 32, 32)
+    (img.px[img.at(16, 16)].to_i64() - 15) / 10
+}
+
+priv fn steps(mut s: Session, times: Vec<f64>) -> str needs { mf.native.Machine } { std.text.join(["${step_at(mut s, t)}" for t in times], " ") }
+
+/// The first channel of the mix from t0 on.
+priv fn sound_of(mut s: Session, t0: f64, seconds: f64) -> Vec<f64> needs { mf.native.Machine } {
+    s.sync()
+    let m = mf.engine.Mixer.new()
+    let out: Vec<f32> = Vec.filled((seconds * 48000.0).round().to_u64() * 2, 0.0)
+    m.render(mut s.evaluator, mut s.cache, t0, mut out)
+    m.reset()
+    [out[i * 2].to_f64() for i in 0..out.len() / 2]
+}
+
+priv fn rises(x: Vec<f64>) -> i64 {
+    let n: i64 = 0
+    for i in 1..x.len() { if x[i - 1] < 0.0 && x[i] >= 0.0 { n += 1 } }
+    n
+}
+
+priv const HEAD: str = "mf.project{width = 32, height = 32, fps = 10}\nmf.sound(false)\nlocal m = mf.import('%02d.png', {fps = 10})\n"
+
+test "videos ramp, freeze, loop and play backwards in scripts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_speed") { dir =>
+            write_steps(dir)?
+            let s = Session.new()
+            for x in [
+                ("speed = {{0, 1, 'hold'}, {0.5, 0, 'hold'}, {1, 2}}", "0 1 2 3 4 5 5 5 5 5 5 7 9 11 13 15 17 19 19 19")
+                ("speed = 0, ['in'] = 0.7", "7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7 7")
+                ("reverse = true", "19 18 17 16 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1 0")
+                ("speed = -1, ['in'] = 1", "9 8 7 6 5 4 3 2 1 0 0 0 0 0 0 0 0 0 0 0")
+                ("reverse = true, speed = {{0, 0, 'hold'}, {1, 1}}", "10 10 10 10 10 10 10 10 10 10 9 8 7 6 5 4 3 2 1 0")
+                ("loop = true, speed = {{0, 4, 'hold'}, {1, -2}}", "0 4 8 12 16 0 4 8 12 16 19 17 15 13 11 9 7 5 3 1")
+            ] {
+                put_script(dir, "${HEAD}mf.clip{media = m, duration = 2, ${x.0}}")
+                assert done(mut s, "script.set file=$dir/a.lua").get("errors").is_none()
+                let shown = steps(mut s, [i.to_f64() / 10.0 for i in 0..20i64])
+                assert "${x.0}: $shown" == "${x.0}: ${x.1}"
+                // Asked in another order, a fresh start draws the same.
+                let fresh = Session.new()
+                let _ = done(mut fresh, "script.set file=$dir/a.lua")
+                for i in 0..20i64 {
+                    let t = ((i * 7 + 3) % 20).to_f64() / 10.0
+                    assert fresh.render_frame(t, 32, 32) == s.render_frame(t, 32, 32)
+                }
+                fresh.close()
+            }
+            // On the GPU.
+            let p = s.evaluator.project.clone()
+            let gpu = mf.engine.FrameRenderer.new()
+            for t in [0.2f64, 0.9, 1.0, 1.3, 1.9] {
+                let frame = gpu.begin(mut s.evaluator, mut s.cache, [t], 32, 32)
+                let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
+                let whole = s.render_frame(t, 32, 32)
+                for i in 0..whole.px.len() { assert (whole.px[i].to_i64() - drawn.px[i].to_i64()).abs() <= 2 }
+            }
+            assert p.clips.len() == 1
+            s.close()
+        }?
+    }
+}
+
+test "the keys of a video count from its scene, also when a transition shows it early" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_speed_scene") { dir =>
+            write_steps(dir)?
+            let s = Session.new()
+            let first = "${HEAD}mf.scene({name = 'a', duration = 1, camera = false}, function(s) end)\nmf.scene({name = 'b', duration = 1, camera = false, transition = {'fade', duration = 0.4}}, function(s) s:video(m, {"
+            for x in [
+                // From 0.8 s on it plays, so that it is 2 pictures further along when it freezes.
+                ("speed = {{0, 1, 'hold'}, {0.5, 0}}", "5 6 7 7 7")
+                ("sync = true, ['in'] = 0.4, speed = {{0, 1, 'hold'}, {0.5, 0}}", "7 8 9 9 9")
+                ("sync = true, ['in'] = 0.4, reverse = true, speed = {{0, 2, 'hold'}, {0.5, 1}}", "12 10 8 6 4")
+                ("sync = true, ['in'] = 0.4, reverse = true", "10 9 8 6 4")
+            ] {
+                put_script(dir, "$first${x.0}}) end)")
+                let _ = done(mut s, "script.set file=$dir/a.lua")
+                assert s.evaluator.errors().is_empty()
+                let shown = steps(mut s, [1.3, 1.4, 1.5, 1.7, 1.9])
+                assert "${x.0}: $shown" == "${x.0}: ${x.1}"
+            }
+            for x in [
+                ("speed = {}", "speed needs at least one key, such as {0, 1}")
+                ("speed = {{0, 1, 'swoosh'}}", "speed key 1: unknown ease 'swoosh'")
+                ("speed = {{0, 0/0}}", "speed key 1: the speed must be a number")
+                ("speed = 0/0", "speed must be a number")
+                ("speed = function() end", "speed must be a number")
+                ("speed = {{0, 1, ease = 'hold'}}", "speed key 1 has no 'ease'")
+                ("speed = {{1, 1}, {0, 1}}", "speed key 2 at 0 s comes after one at 1 s")
+                ("speed = {{0, 1}, {1, 500}}", "speed key 2: the speed must be from -100 to 100, not 500")
+                ("reverse = 1", "reverse must be true or false")
+            ] {
+                for how in ["mf.clip{media = m, ${x.0}}", "mf.scene({name = 'a', duration = 1}, function(s) s:video(m, {${x.0}}) end)"] {
+                    put_script(dir, "$HEAD$how")
+                    let _ = ask(mut s, "script.set file=$dir/a.lua")
+                    let errors = s.evaluator.errors()
+                    assert "$how ${errors.len() > 0 && errors[0].message.contains(x.1) && errors[0].line == 4}" == "$how true"
+                }
+            }
+            s.close()
+        }?
+    }
+}
+
+test "sound follows a ramp, and is silent in a freeze without clicks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_speed_sound") { dir =>
+            write_sound("$dir/a.wav")?
+            let s = Session.new()
+            let _ = done(mut s, "media.import $dir/a.wav")
+            let _ = done(mut s, "clip.media a.wav 0")
+            let plain = sound_of(mut s, 0.0, 1.0)
+            let loudest: f64 = 0.0
+            let steepest: f64 = 0.0
+            for i in 1..plain.len() { loudest = std.f64.max(loudest, plain[i].abs()); steepest = std.f64.max(steepest, (plain[i] - plain[i - 1]).abs()) }
+            // The holds begin and end at a peak of the tone, where a cut would click most.
+            let _ = done(mut s, "clip.speed a.wav keys='[[0,1],[0.5,1],[0.5,0,\"hold\"],[1,2]]'")
+            let held = sound_of(mut s, 0.0, 1.5)
+            assert rises(held[2400..21600].to_vec()) == 160 && rises(held[50400..69600].to_vec()) == 320
+            for i in 24000..48001u64 { assert held[i] == 0.0 }
+            assert held[23000..23700].to_vec().fold(0.0, { m, v => std.f64.max(m, v.abs()) }) > loudest * 0.99
+            for i in 1..held.len() { assert (held[i] - held[i - 1]).abs() < steepest * 2.2 }
+            // Any block sounds the same by itself.
+            let part = sound_of(mut s, 0.49, 0.1)
+            for i in 0..part.len() { assert (part[i] - held[23520 + i]).abs() < 1e-6 }
+            // Backwards it is the same tone, and a clip that stands still is silent.
+            let _ = done(mut s, "clip.speed a.wav 1")
+            let _ = done(mut s, "clip.speed a.wav reverse=true")
+            let back = sound_of(mut s, 1.0, 1.0)
+            for i in 1..48000u64 { assert (back[i] - plain[48000 - i]).abs() < 1e-3 }
+            let _ = done(mut s, "clip.speed a.wav 0")
+            for v in sound_of(mut s, 0.0, 0.1) { assert v == 0.0 }
+            s.close()
+        }?
+    }
+}
+
+test "clip.speed takes keys and reverse, is one undo step, and check and transcript.find follow" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_speed_commands") { dir =>
+            write_sound("$dir/a.wav")?
+            let s = Session.new()
+            let _ = done(mut s, "media.import $dir/a.wav")
+            let _ = done(mut s, "clip.media a.wav 1")
+            let _ = done(mut s, "clip.add solid V1 0 5 bg")
+            let before = mf.model.project_to_json(s.project).dump()
+            let r = done(mut s, "clip.speed a.wav keys='[[0,1],[1,0,\"hold\"],[1.5,1]]'")
+            assert own(r.get("speed")).dump() == "{\"curve\":[{\"interp\":\"linear\",\"t\":0.0,\"v\":1.0},{\"interp\":\"hold\",\"t\":1.0,\"v\":0.0},{\"interp\":\"linear\",\"t\":1.5,\"v\":1.0}]}"
+            let after = mf.model.project_to_json(s.project).dump()
+            let _ = done(mut s, "undo")
+            assert mf.model.project_to_json(s.project).dump() == before
+            let _ = done(mut s, "redo")
+            assert mf.model.project_to_json(s.project).dump() == after
+            for x in [
+                ("clip.speed a.wav", "missing argument 'speed'; give speed, keys, or reverse=true")
+                ("clip.speed a.wav 2 keys='[[0,1]]'", "give speed or keys, not both")
+                ("clip.speed a.wav 0.001", "speed must be from 0.01 to 100, 0 for a freeze, or from -0.01 to -100 to play backwards")
+                ("clip.speed a.wav keys='[[1,1],[0,1]]'", "speed key 2 at 0 s comes after one at 1 s; put the keys in order of time")
+                ("clip.speed a.wav keys='[[0,1'", "argument keys: expected json, got [[0,1")
+                ("clip.speed bg 2 reverse=true", "only a clip that plays a file can play backwards")
+            ] { assert error_of(mut s, x.0) == x.1 }
+            assert mf.model.project_to_json(s.project).dump() == after
+
+            // Words and their times on the timeline, when the clip plays them twice and once backwards.
+            s.project.media[0].transcript = .Some(mf.model.Transcript { model: "", segments: [], words: [mf.model.Span { text: "Here", start: 0.25, end: 0.5 }] })
+            let _ = done(mut s, "clip.speed a.wav keys='[[0,1,\"hold\"],[0.75,-1,\"hold\"],[1.25,1]]'")
+            let found = find_speech(s.project, "here", .None)
+            let times = ""
+            let uses = own(own(found.at(0)).get("timeline"))
+            for k in 0..uses.len() { if uses.at(k) is .Some(x) { times.push("${mf.core.fixed(x.num_or("start", 0.0), 6)}-${mf.core.fixed(x.num_or("end", 0.0), 6)}${if x.bool_or("backward", false) { " backward" } else { "" }} ") } }
+            assert times == "1.250000-1.500000 2.000000-2.250000 backward 2.250000-2.500000 "
+
+            assert !done(mut s, "check").dump().contains("past-media")
+            let _ = done(mut s, "clip.speed a.wav keys='[[0,1,\"hold\"],[0.5,3]]'")
+            assert done(mut s, "check").dump().contains("clip 'a.wav' runs 1.00 s past the end of a.wav")
+            let _ = done(mut s, "clip.speed a.wav keys='[[0,1,\"hold\"],[0.5,-1]]'")
+            assert done(mut s, "check").dump().contains("clip 'a.wav' runs 1.00 s before the start of a.wav")
+            s.close()
+        }?
+    }
+}
+
+test "music goes down for a voice where a ramp puts it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_speed_duck") { dir =>
+            write_sound("$dir/a.wav")?
+            let s = Session.new()
+            // The tone sounds from 1 to 2, not in the freeze after it of 4 s, and for 1 s from 6 on.
+            put_script(dir, "mf.music('chill')\nmf.scene({name = 'a', duration = 12}, function(s) end)\nmf.clip{media = mf.import('a.wav'), start = 1, duration = 6, duck = true, speed = {{0, 1, 'hold'}, {1, 0, 'hold'}, {5, 1}}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert s.evaluator.errors().is_empty()
+            let heard: i64 = 0
+            for c in s.evaluator.project.clips.clone() {
+                let .Some(k) = s.evaluator.project.track_index(c.track) else { continue }
+                if s.evaluator.project.tracks[k].name != "mf music" { continue }
+                heard += 1
+                for want in [(1.5f64, -12.0f64), (4.0, 0.0), (6.5, -12.0), (9.0, 0.0)] {
+                    s.evaluator.set_time(want.0)
+                    assert "${want.0} ${(s.evaluator.num(c.id, "gain", 0.0) - want.1).abs() < 0.8}" == "${want.0} true"
+                }
+            }
+            assert heard > 0
+            s.close()
+        }?
+    }
+}

@@ -1,0 +1,376 @@
+/// Which time of its source a clip plays at each time on the timeline, for constant speeds, speeds with
+/// keys, freezes and playing backwards. Everything that needs to know asks here: `Clip.source_at` for one
+/// time, `Clip.source_map` for many, and `Clip.plays` for the way back, from the source to the timeline.
+///
+/// The source time is the integral of the speed, solved for each stretch between two keys, so it does not
+/// depend on which frame is asked for first. The idea of such a map is from Bloodshot's src/edit/ramp.blood.
+namespace mf.model
+
+/// The most keys that a speed may have.
+pub const MAX_SPEED_KEYS: u64 = 1000
+/// The highest speed, forwards or backwards.
+pub const MAX_SPEED: f64 = 100.0
+/// The latest time of a key, and how far from its start a curve may be cut, in seconds.
+priv const MAX_KEY_TIME: f64 = 1000000.0
+/// Source times that are this close count as the same.
+priv const SAME: f64 = 1e-9
+
+/// A speed that changes. Before the first key and after the last one it stays as it is there.
+@derive(Eq, Show)
+pub struct SpeedCurve {
+    /// Speeds at times in seconds from the start of the curve, in order. 0 stands still, and below 0 plays
+    /// backwards. The ease of a key shapes the way to the next one. Two at one time make a jump.
+    pub curve: mf.core.Curve
+    /// Where on the curve the clip starts. A split or a trimmed start changes this and leaves the keys, so
+    /// both halves go on exactly as before.
+    pub from: f64 = 0.0
+}
+
+pub fn check_speed(speed: f64) fails { EditError } {
+    if speed == 0.0 || (speed.abs() >= 0.01 && speed.abs() <= MAX_SPEED) { return }
+    fail refuse("speed must be from 0.01 to 100, 0 for a freeze, or from -0.01 to -100 to play backwards")
+}
+
+/// Refuses keys that are not in order, and numbers that make no sense.
+pub fn SpeedCurve.check(c: SpeedCurve) fails { EditError } {
+    let n = c.curve.keys.len()
+    if n == 0 { fail refuse("a changing speed needs at least one key, such as [0, 1]") }
+    if n > MAX_SPEED_KEYS { fail refuse("a speed may have $MAX_SPEED_KEYS keys, and this one has $n") }
+    if !(c.from.abs() <= MAX_KEY_TIME) { fail refuse("from must be a number of seconds") }
+    for i in 0..n {
+        let k = c.curve.keys[i]
+        if !(k.t >= 0.0 && k.t <= MAX_KEY_TIME) { fail refuse("speed key ${i + 1}: the time must be 0 or more seconds from the start of the clip, not ${mf.core.shortest(k.t)}") }
+        if i > 0 && k.t < c.curve.keys[i - 1].t { fail refuse("speed key ${i + 1} at ${mf.core.shortest(k.t)} s comes after one at ${mf.core.shortest(c.curve.keys[i - 1].t)} s; put the keys in order of time") }
+        if !(k.v.abs() <= MAX_SPEED) { fail refuse("speed key ${i + 1}: the speed must be from -100 to 100, not ${mf.core.shortest(k.v)}") }
+        if !(k.interp is .Bezier) { continue }
+        for x in [k.x1, k.x2] { if !(x >= 0.0 && x <= 1.0) { fail refuse("speed key ${i + 1}: the first and third number of a bezier must be from 0 to 1") } }
+        for y in [k.y1, k.y2] { if !(y.abs() <= 10.0) { fail refuse("speed key ${i + 1}: the second and fourth number of a bezier must be from -10 to 10") } }
+    }
+}
+
+/// A key whose ease is `hold`, `linear`, the name of an ease, or empty for linear.
+pub fn speed_key(t: f64, v: f64, ease: str) -> mf.core.Keyframe fails { EditError } {
+    let k = mf.core.Keyframe { t, v }
+    if ease.is_empty() || ease == "linear" { return k }
+    if ease == "hold" {
+        k.interp = .Hold
+        return k
+    }
+    let .Some(e) = mf.core.find_ease(ease) else {
+        fail refuse("unknown ease '$ease' in a speed key; use hold, ${std.text.join([p.name.clone() for p in mf.core.ease_presets()], ", ")}")
+    }
+    mf.core.Keyframe { t, v, interp: .Bezier, x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2 }
+}
+
+/// A clip's speed made ready to answer for many times.
+pub struct SourceMap {
+    start: f64
+    source_in: f64
+    speed: f64
+    /// Without keys the speed is constant.
+    curve: mf.core.Curve
+    from: f64
+    /// How far the source is at each key, from the first one on, and at `from`.
+    reached: Vec<f64>
+    base: f64
+}
+
+/// A stretch of a clip in which the source runs one way, or stands still in places.
+@derive(Copy, Show)
+pub struct Pass {
+    /// Timeline seconds.
+    pub start: f64
+    pub end: f64
+    /// Source seconds at the start and the end.
+    pub from: f64
+    pub to: f64
+}
+
+pub fn Pass.backward(p: Pass) -> bool { p.to < p.from }
+
+/// What to add to a time in the source to get where a pass meets it: 0, or for one that starts again every
+/// `loop_length` seconds, a number for each round.
+pub fn Pass.shifts(p: Pass, loop_length: f64) -> Vec<f64> {
+    if !(loop_length > 0.0) { return [0.0] }
+    let first = (std.f64.min(p.from, p.to) / loop_length).floor().to_i64()
+    let last = (std.f64.max(p.from, p.to) / loop_length).floor().to_i64()
+    [n.to_f64() * loop_length for n in first..last + 1]
+}
+
+/// A time in which a clip plays a piece of its source.
+@derive(Copy, Eq, Show)
+pub struct Played {
+    /// Timeline seconds.
+    pub start: f64
+    pub end: f64
+    /// The part of the piece that plays, in source seconds.
+    pub from: f64
+    pub to: f64
+    pub backward: bool
+}
+
+/// Whether the clip plays at one speed, forwards.
+pub fn Clip.plain_speed(c: Clip) -> bool { c.ramp.is_none() && c.speed > 0.0 }
+
+/// How long a round of a clip that loops is, for finding when it plays a word. For one with a plain speed this is
+/// 0: only its first round counts, as always.
+pub fn Clip.round_length(c: Clip, media_duration: f64) -> f64 { if c.loops && !c.plain_speed() { media_duration } else { 0.0 } }
+
+pub fn Clip.source_map(c: Clip) -> SourceMap {
+    let m = SourceMap { start: c.start, source_in: c.source_in, speed: c.speed, curve: mf.core.Curve.new(), from: 0.0, reached: [], base: 0.0 }
+    let .Some(ramp) = c.ramp else { return m }
+    m.curve = ramp.curve.clone()
+    m.from = ramp.from
+    let sum: f64 = 0.0
+    for i in 0..m.curve.keys.len() {
+        if i > 0 { sum += area_between(m.curve.keys[i - 1], m.curve.keys[i], m.curve.keys[i].t) }
+        m.reached.push(sum)
+    }
+    m.base = m.area(m.from)
+    m
+}
+
+/// The time in the source that the clip plays at timeline time `t`, in seconds. This is the one place
+/// that says so, for pictures, sound and everything else. The way back is `Clip.plays`, as one source time can
+/// play many times, or never.
+///
+/// It goes on before the clip's start and after its end. It can be before the source's start or after its
+/// end: `source_time` then says where a loop is, and `SourceMap.picture_at` which picture shows.
+pub fn Clip.source_at(c: Clip, t: f64) -> f64 { c.source_map().source_at(t) }
+
+/// As `Clip.source_at`.
+pub fn SourceMap.source_at(m: SourceMap, t: f64) -> f64 { m.after(t - m.start) }
+
+/// The source time `d` seconds after the clip's start.
+fn SourceMap.after(m: SourceMap, d: f64) -> f64 {
+    if m.reached.is_empty() { m.source_in + d * m.speed } else { m.source_in + (m.area(m.from + d) - m.base) }
+}
+
+/// The speed at timeline time `t`. Below 0 plays backwards.
+pub fn SourceMap.speed_at(m: SourceMap, t: f64) -> f64 {
+    if m.reached.is_empty() { m.speed } else { m.curve.sample(m.from + (t - m.start)) }
+}
+
+/// The source time of the picture that shows at timeline time `t`. When the source runs backwards, a time
+/// between two pictures shows the one before it, so that the same pictures come as forwards.
+pub fn SourceMap.picture_at(m: SourceMap, t: f64, loops: bool, media_duration: f64, fps: f64) -> f64 {
+    let at = m.source_at(t)
+    let speed = m.speed_at(t)
+    // It may only just be about to move.
+    if speed == 0.0 { speed = m.speed_at(t + 0.0001) }
+    if speed < 0.0 { at -= 0.001 / (if fps > 0.0 { fps } else { 30.0 }) }
+    source_time(at, loops, media_duration)
+}
+
+/// How far the source runs from key `a` until time `x`, before the next key `b`.
+priv fn area_between(a: mf.core.Keyframe, b: mf.core.Keyframe, x: f64) -> f64 {
+    let span = b.t - a.t
+    if span <= 0.0 { return 0.0 }
+    let u = (x - a.t) / span
+    match a.interp {
+        .Hold => a.v * (x - a.t)
+        .Linear => (a.v + (b.v - a.v) * u / 2.0) * (x - a.t)
+        .Bezier => a.v * (x - a.t) + (b.v - a.v) * span * mf.core.bezier_area(u, a.x1, a.y1, a.x2, a.y2)
+    }
+}
+
+/// How far the source is at time `x` of the curve, from the first key on.
+priv fn SourceMap.area(m: SourceMap, x: f64) -> f64 {
+    let keys = m.curve.keys
+    let n = keys.len()
+    if x <= keys[0].t { return (x - keys[0].t) * keys[0].v }
+    if x >= keys[n - 1].t { return m.reached[n - 1] + (x - keys[n - 1].t) * keys[n - 1].v }
+    // The last key at or before x.
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if keys[mid].t <= x { lo = mid } else { hi = mid }
+    }
+    m.reached[lo] + area_between(keys[lo], keys[lo + 1], x)
+}
+
+/// Times from t0 to t1, with those between where the speed may change its direction or stand still.
+priv fn SourceMap.turns(m: SourceMap, t0: f64, t1: f64) -> Vec<f64> {
+    let out: Vec<f64> = [t0]
+    let keys = m.curve.keys
+    for i in 0..keys.len() {
+        let found: Vec<f64> = [keys[i].t]
+        if i + 1 < keys.len() && !(keys[i].interp is .Hold) {
+            let a = keys[i]
+            let b = keys[i + 1]
+            let span = b.t - a.t
+            // How much of the way from one speed to the other has gone when it is 0.
+            let y = a.v / (a.v - b.v)
+            if a.v != b.v {
+                if a.interp is .Bezier { for u in mf.core.bezier_crossings(y, a.x1, a.y1, a.x2, a.y2) { found.push(a.t + span * u) } }
+                else if y > 0.0 && y < 1.0 { found.push(a.t + span * y) }
+            }
+        }
+        for x in found {
+            let t = m.start + (x - m.from)
+            if t > out[out.len() - 1] && t < t1 { out.push(t) }
+        }
+    }
+    out.push(t1)
+    out
+}
+
+/// The stretches from t0 to t1 in which the source runs one way. One that stands still belongs to the one
+/// before it, or else to the one after it.
+pub fn SourceMap.passes(m: SourceMap, t0: f64, t1: f64) -> Vec<Pass> {
+    if m.reached.is_empty() { return [Pass { start: t0, end: t1, from: m.source_at(t0), to: m.source_at(t1) }] }
+    let out: Vec<Pass> = []
+    let way: f64 = 0.0
+    let turns = m.turns(t0, t1)
+    for i in 1..turns.len() {
+        let v = m.speed_at((turns[i - 1] + turns[i]) / 2.0)
+        let next = Pass { start: turns[i - 1], end: turns[i], from: m.source_at(turns[i - 1]), to: m.source_at(turns[i]) }
+        let last = out.len()
+        if last > 0 && way * v >= 0.0 {
+            out[last - 1].end = next.end
+            out[last - 1].to = next.to
+        } else {
+            out.push(next)
+            way = 0.0
+        }
+        if v != 0.0 { way = v }
+    }
+    out
+}
+
+/// The passes of the whole clip.
+pub fn Clip.passes(c: Clip, m: SourceMap) -> Vec<Pass> {
+    if c.ramp.is_some() { return m.passes(c.start, c.end()) }
+    [Pass { start: c.start, end: c.end(), from: c.source_in, to: c.source_in + c.duration * c.speed }]
+}
+
+/// When the source gets to `s` in a pass that runs through it. If it stands still there, this is when it
+/// goes on for `leaves`, and else when it stops.
+fn SourceMap.when(m: SourceMap, p: Pass, s: f64, leaves: bool) -> f64 {
+    if m.reached.is_empty() { return if m.speed == 0.0 { p.start } else { p.start + (s - p.from) / m.speed } }
+    let way: f64 = if p.backward() { -1.0 } else { 1.0 }
+    let lo = p.start
+    let hi = p.end
+    for _ in 0..60u64 {
+        let mid = (lo + hi) / 2.0
+        let past = (m.source_at(mid) - s) * way
+        if if leaves { past > SAME } else { past >= 0.0 - SAME } { hi = mid } else { lo = mid }
+    }
+    let t = if leaves { hi } else { lo }
+    // Takes back what the tolerance added, where the source moves.
+    let v = m.speed_at(t)
+    if v.abs() > 0.001 { t -= (m.source_at(t) - s) / v }
+    mf.core.clamp(t, p.start, p.end)
+}
+
+/// When the clip plays the source from `a` to `b`, in the order of the timeline: nothing when it leaves
+/// that out, and several times when it runs through it again. Standing still in it is part of playing it, but not
+/// before it starts or after it ends. A loop repeats it, when it is told the `media_duration`.
+pub fn Clip.plays(c: Clip, a: f64, b: f64, media_duration: f64 = 0.0) -> Vec<Played> {
+    let m = c.source_map()
+    let out: Vec<Played> = []
+    for p in c.passes(m) {
+        let low = std.f64.min(p.from, p.to)
+        let high = std.f64.max(p.from, p.to)
+        let found: Vec<Played> = []
+        for shift in p.shifts(if c.loops { media_duration } else { 0.0 }) {
+            let from = std.f64.max(a + shift, low)
+            let to = std.f64.min(b + shift, high)
+            if to <= from { continue }
+            let back = p.backward()
+            found.push(Played { start: m.when(p, if back { to } else { from }, true), end: m.when(p, if back { from } else { to }, false), from: from - shift, to: to - shift, backward: back })
+        }
+        if p.backward() { found.reverse() }
+        for x in found { out.push(x) }
+    }
+    out
+}
+
+/// When the source from `a` to `b` can be heard: as `Clip.plays`, without the time in which it stands still.
+pub fn Clip.sounds(c: Clip, a: f64, b: f64, media_duration: f64 = 0.0) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    let freezes = c.source_map().freezes()
+    for x in c.plays(a, b, media_duration) {
+        let from = x.start
+        for z in freezes {
+            if z.1 <= from || z.0 >= x.end { continue }
+            if z.0 > from { out.push((from, z.0)) }
+            from = z.1
+        }
+        if x.end > from { out.push((from, x.end)) }
+    }
+    out
+}
+
+/// The times from t0 to t1 in which the source is at `a` to `b`, also while it stands still there.
+pub fn SourceMap.within(m: SourceMap, a: f64, b: f64, t0: f64, t1: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for p in m.passes(t0, t1) {
+        let low = std.f64.min(p.from, p.to)
+        let high = std.f64.max(p.from, p.to)
+        if high < a || low > b { continue }
+        let back = p.backward()
+        let begins = if back { p.from <= b } else { p.from >= a }
+        let ends = if back { p.to >= a } else { p.to <= b }
+        let start = if begins { p.start } else { m.when(p, if back { b } else { a }, false) }
+        let end = if ends { p.end } else { m.when(p, if back { a } else { b }, true) }
+        if end > start { out.push((start, end)) }
+    }
+    out
+}
+
+/// The times in which the source stands still. They can start or end outside the clip.
+pub fn SourceMap.freezes(m: SourceMap) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if m.reached.is_empty() {
+        if m.speed == 0.0 { out.push((std.f64.NEG_INFINITY, std.f64.INFINITY)) }
+        return out
+    }
+    let keys = m.curve.keys
+    let n = keys.len()
+    let zero = m.start - m.from
+    if keys[0].v == 0.0 { out.push((std.f64.NEG_INFINITY, zero + keys[0].t)) }
+    for i in 0..n {
+        let last = i + 1 == n
+        if keys[i].v != 0.0 || (!last && !(keys[i].interp is .Hold) && keys[i + 1].v != 0.0) { continue }
+        let a = zero + keys[i].t
+        let b = if last { std.f64.INFINITY } else { zero + keys[i + 1].t }
+        if !out.is_empty() && out[out.len() - 1].1 >= a { out[out.len() - 1].1 = b } else { out.push((a, b)) }
+    }
+    out
+}
+
+// ---- changes ----
+
+/// Moves what the clip shows first by `d` seconds of the timeline, which may be back.
+fn Clip.skip(mut c: Clip, d: f64) {
+    if c.ramp.is_none() {
+        c.source_in += d * c.speed
+        return
+    }
+    let at = c.source_map().after(d)
+    c.source_in = at
+    if c.ramp is .Some(r) {
+        let next = r.clone()
+        next.from += d
+        c.ramp = .Some(next)
+    }
+}
+
+/// The source times at the clip's start and end together, to reverse it `around`.
+pub fn Clip.both_ends(c: Clip) -> f64 { c.source_in + c.source_at(c.end()) }
+
+/// Plays the clip backwards: where it showed source time s it shows `around - s`. With the sum of the
+/// source times at two moments for `around`, these change places. Doing it twice changes nothing.
+pub fn Clip.reverse(mut c: Clip, around: f64) {
+    c.source_in = around - c.source_in
+    if c.source_in.abs() < SAME { c.source_in = 0.0 }
+    c.speed = 0.0 - c.speed
+    if c.ramp is .Some(r) {
+        let next = r.clone()
+        for i in 0..next.curve.keys.len() { next.curve.keys[i].v = 0.0 - next.curve.keys[i].v }
+        c.ramp = .Some(next)
+        c.speed = 1.0
+    }
+}
