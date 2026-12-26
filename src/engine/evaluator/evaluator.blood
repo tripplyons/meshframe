@@ -68,7 +68,7 @@ priv struct ClipTime {
 
 /// Properties that name another clip. mf.clip returns a handle, its 1-based index, and scripts give
 /// that.
-priv const LINKS: [str; 2] = ["parent", "matte"]
+priv const LINKS: [str; 3] = ["parent", "matte", "follow"]
 
 /// A handle that a script gave for a property of a clip, or of one of its effects.
 priv struct GivenLink {
@@ -92,6 +92,13 @@ pub struct Evaluator {
     shaders_ready: bool
     programs: mf.render.Programs
     levels: mf.audio.Levels
+    pub tracks: mf.track.Tracks
+    follows: Vec<Follow>
+    follow_errors: Vec<str>
+    /// Nanoseconds that scripts waited for tracks, which their time budget leaves out.
+    waited: u64
+    /// The media that the script knows.
+    told_media: Vec<mf.model.MediaSource>
     /// The data files the script has read, as they were then.
     data_files: Vec<(str, Option<(i64, i64)>)>
     /// print and mf.log lines since the caller last emptied it.
@@ -133,11 +140,11 @@ priv const SYNTH_SECONDS: f64 = 8.0
 
 pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
     Evaluator {
-        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), shaders: [], shader_errors: [], shaders_ready: false, programs: mf.render.Programs.new(), levels: mf.audio.Levels.new(), data_files: [], logs: [], time: 0.0, drawn: [], looks: []
+        project: mf.model.Project {}, script: ScriptOutput {}, graph: Graph.new(), fonts: mf.render.Fonts.new(), luts: mf.render.Luts.new(), shaders: [], shader_errors: [], shaders_ready: false, programs: mf.render.Programs.new(), levels: mf.audio.Levels.new(), tracks: mf.track.Tracks.new(), follows: [], waited: 0, told_media: [], data_files: [], logs: [], time: 0.0, drawn: [], looks: []
         lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
         clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), script_ids: [], transition_nodes: std.Map.new()
         script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
-        script_errors: [], parent_errors: [], maps: [], runtime_keys: [], runtime_messages: []
+        script_errors: [], parent_errors: [], follow_errors: [], maps: [], runtime_keys: [], runtime_messages: []
     }
 }
 
@@ -156,6 +163,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     let _ = try e.lua.call("set_params", [.Data(p.params.clone())], 0)
     e.luts.clear()
     e.levels.refresh()
+    e.tracks.refresh()
     for f in e.data_files { if mf.media.file_stamp(f.0) != f.1 { rerun = true } }
     // The script numbers its effects anew.
     let i = e.runtime_keys.len()
@@ -176,6 +184,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     if media_key != e.last_media {
         rerun = true
         e.last_media = media_key
+        e.told_media = p.media.clone()
         let _ = try e.lua.call("clear_media", [], 0)
         for m in p.media {
             let _ = try e.lua.call("add_media", [
@@ -210,6 +219,7 @@ pub fn Evaluator.set_project(mut e: Evaluator, p: mf.model.Project) needs { mf.n
     e.add_script_clips()
     e.index_clips()
     e.resolve_parents()
+    e.resolve_follows()
     e.rebuild_graph()
 }
 
@@ -263,6 +273,7 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json
     }
     // One time budget for the whole script, however many files it has.
     let start = std.sys.Clock.now()
+    let waited = e.waited
     let error: str = ""
     // mf places its last scene, sound and look once the script is done.
     chunks.push(ScriptChunk { name: "@mf", text: "mf.finish_()" })
@@ -275,7 +286,7 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json
                 break
             }
         }
-        let left = SCRIPT_SECONDS - (std.sys.Clock.now() - start).to_f64() / 1e9
+        let left = SCRIPT_SECONDS - (std.sys.Clock.now() - start - (e.waited - waited)).to_f64() / 1e9
         let co = e.lua.acquire()
         let _ = e.lua.push_fn(co, f)
         let failure = e.drive(co, 0, Context {}, std.f64.max(0.05, left), false)
@@ -314,6 +325,7 @@ fn Evaluator.collect_logs(mut e: Evaluator) needs { mf.native.Machine } {
 /// the error, if any.
 fn Evaluator.drive(mut e: Evaluator, co: u64, args: i32, ctx: Context, seconds: f64, jit: bool) -> Option<str> needs { mf.native.Machine } {
     let begin = std.sys.Clock.now()
+    let waited = e.waited
     let n = args
     let t = e.time
     let time: [f64; 3] = if ctx.set {
@@ -323,7 +335,7 @@ fn Evaluator.drive(mut e: Evaluator, co: u64, args: i32, ctx: Context, seconds: 
         [t, t, if d > 0.0 { t / d } else { 0.0 }]
     }
     loop {
-        let left = seconds - (std.sys.Clock.now() - begin).to_f64() / 1e9
+        let left = seconds - (std.sys.Clock.now() - begin - (e.waited - waited)).to_f64() / 1e9
         if left <= 0.0 { return .Some("time budget exceeded (infinite loop?)") }
         let r = e.lua.resume(co, n, time, left, jit)
         if r.1 && !e.graph.nodes.is_empty() { e.graph.track(e.time_node) }
@@ -785,6 +797,7 @@ pub fn Evaluator.errors(e: Evaluator) -> Vec<NodeError> {
     for s in e.script_errors { out.push(script_node_error(s)) }
     for s in e.shader_errors { out.push(script_node_error(s)) }
     for m in e.parent_errors { out.push(NodeError { key: "parent", message: m.clone() }) }
+    for m in e.follow_errors { out.push(NodeError { key: "follow", message: m.clone() }) }
     for n in e.graph.nodes {
         if n.error.is_empty() { continue }
         let error = NodeError { key: n.key.clone(), message: n.error.clone() }

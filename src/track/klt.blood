@@ -1,0 +1,184 @@
+/// Follows a small patch from one picture to another. Ported from Bloodshot, src/stage/tracking/klt.blood, with
+/// two changes: a patch may be turned and scaled on the way, and its brightness may change.
+///
+/// Pyramidal inverse-compositional Lucas–Kanade. Each level linearizes one 11x11 patch, then moves over the
+/// other picture. `follow_patch` asks for the way back too.
+namespace mf.track
+
+priv const SIDE: u64 = 11
+priv const SITES: u64 = 121
+/// Half of the patch with its border for the gradients.
+priv const REACH: f64 = 6.0
+
+/// Turns and scales a patch: what one pixel to the right and one down in the second picture are in the first.
+@derive(Copy)
+pub struct Turn { pub xx: f64 = 1.0, pub xy: f64 = 0.0, pub yx: f64 = 0.0, pub yy: f64 = 1.0 }
+
+fn Turn.plain(t: Turn) -> bool { t.xx == 1.0 && t.xy == 0.0 && t.yx == 0.0 && t.yy == 1.0 }
+
+@derive(Copy)
+priv struct PatchSite { gray: f32, gx: f32, gy: f32 }
+
+/// A patch of the first picture without its mean, and the sums that solving takes.
+@derive(Copy)
+priv struct Patch {
+    sites: [PatchSite; 121]
+    xx: f32
+    xy: f32
+    yy: f32
+    det: f32
+    /// The sum of its squares: how much there is to see in it.
+    power: f32
+}
+
+fn Patch.new() -> Patch { Patch { sites: [PatchSite { gray: 0.0, gx: 0.0, gy: 0.0 }; 121], xx: 0.0, xy: 0.0, yy: 0.0, det: 0.0, power: 0.0 } }
+
+@inline
+priv fn inside(p: Point, w: u64, h: u64, radius: f64) -> bool {
+    p.x >= radius && p.y >= radius && p.x < w.to_f64() - radius - 1.0 && p.y < h.to_f64() - radius - 1.0
+}
+
+/// The picture between four pixels. The point must be inside.
+@inline
+@overflow(wrap)
+fn GrayImage.between(g: GrayImage, x: f64, y: f64) -> f32 {
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let a = (x - ix.to_f64()).to_f32()
+    let b = (y - iy.to_f64()).to_f32()
+    let i = iy * g.width + ix
+    let top = g.pixels[i].to_f32() * (1.0 - a) + g.pixels[i + 1].to_f32() * a
+    let low = g.pixels[i + g.width].to_f32() * (1.0 - a) + g.pixels[i + g.width + 1].to_f32() * a
+    top * (1.0 - b) + low * b
+}
+
+/// Reads the patch around p. False when it is not all inside or has too little in it to follow.
+@overflow(wrap)
+priv fn read_patch(mut out: Patch, g: GrayImage, p: Point, turn: Turn) -> bool {
+    let wide = REACH * std.f64.max(1.0, std.f64.max(turn.xx.abs() + turn.xy.abs(), turn.yx.abs() + turn.yy.abs()))
+    if !inside(p, g.width, g.height, wide) { return false }
+    let tile: [f32; 169] = [0.0; 169]
+    for y in 0..13u64 {
+        for x in 0..13u64 {
+            let dx = x.to_f64() - 6.0
+            let dy = y.to_f64() - 6.0
+            tile[y * 13 + x] = g.between(p.x + turn.xx * dx + turn.xy * dy, p.y + turn.yx * dx + turn.yy * dy)
+        }
+    }
+    let sum: f32 = 0.0
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for y in 0..SIDE {
+        for x in 0..SIDE {
+            let i = (y + 1) * 13 + x + 1
+            let s = PatchSite { gray: tile[i], gx: (tile[i + 1] - tile[i - 1]) * 0.5, gy: (tile[i + 13] - tile[i - 13]) * 0.5 }
+            out.sites[y * SIDE + x] = s
+            sum += s.gray
+            sx += s.gx
+            sy += s.gy
+        }
+    }
+    let n = SITES.to_f32()
+    out.xx = 0.0
+    out.xy = 0.0
+    out.yy = 0.0
+    out.power = 0.0
+    for k in 0..SITES {
+        let s = out.sites[k]
+        let at = PatchSite { gray: s.gray - sum / n, gx: s.gx - sx / n, gy: s.gy - sy / n }
+        out.sites[k] = at
+        out.xx += at.gx * at.gx
+        out.xy += at.gx * at.gy
+        out.yy += at.gy * at.gy
+        out.power += at.gray * at.gray
+    }
+    out.det = out.xx * out.yy - out.xy * out.xy
+    let trace = out.xx + out.yy
+    // det / trace is a lower bound of the smaller eigenvalue: a flat patch, and one with a straight edge
+    // that could slide along itself, cannot be followed.
+    out.det > 60.0 * trace && out.det > 0.0001 * trace * trace
+}
+
+/// Where the patch lies in another picture, near a guess. `part` is how much of what is in it may differ.
+@overflow(wrap)
+priv fn find_patch(t: Patch, g: GrayImage, guess: Point, part: f32) -> Option<Point> {
+    let q = guess
+    let w = g.width
+    let n = SITES.to_f32()
+    let seen: [f32; 121] = [0.0; 121]
+    for step in 0..20u64 {
+        if !inside(q, w, g.height, 5.0) { return .None }
+        let ix = q.x.to_u64()
+        let iy = q.y.to_u64()
+        let a = (q.x - ix.to_f64()).to_f32()
+        let b = (q.y - iy.to_f64()).to_f32()
+        let k00 = (1.0 - a) * (1.0 - b)
+        let k10 = a * (1.0 - b)
+        let k01 = (1.0 - a) * b
+        let k11 = a * b
+        let sum: f32 = 0.0
+        for y in 0..SIDE {
+            let row = (iy - 5 + y) * w + ix - 5
+            for x in 0..SIDE {
+                let i = row + x
+                let v = g.pixels[i].to_f32() * k00 + g.pixels[i + 1].to_f32() * k10 + g.pixels[i + w].to_f32() * k01 + g.pixels[i + w + 1].to_f32() * k11
+                seen[y * SIDE + x] = v
+                sum += v
+            }
+        }
+        let mean = sum / n
+        let bx: f32 = 0.0
+        let by: f32 = 0.0
+        let error: f32 = 0.0
+        for k in 0..SITES {
+            let s = t.sites[k]
+            let r = s.gray - (seen[k] - mean)
+            bx += r * s.gx
+            by += r * s.gy
+            error += r * r
+        }
+        let dx = (t.yy * bx - t.xy * by) / t.det
+        let dy = (t.xx * by - t.xy * bx) / t.det
+        q.x += dx.to_f64()
+        q.y += dy.to_f64()
+        let delta = dx * dx + dy * dy
+        if delta < 0.000004 || step == 19 {
+            // The way back can agree on something else that has come in front, so the pixels must agree too,
+            // but for a noise of four levels.
+            if delta > 0.04 || error > part * t.power + n * 16.0 || !inside(q, w, g.height, 5.0) { return .None }
+            return .Some(q)
+        }
+    }
+    .None
+}
+
+/// Follows p from one picture to another, from a coarse level to the finest. Coarse levels may be too near to an
+/// edge or too blurred, so only the last must succeed. `lift` is how many levels coarser the first picture is read.
+fn seek_patch(a: GaussianPyramid, b: GaussianPyramid, p: Point, guess: Point, turn: Turn, top: u64, lift: u64, part: f32) -> Option<Point> {
+    let n = std.num.min(top + 1, std.num.min(b.levels.len(), a.levels.len() - std.num.min(lift, a.levels.len() - 1)))
+    let q = guess
+    let patch = Patch.new()
+    for j in 0..n {
+        let level = n - 1 - j
+        let from = (1u64 << (level + lift)).to_f64()
+        let to = (1u64 << level).to_f64()
+        let k = to / from
+        let t = if lift == 0 { turn } else { Turn { xx: turn.xx * k, xy: turn.xy * k, yx: turn.yx * k, yy: turn.yy * k } }
+        let found: Option<Point> = if read_patch(mut patch, a.levels[level + lift], Point { x: p.x / from, y: p.y / from }, t) {
+            find_patch(patch, b.levels[level], Point { x: q.x / to, y: q.y / to }, part)
+        } else { .None }
+        if found is .Some(at) { q = Point { x: at.x * to, y: at.y * to } } else if level == 0 { return .None }
+    }
+    .Some(q)
+}
+
+/// Follows p to the next picture, and back within `slack` pixels of where it was.
+pub fn follow_patch(a: GaussianPyramid, b: GaussianPyramid, p: Point, guess: Point, slack: f64) -> Option<Point> {
+    if !(p.x.is_finite() && p.y.is_finite() && guess.x.is_finite() && guess.y.is_finite()) { return .None }
+    let top = a.levels.len() - 1
+    let q = seek_patch(a, b, p, guess, Turn {}, top, 0, 0.6)?
+    let back = seek_patch(b, a, q, Point { x: q.x + p.x - guess.x, y: q.y + p.y - guess.y }, Turn {}, top, 0, 0.6)?
+    let dx = p.x - back.x
+    let dy = p.y - back.y
+    if dx * dx + dy * dy <= slack * slack { .Some(q) } else { .None }
+}

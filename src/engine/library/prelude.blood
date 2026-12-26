@@ -1677,6 +1677,15 @@ function mf.clip(spec)
   local nums, loops, audio, denoise, duck = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false, false, nil, nil
   local props, effects, meant = {}, {}, nil
   local ramp, ramp_from, reverse
+  if spec.follow ~= nil then spec = D.take_follow(spec) end
+  if spec.stabilize ~= nil then
+    local smooth, zoom = D.read_stabilize(spec.stabilize, spec.media)
+    if not smooth then error(zoom, 2) end
+    local all = {}
+    for k, v in pairs(spec) do all[k] = v end
+    all.stabilize, all.stabilizeZoom = smooth, zoom or spec.stabilizeZoom
+    spec = all
+  end
   for k, v in pairs(spec) do
     if type(k) ~= 'string' or k == '__site' or k == '__lead' then -- skipped
     elseif k == 'track' then
@@ -1882,6 +1891,122 @@ function D.talks(apart, music)
     if last and r[1] - last[2] < apart then last[2], last[3] = max(last[2], r[2]), max(last[3], r[3]) else out[#out + 1] = r end
   end
   return out
+end
+-- A place in the picture of a video, or several by name, to follow through the footage. Pixels count from the
+-- picture's top left corner, and times are those in the file.
+local TRACK = {point = true, points = true, surface = true, at = true, size = true, from = true, to = true}
+local handles = {__index = {}}
+function mf.track(source, o)
+  local name = type(source) == 'table' and source.name or source
+  local m = media[name]
+  if type(source) ~= 'table' and not m then error("track: no media named '" .. tostring(name) .. "'; add it with mf.import(path)", 2) end
+  if type(o) ~= 'table' then error("write mf.track(video, {point = {640, 360}, at = 1.5})", 2) end
+  for k in pairs(o) do if not TRACK[k] then error("track has no option '" .. tostring(k) .. "'; use point, points, surface, at, size, from, to", 2) end end
+  if (o.point and 1 or 0) + (o.points and 1 or 0) + (o.surface and 1 or 0) ~= 1 then error('track needs one of point = {x, y}, points = {name = {x, y}, ...} and surface = {four corners}', 2) end
+  local function text(list)
+    local parts = {}
+    for i, p in ipairs(list) do
+      if type(p) ~= 'table' or type(p[1]) ~= 'number' or type(p[2]) ~= 'number' then error('track: a point is {x, y}, in pixels from the top left corner of the picture', 3) end
+      parts[i] = format('%.17g,%.17g', p[1], p[2])
+    end
+    for _, k in ipairs{'at', 'size', 'from', 'to'} do
+      if o[k] ~= nil then
+        if type(o[k]) ~= 'number' then error('track: ' .. k .. ' must be a number', 3) end
+        parts[#parts + 1] = format('%s %.17g', k, o[k])
+      elseif k == 'at' then parts[#parts + 1] = 'at 0' end
+    end
+    return concat(parts, ' ')
+  end
+  local places = {}
+  local function place(list)
+    local h = setmetatable({place = text(list), media = name, flat = #list == 4, places_ = places}, handles)
+    h.x_, h.y_ = list[1][1], list[1][2]
+    if m and m.path then
+      local fine, why = yield(9, m.path, h.place, '', -1, 0)
+      if not fine then error('track: ' .. why, 3) end
+    end
+    places[#places + 1] = h.place
+    return h
+  end
+  if o.point then return place{o.point} end
+  if o.surface then
+    if type(o.surface) ~= 'table' or #o.surface ~= 4 then error('track: a surface is its four corners in order around it, such as {{10, 10}, {200, 12}, {198, 90}, {12, 88}}', 2) end
+    return place(o.surface)
+  end
+  if type(o.points) ~= 'table' or next(o.points) == nil then error('track: points is a table such as {nose = {640, 360}, ear = {700, 350}}', 2) end
+  local out, order = {}, {}
+  for k in pairs(o.points) do order[#order + 1] = k end
+  table.sort(order, function(a, b) return tostring(a) < tostring(b) end)
+  for _, k in ipairs(order) do out[k] = place{o.points[k]} end
+  return out
+end
+-- Where the point is at a time in the file: x, y, its turn in degrees and its size against the first frame; or nil
+-- and why it is lost. Of a surface, x and y are the middle.
+function handles.__index:at(time)
+  if type(time) ~= 'number' then error('the time of a track must be a number of seconds', 2) end
+  local m = media[self.media]
+  if not m then return self.x_, self.y_, 0, 1 end -- The script runs again once the file is read.
+  local x, y, turn, size = yield(9, m.path, self.place, concat(self.places_, '\n'), time, 1)
+  if not x and turn then error("track: '" .. self.media .. "': " .. y, 2) end
+  return x, y, turn, size
+end
+-- When it is lost: {from, to, why} each, in seconds of the file.
+function handles.__index:lost()
+  local m = media[self.media]
+  if not m then return {} end
+  local list, why = yield(9, m.path, self.place, concat(self.places_, '\n'), 0, 2)
+  if not list then error("track: '" .. self.media .. "': " .. why, 2) end
+  return list
+end
+-- follow = {clip, track, mode =, lost =} as the properties of a clip.
+local MODES, LOST = {position = true, rotation = true, scale = true, all = true}, {hide = true, hold = true}
+function D.read_follow(v)
+  local how = "write follow = {video, mf.track(file, {point = {640, 360}, at = 1.5})}"
+  if type(v) ~= 'table' or v[1] == nil then return how end
+  for k in pairs(v) do if k ~= 1 and k ~= 2 and k ~= 'mode' and k ~= 'lost' and k ~= 'size' then return "follow has no option '" .. tostring(k) .. "'; use mode, lost, size" end end
+  local tr = v[2]
+  if type(tr) == 'table' and not tr.place then
+    local names = names_of(tr)
+    return names ~= '' and 'follow takes one track; choose one of the points: ' .. names or how
+  end
+  if type(tr) ~= 'table' then return how end
+  if v.mode ~= nil and not MODES[v.mode] then return "follow has no mode '" .. tostring(v.mode) .. "'; use position, rotation, scale, all" end
+  if v.lost ~= nil and not LOST[v.lost] then return "lost must be 'hide' or 'hold'" end
+  if tr.flat and v.mode then return 'mode is for a point; what follows a surface lies on it' end
+  if v.size ~= nil then
+    if not tr.flat then return 'size is for a surface: how many pixels it is across and down' end
+    local z = v.size
+    if type(z) ~= 'table' or type(z[1]) ~= 'number' or type(z[2]) ~= 'number' or not (z[1] >= 1 and z[2] >= 1 and z[1] <= 8000 and z[2] <= 8000) then return 'size is how many pixels the surface is across and down: size = {540, 960}' end
+  end
+end
+function D.take_follow(spec)
+  local v, out = spec.follow, {}
+  if type(v) ~= 'table' or v.expr or v.curve then return spec end
+  local why = D.read_follow(v)
+  if why then error(why, 3) end
+  for k, x in pairs(spec) do out[k] = x end
+  out.follow, out.followPlace, out.followMode, out.followLost = v[1], v[2].place, v.mode, v.lost
+  if v.size then out.followSize = format('%.10gx%.10g', v.size[1], v.size[2]) end
+  -- A picture fills the surface, from corner to corner.
+  if v[2].flat and spec.media and spec.fit == nil then out.fit = 'stretch' end
+  return out
+end
+-- stabilize = true, seconds, or {seconds, zoom = 1.3}, as seconds and the largest zoom; or nil and what is wrong.
+function D.read_stabilize(v, source)
+  local how = 'write stabilize = 0.5, the seconds over which the way of the camera is evened out, or stabilize = {0.5, zoom = 1.3}'
+  local zoom
+  if type(v) == 'table' then
+    for k in pairs(v) do if k ~= 1 and k ~= 'zoom' then return nil, "stabilize has no option '" .. tostring(k) .. "'; use zoom" end end
+    zoom = v.zoom
+    if zoom ~= nil and not (type(zoom) == 'number' and zoom >= 1 and zoom <= 3) then return nil, 'the zoom of stabilize must be from 1 to 3' end
+    v = v[1] == nil or v[1]
+  end
+  if v == true then v = 0.5 elseif v == false then v = 0 end
+  if type(v) ~= 'number' or not (v >= 0) then return nil, how end
+  if v > 2 then return nil, 'stabilize must be at most 2 seconds' end
+  local m = type(source) == 'table' and source or media[source]
+  if m and not m.pending and m.kind == 'image' then return nil, "stabilize is for videos, and '" .. tostring(m.name) .. "' is a still picture" end
+  return v, zoom
 end
 local BANDS = {low = 1, mid = 2, high = 3}
 -- How loud a media file is at a time in it, from 0 to 1.

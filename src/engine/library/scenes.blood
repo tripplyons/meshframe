@@ -497,6 +497,13 @@ local function element(b, spec, o)
     if type(pivot) ~= 'table' or pivot[1] == nil or pivot[2] == nil then fail('pivot is a place from the middle of the element: pivot = {0, 300}') end
     spec.anchorX, spec.anchorY = pivot[1], pivot[2]
   end
+  if o.follow ~= nil then
+    local why = D.read_follow(o.follow)
+    if why then fail(why) end
+    local on, tr = o.follow[1], o.follow[2]
+    if type(on) ~= 'table' or not on.media then fail('an element follows a place in a video of s:video: follow = {video, track}') end
+    if type(on.media) == 'table' and on.media.name ~= tr.media then fail("the track is of '" .. tostring(tr.media) .. "', and the video shows '" .. tostring(on.media.name) .. "'") end
+  end
   for k, v in pairs(o) do spec[k] = v end
   spec.x, spec.y, spec.scale, spec.rotation, spec.opacity = x:done(), y:done(), size:done(), turn:done(), seen:done()
   if #fx > 0 then
@@ -532,7 +539,17 @@ K.child = child
 function B.group(b, o, fn)
   if type(o) == 'function' then o, fn = {}, o end
   o = copy(o)
+  local on = type(o.follow) == 'table' and type(o.follow[2]) == 'table' and o.follow[2].flat
+  if on and o.follow.size then
+    if o.w or o.h then fail('the group has w and h already, which are the size of the surface') end
+    o.w, o.h = o.follow.size[1], o.follow.size[2]
+  end
   local w, h = take(o, 'w', b.w), take(o, 'h', b.h)
+  if on then
+    if type(w) ~= 'number' or type(h) ~= 'number' then fail('w and h of a group on a surface must be numbers') end
+    if w > mf.width or h > mf.height then fail('a group on a surface can be at most as large as the frame, ' .. mf.width .. ' x ' .. mf.height .. '; make w and h smaller in the same ratio') end
+    o.follow = copy(o.follow, {size = {w, h}})
+  end
   local g = element(b, {kind = 'group'}, o)
   g.width_, g.height_ = w, h
   if fn then fn(child(b, g, g.start, g.stop, {w = w, h = h})) end
@@ -631,7 +648,10 @@ function B.image(b, m, o)
   local sync = take(o, 'sync')
   local w, h = take(o, 'w'), take(o, 'h')
   local radius = take(o, 'radius')
-  local fit = o.fit or 'cover'
+  local on = type(o.follow) == 'table' and type(o.follow[2]) == 'table' and o.follow[2].flat
+  if on and D.is_lottie(m.path) then fail('put a Lottie into a group that lies on the surface') end
+  if on and (w or h or radius or o.parts or o.layers) then fail('a picture on a surface fills it, so it has no w, h, radius, parts or layers; put it into a group that lies on the surface') end
+  local fit = o.fit or on and 'stretch' or 'cover'
   local parts, layers, only = take(o, 'parts'), take(o, 'layers'), take(o, 'only_')
   local denoise = take(o, 'denoise')
   local duck = take(o, 'duck')
@@ -643,6 +663,12 @@ function B.image(b, m, o)
   if o.reverse ~= nil then
     if type(o.reverse) ~= 'boolean' then fail('reverse must be true or false') end
     if D.is_lottie(m.path) then fail('reverse is for videos; for a Lottie, write speed = -1') end
+  end
+  if o.stabilize ~= nil then
+    if D.is_lottie(m.path) then fail('stabilize is for footage') end
+    local smooth, why = D.read_stabilize(o.stabilize, m)
+    if not smooth then fail(why) end
+    o.stabilize, o.stabilizeZoom = smooth, why
   end
   local audio, gain = take(o, 'audio', (denoise or duck) and true), take(o, 'gain')
   if not D.denoise_amount(denoise) then fail(D.bad_denoise) end
@@ -703,9 +729,11 @@ function B.image(b, m, o)
     return e
   end
   local k = fit == 'cover' and max(w / shown_w, h / shown_h) or min(w / shown_w, h / shown_h)
+  if on then k = 1 end
   local spec = {media = m, fit = fit}
   local fx = {}
-  if radius or w < shown_w * k - 1 or h < shown_h * k - 1 then
+  if on then -- It ends where the surface does.
+  elseif radius or w < shown_w * k - 1 or h < shown_h * k - 1 then
     fx[1] = {type = 'mask', width = w / k, height = h / k, radius = (radius or 0) / k}
   end
   local given = o.effects
@@ -1695,6 +1723,10 @@ flush = function(s)
       spec.parent = spec.parent.handle_
     end
     if type(spec.matte) == 'table' then spec.matte = spec.matte.handle_ end
+    if type(spec.follow) == 'table' then
+      if not spec.follow[1].handle_ then fail('the video that an element follows must come before it, in the same scene') end
+      spec.follow = copy(spec.follow, {spec.follow[1].handle_})
+    end
     link_maps(spec.effects or {})
     spec.start, spec.duration = start, max(1e-3, stop - start)
     -- A transition shows this scene early. With sync, what a video shows then lies before its `in`,

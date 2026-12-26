@@ -1,0 +1,305 @@
+/// Tests of tracking on pictures whose motion is known. The first ones are ported from Bloodshot,
+/// src/stage/tracking/pyramid.blood.
+namespace mf.track
+
+/// Smooth random lattices give the test camera a continuous textured plane at two
+/// spatial scales. Each frame samples that plane independently, without resampling
+/// the previous image or using the tracker's bilinear interpolation.
+priv fn test_lattice(grid: [f64], stride: u64, x: f64, y: f64) -> f64 {
+    let i = y.to_u64() * stride + x.to_u64()
+    let a = x - x.to_u64().to_f64()
+    let b = y - y.to_u64().to_f64()
+    let u = a * a * (3.0 - 2.0 * a)
+    let v = b * b * (3.0 - 2.0 * b)
+    let top = (1.0 - u) * grid[i] + u * grid[i + 1]
+    let bottom = (1.0 - u) * grid[i + stride] + u * grid[i + stride + 1]
+    (1.0 - v) * top + v * bottom
+}
+
+priv fn test_frame(w: u64, h: u64, t: Warp, noise: f64, seed: u64) -> GrayImage {
+    let stride = w / 4 + 2
+    let lattice = std.rand.seeded(6147)
+    let grid: Vec<f64> = Vec.filled(stride * (h / 4 + 2), 0.0)
+    for g in mut grid { g = lattice.unit() }
+    let rng = std.rand.seeded(seed)
+    let pixels: Vec<u8> = Vec.filled(w * h, 0u8)
+    for row in 0..h {
+        for col in 0..w {
+            // Invert the two projection equations at this output pixel.
+            let u = col.to_f64()
+            let v = row.to_f64()
+            let a = t.a - t.p * u
+            let b = t.b - t.q * u
+            let c = t.c - t.p * v
+            let d = t.d - t.q * v
+            let det = a * d - b * c
+            let x = ((u - t.tx) * d - (v - t.ty) * b) / det
+            let y = ((v - t.ty) * a - (u - t.tx) * c) / det
+            if x >= 0.0 && y >= 0.0 && x < w.to_f64() && y < h.to_f64() {
+                let fine = test_lattice(grid.view_of(), stride, x / 4.0, y / 4.0)
+                let coarse = test_lattice(grid.view_of(), stride, x / 13.0, y / 13.0)
+                let value = 18.0 + 150.0 * fine + 70.0 * coarse + noise * (2.0 * rng.unit() - 1.0)
+                pixels[row * w + col] = (value + 0.5).to_u8()
+            }
+        }
+    }
+    GrayImage { width: w, height: h, pixels: move pixels }
+}
+
+priv fn test_distance(a: Point, b: Point) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+priv fn test_fit(model: Model, t: Warp) -> Fit fails { MotionError } {
+    let a = GaussianPyramid.new(test_frame(384, 256, Warp {}, 5.0, 10), 4)?
+    let b = GaussianPyramid.new(test_frame(384, 256, t, 5.0, 11), 4)?
+    let detector = CornerDetector.new(a.levels[0])?
+    let points: [Point; 200] = [Point { x: 0.0, y: 0.0 }; 200]
+    let matches: Vec<Pair> = Vec.with_capacity(100)
+    let count = detector.detect(a.levels[0], CornerOptions { spacing: 11 }, mut points)?
+    for i in 0..count {
+        if follow_patch(a, b, points[i], points[i], 0.5) is .Some(q) {
+            matches.push(Pair { src: points[i], dst: q })
+            if matches.len() == 100 { break }
+        }
+    }
+    assert matches.len() == 100
+    // A coherent second motion competes with the intended transform on exactly 30%.
+    for i in 0..100 {
+        if i % 10 < 3 {
+            matches[i].dst.x += 37.0
+            matches[i].dst.y -= 19.0
+        }
+    }
+    let fit = estimate(matches.view_of(), model, 0.65, 42)?
+    let again = estimate(matches.view_of(), model, 0.65, 42)?
+    assert fit.transform.tx == again.transform.tx && fit.transform.ty == again.transform.ty
+    assert fit.inliers == again.inliers && fit.rms_px == again.rms_px
+    assert fit.inliers >= 65 && fit.inliers <= 70
+    for i in 0..100 {
+        if i % 10 < 3 { assert !fit.is_inlier(matches[i]) }
+    }
+    fit
+}
+
+test "four-level KLT and RANSAC recover noisy fractional translation to 0.05 px with 30% outliers" {
+    let t = Warp { tx: 13.375, ty: -7.625 }
+    let fit = test_fit(.Translation, t)?
+    let dx = fit.transform.tx - t.tx
+    let dy = fit.transform.ty - t.ty
+    assert std.f64.sqrt(dx * dx + dy * dy) < 0.05
+}
+
+test "noisy similarity with 30% outliers recovers angle to 0.001 rad and scale to 0.001" {
+    let angle: f64 = 0.042
+    let scale: f64 = 1.022
+    let a = scale * std.f64.cos(angle)
+    let c = scale * std.f64.sin(angle)
+    let t = Warp { a, b: -c, c, d: a, tx: 194.4 - a * 192.0 + c * 128.0, ty: 125.2 - c * 192.0 - a * 128.0 }
+    let fit = test_fit(.Similarity, t)?
+    let got = fit.transform
+    assert (std.f64.atan2(got.c, got.a) - angle).abs() < 0.001
+    assert (std.f64.sqrt(got.a * got.a + got.c * got.c) - scale).abs() < 0.001
+    assert (got.tx - t.tx).abs() < 0.15 && (got.ty - t.ty).abs() < 0.15
+}
+
+test "noisy affine with 30% outliers recovers shear and anisotropic scale to 0.001" {
+    let t = Warp { a: 1.015, b: 0.033, c: -0.016, d: 0.984, tx: -7.25, ty: 5.8 }
+    let fit = test_fit(.Affine, t)?
+    let got = fit.transform
+    assert (got.a - t.a).abs() < 0.001 && (got.b - t.b).abs() < 0.001
+    assert (got.c - t.c).abs() < 0.001 && (got.d - t.d).abs() < 0.001
+    assert (got.tx - t.tx).abs() < 0.15 && (got.ty - t.ty).abs() < 0.15
+}
+
+test "noisy homography with 30% outliers recovers perspective to 2e-6 and corners to 0.25 px" {
+    let t = Warp { a: 1.028, b: -0.024, c: 0.012, d: 1.005, tx: -3.1, ty: -2.3, p: 0.000115, q: -0.000095 }
+    let fit = test_fit(.Homography, t)?
+    let got = fit.transform
+    assert (got.p - t.p).abs() < 2.0e-6 && (got.q - t.q).abs() < 2.0e-6
+    for i in 0..4 {
+        let point = Point { x: (i % 2).to_f64() * 383.0, y: (i / 2).to_f64() * 255.0 }
+        let a = t.project(point)
+        let b = got.project(point)
+        assert a is .Some(exact) && b is .Some(actual) && test_distance(actual, exact) < 0.25
+    }
+}
+
+test "a sub-pixel point tracks precisely while one leaving the frame is lost" {
+    let t = Warp { tx: 14.375, ty: 1.5 }
+    let a = GaussianPyramid.new(test_frame(256, 192, Warp {}, 0.0, 1), 4)?
+    let b = GaussianPyramid.new(test_frame(256, 192, t, 0.0, 1), 4)?
+    let edge = Point { x: 246.0, y: 96.0 }
+    assert follow_patch(a, a, edge, edge, 0.1) is .Some(_)
+    assert follow_patch(a, b, edge, edge, 0.75) is .None
+    let center = Point { x: 129.25, y: 98.25 }
+    let expected = Point { x: center.x + t.tx, y: center.y + t.ty }
+    let result = follow_patch(a, b, center, center, 0.5)
+    assert result is .Some(q) && test_distance(q, expected) < 0.05
+}
+
+test "the way back rejects plausible but wrong forward matches" {
+    let t = Warp { tx: 14.375, ty: 1.5 }
+    let a = GaussianPyramid.new(test_frame(256, 192, Warp {}, 0.0, 1), 4)?
+    let b = GaussianPyramid.new(test_frame(256, 192, t, 0.0, 1), 4)?
+    let detector = CornerDetector.new(a.levels[0])?
+    let points: [Point; 200] = [Point { x: 0.0, y: 0.0 }; 200]
+    let n = detector.detect(a.levels[0], CornerOptions {}, mut points)?
+    let rejected: u64 = 0
+    for i in 0..n {
+        // Both directions found locally plausible patches, but a false minimum
+        // differs from the true motion by at least two full pixels.
+        if follow_patch(a, b, points[i], points[i], 512.0) is .Some(loose) {
+            let expected = Point { x: points[i].x + t.tx, y: points[i].y + t.ty }
+            if test_distance(loose, expected) > 2.0 && follow_patch(a, b, points[i], points[i], 0.5) is .None {
+                rejected += 1
+            }
+        }
+    }
+    assert rejected > 0
+}
+
+
+/// A camera's motion by frame: a pan, a turn and a zoom about the middle, and shake.
+priv fn camera(i: i64, w: f64, h: f64) -> Warp {
+    let t = i.to_f64()
+    let angle = 0.004 * t
+    let k = 1.0 + 0.006 * t
+    let a = k * angle.cos()
+    let c = k * angle.sin()
+    let x = w / 2.0
+    let y = h / 2.0
+    Warp { a, b: -c, c, d: a, tx: x - a * x + c * y - 1.3 * t + 3.0 * (t * 1.7).sin(), ty: y - c * x - a * y + 0.4 * t + 2.0 * (t * 2.3).cos() - 2.0 }
+}
+
+priv fn run_job(mut j: Job) needs { mf.native.Av, std.tasks.Tasks } { while j.go_on() { } }
+
+test "a point stays on its spot through a pan, turn, zoom and shake with noise, from any frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let frames: Vec<GrayImage> = []
+        for i in 0..50i64 { frames.push(test_frame(384, 256, camera(i, 384.0, 256.0), 6.0, i.to_u64() + 1)) }
+        let p = Point { x: 180.0, y: 110.0 }
+        for anchor in [0i64, 25, 49] {
+            let start = camera(anchor, 384.0, 256.0).project(p) ?? p
+            // Points of a file are counted from the corner of its first pixel.
+            let place = Place { outline: [Point { x: start.x + 0.5, y: start.y + 0.5 }], at: (anchor.to_f64() + 0.5) / 25.0, size: 70.0 }
+            let j = Job.of(frames.clone(), 25.0, [place.clone()])?
+            run_job(mut j)
+            let t = j.finish()[0].clone_of()
+            assert t.steps.len() == 50 && t.first == 0 && t.anchor == anchor
+            let worst: f64 = 0.0
+            for i in 0..50i64 {
+                let truth = camera(i, 384.0, 256.0).project(p) ?? p
+                let s = t.step(i) ?? Step { warp: Warp {}, sight: .Unread, alike: 0.0 }
+                assert s.sight == .Seen
+                let at = s.warp.project(place.outline[0]) ?? p
+                worst = std.f64.max(worst, test_distance(Point { x: at.x - 0.5, y: at.y - 0.5 }, truth))
+            }
+            assert worst < 0.155
+        }
+    }
+}
+
+/// Lays a textured board of w x h pixels over a frame, with its left edge at x.
+priv fn cover(mut g: GrayImage, x: i64, y: i64, w: i64, h: i64) {
+    let board = test_frame(256, 256, Warp {}, 0.0, 5)
+    for j in std.num.max(0, y)..std.num.min(y + h, g.height.to_i64()) {
+        for i in std.num.max(0, x)..std.num.min(x + w, g.width.to_i64()) {
+            // Another part of the same kind of texture, darker.
+            let v = board.pixels[(((j - y) + 60) * 256 + (i - x) + 90).to_u64()]
+            g.pixels[(j * g.width.to_i64() + i).to_u64()] = 255 - v
+        }
+    }
+}
+
+/// The worst error of the frames in which a point has a position, and their number.
+priv fn worst_error(t: Track, place: Place, p: Point, w: f64, h: f64) -> (f64, i64) {
+    let worst: f64 = 0.0
+    for k in 0..t.steps.len() {
+        let s = t.steps[k]
+        if s.sight != .Seen { continue }
+        let truth = camera(t.first + k.to_i64(), w, h).project(p) ?? p
+        let at = s.warp.project(place.outline[0]) ?? p
+        worst = std.f64.max(worst, test_distance(Point { x: at.x - 0.5, y: at.y - 0.5 }, truth))
+    }
+    (worst, t.seen())
+}
+
+test "a point behind something is lost until it shows again, with no position in between" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let frames: Vec<GrayImage> = []
+        let p = Point { x: 180.0, y: 110.0 }
+        let hidden: Vec<bool> = []
+        for i in 0..70i64 {
+            let g = test_frame(384, 256, camera(i, 384.0, 256.0), 4.0, i.to_u64() + 1)
+            let x = -120 + i * 8
+            cover(mut g, x, 20, 110, 170)
+            let at = camera(i, 384.0, 256.0).project(p) ?? p
+            // All of the region that is followed is covered.
+            hidden.push(at.x - 25.0 >= x.to_f64() && at.x + 25.0 <= x.to_f64() + 110.0)
+            frames.push(g)
+        }
+        let place = Place { outline: [Point { x: 180.5, y: 108.5 }], size: 50.0 }
+        let start = camera(0, 384.0, 256.0).project(p) ?? p
+        place.outline[0] = Point { x: start.x + 0.5, y: start.y + 0.5 }
+        let j = Job.of(frames, 25.0, [place.clone()])?
+        run_job(mut j)
+        let t = j.finish()[0].clone_of()
+        let e = worst_error(t, place, p, 384.0, 256.0)
+        for i in 0..70u64 { if hidden[i] { assert t.steps[i].sight == .Hidden } }
+        assert e.0 < 0.5 && e.1 > 50
+        assert t.gaps().len() == 1 && t.steps[69].sight == .Seen
+    }
+}
+
+test "a point that leaves the picture, and one after a cut, are lost with the reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let frames: Vec<GrayImage> = []
+        for i in 0..30i64 { frames.push(test_frame(384, 256, Warp { tx: -7.0 * i.to_f64() }, 3.0, i.to_u64() + 1)) }
+        // Another shot: a dark picture with little in it.
+        for i in 30..36i64 {
+            let g = GrayImage { width: 384, height: 256, pixels: Vec.filled(384 * 256, 12u8) }
+            cover(mut g, 100, 60, 80, 80)
+            frames.push(g)
+        }
+        let j = Job.of(frames, 25.0, [Place { outline: [Point { x: 130.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0, to: .Some(0.41) }])?
+        run_job(mut j)
+        let t = j.finish()
+        let away = t[0].gaps()
+        assert away.len() == 2 && away[0].why == .Gone && away[0].start > 14.0 / 25.0 && away[0].start < 20.0 / 25.0
+        assert away[1].end == 36.0 / 25.0
+        let cut = t[1].gaps()
+        assert cut.len() == 1 && cut[0] == Gap { start: 30.0 / 25.0, end: 36.0 / 25.0, why: .Cut }
+        assert t[2].steps.len() == 11 && t[2].gaps().is_empty()
+    }
+}
+
+test "the corners of a surface follow a change of perspective" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let frames: Vec<GrayImage> = []
+        let motion: Vec<Warp> = []
+        for i in 0..40i64 {
+            let t = i.to_f64()
+            let w = Warp { p: 0.00002 * t, q: -0.00001 * t, a: 1.0 + 0.004 * t, b: -0.002 * t, c: 0.003 * t, d: 1.0 + 0.002 * t, tx: -0.8 * t, ty: 0.3 * t }
+            motion.push(w)
+            frames.push(test_frame(384, 256, w, 5.0, i.to_u64() + 1))
+        }
+        let quad = [Point { x: 90.0, y: 60.0 }, Point { x: 280.0, y: 70.0 }, Point { x: 270.0, y: 190.0 }, Point { x: 100.0, y: 180.0 }]
+        let place = Place { outline: [quad[0], quad[1], quad[2], quad[3]] }
+        let j = Job.of(frames, 25.0, [place.clone()])?
+        run_job(mut j)
+        let t = j.finish()[0].clone_of()
+        let worst: f64 = 0.0
+        for i in 0..40u64 {
+            assert t.steps[i].sight == .Seen
+            for q in place.outline {
+                let truth = motion[i].project(Point { x: q.x - 0.5, y: q.y - 0.5 }) ?? q
+                let at = t.steps[i].warp.project(q) ?? q
+                worst = std.f64.max(worst, test_distance(Point { x: at.x - 0.5, y: at.y - 0.5 }, truth))
+            }
+        }
+        assert worst < 0.15
+    }
+}

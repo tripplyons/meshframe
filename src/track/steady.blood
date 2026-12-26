@@ -1,0 +1,357 @@
+/// Takes the shake of a hand out of footage: how the camera moved from each frame to the next, and how each picture
+/// must move so that it follows a smoother way.
+///
+/// All of it depends on the file and the frame alone, never on the part that a clip shows, so that splits and trims
+/// change nothing. Motions are measured in pieces of the file with fixed bounds, and the corrections of a piece come
+/// from its own motions and those of its neighbors.
+namespace mf.track
+
+/// The length of a piece, in seconds.
+priv const PIECE: f64 = 10.0
+/// The largest smoothing, in seconds. With it, a piece needs nothing beyond its neighbors.
+pub const MOST_SMOOTH: f64 = 2.0
+/// How long it takes the zoom, and a correction that is lessened, to change: half of a window, in seconds.
+priv const EASE: f64 = 1.0
+priv const MOTION_CORNERS: u64 = 160
+
+/// How a picture is moved to be steady, in pixels of the file.
+@derive(Copy)
+pub struct Steady {
+    pub warp: Warp
+    /// How much of the shake is taken out, from 0 to 1: less than 1 where the zoom is not allowed to cover more.
+    pub part: f64
+    pub zoom: f64
+    /// Why the way to this frame from the one before is not known, or Seen.
+    pub sight: Sight
+}
+
+pub struct SteadyPiece { path: str, piece: i64, smooth: f64, most: f64, first: i64, frames: Vec<Steady> }
+
+/// The frames of a piece, from its first to before its last.
+priv fn Footage.piece_span(f: Footage, piece: i64) -> (i64, i64) {
+    let n = f.piece_frames()
+    (std.num.clamp(piece * n, 0, f.frames()), std.num.clamp((piece + 1) * n, 0, f.frames()))
+}
+
+priv fn Footage.piece_frames(f: Footage) -> i64 { std.num.max(1, (PIECE * f.fps).ceil().to_i64()) }
+
+/// How a piece's motions are named in the store, where they lie among the tracks.
+priv fn Footage.piece_place(f: Footage, piece: i64) -> Place {
+    let s = f.piece_span(piece)
+    Place { outline: [], at: s.0.to_f64(), from: .Some(s.0.to_f64()), to: .Some(s.1.to_f64()) }
+}
+
+/// How the whole picture moves from one frame to the next, as most of its corners do.
+priv fn motion_between(a: GaussianPyramid, b: GaussianPyramid) -> Step {
+    if cuts(a, b) { return Step { warp: Warp {}, sight: .Cut, alike: 0.0 } }
+    let none = Step { warp: Warp {}, sight: .Plain, alike: 0.0 }
+    let g = a.levels[0]
+    let made = try CornerDetector.new(g)
+    let .Ok(detector) = made else { return none }
+    let found: Vec<Point> = Vec.filled(400, Point { x: 0.0, y: 0.0 })
+    let spacing = std.num.clamp(std.num.max(g.width, g.height) / 28, 6, 40)
+    let count = (try detector.detect(g, CornerOptions { spacing, quality: 0.005, border: 6 }, mut found)).ok() ?? 0
+    let pairs: Vec<Pair> = []
+    let tried: u64 = 0
+    let gone = Point { x: 0.0, y: 0.0 }
+    for i in 0..count {
+        if pairs.len() >= MOTION_CORNERS { break }
+        let p = found[i]
+        tried += 1
+        let q = follow_patch(a, b, p, Point { x: p.x + gone.x, y: p.y + gone.y }, SLACK)
+        if q.is_none() && (gone.x != 0.0 || gone.y != 0.0) { q = follow_patch(a, b, p, p, SLACK) }
+        if q is .Some(at) {
+            gone = Point { x: at.x - p.x, y: at.y - p.y }
+            pairs.push(Pair { src: p, dst: at })
+        }
+    }
+    if pairs.len() < 8 { return if tried < 8 { none } else { Step { warp: Warp {}, sight: .Hidden, alike: 0.0 } } }
+    let .Some(f) = (try estimate(pairs.view_of(), .Similarity, 1.0, 7)).ok() else { return Step { warp: Warp {}, sight: .Hidden, alike: 0.0 } }
+    let share = f.inliers.to_f64() / pairs.len().to_f64()
+    if f.inliers < 8 || share < 0.2 { return Step { warp: Warp {}, sight: .Hidden, alike: share.to_f32() } }
+    Step { warp: f.transform, sight: .Seen, alike: share.to_f32() }
+}
+
+/// The motions into each frame of a piece, from the frame before it.
+priv fn measure_piece(f: Footage, piece: i64, mut told: u64) -> Track needs { mf.native.Av, mf.native.Mem, std.sys.Clock, std.tasks.Tasks } fails { TrackError } {
+    let span = f.piece_span(piece)
+    let d = mf.media.VideoDecoder.open(f.path, WORK_SIDE, WORK_SIDE, f.fps) catch { e => fail TrackError { message: e.message } }
+    let sx = d.w.to_f64() / f.width.to_f64()
+    let sy = d.h.to_f64() / f.height.to_f64()
+    let out = Track { fps: f.fps, first: span.0, anchor: span.0, corners: 0, steps: [] }
+    let at = std.num.max(0, span.0 - 1)
+    if span.0 == 0 { out.steps.push(Step { warp: Warp {}, sight: .Cut, alike: 0.0 }) }
+    let before: Option<GaussianPyramid> = .None
+    while at < span.1 {
+        let images: Vec<mf.render.Image> = []
+        let end = std.num.min(span.1, at + CHUNK)
+        for i in at..end {
+            let .Some(image) = d.frame_at((i.to_f64() + 0.5) / f.fps) else { break }
+            images.push(image)
+        }
+        let short = images.len().to_i64() < end - at
+        let read: Vec<GaussianPyramid> = []
+        if move before is .Some(b) { read.push(b) }
+        for p in move std.tasks.par_map_dynamic(images, 1, { image => gray_pyramid(image) }) { if p is .Some(q) { read.push(q) } else { break } }
+        before = .None
+        if read.len() > 1 {
+            let pairs: Vec<u64> = [i for i in 1..read.len()]
+            for s in std.tasks.par_map_dynamic(pairs, 1, { i => motion_between(read[i - 1], read[i]) }) { out.steps.push(Step { warp: in_file(s.warp, sx, sy), sight: s.sight, alike: s.alike }) }
+        }
+        if short { break }
+        before = (try read.pop()).ok()
+        at = end
+        tell_progress(mut told, f.path, (at - span.0).to_f64() / std.num.max(1, span.1 - span.0).to_f64())
+    }
+    d.close()
+    while out.steps.len().to_i64() < span.1 - span.0 { out.steps.push(Step { warp: Warp {}, sight: .Unread, alike: 0.0 }) }
+    out
+}
+
+/// Where in the store the motions of a piece are, measuring them if they are not there.
+priv fn Tracks.motions(mut t: Tracks, f: Footage, piece: i64) -> u64 needs { std.sys.Fs, std.sys.Clock, mf.native.Av, mf.native.Mem, std.tasks.Tasks } fails { TrackError } {
+    let place = f.piece_place(piece)
+    if t.recall(f, place) is .Some(i) { return i }
+    let start = std.sys.Clock.now()
+    let told = start
+    let made = measure_piece(f, piece, mut told)?
+    t.keep(f, [place.clone()], [made])
+    t.made.push("measured the shake of ${f.path} from ${mf.core.fixed(f.piece_span(piece).0.to_f64() / f.fps, 1)} s in ${mf.core.fixed((std.sys.Clock.now() - start).to_f64() / 1e9, 1)} s")
+    t.find(f.path, place) ?? 0
+}
+
+/// How the picture of a frame is moved so that the camera seems steady. `smooth` is over how many seconds the way of
+/// the camera is evened out, and `most` how far the picture may be enlarged to have no empty edges.
+pub fn Tracks.steady(mut t: Tracks, f: Footage, frame: i64, smooth: f64, most: f64) -> Steady needs { std.sys.Fs, std.sys.Clock, mf.native.Av, mf.native.Mem, std.tasks.Tasks } fails { TrackError } {
+    let piece = frame / f.piece_frames()
+    for k in 0..t.steady_pieces.len() {
+        let s = t.steady_pieces[k]
+        if s.piece == piece && s.smooth == smooth && s.most == most && s.path == f.path { return s.frames[(frame - s.first).to_u64()] }
+    }
+    let motions: Vec<Step> = []
+    let own = f.piece_span(piece)
+    let first = own.0
+    for k in piece - 1..piece + 2 {
+        let span = f.piece_span(k)
+        if k < 0 || span.1 <= span.0 { continue }
+        if k < piece { first = span.0 }
+        let i = t.motions(f, k)?
+        motions.append_copy(t.known[i].track.steps)
+    }
+    let all = steady_way(motions, f, (own.0 - first).to_u64(), (own.1 - first).to_u64(), smooth, most)
+    let out = all[(frame - own.0).to_u64()]
+    if t.steady_pieces.len() >= 24 { let _ = try t.steady_pieces.remove(0) }
+    t.steady_pieces.push(SteadyPiece { path: f.path.clone(), piece, smooth, most, first: own.0, frames: all })
+    out
+}
+
+/// A motion as numbers that can be averaged: where the picture's middle goes, the turn, and the logarithm of the size.
+@derive(Copy)
+priv struct Sway { x: f64, y: f64, turn: f64, size: f64 }
+
+priv fn sway_of(w: Warp, cx: f64, cy: f64) -> Sway {
+    let at = w.project(Point { x: cx, y: cy }) ?? Point { x: cx, y: cy }
+    Sway { x: at.x - cx, y: at.y - cy, turn: w.c.atan2(w.a), size: std.f64.hypot(w.a, w.c).ln() }
+}
+
+/// A part of a sway, as a warp, enlarged around the middle.
+priv fn Sway.warp(s: Sway, part: f64, zoom: f64, cx: f64, cy: f64) -> Warp {
+    let k = (s.size * part).exp() * zoom
+    let a = k * (s.turn * part).cos()
+    let c = k * (s.turn * part).sin()
+    Warp { a, b: -c, c, d: a, tx: cx + s.x * part * zoom - a * cx + c * cy, ty: cy + s.y * part * zoom - c * cx - a * cy }
+}
+
+/// How far a moved picture must be enlarged around the middle of the frame to cover all of it.
+priv fn Sway.cover(s: Sway, part: f64, cx: f64, cy: f64) -> f64 {
+    let k = (-s.size * part).exp()
+    let cs = (s.turn * part).cos() * k
+    let sn = -(s.turn * part).sin() * k
+    // The frame's middle in the picture, from its own.
+    let bx = (-(cs * s.x * part - sn * s.y * part)).abs()
+    let by = (-(sn * s.x * part + cs * s.y * part)).abs()
+    // How far the frame reaches from there, at a zoom of 1.
+    let rx = cs.abs() * cx + sn.abs() * cy
+    let ry = sn.abs() * cx + cs.abs() * cy
+    // Zooming brings the middle of the frame no nearer to the edge of the picture, only what is around it.
+    if bx >= cx || by >= cy { return 1e9 }
+    std.f64.max(1.0, std.f64.max(rx / (cx - bx), ry / (cy - by)))
+}
+
+/// The corrections of the frames from `from` to `to` of a run of motions, which reaches as far to both sides as the
+/// windows need, or to the end of the file.
+priv fn steady_way(motions: Vec<Step>, f: Footage, from: u64, to: u64, smooth: f64, most: f64) -> Vec<Steady> needs { std.tasks.Tasks } {
+    let n = motions.len()
+    let cx = f.width.to_f64() / 2.0
+    let cy = f.height.to_f64() / 2.0
+    // Shots: a motion that is not known begins a new one.
+    let starts: Vec<u64> = Vec.filled(n, 0)
+    let ends: Vec<u64> = Vec.filled(n, n)
+    for i in 1..n { starts[i] = if motions[i].sight == .Seen { starts[i - 1] } else { i } }
+    let i = n
+    while i > 1 {
+        i -= 1
+        ends[i - 1] = if motions[i].sight == .Seen { ends[i] } else { i }
+    }
+    let ease = (EASE * f.fps).ceil().to_u64()
+    let a = back_by(from, ease * 4)
+    let b = std.num.min(n, to + ease * 4)
+    let sigma = std.f64.max(smooth * f.fps, 1e-3)
+    let reach = (sigma * 2.5).ceil().to_u64()
+    let list: Vec<u64> = [k for k in a..b]
+    let sways = std.tasks.par_map_dynamic(list, 8, { k => even_out(motions, k, std.num.max(starts[k], back_by(k, reach)), std.num.min(ends[k], k + reach + 1), sigma, cx, cy) })
+    // Where the shake is larger than the zoom can cover, less of it is taken out, and that not suddenly.
+    let parts: Vec<f64> = [part_for(s, most, cx, cy) for s in sways]
+    let part = slowly(parts, starts, ends, a, ease, false)
+    let zooms: Vec<f64> = [sways[k].cover(part[k], cx, cy) for k in 0..sways.len()]
+    let zoom = slowly(zooms, starts, ends, a, ease, true)
+    let out: Vec<Steady> = []
+    for k in from..to {
+        let z = std.f64.min(zoom[k - a], std.f64.max(most, 1.0))
+        out.push(Steady { warp: sways[k - a].warp(part[k - a], z, cx, cy), part: part[k - a], zoom: z, sight: motions[k].sight })
+    }
+    out
+}
+
+/// How a frame must move to lie on the line that fits the frames around it best. A line, unlike a mean, also goes on
+/// evenly where a pan begins at a cut.
+priv fn even_out(motions: Vec<Step>, k: u64, from: u64, to: u64, sigma: f64, cx: f64, cy: f64) -> Sway {
+    let sums: [f64; 3] = [1.0, 0.0, 0.0]
+    let values: [[f64; 4]; 2] = [[0.0; 4]; 2]
+    for ahead in [true, false] {
+        let w = Warp {}
+        let i = k
+        while if ahead { i + 1 < to } else { i > from } {
+            if ahead {
+                i += 1
+                w = motions[i].warp.after(w)
+            } else {
+                w = (motions[i].warp.inverse() ?? Warp {}).after(w)
+                i -= 1
+            }
+            let d = i.to_f64() - k.to_f64()
+            let g = (-0.5 * d * d / (sigma * sigma)).exp()
+            let s = sway_of(w, cx, cy)
+            sums[0] += g
+            sums[1] += g * d
+            sums[2] += g * d * d
+            let v = [s.x, s.y, s.turn, s.size]
+            for j in 0..4u64 {
+                values[0][j] += g * v[j]
+                values[1][j] += g * d * v[j]
+            }
+        }
+    }
+    let det = sums[0] * sums[2] - sums[1] * sums[1]
+    let out: [f64; 4] = [0.0; 4]
+    for j in 0..4u64 { out[j] = if det > 1e-9 { (sums[2] * values[0][j] - sums[1] * values[1][j]) / det } else { values[0][j] / sums[0] } }
+    Sway { x: out[0], y: out[1], turn: out[2], size: out[3] }
+}
+
+/// How much of a sway can be taken out without enlarging the picture more than `most`.
+priv fn part_for(s: Sway, most: f64, cx: f64, cy: f64) -> f64 {
+    if s.cover(1.0, cx, cy) <= most { return 1.0 }
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    for _ in 0..24i64 {
+        let mid = (low + high) / 2.0
+        if s.cover(mid, cx, cy) <= most { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// The largest or smallest values around each, evened out so that none is passed. Windows end with the shot.
+priv fn slowly(values: Vec<f64>, starts: Vec<u64>, ends: Vec<u64>, offset: u64, ease: u64, largest: bool) -> Vec<f64> {
+    let n = values.len()
+    let held: Vec<f64> = Vec.with_capacity(n)
+    let bounds: Vec<(u64, u64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let k = i + offset
+        bounds.push((std.num.max(back_by(starts[k], offset), back_by(i, ease)), std.num.min(std.num.min(ends[k] - offset, n), i + ease + 1)))
+    }
+    for i in 0..n {
+        let v = values[i]
+        for j in bounds[i].0..bounds[i].1 { v = if largest { std.f64.max(v, values[j]) } else { std.f64.min(v, values[j]) } }
+        held.push(v)
+    }
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sum: f64 = 0.0
+        for j in bounds[i].0..bounds[i].1 { sum += held[j] }
+        out.push(sum / (bounds[i].1 - bounds[i].0).to_f64())
+    }
+    out
+}
+
+priv fn back_by(i: u64, n: u64) -> u64 { if i > n { i - n } else { 0 } }
+
+/// Motions of a camera that pans while a hand shakes it; `k` is how hard.
+priv fn shaken(n: u64, k: f64) -> Vec<Step> {
+    let places: Vec<Warp> = []
+    for i in 0..n {
+        let t = i.to_f64()
+        places.push(Sway { x: -2.0 * t + k * (9.0 * (t * 0.9).sin() + 5.0 * (t * 1.7).cos()), y: k * 8.0 * (t * 1.3).sin(), turn: k * 0.006 * (t * 0.8).sin(), size: 0.0 }.warp(1.0, 1.0, 320.0, 180.0))
+    }
+    let out = [Step { warp: Warp {}, sight: .Cut, alike: 0.0 }]
+    for i in 1..n { out.push(Step { warp: places[i].after(places[i - 1].inverse() ?? Warp {}), sight: .Seen, alike: 1.0 }) }
+    out
+}
+
+/// How evenly the middle of the picture goes: the largest change of its speed, in pixels a frame.
+priv fn unevenness(motions: Vec<Step>, way: Vec<Steady>, from: u64, to: u64) -> f64 {
+    let out: f64 = 0.0
+    let last: Option<Point> = .None
+    for i in from + 1..to {
+        let plain = Warp { a: 1.0 / way[i].zoom, d: 1.0 / way[i].zoom, tx: 320.0 - 320.0 / way[i].zoom, ty: 180.0 - 180.0 / way[i].zoom }
+        let before = Warp { a: 1.0 / way[i - 1].zoom, d: 1.0 / way[i - 1].zoom, tx: 320.0 - 320.0 / way[i - 1].zoom, ty: 180.0 - 180.0 / way[i - 1].zoom }
+        // From one steady picture to the next.
+        let w = plain.after(way[i].warp).after(motions[i].warp).after(before.after(way[i - 1].warp).inverse() ?? Warp {})
+        let at = w.project(Point { x: 320.0, y: 180.0 }) ?? Point { x: 1e9, y: 0.0 }
+        if last is .Some(p) { out = std.f64.max(out, std.f64.hypot(at.x - p.x, at.y - p.y)) }
+        last = .Some(at)
+    }
+    out
+}
+
+priv fn covers(s: Steady) -> bool {
+    let back = s.warp.inverse() ?? Warp {}
+    for q in [Point { x: 0.0, y: 0.0 }, Point { x: 640.0, y: 0.0 }, Point { x: 0.0, y: 360.0 }, Point { x: 640.0, y: 360.0 }] {
+        let p = back.project(q) ?? Point { x: -1.0, y: 0.0 }
+        if p.x < -1e-6 || p.y < -1e-6 || p.x > 640.0 + 1e-6 || p.y > 360.0 + 1e-6 { return false }
+    }
+    true
+}
+
+test "a shaky way becomes even, keeps its pan, and always covers the frame" {
+    provide { std.tasks.PoolTasks } {
+        let f = Footage { path: "", width: 640, height: 360, fps: 30.0, duration: 20.0 }
+        let still: Vec<Steady> = [Steady { warp: Warp {}, part: 1.0, zoom: 1.0, sight: .Seen } for _ in 0..600i64]
+        let motions = shaken(600, 1.0)
+        let way = steady_way(motions, f, 0, 600, 0.5, 1.4)
+        assert unevenness(motions, still, 0, 600) > 10.0 && unevenness(motions, way, 0, 600) < 0.6
+        for s in way { assert covers(s) && s.part == 1.0 && s.zoom < 1.25 }
+        // A pan alone is left as it is, to the first and last frame.
+        for s in steady_way(shaken(600, 0.0), f, 0, 600, 0.5, 1.4) { assert s.warp.tx.abs() < 1e-6 && (s.zoom - 1.0).abs() < 1e-6 }
+        // With less zoom allowed less is taken out, and it still covers.
+        let tight = steady_way(motions, f, 0, 600, 0.5, 1.03)
+        for s in tight { assert covers(s) && s.zoom <= 1.03 + 1e-9 && s.part < 1.0 && s.part > 0.0 }
+        assert unevenness(motions, tight, 0, 600) < unevenness(motions, still, 0, 600)
+        // Nothing goes across a cut.
+        motions[300] = Step { warp: Warp { tx: 500.0 }, sight: .Cut, alike: 0.0 }
+        let both = steady_way(motions, f, 0, 600, 0.5, 1.4)
+        let second = [motions[i] for i in 300u64..600]
+        let alone = steady_way(second, f, 0, 300, 0.5, 1.4)
+        for i in 0..300u64 { assert (both[300 + i].warp.tx - alone[i].warp.tx).abs() < 1e-6 && (both[300 + i].zoom - alone[i].zoom).abs() < 1e-9 }
+    }
+}
+
+test "a piece needs no more of the footage than its neighbors" {
+    provide { std.tasks.PoolTasks } {
+        let f = Footage { path: "", width: 640, height: 360, fps: 10.0, duration: 50.0 }
+        let n = f.piece_frames().to_u64()
+        let motions = shaken(n * 5, 1.0)
+        let all = steady_way(motions, f, n * 2, n * 3, MOST_SMOOTH, 1.1)
+        let part = steady_way([motions[i] for i in n..n * 4], f, n, n * 2, MOST_SMOOTH, 1.1)
+        for i in 0..n { assert all[i].warp.tx == part[i].warp.tx && all[i].warp.a == part[i].warp.a && all[i].part == part[i].part }
+    }
+}

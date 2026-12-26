@@ -1,0 +1,211 @@
+/// The command that tracks places in footage: `media.track`.
+namespace mf.session
+
+/// The longest side of a frame in the picture of the tracks.
+priv const TRACK_SHOT: i64 = 640
+priv const TRACK_COLORS: [[f32; 3]; 6] = [[1.0, 0.25, 0.2], [0.1, 0.75, 1.0], [1.0, 0.8, 0.1], [0.3, 0.95, 0.4], [1.0, 0.4, 0.9], [0.65, 0.5, 1.0]]
+
+/// Footage on its way through the tracker.
+struct TrackWork {
+    media: mf.model.MediaSource
+    footage: mf.track.Footage
+    places: Vec<mf.track.Place>
+    /// None when every track was known already.
+    job: Option<mf.track.Job>
+    begin: u64
+    told: u64
+    picture: str
+    count: i64
+}
+
+priv fn read_points(words: str) -> Vec<mf.track.Point> fails { mf.model.EditError } {
+    let out: Vec<mf.track.Point> = []
+    for w in words.replace(";", " ").split(" ") {
+        if w.is_empty() { continue }
+        let parts = w.split(",")
+        let x = if parts.len() == 2 { mf.core.parse_number(parts[0]) } else { Option<f64>.None }
+        let y = if parts.len() == 2 { mf.core.parse_number(parts[1]) } else { Option<f64>.None }
+        let .Some(a) = x else { fail bad("'$w' is not a point; write points='640,360 700,350', in pixels from the top left corner of the picture") }
+        let .Some(b) = y else { fail bad("'$w' is not a point; write points='640,360 700,350', in pixels from the top left corner of the picture") }
+        out.push(mf.track.Point { x: a, y: b })
+    }
+    if out.is_empty() { fail bad("points needs at least one point, such as points='640,360'") }
+    out
+}
+
+fn Session.media_track(mut s: Session, a: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    let m = s.project.media[s.media_arg(a)?].clone()
+    let footage = mf.engine.footage_of(m) catch { mf.track.TrackError { message } => fail bad(message) }
+    let points = read_points(arg_text(a, "points"))?
+    let base = mf.track.Place { outline: [], at: a.num_or("at", 0.0), size: a.num_or("size", 0.0) }
+    if a.has("start") { base.from = .Some(arg_num(a, "start")) }
+    if a.has("end") { base.to = .Some(arg_num(a, "end")) }
+    let places: Vec<mf.track.Place> = []
+    if a.bool_or("surface", false) {
+        if points.len() != 4 { fail bad("a surface needs its four corners as points, in order around it, and this has ${points.len()}") }
+        places.push(mf.track.Place { outline: points.clone(), ..base.clone() })
+    } else {
+        for p in points { places.push(mf.track.Place { outline: [p], ..base.clone() }) }
+    }
+    for p in places { mf.track.check_place(footage, p) catch { mf.track.TrackError { message } => fail bad(message) } }
+    let count = a.int_or("count", 9)
+    if count < 1 || count > 100 { fail bad("count must be 1 to 100") }
+    if a.has("count") && !a.has("picture") { fail bad("count is the number of frames in the picture; add picture=PATH") }
+    s.sync()
+    let missing = false
+    for p in places { if s.evaluator.tracks.recall(footage, p) is .None { missing = true } }
+    let job: Option<mf.track.Job> = .None
+    if missing { job = .Some(mf.track.Job.open(footage.clone(), places.clone()) catch { mf.track.TrackError { message } => fail bad(message) }) }
+    if missing { s.note(.Info, "tracking ${m.name}") }
+    let now = std.sys.Clock.now()
+    .Later(.Track(TrackWork { media: m, footage, places, job, begin: now, told: now, picture: a.text_or("picture", ""), count }))
+}
+
+fn Session.advance_track(mut s: Session, move w: TrackWork) -> Progress needs { mf.native.Machine } fails { mf.model.EditError } {
+    let taken = std.mem.replace(mut w.job, .None)
+    if move taken is .Some(job) {
+        if job.go_on() {
+            mf.track.tell_progress(mut w.told, w.footage.path, job.fraction())
+            w.job = .Some(job)
+            return .Waiting(.Track(w))
+        }
+        job.close()
+        s.evaluator.tracks.keep(w.footage, w.places, job.finish())
+    }
+    let known: Vec<u64> = []
+    for p in w.places { known.push(s.evaluator.tracks.find(w.footage.path, p) ?? 0) }
+    let times = s.shot_times(known, w.count)
+    let out = obj([
+        ("media", text(w.media.name)), ("width", .Int(w.media.width)), ("height", .Int(w.media.height)), ("fps", .Num(w.footage.fps)),
+        ("seconds", .Num(round_to((std.sys.Clock.now() - w.begin).to_f64() / 1e9, 100.0))),
+    ])
+    let list: Vec<mf.core.Json> = []
+    for i in 0..known.len() { list.push(track_json(w.places[i], s.evaluator.tracks.at(known[i]), times)) }
+    out.set("tracks", .List(list))
+    if !w.picture.is_empty() {
+        s.draw_tracks_picture(w, known, times)?
+        out.put_text("picture", w.picture)
+    }
+    .Ready(out)
+}
+
+/// Evenly spaced frames of the part that was tracked, with the first one among them.
+priv fn Session.shot_times(s: Session, known: Vec<u64>, count: i64) -> Vec<i64> {
+    let t = s.evaluator.tracks.at(known[0])
+    let last = t.steps.len().to_i64() - 1
+    let out: Vec<i64> = []
+    for i in 0..std.num.min(count, last + 1) { out.push(t.first + if count == 1 { t.anchor - t.first } else { last * i / std.num.max(1, std.num.min(count, last + 1) - 1) }) }
+    // The frame that the place was given in shows whether it was given right.
+    let near: u64 = 0
+    for i in 0..out.len() { if (out[i] - t.anchor).abs() < (out[near] - t.anchor).abs() { near = i } }
+    out[near] = t.anchor
+    out
+}
+
+priv fn place_json(p: mf.track.Place, s: mf.track.Step, time: f64) -> mf.core.Json {
+    let j = obj([("time", .Num(round_to(time, 1000.0)))])
+    if s.sight != .Seen {
+        j.put_text("lost", s.sight.why())
+        return j
+    }
+    if p.flat() {
+        let corners: Vec<mf.core.Json> = []
+        for q in p.outline { if s.warp.project(q) is .Some(at) { corners.push(.List([.Num(round_to(at.x, 100.0)), .Num(round_to(at.y, 100.0))])) } }
+        j.set("corners", .List(corners))
+        return j
+    }
+    let q = p.outline[0]
+    let at = s.warp.project(q) ?? q
+    j.put_num("x", round_to(at.x, 100.0))
+    j.put_num("y", round_to(at.y, 100.0))
+    j.put_num("rotation", round_to(s.warp.c.atan2(s.warp.a) * 180.0 / std.f64.PI, 100.0))
+    j.put_num("scale", round_to((s.warp.a * s.warp.a + s.warp.c * s.warp.c).sqrt(), 1000.0))
+    j
+}
+
+priv fn track_json(p: mf.track.Place, t: mf.track.Track, times: Vec<i64>) -> mf.core.Json {
+    let least = 1.0
+    for s in t.steps { if s.sight == .Seen { least = std.f64.min(least, s.alike.to_f64()) } }
+    let positions: Vec<mf.core.Json> = []
+    for f in times { if t.step(f) is .Some(s) { positions.push(place_json(p, s, f.to_f64() / t.fps)) } }
+    obj([
+        ("place", .Text(p.text())), ("start", .Num(round_to(t.first.to_f64() / t.fps, 1000.0))), ("end", .Num(round_to((t.first + t.steps.len().to_i64()).to_f64() / t.fps, 1000.0))),
+        ("frames", .Int(t.steps.len().to_i64())), ("found", .Int(t.seen())), ("corners", .Int(t.corners)),
+        ("likeness", if t.seen() > 0 { .Num(round_to(least, 100.0)) } else { .Null }),
+        ("lost", .List([obj([("start", .Num(round_to(g.start, 1000.0))), ("end", .Num(round_to(g.end, 1000.0))), ("why", text(g.why.why()))]) for g in t.gaps()])),
+        ("positions", .List(positions)),
+    ])
+}
+
+/// Draws the tracks on some frames: a dot for a point with its way in the second before, and the outline of a surface.
+priv fn Session.draw_tracks_picture(mut s: Session, w: TrackWork, known: Vec<u64>, frames: Vec<i64>) needs { mf.native.Machine } fails { mf.model.EditError } {
+    let d = mf.media.VideoDecoder.open(w.media.path, TRACK_SHOT, TRACK_SHOT, w.media.fps) catch { mf.media.MediaError { message } => fail bad(message) }
+    let k = d.w.to_f64() / w.media.width.to_f64()
+    let cells: Vec<mf.render.SheetCell> = []
+    for f in frames {
+        let .Some(image) = d.frame_at((f.to_f64() + 0.5) / w.footage.fps) else { break }
+        let label = mf.core.format_timecode(f.to_f64() / w.footage.fps, w.footage.fps)
+        for i in 0..known.len() {
+            let t = s.evaluator.tracks.at(known[i])
+            let c = TRACK_COLORS[i % 6]
+            let color = mf.core.Color { r: c[0], g: c[1], b: c[2], a: 1.0 }
+            let name = if known.len() == 1 { "" } else { " ${i + 1}" }
+            if f == t.anchor { label.push("$name start") }
+            let .Some(now) = t.step(f) else { continue }
+            if now.sight != .Seen {
+                label.push("$name lost")
+                continue
+            }
+            let p = w.places[i]
+            if p.flat() {
+                for n in 0..4u64 {
+                    let .Some(a) = now.warp.project(p.outline[n]) else { continue }
+                    let .Some(b) = now.warp.project(p.outline[(n + 1) % 4]) else { continue }
+                    mf.render.draw_segment(mut image, (a.x * k).to_f32(), (a.y * k).to_f32(), (b.x * k).to_f32(), (b.y * k).to_f32(), 2.0, color)
+                    mf.render.draw_dot(mut image, (a.x * k).to_f32(), (a.y * k).to_f32(), if n == 0 { 5.0 } else { 3.0 }, color)
+                }
+                continue
+            }
+            let before: Option<mf.track.Point> = .None
+            for back in 0..w.footage.fps.to_i64() + 1 {
+                let g = f - w.footage.fps.to_i64() + back
+                let at: Option<mf.track.Point> = .None
+                if t.step(g) is .Some(then) { if then.sight == .Seen { at = then.warp.project(p.outline[0]) } }
+                if before is .Some(a) { if at is .Some(b) { mf.render.draw_segment(mut image, (a.x * k).to_f32(), (a.y * k).to_f32(), (b.x * k).to_f32(), (b.y * k).to_f32(), 1.5, color) } }
+                before = at
+            }
+            if now.warp.project(p.outline[0]) is .Some(at) {
+                let x = (at.x * k).to_f32()
+                let y = (at.y * k).to_f32()
+                for z in [[-14.0f32, 0.0], [14.0, 0.0], [0.0, -14.0], [0.0, 14.0]] { mf.render.draw_segment(mut image, x + z[0] * 0.4, y + z[1] * 0.4, x + z[0], y + z[1], 1.5, color) }
+                mf.render.draw_dot(mut image, x, y, 3.0, color)
+            }
+        }
+        cells.push(mf.render.SheetCell { frame: image, label })
+    }
+    d.close()
+    if cells.is_empty() { fail bad("cannot decode frames of ${w.media.name}") }
+    let columns = mf.render.square_columns(cells.len().to_i64(), cells[0].frame.w, cells[0].frame.h)
+    let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts)
+    write_png(w.picture, sheet.0)?
+}
+
+/// Tells of the clips that lose the place that they follow.
+fn Session.find_lost(mut s: Session, mut issues: Vec<Issue>) needs { mf.native.Machine } {
+    for l in s.evaluator.lost_places() {
+        let name = if s.evaluator.project.clip_index(l.clip) is .Some(i) { s.evaluator.project.clips[i].name.clone() } else { "" }
+        issues.push(Issue {
+            severity: "warning", kind: "lost-track", start: l.start, end: l.end, clip: l.clip
+            message: "'$name' does not show here, as what it follows is lost: ${l.why}. End it before, track again from a later time, or hold it at the last place"
+        })
+    }
+}
+
+/// Tells of the footage whose shake stays, or stays in part.
+fn Session.find_shaky(mut s: Session, mut issues: Vec<Issue>) needs { mf.native.Machine } {
+    for l in s.evaluator.shaky_parts() {
+        let name = if s.evaluator.project.clip_index(l.clip) is .Some(i) { s.evaluator.project.clips[i].name.clone() } else { "" }
+        let why = if l.why.is_empty() { "more would take a zoom above its limit; raise stabilizeZoom, or lower stabilize" } else { l.why.clone() }
+        issues.push(Issue { severity: "warning", kind: "shaky", start: l.start, end: l.end, clip: l.clip, message: "'$name' is steadied ${if l.why.is_empty() { "only in part" } else { "without this moment" }}: $why" })
+    }
+}

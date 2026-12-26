@@ -121,3 +121,115 @@ For a clip on the timeline:
 meshframe-cli effect.add 7 chroma_key        # says the number of the effect, here 8
 meshframe-cli prop.set 8 view mask
 ```
+
+## Follow something in footage
+
+`mf.track` finds a point again in every frame of a video file, and `follow` puts an element on it:
+
+```lua
+local clip = mf.import('street.mp4')
+local ball = mf.track(clip, {point = {640, 360}, at = 1.5})   -- pixels of the file's picture, seconds of the file
+mf.scene({name = 'match', duration = 6}, function(s)
+  local v = s:video(clip, {w = 1500, radius = 40, speed = {{0, 1}, {2, 0.3}}, enter = 'none'})
+  s:label('Ball', {follow = {v, ball}, y = -60, enter = 'none'})
+end)
+```
+
+1. **Find the point.** `media.inspect street.mp4 sheet=s.png`, or a `frame` of the file, shows what is there. `point` counts
+   from the top left corner of the picture in the file's own size, and `at` is the time in the file at which it is there.
+   Choose a place with corners and marks: a window, a sign, an eye. Sky, plain walls and a straight edge cannot be followed.
+2. **Look at how it went**, before you build on it:
+
+   ```sh
+   meshframe-cli media.track street.mp4 points='640,360 900,200' at=1.5 picture=tracks.png
+   ```
+
+   The picture has a cross on the point in each frame, its way in the last second, and `lost` below frames without it. The
+   reply lists the positions, how many frames were `found`, the lowest `likeness` to the first frame (1 is the same), and
+   each time in which it was `lost`, with the reason.
+3. **Attach things.** `x` and `y` of the element now count from the point. It follows wherever the video is placed, scaled and
+   turned, and through trims, splits, speed ramps, freezes, reverse and loops. The video must come first, in the same scene.
+
+| Option | Meaning |
+| --- | --- |
+| `point`, or `points = {nose = {640, 360}, ear = {700, 350}}` | What to follow. Several give `track.nose`, `track.ear` |
+| `at` | The time in the file at which it is there (0) |
+| `surface = {{x, y}, {x, y}, {x, y}, {x, y}}` | A flat thing instead of a point; see [Lay something on a flat surface](#lay-something-on-a-flat-surface) |
+| `size` | The side of the square around it whose details are followed, in pixels; a twelfth of the longer side. Larger for blurred or plain places, smaller when things around it move by themselves |
+| `from`, `to` | The part of the file to follow it in. Without them, a minute each way |
+| `follow = {video, track, mode = 'all'}` | `position` (the default), or also `rotation`, `scale`, or `all` of them, as the thing turns and comes nearer |
+| `follow = {video, track, lost = 'hold'}` | While it is lost, the element hides; with `hold` it stays where the point was last seen |
+
+- When something passes in front, the point is lost and found again after it. It is never guessed. `check` tells of each such
+  time as `lost-track`. Start from a later `at`, or end the element there.
+- A cut to another shot ends a track. Track in each shot by itself.
+- A track is worked out once for a file and its settings, at a few hundred frames a second, and kept in `~/.cache/meshframe/tracks`
+  (or `$MESHFRAME_TRACK_CACHE`). Ask for all points of a file at once: reading the file takes most of the time.
+- `track:at(time)` gives `x, y, rotation, scale` at a time in the file, for drawings, or `nil` and the reason. `track:lost()` lists
+  `{from, to, why}`.
+- Effects that bend the picture, such as `lens` or `transform`, are not counted in.
+
+On the timeline, a clip takes the same as properties. After a split it follows whichever piece shows:
+
+```sh
+meshframe-cli prop.set label followPlace '640,360 at 1.5'
+meshframe-cli prop.set label follow '#7'       # the clip with the footage; also followMode and followLost
+```
+
+## Lay something on a flat surface
+
+A screen, a sign, a wall or a page: give its four corners, and what follows it is drawn on it in perspective.
+
+```lua
+local clip = mf.import('street.mp4')
+local sign = mf.track(clip, {surface = {{610, 220}, {980, 250}, {975, 410}, {605, 395}}, at = 1.5})
+mf.scene({name = 'street', duration = 6}, function(s)
+  local v = s:video(clip, {enter = 'none'})
+  s:image('poster.png', {follow = {v, sign}, fit = 'cover', enter = 'none'})
+end)
+```
+
+- The corners go around it from what is to be the top left one: top left, top right, bottom right, bottom left. They need not
+  be corners of a real thing, but all between them must be flat and have details. A blank screen has none, so take in its frame.
+- **See how it went** with `media.track street.mp4 points='610,220 980,250 975,410 605,395' surface=true at=1.5 picture=t.png`.
+- `s:image` and `s:video` fill the surface. They are stretched to it, or with `fit = 'cover'` cut to it, and take no `w` and `h`.
+- For anything else, use a group with the size that you want to lay it out in, up to the size of the frame. That is stretched
+  to the surface, so give it about the same proportions:
+
+  ```lua
+  s:group({w = 960, h = 300, follow = {v, sign}, enter = 'none'}, function(g)
+    g:rect{w = 960, h = 300, fill = '#7a1f2b', enter = 'none'}
+    g:title('GRAND HOTEL', {size = 110})
+  end)
+  ```
+
+  A single text or shape can lie on it too. `x` and `y` count from the middle of the surface, which is as many pixels across as
+  it is in the video at `at`, or as `follow = {v, sign, size = {960, 300}}` says.
+- `x`, `scale`, `rotation`, entrances and effects of the element happen on the surface. `opacity` and `blend = 'multiply'`, for
+  print on a wall, work as usual. `mode` is only for points.
+- What passes in front makes the surface lost once it covers most of it, and the element hides, as with a point. To let someone
+  pass in front of the element, on a [green screen](#green-screens) with marks on it, draw the video again above it, keyed.
+- A Lottie file needs a group on the surface, and an adjustment cannot lie on one. Effects that read what is below, such as
+  `light_wrap`, see only what lies in the same group. `check` does not measure the contrast of text there, so look at a frame.
+
+On the timeline: `prop.set poster followPlace '610,220 980,250 975,410 605,395 at 1.5'`, `follow`, and if needed `followSize 960x300`
+and `fit cover`.
+
+## Steady a shaky shot
+
+```lua
+s:video('walk.mp4', {stabilize = 0.5, enter = 'none'})                 -- evens out the way of the camera over half a second
+mf.clip{media = 'walk.mp4', duration = 6, stabilize = {1, zoom = 1.3}}   -- smoother, and may zoom in by 30 %
+```
+
+- The number, from 0 to 2 seconds, says how smooth. 0.3 takes out trembling, 0.5 (also `true`) a walk, and 1 or more makes the
+  camera glide. Pans and tilts that are slower than that stay.
+- The picture is moved and turned against the shake, and enlarged so that no edge is empty. It zooms no farther than `zoom`
+  (1.2). Where that is not enough, less of the shake is taken out, and `check` says so as `shaky`.
+- It follows the file and not the clip, so splits, trims, speed ramps and reverse change nothing, and what follows a point in
+  the footage stays on it. Cuts inside the file are found, and each shot is steadied by itself.
+- The first time it reads the part of the file that is shown and some seconds around it, then the result is kept, as tracks are.
+- It cannot mend the blur of a hard shake, or a picture that bends as the camera moves past things near and far. When something
+  large moves by in front, look at the result.
+
+On the timeline: `prop.set CLIP stabilize 0.5`, and `stabilizeZoom`.

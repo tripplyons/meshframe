@@ -171,6 +171,7 @@ to fit:
 | `src/session/check_loop.blood` | `src/verify/picture/seam_qa.blood` |
 | `src/audio/join.blood` | `src/verify/audio/audio_sync.blood` |
 | `src/render/effects/key.blood`, and its kernels in `src/render/gpu/shaders.blood` | `src/stage/effects/chroma_key.blood`, `matte_cleanup.blood`, `light_wrap.blood` and their shaders |
+| `src/track/pyramid.blood`, `corners.blood`, `estimate.blood`, `klt.blood` and the first tests in `track_tests.blood` | `src/stage/tracking/pyramid.blood`, `corners.blood`, `estimate.blood`, `klt.blood` |
 | `src/render/compare.blood` | `src/host/measure/measure_metrics.blood` |
 
 ```text

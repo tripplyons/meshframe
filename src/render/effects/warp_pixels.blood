@@ -45,9 +45,40 @@ priv fn read_at(s: Image, x: f32, y: f32) -> [f32; 4] {
     out
 }
 
+/// The weights of four pixels in a row for a point `t` of the way from the second to the third, which keep more
+/// detail than two do.
+@inline
+priv fn four_weights(t: f32) -> [f32; 4] {
+    let a = t * t
+    let b = a * t
+    [a - 0.5 * (b + t), 1.5 * b - 2.5 * a + 1.0, 2.0 * a - 1.5 * b + 0.5 * t, 0.5 * (b - a)]
+}
+
+/// The picture at a point, from 16 pixels. Past its edges, which are `edge` from those of the layer, it goes on as
+/// it is there.
+@inline
+@overflow(wrap)
+fn read_smooth(s: Image, x: f32, y: f32, edge: i64) -> [f32; 4] {
+    let u = clamp32(x, -4.0, s.w.to_f32() + 4.0) - 0.5
+    let v = clamp32(y, -4.0, s.h.to_f32() + 4.0) - 0.5
+    let fx = u.floor()
+    let fy = v.floor()
+    let a = four_weights(u - fx)
+    let b = four_weights(v - fy)
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in 0..4i64 {
+        let row = std.num.clamp(iy - 1 + j, edge, s.h - 1 - edge)
+        for i in 0..4i64 { add_texel(mut sum, s.px, s.at(std.num.clamp(ix - 1 + i, edge, s.w - 1 - edge), row), a[i.to_u64()] * b[j.to_u64()]) }
+    }
+    let alpha = clamp32(sum[3], 0.0, 255.0)
+    [clamp32(sum[0], 0.0, alpha), clamp32(sum[1], 0.0, alpha), clamp32(sum[2], 0.0, alpha), alpha]
+}
+
 /// The layer at a point, or at the nearest one on its edge.
 @inline
-priv fn read_in(s: Image, x: f32, y: f32) -> [f32; 4] {
+fn read_in(s: Image, x: f32, y: f32) -> [f32; 4] {
     read_at(s, clamp32(x, 0.5, s.w.to_f32() - 0.5), clamp32(y, 0.5, s.h.to_f32() - 0.5))
 }
 
@@ -312,6 +343,10 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) ->
             [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
         .Move => read_at(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5])
+        .Steady => {
+            let k = p[6]
+            if x < k || y < k || x > s.w.to_f32() - k || y > s.h.to_f32() - k { [0.0, 0.0, 0.0, 0.0] } else { read_smooth(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5], k.to_i64()) }
+        }
         .Echo => {
             let out: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
             let c = p[5].cos() * p[4]

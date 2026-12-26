@@ -1,0 +1,188 @@
+/// Grey pictures at several sizes, for tracking. Whole coordinates are the centers of pixels. Ported from
+/// Bloodshot, src/stage/tracking/pyramid.blood.
+namespace mf.track
+
+@derive(Copy, Eq, Show)
+pub enum MotionError {
+    InvalidImage
+    InvalidOptions
+    InvalidMatch
+    TooFewMatches
+    Degenerate
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: f64, pub y: f64 }
+@derive(Copy)
+pub struct Pair { pub src: Point, pub dst: Point }
+
+pub struct GrayImage {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>
+}
+
+/// Bound dimensions before multiplying or allocating. Allows landscape and portrait 8K.
+pub fn GrayImage.valid(g: GrayImage) -> bool {
+    g.width > 0 && g.width <= 8192 && g.height > 0 && g.height <= 8192
+        && g.pixels.len() == g.width * g.height
+}
+
+pub struct GaussianPyramid {
+    pub levels: Vec<GrayImage>
+    priv scratch: Vec<u16>
+}
+
+/// `depth` includes the original image. Stop at 1x1, even for larger requests.
+pub fn GaussianPyramid.new(move base: GrayImage, depth: u64) -> GaussianPyramid fails { MotionError } {
+    if !base.valid() { fail MotionError.InvalidImage }
+    if depth == 0 { fail MotionError.InvalidOptions }
+    let w = base.width
+    let h = base.height
+    let n = if depth > 1 { ((w + 1) / 2) * 5 } else { 0u64 }
+    let levels: Vec<GrayImage> = []
+    levels.push(move base)
+    while levels.len() < depth && (w > 1 || h > 1) {
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        levels.push(GrayImage { width: w, height: h, pixels: Vec.filled(w * h, 0u8) })
+    }
+    let pyramid = GaussianPyramid { levels: move levels, scratch: Vec.filled(n, 0u16) }
+    pyramid.rebuild()?
+    pyramid
+}
+
+pub fn GaussianPyramid.valid(p: GaussianPyramid) -> bool {
+    if p.levels.len() == 0 || !p.levels[0].valid() { return false }
+    let w = p.levels[0].width
+    let h = p.levels[0].height
+    if p.levels.len() > 1 && p.scratch.len() < ((w + 1) / 2) * 5 { return false }
+    for i in 1..p.levels.len() {
+        if w == 1 && h == 1 { return false }
+        w = (w + 1) / 2
+        h = (h + 1) / 2
+        if p.levels[i].width != w || p.levels[i].height != h || !p.levels[i].valid() { return false }
+    }
+    true
+}
+
+/// Binomial [1 4 6 4 1] in both axes, replicated edges, one rounding after both
+/// passes. Samples at even coordinates so point positions halve exactly between levels.
+/// Uses a 5-row sliding ring buffer in `scratch` so horizontal sums stay L1-resident.
+@budget(max_heap_allocs: 0)
+pub fn GaussianPyramid.rebuild(mut p: GaussianPyramid) fails { MotionError } {
+    if !p.valid() { fail MotionError.InvalidImage }
+    for i in 1..p.levels.len() {
+        let w = p.levels[i - 1].width
+        let h = p.levels[i - 1].height
+        let dw = p.levels[i].width
+        let dh = p.levels[i].height
+        let computed: u64 = 0
+        for y in 0..dh {
+            let mid = 2 * y
+            let r_a = if mid >= 2 { mid - 2 } else { 0u64 }
+            let r_b = if mid > 0 { mid - 1 } else { 0u64 }
+            let r_d = if mid + 1 < h { mid + 1 } else { h - 1 }
+            let r_e = if mid + 2 < h { mid + 2 } else { h - 1 }
+            let need = r_e + 1
+            while computed < need {
+                let hspec = HorizRowSpec { w, dw, y: computed, slot: computed % 5 }
+                horiz_row(p.levels[i - 1].pixels.view_of(), hspec, mut p.scratch)
+                computed += 1
+            }
+            let vspec = VertRowSpec {
+                w: dw, a: (r_a % 5) * dw, b: (r_b % 5) * dw, c: (mid % 5) * dw,
+                d: (r_d % 5) * dw, e: (r_e % 5) * dw, dst_row: y * dw,
+            }
+            vert_row(p.scratch.view_of(), vspec, mut p.levels[i].pixels)
+        }
+    }
+}
+
+// The validated size bounds offsets; row sums are at most 4080 and the
+// final (rounded) sum at most 65408, so the u16 arithmetic cannot wrap.
+@inline @overflow(wrap)
+priv fn horiz_clamped(src: [u8], row: u64, end: u64, x: u64) -> u16 {
+    let a = if x >= row + 2 { x - 2 } else { row }
+    let b = if x > row { x - 1 } else { row }
+    let d = if x < end { x + 1 } else { end }
+    let e = if x + 2 < end { x + 2 } else { end }
+    src[a].to_u16() + src[e].to_u16() + 6 * src[x].to_u16() + 4 * (src[b].to_u16() + src[d].to_u16())
+}
+
+@derive(Copy)
+priv struct HorizRowSpec {
+    w: u64
+    dw: u64
+    y: u64
+    slot: u64
+}
+
+@derive(Copy)
+priv struct VertRowSpec {
+    w: u64
+    a: u64
+    b: u64
+    c: u64
+    d: u64
+    e: u64
+    dst_row: u64
+}
+
+@overflow(wrap)
+priv fn horiz_row(src: [u8], spec: HorizRowSpec, mut scratch: Vec<u16>) {
+    let w = spec.w
+    let dw = spec.dw
+    let y = spec.y
+    let slot = spec.slot
+    let row = y * w
+    let end = row + w - 1
+    let dst = slot * dw
+    scratch[dst] = horiz_clamped(src, row, end, row)
+    if dw > 2 {
+        let last = dw - 1
+        let x = row + 2
+        for i in 1..last {
+            scratch[dst + i] = src[x - 2].to_u16() + src[x + 2].to_u16() + 6 * src[x].to_u16()
+                + 4 * (src[x - 1].to_u16() + src[x + 1].to_u16())
+            x += 2
+        }
+    }
+    if dw > 1 {
+        let last = dw - 1
+        scratch[dst + last] = horiz_clamped(src, row, end, row + 2 * last)
+    }
+}
+
+@overflow(wrap)
+priv fn vert_row(src: [u16], spec: VertRowSpec, mut dst: Vec<u8>) {
+    for x in 0..spec.w {
+        let sum = src[spec.a + x] + src[spec.e + x] + 6 * src[spec.c + x] + 4 * (src[spec.b + x] + src[spec.d + x])
+        dst[spec.dst_row + x] = ((sum + 128) >> 8).to_u8()
+    }
+}
+
+test "odd Gaussian levels keep phase, exact filter weights and constant edges" {
+    let image = GrayImage { width: 9, height: 7, pixels: Vec.filled(63, 0u8) }
+    image.pixels[2 * 9 + 4] = 255
+    let p = GaussianPyramid.new(move image, 99)?
+    assert p.levels.len() == 5
+    assert p.levels[1].width == 5 && p.levels[1].height == 4
+    assert p.levels[1].pixels[7] == 36
+    assert p.levels[1].pixels[6] == 6
+    assert p.levels[1].pixels[1] == 1
+    assert p.levels[1].pixels[0] == 0
+    for i in 0..63 { p.levels[0].pixels[i] = 255 }
+    p.rebuild()?
+    assert p.levels[4].pixels[0] == 255
+}
+
+test "malformed buffers fail before indexing and a single pixel stops the pyramid" {
+    let g = GrayImage { width: 1, height: 1, pixels: [87] }
+    let p = GaussianPyramid.new(move g, 5)?
+    assert p.levels.len() == 1 && p.levels[0].pixels[0] == 87
+    p.levels[0].pixels.clear()
+    assert (try p.rebuild()).is_err()
+    let bad = GrayImage { width: 18446744073709551615, height: 3, pixels: [] }
+    assert (try GaussianPyramid.new(move bad, 1)).is_err()
+}

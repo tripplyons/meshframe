@@ -1,0 +1,201 @@
+/// Places clips on what they follow in the footage of others.
+namespace mf.engine
+
+/// A pose as a matrix, from the clip's own space to its parent's.
+fn Pose.warp(p: Pose) -> mf.track.Warp {
+    let a = p.scale * p.rotation.cos()
+    let c = p.scale * p.rotation.sin()
+    mf.track.Warp { a, b: -c, c, d: a, tx: p.x + p.anchor_x - a * p.anchor_x + c * p.anchor_y, ty: p.y + p.anchor_y - c * p.anchor_x - a * p.anchor_y }
+}
+
+/// From a clip's own space to the frame's, through all its parents, whatever canvas it is drawn on. None when
+/// one of them is hidden.
+fn FrameRenderer.frame_matrix(r: FrameRenderer, mut e: Evaluator, id: u64) -> Option<mf.track.Warp> needs { mf.native.Machine } {
+    let out = mf.track.Warp {}
+    let at: Option<u64> = .Some(id)
+    while at is .Some(cur) {
+        let own = r.pose_now(mut e, cur)?
+        out = own.warp().after(out)
+        if !e.follows.is_empty() {
+            if e.follow_of(cur) is .Some(f) {
+                let on = if e.follows[f].place.flat() { r.surface_matrix(mut e, cur, f)? } else { r.follow_pose(mut e, cur, f)?.warp() }
+                out = on.after(out)
+            }
+        }
+        at = e.parent_of(cur)
+    }
+    .Some(out)
+}
+
+/// From the pixels of a file, counted from the picture's top left corner, to the space of the clip that shows it.
+/// Made steady, the picture moves in it.
+fn FrameRenderer.picture_matrix(r: FrameRenderer, mut e: Evaluator, video: u64, f: mf.track.Footage) -> mf.track.Warp needs { mf.native.Machine } {
+    let still = r.fit_matrix(mut e, video, f)
+    if e.steady_of(video) is .Some(s) { still.after(s.warp) } else { still }
+}
+
+fn FrameRenderer.fit_matrix(r: FrameRenderer, mut e: Evaluator, video: u64, f: mf.track.Footage) -> mf.track.Warp needs { mf.native.Machine } {
+    let st = (e.project.settings.width.to_f64(), e.project.settings.height.to_f64())
+    // On a surface, it is fitted into that.
+    if e.pinned(video) { if e.follow_of(video) is .Some(k) { st = r.surface_size(mut e, k) } }
+    let m = mf.model.MediaSource { width: f.width, height: f.height }
+    let size = fit_size(e.text(video, "fit"), m, st.0, st.1, 1.0)
+    mf.track.Warp { a: size.0 / f.width.to_f64(), d: size.1 / f.height.to_f64(), tx: size.0 / -2.0, ty: size.1 / -2.0 }
+}
+
+/// From the pixels of the file that a clip follows a place in, to the space of the clip's parent.
+priv fn FrameRenderer.shown_matrix(r: FrameRenderer, mut e: Evaluator, clip: u64, f: u64) -> Option<mf.track.Warp> needs { mf.native.Machine } {
+    let video = e.video_of(f, e.time)?
+    let footage = e.follows[f].footage.clone()
+    let shown = r.frame_matrix(mut e, video)?
+    shown = shown.after(r.picture_matrix(mut e, video, footage))
+    if e.parent_of(clip) is .Some(p) {
+        let around = r.frame_matrix(mut e, p)?
+        let back = around.inverse()?
+        shown = back.after(shown)
+    }
+    .Some(shown)
+}
+
+/// How many pixels of the project a surface is across and down: as given, or as it is in the frame that its corners
+/// were given in.
+fn FrameRenderer.surface_size(r: FrameRenderer, mut e: Evaluator, f: u64) -> (f64, f64) needs { mf.native.Machine } {
+    if e.follows[f].size is .Some(s) { return s }
+    let fit = r.fit_matrix(mut e, e.follows[f].video, e.follows[f].footage.clone())
+    let o = e.follows[f].place.outline.clone()
+    let side: [f64; 4] = [0.0; 4]
+    for i in 0..4u64 { side[i] = std.f64.hypot((o[(i + 1) % 4].x - o[i].x) * fit.a, (o[(i + 1) % 4].y - o[i].y) * fit.d) }
+    (std.f64.max(1.0, ((side[0] + side[2]) / 2.0).round()), std.f64.max(1.0, ((side[1] + side[3]) / 2.0).round()))
+}
+
+/// From a surface, in its own pixels around its middle, to the space of the parent of the clip that lies on it. None
+/// while it is lost.
+fn FrameRenderer.surface_matrix(r: FrameRenderer, mut e: Evaluator, clip: u64, f: u64) -> Option<mf.track.Warp> needs { mf.native.Machine } {
+    let moved = e.followed(f)?
+    let shown = r.shown_matrix(mut e, clip, f)?
+    let size = r.surface_size(mut e, f)
+    .Some(shown.after(moved).after(mf.track.box_to(size.0, size.1, e.follows[f].place.outline)))
+}
+
+/// Where a clip that follows a point is taken by that, in its parent's space: as if it had one more parent, which
+/// lies on the point. None while the point is lost. For one on a surface, it is about where the surface is.
+fn FrameRenderer.follow_pose(r: FrameRenderer, mut e: Evaluator, clip: u64, f: u64) -> Option<Pose> needs { mf.native.Machine } {
+    if e.follows[f].place.flat() {
+        let m = r.surface_matrix(mut e, clip, f)?
+        let o = m.project(mf.track.Point { x: 0.0, y: 0.0 })?
+        let x = m.project(mf.track.Point { x: 1.0, y: 0.0 })?
+        let y = m.project(mf.track.Point { x: 0.0, y: 1.0 })?
+        let area = (x.x - o.x) * (y.y - o.y) - (x.y - o.y) * (y.x - o.x)
+        return .Some(Pose { x: o.x, y: o.y, rotation: (x.y - o.y).atan2(x.x - o.x), scale: area.abs().sqrt(), opacity: 1.0, anchor_x: 0.0, anchor_y: 0.0 })
+    }
+    let moved = e.followed(f)?
+    let video = e.video_of(f, e.time)?
+    let mode = e.follows[f].mode
+    let footage = e.follows[f].footage.clone()
+    let from = e.follows[f].place.outline[0]
+    let shown = r.shown_matrix(mut e, clip, f)?
+    let at = moved.project(from)?
+    let here = shown.project(at)?
+    let pose = Pose { x: here.x, y: here.y, rotation: 0.0, scale: 1.0, opacity: 1.0, anchor_x: 0.0, anchor_y: 0.0 }
+    if mode == .Position { return .Some(pose) }
+    // A step to the right of the point in the first picture, as it lies now, against one in the file's own size.
+    let beside = shown.project(moved.project(mf.track.Point { x: from.x + 1.0, y: from.y })?)?
+    let dx = beside.x - here.x
+    let dy = beside.y - here.y
+    let size = r.fit_matrix(mut e, video, footage).a
+    if mode == .Rotation || mode == .All { pose.rotation = dy.atan2(dx) }
+    if mode == .Scale || mode == .All { pose.scale = (dx * dx + dy * dy).sqrt() / size }
+    .Some(pose)
+}
+
+/// Where a surface is on the canvas being drawn, in pixels of the project around its middle, and how much its clip's
+/// parents let show.
+priv fn FrameRenderer.surface_here(r: FrameRenderer, mut e: Evaluator, id: u64, f: u64) -> Option<(mf.track.Warp, f64)> needs { mf.native.Machine } {
+    let out = r.surface_matrix(mut e, id, f)?
+    let opacity: f64 = 1.0
+    let fades = !r.mattes.contains(id)
+    let at = e.parent_of(id)
+    while at is .Some(cur) {
+        if at == r.space { break }
+        let pose = r.pose_now(mut e, cur)?
+        out = pose.warp().after(out)
+        if fades { opacity *= pose.opacity }
+        if at == r.surface { break }
+        if e.follow_of(cur) is .Some(k) {
+            let on = if e.follows[k].place.flat() { r.surface_matrix(mut e, cur, k)? } else { r.follow_pose(mut e, cur, k)?.warp() }
+            out = on.after(out)
+        }
+        if r.mattes.contains(cur) { fades = false }
+        at = e.parent_of(cur)
+    }
+    .Some((out, opacity))
+}
+
+/// The largest side of a canvas for a surface.
+priv const SURFACE_SIDE: f64 = 8192.0
+
+/// Draws a clip that lies on a surface: on a canvas of its own, with the surface around its middle, which then goes
+/// onto `dst` in perspective.
+fn FrameRenderer.draw_on_surface(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, mut dst: Canvas, id: u64, t: f64, unit: f64, use_blend: bool, pad_x: i64, pad_y: i64) needs { mf.native.Machine } {
+    let .Some(f) = e.follow_of(id) else { return }
+    let .Some(here) = r.surface_here(mut e, id, f) else { return }
+    let size = r.surface_size(mut e, f)
+    // Enough pixels for how large it is seen, in steps, so that it is drawn anew only a few times.
+    let x = size.0 / 2.0
+    let y = size.1 / 2.0
+    let corners = [mf.track.Point { x: -x, y: -y }, mf.track.Point { x, y: -y }, mf.track.Point { x, y }, mf.track.Point { x: -x, y }]
+    let large: f64 = 0.0
+    for i in 0..4u64 {
+        let a = here.0.project(corners[i]) ?? mf.track.Point { x: 0.0, y: 0.0 }
+        let b = here.0.project(corners[(i + 1) % 4]) ?? mf.track.Point { x: 1e9, y: 0.0 }
+        large = std.f64.max(large, std.f64.hypot(a.x - b.x, a.y - b.y) / if i % 2 == 0 { size.0 } else { size.1 })
+    }
+    let detail: f64 = 3.0
+    for step in [3.0f64, 2.0, 1.5, 1.0, 0.5, 0.25] { if large <= step * 1.05 { detail = step } }
+    let fw = (dst.w - 2 * pad_x).to_f64()
+    let fh = (dst.h - 2 * pad_y).to_f64()
+    detail = std.f64.min(detail, SURFACE_SIDE / std.f64.max(fw, fh))
+    let w = std.num.max(1, (fw * detail).round().to_i64())
+    let h = std.num.max(1, (fh * detail).round().to_i64())
+    let own = unit * detail
+
+    let on_gpu = dst.surface.is_some()
+    let outer = (r.stage, r.space, r.surface, r.fill_pending)
+    let watch = std.mem.replace(mut r.watch, TextWatch {})
+    r.space = .None
+    r.surface = .Some(id)
+    r.fill_pending = false
+    let canvas = r.canvas(w, h, on_gpu)
+    r.draw_whole(mut e, mut cache, mut canvas, id, t, own, false, 0, 0)
+    r.stage = outer.0
+    r.space = outer.1
+    r.surface = outer.2
+    r.fill_pending = outer.3
+    r.watch = watch
+
+    let to = mf.track.Warp { a: unit, d: unit, tx: dst.w.to_f64() / 2.0, ty: dst.h.to_f64() / 2.0 }
+    let from = mf.track.Warp { a: 1.0 / own, d: 1.0 / own, tx: w.to_f64() / -2.0 / own, ty: h.to_f64() / -2.0 / own }
+    let m = to.after(here.0).after(from)
+    // A picture that covers the surface ends where that does.
+    let rect: [f64; 4] = [0.0, 0.0, w.to_f64(), h.to_f64()]
+    if e.text(id, "fit") == "cover" { rect = [w.to_f64() / 2.0 - x * own, h.to_f64() / 2.0 - y * own, w.to_f64() / 2.0 + x * own, h.to_f64() / 2.0 + y * own] }
+    let blend: mf.render.Blend = if use_blend { mf.render.parse_blend(e.text(id, "blend")) } else { .Normal }
+    if use_blend { r.finish_background(mut dst.image) }
+    if !canvas.used.is_empty() && here.1 > 0.0 {
+        if mf.render.Projection.of([m.a, m.b, m.tx, m.c, m.d, m.ty, m.p, m.q, 1.0], rect, dst.w, dst.h) is .Some(p) {
+            let place = mf.render.Placement { cx: (p.area.x0 + p.area.x1).to_f64() / 2.0, cy: (p.area.y0 + p.area.y1).to_f64() / 2.0 }
+            dst.used = dst.used.with(p.area)
+            if dst.surface is .Some(on) {
+                if canvas.surface is .Some(s) {
+                    if r.gpu.project(s, p) is .Some(drawn) {
+                        r.gpu.draw_layer(on, drawn, place, here.1.to_f32(), blend)
+                        r.gpu.retire(drawn)
+                    }
+                }
+            } else {
+                mf.render.draw_layer(mut dst.image, mf.render.project_image(canvas.image, p), place, here.1.to_f32(), blend)
+            }
+        }
+    }
+    if canvas.surface is .Some(s) { r.gpu.retire(s) }
+}
