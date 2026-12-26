@@ -37,5 +37,11 @@ scripts/test.sh                 # all, before you commit or hand over work
 - Merge all branches that are ready, then build and run all tests once. Only when that fails, go through the
   merges to find which one broke it.
 - Do not run the tests again for a branch that fast-forwards: its agent ran them on the same files.
-- When a branch is merged and its agent is done, take its worktree away with `git worktree remove`. Each holds
-  up to 1 GB of build files.
+- When a branch is merged and its agent is done, take its worktree away with `git worktree remove`. Blood keeps the
+  build files, hundreds of MB for each worktree, in `~/.cache/blood/v1/ws`, where that command and
+  `blood cache prune` leave them. Delete them too, with the worktree's full path as `tree`:
+
+  ```sh
+  tree=/full/path/of/worktree
+  grep -lE "\"physical_path\":\"$tree(/\.test)?\"" ~/.cache/blood/v1/ws/*/origin | xargs -n1 dirname | xargs rm -rf
+  ```
