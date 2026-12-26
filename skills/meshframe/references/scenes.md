@@ -614,6 +614,27 @@ s:video(fire, {w = 500, loop = true})
 
 Real screenshots, photos, and recordings beat drawn imitations. Ask for them if they would help.
 
+### Speed ramps, freezes, and backwards
+
+`speed` is a number, or keys for one that changes, in `s:video` and `mf.clip`. Sound follows, with its pitch:
+
+```lua
+s:video('jump.mp4', {audio = true, speed = {{0, 1}, {1.2, 1, 'ease-in-out'}, {1.6, 0.15}, {2.6, 0.15, 'ease-in'}, {3, 2}}})  -- slow at the jump
+s:video('jump.mp4', {speed = {{0, 1, 'hold'}, {1.5, 0, 'hold'}, {2.5, 1}}})   -- stands still from 1.5 to 2.5 s
+s:video('jump.mp4', {['in'] = 2, reverse = true})                         -- the same part as without it, from its end to 2 s
+```
+
+A key is `{time, speed}` or `{time, speed, ease}`. Times count in seconds from the element's start, or the clip's, and must be
+in order. The ease shapes the way **to the next key**: `hold` stays until then, and without one the speed changes evenly.
+(In `mf.tween` an ease leads to its own key.) Two keys at one time make a jump. Before the first key and after the last one,
+the speed stays. Speeds go from -100 to 100: 0 is a freeze, and below 0 the video runs backwards from where it is. There
+may be 1000 keys. How much of the file shows is the area under the curve: a second from speed 1 to 0 shows half a second.
+
+Sound is silent in a freeze, fades in 5 ms around it, and fades out below a twentieth of its speed. `loop`, `sync`, `duck`, and
+`denoise` work as before. For a Lottie, `s:lottie` takes `time = function(u)` instead, and `mf.clip` takes keys.
+
+### SVG pictures
+
 An SVG file is a picture too, drawn sharp at any size with its own fills, strokes, and gradients.
 `parts` changes single shapes or groups of it, by their `id` or by the number of a shape in drawing
 order:

@@ -75,6 +75,7 @@ measures that track alone and sets its static `gain` and peak `limit`
 - `transcript.find TEXT [media]` finds spoken words, ignoring case and
   punctuation. Each match gives source `start` and `end` and, under
   `timeline`, every clip that plays it with its timeline times (`partial`
-  when the clip trims part of it). Use these to cut by what people say: find
+  when the clip trims part of it, `backward` when it runs backwards; a clip whose
+  speed turns can play it several times). Use these to cut by what people say: find
   the first and last words of the part to keep, then `clip.split` and
   `clip.trim` at those times.

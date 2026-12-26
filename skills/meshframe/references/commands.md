@@ -221,7 +221,8 @@ from the same specs the commands use, so read it instead of guessing names.
   and `media` clips.
   - `media` clips are placed with `clip.media`. `media.import` names media by
     file name, extension included (`clip.mp4`). Video and audio stay linked as
-    a pair until `clip.unlink`. Use `clip.speed` to change playback speed.
+    a pair until `clip.unlink`. Use `clip.speed` to change playback speed, also
+    over time, to freeze, and to play backwards.
   - Project files store each media path relative to the project file, plus
     its absolute path. On open, the relative path wins if the file is there,
     so a folder holding a project and its media can move as a whole; a
@@ -287,7 +288,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Project | `settings [width] [height] [fps] [sampleRate] [background]` |
 | Tracks | `track.add KIND [NAME]`, `track.ensure TRACKS [order]`, `track.set TRACK [name] [muted] [hidden] [locked] [gain] [limit]`, `track.loudness TRACK LUFS [peak] [start] [end]`, `track.move TRACK INDEX`, `track.remove TRACK` |
 | Media | `media.import PATH`, `media.list`, `media.refresh [force]`, `media.inspect MEDIA [sheet] [count] [threshold]`, `media.speech MEDIA [start] [end] [pad] [min] [threshold] [place] [track] [audioTrack]`, `media.transcribe MEDIA [model] [language] [force] [start] [end] [prompt]`, `transcript.get MEDIA [start] [end] [words]`, `transcript.find TEXT [media]`, `timeline.transcribe [tracks] [start] [end] [prompt] [model] [language]`, `timeline.transcript [start] [end] [words]`, `captions PATH [replace] [lineLength]`, `media.remove MEDIA` |
-| Clips | `clip.bounds CLIP [TIME]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
+| Clips | `clip.bounds CLIP [TIME]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed CLIP [SPEED] [keys] [reverse]`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
 | Paths | `path.import PATH TRACK START DURATION [NAME]` |
 | Properties | `prop.set TARGET NAME VALUE`, `prop.key TARGET NAME TIME VALUE [EASE]`, `prop.unkey TARGET NAME TIME`, `prop.expr TARGET NAME EXPR`, `prop.get TARGET NAME [TIME]` |
 | Effects | `effect.add TARGET TYPE [INDEX]`, `effect.enable EFFECT [ENABLED]`, `effect.move EFFECT DELTA`, `effect.remove EFFECT` |
@@ -306,6 +307,14 @@ Notes:
 - Linked media clips move, trim, split, change speed, and delete together.
   Pass `linked=false` to edit one side only. Speed changes keep the clips'
   timeline bounds and source offsets.
+- `clip.speed CLIP 2` sets one speed: 0 is a freeze, and -1 runs backwards from
+  the clip's first moment. `clip.speed CLIP keys='[[0,1],[1,0,"hold"],[2,1,"ease-out"],[3,4]]'`
+  sets one that changes: `[time, speed, ease]`, with times in seconds from the
+  clip's start. An ease shapes the way to the next key, and `hold` keeps the speed
+  until then. `clip.speed CLIP reverse=true` plays the same part of the file
+  backwards, and forwards when repeated. Linked sound that was in sync stays so.
+  Splitting and trimming keep every other moment as it was: both halves have
+  the same keys, and `from` in `clip.get` says how far into them the clip starts.
 - Ripple edits keep the timeline packed. `clip.remove CLIP ripple=true`
   pulls later clips left by the removed time. `clip.trim ... ripple=true`
   shifts later clips by the change in end time. `insert=true` on `clip.add`
