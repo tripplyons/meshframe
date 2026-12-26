@@ -121,7 +121,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | `g:at` with `from` | A camera over a drawing larger than the frame, for maps, timelines, and boards |
 | [`motionPath`](references/scenes.md#options-of-every-element), `pivot`, `mf.spring`, `mf.tween` | Things that fly along a curve, hang and swing, bounce, or follow keys |
 | [`stabilize`](references/footage.md#steady-a-shaky-shot) | Footage without the shake of the hand |
-| [`mf.track`, `follow`](references/footage.md#follow-something-in-footage) | Things that stick to a moving point in footage: a label on a ball, a name beside a face |
+| [`mf.track`, `follow`](references/footage.md#follow-something-in-footage) | Things that stick to a moving point in footage: a label on a ball, a name beside a face, or a picture that [lies on a sign or a screen](references/footage.md#lay-something-on-a-flat-surface) in perspective |
 | [Path drawing and morphs](references/paths.md) | Lines that draw themselves, and shapes that turn into others |
 | [Transitions](references/scenes.md#scenes) | `ripple`, `glass`, `liquid`, `twist`, `torn`, `dots`, `blinds`, `clock`, `iris`, `whip`, and others; `through` opens a scene through anything you draw; `mf.transition` makes your own |
 

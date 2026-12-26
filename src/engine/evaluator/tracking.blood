@@ -15,6 +15,8 @@ struct Follow {
     mode: FollowMode
     /// Stays where the place was last seen, rather than hiding.
     hold: bool
+    /// The size of the surface that it lies on, when one is given.
+    size: Option<(f64, f64)>
 }
 
 /// The facts of a video file for tracking; fails when there is nothing to track in it.
@@ -46,14 +48,21 @@ priv fn Evaluator.read_follow(e: Evaluator, i: u64, video: Option<u64>) -> Optio
     let footage = footage_of(e.project.media[m]) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': $message" } }
     let place = mf.track.parse_place(words) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': followPlace: $message" } }
     mf.track.check_place(footage, place) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': followPlace: $message" } }
-    if place.flat() { fail ClipProblem { message: "clip '${c.name}': followPlace must be a point" } }
+    if place.flat() && c.kind is .Adjustment { fail ClipProblem { message: "clip '${c.name}': an adjustment cannot lie on a surface; put its effects on what does" } }
+    let size: Option<(f64, f64)> = .None
+    let sides = constant_text(c.props, "followSize")
+    if !sides.is_empty() {
+        let parts = sides.split("x")
+        if parts.len() == 2 { if mf.core.parse_number(parts[0]) is .Some(w) { if mf.core.parse_number(parts[1]) is .Some(h) { if w >= 1.0 && h >= 1.0 && w <= 8000.0 && h <= 8000.0 { size = .Some((w, h)) } } } }
+        if size.is_none() { fail ClipProblem { message: "clip '${c.name}': followSize must be a width and height such as 540x960, not '$sides'" } }
+    }
     let mode: FollowMode = match constant_text(c.props, "followMode") {
         "rotation" => .Rotation
         "scale" => .Scale
         "all" => .All
         _ => .Position
     }
-    .Some(Follow { clip: c.id, video: on.id, footage, place, mode, hold: constant_text(c.props, "followLost") == "hold" })
+    .Some(Follow { clip: c.id, video: on.id, footage, place, mode, hold: constant_text(c.props, "followLost") == "hold", size })
 }
 
 /// Finds the clips that follow footage. A clip must not wait for its own place.
@@ -104,6 +113,12 @@ priv fn Evaluator.waits_for(e: Evaluator, clip: u64, other: u64) -> bool {
 fn Evaluator.follow_of(e: Evaluator, clip: u64) -> Option<u64> {
     for i in 0..e.follows.len() { if e.follows[i].clip == clip { return .Some(i) } }
     .None
+}
+
+/// Whether a clip lies on a surface in footage.
+fn Evaluator.pinned(e: Evaluator, clip: u64) -> bool {
+    if e.follows.is_empty() { return false }
+    if e.follow_of(clip) is .Some(f) { e.follows[f].place.flat() } else { false }
 }
 
 /// The track of what a clip follows. The others in the same footage are worked out with it, as reading the file

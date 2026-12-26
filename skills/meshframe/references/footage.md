@@ -154,6 +154,7 @@ end)
 | --- | --- |
 | `point`, or `points = {nose = {640, 360}, ear = {700, 350}}` | What to follow. Several give `track.nose`, `track.ear` |
 | `at` | The time in the file at which it is there (0) |
+| `surface = {{x, y}, {x, y}, {x, y}, {x, y}}` | A flat thing instead of a point; see [Lay something on a flat surface](#lay-something-on-a-flat-surface) |
 | `size` | The side of the square around it whose details are followed, in pixels; a twelfth of the longer side. Larger for blurred or plain places, smaller when things around it move by themselves |
 | `from`, `to` | The part of the file to follow it in. Without them, a minute each way |
 | `follow = {video, track, mode = 'all'}` | `position` (the default), or also `rotation`, `scale`, or `all` of them, as the thing turns and comes nearer |
@@ -174,6 +175,45 @@ On the timeline, a clip takes the same as properties. After a split it follows w
 meshframe-cli prop.set label followPlace '640,360 at 1.5'
 meshframe-cli prop.set label follow '#7'       # the clip with the footage; also followMode and followLost
 ```
+
+## Lay something on a flat surface
+
+A screen, a sign, a wall or a page: give its four corners, and what follows it is drawn on it in perspective.
+
+```lua
+local clip = mf.import('street.mp4')
+local sign = mf.track(clip, {surface = {{610, 220}, {980, 250}, {975, 410}, {605, 395}}, at = 1.5})
+mf.scene({name = 'street', duration = 6}, function(s)
+  local v = s:video(clip, {enter = 'none'})
+  s:image('poster.png', {follow = {v, sign}, fit = 'cover', enter = 'none'})
+end)
+```
+
+- The corners go around it from what is to be the top left one: top left, top right, bottom right, bottom left. They need not
+  be corners of a real thing, but all between them must be flat and have details. A blank screen has none, so take in its frame.
+- **See how it went** with `media.track street.mp4 points='610,220 980,250 975,410 605,395' surface=true at=1.5 picture=t.png`.
+- `s:image` and `s:video` fill the surface. They are stretched to it, or with `fit = 'cover'` cut to it, and take no `w` and `h`.
+- For anything else, use a group with the size that you want to lay it out in, up to the size of the frame. That is stretched
+  to the surface, so give it about the same proportions:
+
+  ```lua
+  s:group({w = 960, h = 300, follow = {v, sign}, enter = 'none'}, function(g)
+    g:rect{w = 960, h = 300, fill = '#7a1f2b', enter = 'none'}
+    g:title('GRAND HOTEL', {size = 110})
+  end)
+  ```
+
+  A single text or shape can lie on it too. `x` and `y` count from the middle of the surface, which is as many pixels across as
+  it is in the video at `at`, or as `follow = {v, sign, size = {960, 300}}` says.
+- `x`, `scale`, `rotation`, entrances and effects of the element happen on the surface. `opacity` and `blend = 'multiply'`, for
+  print on a wall, work as usual. `mode` is only for points.
+- What passes in front makes the surface lost once it covers most of it, and the element hides, as with a point. To let someone
+  pass in front of the element, on a [green screen](#green-screens) with marks on it, draw the video again above it, keyed.
+- A Lottie file needs a group on the surface, and an adjustment cannot lie on one. Effects that read what is below, such as
+  `light_wrap`, see only what lies in the same group. `check` does not measure the contrast of text there, so look at a frame.
+
+On the timeline: `prop.set poster followPlace '610,220 980,250 975,410 605,395 at 1.5'`, `follow`, and if needed `followSize 960x300`
+and `fit cover`.
 
 ## Steady a shaky shot
 

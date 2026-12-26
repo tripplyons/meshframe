@@ -905,6 +905,32 @@ float4 readSmooth(device const uchar4* src, constant uint4& sizes, float2 at, in
     sum.a = clamp(sum.a, 0.0f, 255.0f);
     return float4(clamp(sum.rgb, 0.0f, sum.a), sum.a);
 }
+// A canvas on a surface seen at an angle. See project.blood.
+struct ProjectParams { uint4 sizes; int4 from; float4 rect; float m[9]; };
+kernel void project_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ProjectParams& p [[buffer(2)]],
+                          uint2 tid [[thread_position_in_grid]]) {
+    constant float* m = p.m;
+    float2 at = float2(int2(tid) + p.from.xy) + 0.5f;
+    device uchar4& out = dst[tid.y * p.sizes.z + tid.x];
+    out = 0;
+    float q = m[6] * at.x + m[7] * at.y + m[8];
+    if (!(q > 0)) return;
+    float2 uv = float2(m[0] * at.x + m[1] * at.y + m[2], m[3] * at.x + m[4] * at.y + m[5]) / q;
+    float2 a = (float2(m[0], m[3]) - uv * m[6]) / q, b = (float2(m[1], m[4]) - uv * m[7]) / q;
+    float la = length(a), lb = length(b), far = max(la, lb);
+    if (any(uv < p.rect.xy - far) || any(uv > p.rect.zw + far)) return;
+    float nx = clamp(ceil(la - 0.1f), 1.0f, 8.0f), ny = clamp(ceil(lb - 0.1f), 1.0f, 8.0f);
+    float2 in = clamp(min(uv - p.rect.xy, p.rect.zw - uv) / max(abs(a) + abs(b), 1e-3f) + 0.5f, 0.0f, 1.0f);
+    if (in.x * in.y <= 0) return;
+    float4 sum = 0;
+    if (nx * ny == 1) sum = readSmooth(src, p.sizes, uv, 0);
+    else {
+        for (float j = 0; j < ny; j += 1) for (float i = 0; i < nx; i += 1)
+            sum += readIn(src, p.sizes, uv + a * ((i + 0.5f) / nx - 0.5f) + b * ((j + 0.5f) / ny - 0.5f));
+        sum /= nx * ny;
+    }
+    out = uchar4(clamp(sum * in.x * in.y + 0.5f, 0.0f, 255.0f));
+}
 float drift(float2 q, float detail, uint seed, uint k, float part) {
     uint at = seed + k * 131u;
     float n = softNoise(q, at) + detail * softNoise(q * 2.7f, at + 7);

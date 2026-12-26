@@ -140,7 +140,7 @@ pub fn check_place(f: Footage, p: Place) fails { TrackError } {
             fail TrackError { message: "the point ${mf.core.shortest(q.x)},${mf.core.shortest(q.y)} is outside the picture, which is ${f.width}x${f.height} pixels, counted from its top left corner" }
         }
     }
-    if p.flat() && !convex(p.outline) { fail TrackError { message: "the four corners of a surface must go around it in order, such as top left, top right, bottom right, bottom left" } }
+    if p.flat() && !convex(p.outline) { fail TrackError { message: "the four corners of a surface must go around it in this order: top left, top right, bottom right, bottom left" } }
     if !(p.at >= 0.0 && p.at < f.duration + 1e-6) { fail TrackError { message: "at = ${mf.core.shortest(p.at)} is outside the file, which is ${mf.core.shortest(f.duration)} seconds long" } }
     let side = std.num.max(f.width, f.height).to_f64()
     if p.size != 0.0 && !(p.size >= side / 100.0 && p.size <= side) { fail TrackError { message: "size must be from ${mf.core.shortest((side / 100.0).ceil())} to ${mf.core.shortest(side)} pixels" } }
@@ -150,16 +150,14 @@ pub fn check_place(f: Footage, p: Place) fails { TrackError } {
     if !(to >= p.at && to.is_finite()) { fail TrackError { message: "to must be a time in the file that is not before at" } }
 }
 
-/// Whether four corners go around an area without crossing, and are not almost on a line.
+/// Whether four corners go around an area clockwise without crossing, and are not almost on a line.
 priv fn convex(o: Vec<Point>) -> bool {
-    let sign: f64 = 0.0
     for i in 0..4u64 {
         let a = o[i]
         let b = o[(i + 1) % 4]
         let c = o[(i + 2) % 4]
         let turn = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
-        if turn.abs() < 16.0 || turn * sign < 0.0 { return false }
-        sign = turn
+        if turn < 16.0 { return false }
     }
     true
 }
@@ -393,6 +391,33 @@ fn in_file(w: Warp, sx: f64, sy: f64) -> Warp {
     let to_gray = Warp { a: sx, d: sy, tx: -0.5, ty: -0.5 }
     let to_file = Warp { a: 1.0 / sx, d: 1.0 / sy, tx: 0.5 / sx, ty: 0.5 / sy }
     to_file.after(w).after(to_gray)
+}
+
+/// Takes a w x h box around (0, 0) to four corners, its top left one to the first.
+pub fn box_to(w: f64, h: f64, o: Vec<Point>) -> Warp {
+    let dx = o[0].x - o[1].x + o[2].x - o[3].x
+    let dy = o[0].y - o[1].y + o[2].y - o[3].y
+    let ax = o[1].x - o[2].x
+    let ay = o[1].y - o[2].y
+    let bx = o[3].x - o[2].x
+    let by = o[3].y - o[2].y
+    let det = ax * by - bx * ay
+    let p = if det == 0.0 { 0.0 } else { (dx * by - bx * dy) / det }
+    let q = if det == 0.0 { 0.0 } else { (ax * dy - dx * ay) / det }
+    let square = Warp {
+        a: o[1].x - o[0].x + p * o[1].x, b: o[3].x - o[0].x + q * o[3].x, tx: o[0].x, c: o[1].y - o[0].y + p * o[1].y, d: o[3].y - o[0].y + q * o[3].y, ty: o[0].y, p, q
+    }
+    square.after(Warp { a: 1.0 / w, d: 1.0 / h, tx: 0.5, ty: 0.5 })
+}
+
+test "a box goes to four corners" {
+    let o: Vec<Point> = [Point { x: 10.0, y: 20.0 }, Point { x: 200.0, y: 5.0 }, Point { x: 220.0, y: 150.0 }, Point { x: 30.0, y: 120.0 }]
+    let m = box_to(80.0, 60.0, o)
+    let corners = [Point { x: -40.0, y: -30.0 }, Point { x: 40.0, y: -30.0 }, Point { x: 40.0, y: 30.0 }, Point { x: -40.0, y: 30.0 }]
+    for i in 0..4u64 {
+        let q = m.project(corners[i]) ?? Point { x: 1e9, y: 0.0 }
+        assert (q.x - o[i].x).abs() < 1e-9 && (q.y - o[i].y).abs() < 1e-9
+    }
 }
 
 /// The warp that does `b` and then `a`.
