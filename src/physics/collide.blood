@@ -1,0 +1,320 @@
+/// Where two convex parts touch, or nearly do.
+namespace mf.physics
+
+/// A place between two surfaces, and how far they are apart there: below 0 they overlap.
+@derive(Copy)
+struct Touch { at: P3, gap: f64 }
+
+/// How much better another direction must be to be taken, so that it does not change back and forth.
+priv const STEADY: f64 = 0.002
+
+/// Finds where `a` and `b` are closer than `margin`. Returns the direction from `a` to `b` there.
+fn meet(a: Hull, pa: Posed, b: Hull, pb: Posed, margin: f64, mut out: Vec<Touch>) -> Option<P3> {
+    out.clear()
+    if a.sides.is_empty() && b.sides.is_empty() { return rods(a, pa, b, pb, margin, mut out) }
+    if b.sides.is_empty() { return rod_on(a, pa, b, pb, margin, mut out) }
+    if a.sides.is_empty() {
+        let n = rod_on(b, pb, a, pa, margin, mut out)
+        return if n is .Some(v) { .Some(v.mul(-1.0)) } else { .None }
+    }
+    flat(a, pa, b, pb, margin, mut out)
+}
+
+priv fn part(x: f64) -> f64 { mf.core.clamp(x, 0.0, 1.0) }
+
+/// The places closest to each other on two lines between their ends, as parts of the way along each.
+priv fn nearest(p: P3, d: P3, q: P3, e: P3) -> (f64, f64) {
+    let r = p.sub(q)
+    let a = d.dot(d)
+    let b = e.dot(e)
+    let f = e.dot(r)
+    if a < 1e-18 && b < 1e-18 { return (0.0, 0.0) }
+    if a < 1e-18 { return (0.0, part(f / b)) }
+    let c = d.dot(r)
+    if b < 1e-18 { return (part(-c / a), 0.0) }
+    let k = d.dot(e)
+    let down = a * b - k * k
+    let s = if down > 1e-12 * a * b { part((k * f - c * b) / down) } else { 0.5 }
+    let t = (k * s + f) / b
+    if t < 0.0 { (part(-c / a), 0.0) } else if t > 1.0 { (part((k - c) / a), 1.0) } else { (s, t) }
+}
+
+/// The ends of a rod, or a ball twice.
+priv fn ends(p: Posed) -> (P3, P3) { (p.points[0], p.points[p.points.len() - 1]) }
+
+priv fn rods(a: Hull, pa: Posed, b: Hull, pb: Posed, margin: f64, mut out: Vec<Touch>) -> Option<P3> {
+    let p = ends(pa)
+    let q = ends(pb)
+    let d = p.1.sub(p.0)
+    let e = q.1.sub(q.0)
+    let k = nearest(p.0, d, q.0, e)
+    let x = p.0.plus(d, k.0)
+    let y = q.0.plus(e, k.1)
+    let way = y.sub(x)
+    let long = way.length()
+    let gap = long - a.round - b.round
+    if gap > margin { return .None }
+    let n = way.unit(if d.dot(d) > 0.0 { d.beside() } else { p3(0.0, 1.0, 0.0) })
+    out.push(Touch { at: x.plus(n, a.round + gap / 2.0), gap })
+    // Rods side by side touch along a line, whose ends hold them steady.
+    let square = d.cross(e)
+    if d.dot(d) > 1e-18 && e.dot(e) > 1e-18 && square.dot(square) < 0.01 * d.dot(d) * e.dot(e) {
+        let along = d.mul(1.0 / d.dot(d))
+        let s = q.0.sub(p.0).dot(along)
+        let t = q.1.sub(p.0).dot(along)
+        let from = part(std.f64.min(s, t))
+        let to = part(std.f64.max(s, t))
+        if to - from > 0.05 {
+            out.clear()
+            for u in [from, to] {
+                let x = p.0.plus(d, u)
+                let y = q.0.plus(e, part((u - s) / (t - s)))
+                let gap = y.sub(x).dot(n) - a.round - b.round
+                if gap <= margin { out.push(Touch { at: x.plus(n, a.round + gap / 2.0), gap }) }
+            }
+        }
+    }
+    if out.is_empty() { .None } else { .Some(n) }
+}
+
+/// How far a place is outside a part with sides, and the direction to it from there. None for a place that is
+/// closest to a side that another part covers.
+priv fn Hull.towards(h: Hull, p: Posed, q: P3) -> Option<(f64, P3)> {
+    let best = -std.f64.INFINITY
+    let way = ZERO
+    let least = std.f64.INFINITY
+    let near = ZERO
+    let covered = false
+    for i in 0..h.sides.len() {
+        let n = p.normals[i]
+        let d = n.dot(q) - p.outs[i]
+        if d <= 0.0 {
+            if d > best && !h.sides[i].inner {
+                best = d
+                way = n
+            }
+            continue
+        }
+        // The closest place of the side.
+        let ring: view Vec<u64> = h.sides[i].ring
+        let over = true
+        let m = ring.len()
+        for j in 0..m {
+            let a = p.points[ring[j]]
+            let e = p.points[ring[(j + 1) % m]].sub(a)
+            if e.cross(n).dot(q.sub(a)) <= 0.0 { continue }
+            over = false
+            let x = a.plus(e, part(q.sub(a).dot(e) / std.f64.max(e.dot(e), 1e-300)))
+            let far = q.sub(x).length()
+            if far < least {
+                least = far
+                near = x
+                covered = h.sides[i].inner
+            } else if far <= least * 1.000001 && h.sides[i].inner { covered = true }
+        }
+        if over { return if h.sides[i].inner { .None } else { .Some((d, n)) } }
+    }
+    if !least.is_finite() { return .Some((best, way)) }
+    if covered || least <= 0.0 { return .None }
+    .Some((least, q.sub(near).mul(1.0 / least)))
+}
+
+/// A ball or a rod `b` on a part with sides `a`.
+priv fn rod_on(a: Hull, pa: Posed, b: Hull, pb: Posed, margin: f64, mut out: Vec<Touch>) -> Option<P3> {
+    let q = ends(pb)
+    let r = b.round
+    let first = a.towards(pa, q.0)
+    if pb.points.len() == 1 {
+        let .Some(f) = first else { return .None }
+        if f.0 - r > margin { return .None }
+        out.push(Touch { at: q.0.plus(f.1, -(f.0 + r) / 2.0), gap: f.0 - r })
+        return .Some(f.1)
+    }
+    let last = a.towards(pa, q.1)
+    let d = q.1.sub(q.0)
+    let gap = std.f64.INFINITY
+    let n = ZERO
+    let at = q.0
+    for i in 0..2u64 {
+        if (if i == 0 { first } else { last }) is .Some(f) {
+            if f.0 < gap {
+                gap = f.0
+                n = f.1
+                at = if i == 0 { q.0 } else { q.1 }
+            }
+        }
+    }
+    // Between its ends it can only touch an edge.
+    for i in 0..a.edges.len() {
+        if a.edges[i].inner { continue }
+        let from = pa.points[a.edges[i].a]
+        let k = nearest(from, pa.ways[i], q.0, d)
+        if k.1 <= 0.0 || k.1 >= 1.0 { continue }
+        let x = from.plus(pa.ways[i], k.0)
+        let y = q.0.plus(d, k.1)
+        let way = y.sub(x)
+        let far = way.length()
+        if far < gap - STEADY && far > 1e-9 && way.dot(x.sub(pa.middle)) > 0.0 {
+            gap = far
+            n = way.mul(1.0 / far)
+            at = y
+        }
+    }
+    if gap - r > margin { return .None }
+    out.push(Touch { at: at.plus(n, -(gap + r) / 2.0), gap: gap - r })
+    // The other end lies on the same side when the rod is flat on it.
+    for i in 0..2u64 {
+        let p = if i == 0 { q.0 } else { q.1 }
+        if (if i == 0 { first } else { last }) is .Some(f) {
+            if p == at || f.1.dot(n) < 0.98 || f.0 - r > margin { continue }
+            out.push(Touch { at: p.plus(n, -(f.0 + r) / 2.0), gap: f.0 - r })
+        }
+    }
+    .Some(n)
+}
+
+@inline
+priv fn lowest(points: Vec<P3>, n: P3) -> f64 {
+    let d = std.f64.INFINITY
+    for p in points {
+        let k = p.dot(n)
+        if k < d { d = k }
+    }
+    d
+}
+
+/// The side of `a` that `b` is furthest outside of: over all, and over those that are not covered. None when one is further away than `margin`.
+priv fn furthest(a: Hull, pa: Posed, pb: Posed, margin: f64) -> Option<(f64, bool, f64, u64)> {
+    let all = -std.f64.INFINITY
+    let covered = false
+    let best = -std.f64.INFINITY
+    let side: u64 = 0
+    for i in 0..a.sides.len() {
+        let d = lowest(pb.points, pa.normals[i]) - pa.outs[i]
+        if d > margin { return .None }
+        if d > all {
+            all = d
+            covered = a.sides[i].inner
+        }
+        if d > best && !a.sides[i].inner {
+            best = d
+            side = i
+        }
+    }
+    .Some((all, covered, best, side))
+}
+
+/// Whether an edge gets close to the box around another part. Others cannot be what touches.
+@inline
+priv fn near(p: Posed, e: Edge, other: Posed, margin: f64) -> bool {
+    let a = p.points[e.a]
+    let b = p.points[e.b]
+    std.f64.min(a.x, b.x) <= other.hi.x + margin && std.f64.max(a.x, b.x) >= other.lo.x - margin && std.f64.min(a.y, b.y) <= other.hi.y + margin
+        && std.f64.max(a.y, b.y) >= other.lo.y - margin && std.f64.min(a.z, b.z) <= other.hi.z + margin && std.f64.max(a.z, b.z) >= other.lo.z - margin
+}
+
+/// Two parts with sides.
+priv fn flat(a: Hull, pa: Posed, b: Hull, pb: Posed, margin: f64, mut out: Vec<Touch>) -> Option<P3> {
+    let .Some(f) = furthest(a, pa, pb, margin) else { return .None }
+    let .Some(g) = furthest(b, pb, pa, margin) else { return .None }
+    // What lies beyond a covered side meets the part that covers it.
+    if (f.0 > 0.0 && f.1 && f.0 >= g.0) || (g.0 > 0.0 && g.1 && g.0 >= f.0) { return .None }
+    let best = -std.f64.INFINITY
+    let way = ZERO
+    let pair: (u64, u64) = (0, 0)
+    let others: Vec<u64> = []
+    for j in 0..b.edges.len() { if !b.edges[j].inner && near(pb, b.edges[j], pa, margin) { others.push(j) } }
+    for i in 0..a.edges.len() {
+        if others.is_empty() || a.edges[i].inner || !near(pa, a.edges[i], pb, margin) { continue }
+        let u = pa.normals[a.edges[i].left]
+        let v = pa.normals[a.edges[i].right]
+        let arc = pa.arcs[i]
+        for j in others {
+            // Two edges only touch where the directions between their sides cross.
+            let c = pb.normals[b.edges[j].left]
+            let d = pb.normals[b.edges[j].right]
+            let ca = -c.dot(arc)
+            let da = -d.dot(arc)
+            if ca * da >= 0.0 { continue }
+            let other = pb.arcs[j]
+            let ub = u.dot(other)
+            let vb = v.dot(other)
+            if ub * vb >= 0.0 || ca * vb <= 0.0 { continue }
+            let n = pa.ways[i].cross(pb.ways[j])
+            let long = n.dot(n)
+            if long < 1e-4 * pa.ways[i].dot(pa.ways[i]) * pb.ways[j].dot(pb.ways[j]) { continue }
+            n = n.mul(1.0 / long.sqrt())
+            let p = pa.points[a.edges[i].a]
+            if n.dot(p.sub(pa.middle)) < 0.0 { n = n.mul(-1.0) }
+            let far = n.dot(pb.points[b.edges[j].a].sub(p))
+            if far > margin { return .None }
+            if far > best {
+                best = far
+                way = n
+                pair = (i, j)
+            }
+        }
+    }
+    if best > std.f64.max(f.2, g.2) + STEADY {
+        let p = pa.points[a.edges[pair.0].a]
+        let q = pb.points[b.edges[pair.1].a]
+        let k = nearest(p, pa.ways[pair.0], q, pb.ways[pair.1])
+        out.push(Touch { at: p.plus(pa.ways[pair.0], k.0).add(q.plus(pb.ways[pair.1], k.1)).mul(0.5), gap: best })
+        return .Some(way)
+    }
+    if g.2 > f.2 + STEADY {
+        clip(b, pb, g.3, a, pa, margin, mut out)
+        return if out.is_empty() { .None } else { .Some(pb.normals[g.3].mul(-1.0)) }
+    }
+    clip(a, pa, f.3, b, pb, margin, mut out)
+    if out.is_empty() { .None } else { .Some(pa.normals[f.3]) }
+}
+
+/// The places of `b` that lie over a side of `a`.
+priv fn clip(a: Hull, pa: Posed, side: u64, b: Hull, pb: Posed, margin: f64, mut out: Vec<Touch>) {
+    let n = pa.normals[side]
+    let facing: u64 = 0
+    for i in 1..b.sides.len() { if pb.normals[i].dot(n) < pb.normals[facing].dot(n) { facing = i } }
+    let line = b.sides[facing].ring.map { i => pb.points[i] }
+    let ring: view Vec<u64> = a.sides[side].ring
+    for i in 0..ring.len() {
+        let p = pa.points[ring[i]]
+        let m = pa.points[ring[(i + 1) % ring.len()]].sub(p).cross(n)
+        let next: Vec<P3> = []
+        for j in 0..line.len() {
+            let x = line[j]
+            let y = line[(j + 1) % line.len()]
+            let d = m.dot(x.sub(p))
+            let e = m.dot(y.sub(p))
+            if d <= 0.0 { next.push(x) }
+            if (d < 0.0 && e > 0.0) || (d > 0.0 && e < 0.0) { next.push(x.plus(y.sub(x), d / (d - e))) }
+        }
+        line = next
+        if line.is_empty() { break }
+    }
+    for p in line {
+        let gap = n.dot(p) - pa.outs[side]
+        if gap <= margin { out.push(Touch { at: p.plus(n, -gap / 2.0), gap }) }
+    }
+}
+
+/// Keeps `most` of the places: the deepest, and then always the one that is furthest from those kept.
+fn thin(mut all: Vec<Touch>, most: u64) {
+    if all.len() <= most { return }
+    let at: u64 = 0
+    for i in 1..all.len() { if all[i].gap < all[at].gap { at = i } }
+    let far: Vec<f64> = Vec.filled(all.len(), std.f64.INFINITY)
+    let out: Vec<Touch> = []
+    while out.len() < most {
+        out.push(all[at])
+        let next: u64 = 0
+        for i in 0..all.len() {
+            let d = all[i].at.sub(all[at].at)
+            far[i] = std.f64.min(far[i], d.dot(d))
+            if far[i] > far[next] { next = i }
+        }
+        if far[next] <= 0.0 { break }
+        at = next
+    }
+    all = out
+}

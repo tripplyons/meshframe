@@ -13,6 +13,8 @@ local sin, cos, rad, floor, min, max, abs = math.sin, math.cos, math.rad, math.f
 
 -- What is read now: `dry` checks options without calling functions, and `where` is the line of the element.
 local now, dry, where = 0, false, ''
+-- While things are read as bodies for physics: the texts they name, and more options that they may have.
+local rigid = nil
 -- Whether the edges of the element that is drawn lie inside the scene.
 local inside = false
 local function bad(msg)
@@ -29,6 +31,7 @@ local function names(list, more)
 end
 local function set(s) local out = {}; for k in s:gmatch('%S+') do out[k] = true end return out end
 local function check(o, who, own, more)
+  more = more or rigid and rigid.more
   if type(o) ~= 'table' then bad(who .. ' needs a table of options, such as {at = {0, 1, 0}}') end
   for k in pairs(o) do
     if not own[k] and not (more and more[k]) then bad(who .. " has no option '" .. tostring(k) .. "'; use " .. names(own, more)) end
@@ -40,7 +43,13 @@ local function value(v)
   if dry then return nil end
   return v(now)
 end
+-- A body keeps its shape.
+local FIXED = set"w h d r top radius bevel thick size depth tracking weight at turn scale open size_(or_'own')"
+local function settled(v, what)
+  if rigid and type(v) == 'function' and FIXED[(what:gsub(' ', '_'))] then bad(what .. ' of a thing in physics cannot be a function: it keeps its shape. Only at and turn of a whole body may move') end
+end
 local function number(v, d, what)
+  settled(v, what)
   v = value(v)
   if v == nil then return d end
   local x = tonumber(v)
@@ -55,6 +64,7 @@ end
 local function flag(v, d) v = value(v); if v == nil then return d end return v and true or false end
 -- Three numbers. A single one is what `one` makes of it.
 local function vec(v, x, y, z, what, one)
+  settled(v, what)
   v = value(v)
   if v == nil then return x, y, z end
   if type(v) == 'number' and one then return one(v) end
@@ -75,8 +85,8 @@ local function add(list, ...)
 end
 -- The number of a text among those of the draw list.
 local function text_at(...)
-  local texts = D.texts
-  if dry then return 1 end
+  if dry and not rigid then return 1 end
+  local texts = rigid and rigid.texts or D.texts
   local first = #texts + 1
   for i = 1, select('#', ...) do texts[#texts + 1] = (select(i, ...)) end
   return first
@@ -277,7 +287,8 @@ end)
 
 local TEXT = things'size depth bevel font weight align tracking'
 local ALIGN = {left = 0, center = 0.5, right = 1}
-function V.text(v, text, o)
+-- `only` is the number of the one letter to show, or 0.
+local function letters(v, text, o, only)
   if type(text) ~= 'string' and type(text) ~= 'number' and type(text) ~= 'function' then bad("write v:text('Tide', {depth = 0.3})") end
   o = o or {}
   check(o, 'text', TEXT)
@@ -291,8 +302,9 @@ function V.text(v, text, o)
   local face, body = materials(v, o, 'text', 'ink')
   if not text:find('%S') then return end
   item(v, 7, o, face, body, false, text_at(text, tostring(font)), weight, size, max(0, number(o.depth, 0.2 * size, 'depth')), max(0, number(o.bevel, 0.015 * size, 'bevel')), align,
-    number(o.tracking, 0, 'tracking'))
+    number(o.tracking, 0, 'tracking'), only)
 end
+function V.text(v, text, o) letters(v, text, o, 0) end
 
 local SVG = things'size depth bevel'
 function V.svg(v, m, o)
@@ -303,8 +315,8 @@ function V.svg(v, m, o)
   if not m.pending and m.path:lower():sub(-4) ~= '.svg' then bad("'" .. m.name .. "' is not an SVG file") end
   local size = above(o.size, 2, 'size')
   local face = material(v, o, 'an SVG', '#ffffff')
-  if m.pending then return end
-  item(v, 8, o, face, face, o.color ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].color ~= nil, text_at(m.name), size, max(0, number(o.depth, 0.1 * size, 'depth')), max(0, number(o.bevel, 0.005 * size, 'bevel')))
+  if m.pending then if rigid then rigid.waits = true end return end
+  item(v, 8, o, face, face, o.color ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].color ~= nil, text_at(rigid and m.path or m.name), size, max(0, number(o.depth, 0.1 * size, 'depth')), max(0, number(o.bevel, 0.005 * size, 'bevel')))
 end
 
 local MODEL = things'size animation time loop materials'
@@ -350,8 +362,8 @@ function V.model(v, m, o)
       own[#own + 1] = {k, material(v, look, "a model's material", '#ffffff')}
     end
   end
-  if m.pending then return end
-  item(v, 9, o, face, face, whole, text_at(m.name), size, index, time, #own)
+  if m.pending then if rigid then rigid.waits = true end return end
+  item(v, 9, o, face, face, whole, text_at(rigid and m.path or m.name), size, index, time, #own)
   for _, p in ipairs(own) do add(v.items, text_at(p[1]), p[2]) end
 end
 
@@ -451,7 +463,7 @@ local VIEW = set'camera light lights floor exposure'
 local FRAME = set'x y w h opacity'
 local function read_camera(c)
   c = value(c) or {}
-  check(c, 'camera', set'distance orbit target fov roll at')
+  check(c, 'camera', set'distance orbit target fov roll at aperture focus')
   local tx, ty, tz = vec(c.target, 0, 0, 0, 'target')
   local x, y, z
   if c.at ~= nil then
@@ -466,7 +478,18 @@ local function read_camera(c)
   end
   local fov = number(c.fov, 30, 'fov')
   if fov < 1 or fov > 150 then bad('fov must be 1 to 150 degrees') end
-  return x, y, z, tx, ty, tz, rad(number(c.roll, 0, 'roll')), rad(fov)
+  -- What is in focus is as far away as the target, unless the camera says how far or at which place.
+  local aperture, focus = number(c.aperture, 0, 'aperture'), value(c.focus)
+  if aperture < 0 then bad('aperture is how wide the lens is, from 0 (all is sharp)') end
+  local dx, dy, dz = tx - x, ty - y, tz - z
+  local far = math.sqrt(dx * dx + dy * dy + dz * dz)
+  if focus == nil then focus = far
+  elseif type(focus) == 'table' then
+    local fx, fy, fz = vec(focus, tx, ty, tz, 'focus')
+    focus = ((fx - x) * dx + (fy - y) * dy + (fz - z) * dz) / max(far, 1e-9)
+    if aperture > 0 and focus <= 0 then bad('focus is a place behind the camera') end
+  else focus = above(focus, far, 'focus (how far away, or a place {x, y, z})') end
+  return x, y, z, tx, ty, tz, rad(number(c.roll, 0, 'roll')), rad(fov), aperture, focus
 end
 local function read_sky(o)
   o = value(o)
@@ -492,6 +515,27 @@ local function view(g, o, fn)
   fn(v)
   return v, head
 end
+-- What the bodies of physics.blood need.
+K.space = {
+  bad = bad, set = set, check = check, number = number, above = above, vec = vec, flag = flag, placed = placed, after = after, add = add, names = names, letters = letters, value = value,
+  -- What fn puts in a space, as shapes, with the numbers of a draw list. `texts` gets the texts they name.
+  shapes = function(texts, more, fn)
+    dry, rigid, where = true, {texts = texts, more = more}, ''
+    local v = view(nil, {}, function(v) fn(v, function() rigid.more = nil end) end)
+    local waits = rigid.waits
+    dry, rigid = false, nil
+    return v.items, v.count, waits
+  end,
+  -- Runs fn with another time.
+  at = function(time, fn, ...)
+    local was, was_dry = now, dry
+    now, dry = time, false
+    local r = fn(...)
+    now, dry = was, was_dry
+    return r
+  end,
+  time = function() return now end,
+}
 -- g:space({x, y, w, h, camera, light}, function(v) v:box{} end) draws it with its left upper corner at (x, y).
 function canvas.space(g, o, fn)
   if type(o) == 'function' and fn == nil then o, fn = {}, o end

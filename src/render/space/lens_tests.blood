@@ -1,0 +1,184 @@
+/// Depth of field, next to what many places on a lens see one by one.
+namespace mf.space
+
+/// What many places on the lens see, one after another, put together.
+priv fn SpaceStore.through_places(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64, count: u64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let sum: Vec<f32> = Vec.filled((w * h * 4).to_u64(), 0.0)
+    let r = space.camera.aperture / 2.0
+    let sharp = space.clone()
+    sharp.camera.aperture = 0.0
+    for i in 0..count {
+        let d = r * ((i.to_f32() + 0.5) / count.to_f32()).sqrt()
+        let a = i.to_f32() * 2.399963
+        let one = store.seen_from(sharp, mut fonts, screens.clone(), w, h, d * a.cos(), d * a.sin())?
+        for p in 0..sum.len() / 4 {
+            let alpha = one.px[p * 4 + 3].to_f32() / 255.0
+            if alpha <= 0.0 { continue }
+            let c = spread_light(v3(linear(one.px[p * 4].to_f32() / 255.0 / alpha), linear(one.px[p * 4 + 1].to_f32() / 255.0 / alpha), linear(one.px[p * 4 + 2].to_f32() / 255.0 / alpha)))
+            sum[p * 4] += c.x * alpha
+            sum[p * 4 + 1] += c.y * alpha
+            sum[p * 4 + 2] += c.z * alpha
+            sum[p * 4 + 3] += alpha
+        }
+    }
+    let out = mf.render.Image.new(w, h)
+    let curves = Curves.new()
+    for p in 0..sum.len() / 4 {
+        let alpha = sum[p * 4 + 3] / count.to_f32()
+        if alpha <= 0.0 { continue }
+        let c = gather_light(v3(sum[p * 4], sum[p * 4 + 1], sum[p * 4 + 2]).mul(1.0 / sum[p * 4 + 3]))
+        let v: [f32; 4] = [curves.frame(c.x) * alpha, curves.frame(c.y) * alpha, curves.frame(c.z) * alpha, alpha]
+        for k in 0..4u64 { out.px[p * 4 + k] = mf.render.to_byte(v[k] * 255.0) }
+    }
+    out
+}
+
+priv fn board(w: f32, h: f32, x: f32, y: f32, z: f32, material: u64) -> Item {
+    Item { form: .Plane { w, h, corner: 0.0 }, place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face: material, body: material }
+}
+priv fn ball(r: f32, x: f32, y: f32, z: f32, material: u64) -> Item {
+    let b = board(1.0, 1.0, x, y, z, material)
+    b.form = .Sphere { r }
+    b
+}
+/// Red, blue, glass, and something light, seen from 5 units away.
+priv fn view_of(move items: Vec<Item>, aperture: f32, focus: f32) -> Space {
+    let red = Material { color: v3(0.7, 0.02, 0.02), roughness: 1.0 }
+    let blue = Material { color: v3(0.02, 0.02, 0.7), roughness: 1.0 }
+    let glass = Material { color: v3(0.1, 0.8, 0.1), opacity: 0.4, roughness: 0.6 }
+    let light = Material { color: v3(0.7, 0.7, 0.6), roughness: 0.8 }
+    Space {
+        at: mf.render.Picture { media: 0, x: 80.0, y: 50.0, w: 160.0, h: 100.0 }
+        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6, aperture, focus }
+        sky: .Soft, sky_strength: 0.0, sky_turn: 0.0, exposure: 1.0
+        lights: [Light { kind: .Sun, at: v3(0.5, 1.0, 2.0), to: v3(0.0, 0.0, 0.0), color: v3(1.0, 1.0, 1.0), shadow: false }], materials: [red, blue, glass, light], items, floor: .None, screens: []
+    }
+}
+priv fn shown(space: Space) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let fonts = mf.render.Fonts.new()
+    let store = SpaceStore.new()
+    let out = store.draw(space, mut fonts, [], 160, 100)?
+    fonts.close()
+    out
+}
+priv fn dot(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
+    let at = ((y * i.w + x) * 4).to_u64()
+    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
+}
+
+@tag("slow")
+test "a lens gives nearly the picture that many places on it see together" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let fonts = mf.render.Fonts.new()
+        let store = SpaceStore.new()
+        // A thin thing in front, a ball, glass, a slanted ground that goes on through many slices, and shadows on a floor.
+        let ground = board(12.0, 12.0, 0.0, -1.0, -2.0, 3)
+        ground.place = Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, -1.0), z: v3(0.0, 1.0, 0.0), at: v3(0.0, -1.0, -3.0) }
+        let things: Vec<Item> = [board(0.35, 1.6, -0.8, 0.0, 1.6, 0), ball(0.6, 0.6, -0.2, 0.0, 1), ball(0.4, 0.1, 0.4, 1.2, 2), board(3.0, 0.7, 0.3, 0.6, -4.0, 0)]
+        for grounded in [true, false] {
+            let items = things.clone()
+            if grounded { items.push(ground.clone()) }
+            for focus in if grounded { [3.4f32, 9.0] } else { [5.0f32, 9.0] } {
+                let s = view_of(items.clone(), 0.5, focus)
+                if !grounded {
+                    s.lights[0].shadow = true
+                    s.floor = .Some(Floor { y: .Some(-1.0), strength: 0.7, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+                }
+                let want = store.through_places(s, mut fonts, [], 160, 100, 64)?
+                let got = store.draw(s, mut fonts, [], 160, 100)?
+                let sum: i64 = 0
+                let far: u64 = 0
+                for i in 0..got.px.len() {
+                    let d = (got.px[i].to_i64() - want.px[i].to_i64()).abs()
+                    sum += d
+                    if d > 40 { far += 1 }
+                }
+                assert sum.to_f64() / got.px.len().to_f64() < 3.0
+                assert far * 200 < got.px.len()
+                // What is solid all around stays so.
+                if grounded { for y in 70..99i64 { assert dot(got, 20, y)[3] == 255 } }
+            }
+        }
+        fonts.close()
+    }
+}
+
+test "sharp things stay out of what is blurred behind them, and blurred ones spread over what is sharp" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let items: Vec<Item> = [board(1.0, 1.0, 0.0, 0.0, 2.0, 0), board(9.0, 9.0, 0.0, 0.0, -3.0, 1)]
+        let sharp = shown(view_of(items.clone(), 0.0, 3.0))?
+        // The red board ends at the column that this finds.
+        let edge: i64 = 80
+        while dot(sharp, edge, 50)[0] > dot(sharp, edge, 50)[2] { edge += 1 }
+        let near = shown(view_of(items.clone(), 0.6, 3.0))?
+        for x in [edge - 3, edge + 2] { for k in 0..4u64 { assert (dot(near, x, 50)[k] - dot(sharp, x, 50)[k]).abs() <= 6 } }
+        let far = shown(view_of(items, 0.6, 8.0))?
+        assert dot(far, edge + 4, 50)[0] > dot(sharp, edge + 4, 50)[0] + 30
+        assert dot(far, edge - 4, 50)[2] > dot(sharp, edge - 4, 50)[2] + 30
+        for x in 0..160i64 { assert dot(far, x, 50)[3] == 255 }
+    }
+}
+
+test "a lens over nothing leaves it clear, and what is in focus is as sharp as without it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let items: Vec<Item> = [board(1.0, 1.0, 0.0, 0.0, 0.0, 0)]
+        let sharp = shown(view_of(items.clone(), 0.0, 5.0))?
+        assert shown(view_of(items.clone(), 0.8, 5.0))? == sharp
+        let soft = shown(view_of(items.clone(), 0.8, 3.0))?
+        assert dot(soft, 2, 2) == [0, 0, 0, 0] && dot(soft, 80, 50)[3] == 255
+        // Colors are multiplied by alpha, and there are many steps of it.
+        let steps: Vec<u8> = []
+        for i in 0..soft.px.len() / 4 {
+            let alpha = soft.px[i * 4 + 3]
+            for k in 0..3u64 { assert soft.px[i * 4 + k] <= alpha }
+            if !steps.contains(alpha) { steps.push(alpha) }
+        }
+        assert steps.len() > 20
+        // As much of it is there as before, only spread.
+        let all: [f64; 2] = [0.0; 2]
+        for i in 0..soft.px.len() / 4 {
+            all[0] += soft.px[i * 4 + 3].to_f64()
+            all[1] += sharp.px[i * 4 + 3].to_f64()
+        }
+        assert (all[0] / all[1] - 1.0).abs() < 0.12
+        // A thing past the edge of the picture reaches into it.
+        let beside = view_of([board(1.0, 1.0, 3.05, 0.0, 0.0, 0)], 1.0, 2.0)
+        assert dot(shown(beside)?, 158, 50)[3] > 20
+        // Numbers that make no sense leave everything sharp.
+        for odd in [(0.8f32, 0.0f32), (0.8, -3.0), (std.f32.NAN, 5.0), (std.f32.INFINITY, 5.0)] { assert shown(view_of(items.clone(), odd.0, odd.1))? == sharp }
+    }
+}
+
+test "what lies closely under a surface that leans away does not show through it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        // Two boards, a red one just below a blue one, seen at a slant from far out of focus to near.
+        let items: Vec<Item> = []
+        for k in 0..2u64 {
+            let b = board(6.0, 6.0, 0.0, 0.0 - k.to_f32() * 0.003, 0.0, 1 - k)
+            b.place.y = v3(0.0, 0.4, -0.917)
+            b.place.z = v3(0.0, 0.917, 0.4)
+            items.push(b)
+        }
+        let space = view_of(items, 0.8, 5.0)
+        space.camera.eye = v3(0.0, 1.5, 4.8)
+        let both = shown(space)?
+        space.items.truncate(1)
+        assert both.px.len() > 0
+        let alone = shown(space)?
+        // Not near the edges, where the lower one may show.
+        for y in 30..70u64 { for x in 30..130u64 { for c in 0..3u64 {
+            let i = (y * 160 + x) * 4 + c
+            assert (both.px[i].to_i64() - alone.px[i].to_i64()).abs() <= 2
+        } } }
+    }
+}
+
+test "highlights spread more light than they show, and white paper does not" {
+    assert spread_light(v3(0.8, 0.78, 0.7)).x == 0.8
+    assert spread_light(v3(1.0, 1.0, 1.0)).x > 3.0
+    for i in 0..101u64 {
+        let c = v3(i.to_f32() / 100.0, i.to_f32() / 200.0, 0.1)
+        let back = gather_light(spread_light(c))
+        assert back.sub(c).length() < 0.0001
+    }
+}

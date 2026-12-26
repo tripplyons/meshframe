@@ -91,6 +91,73 @@ s:model(shoe, {size = 2.4, animation = 'Spin', materials = {Sole = {color = 'acc
 - `s:model` takes the options of the space and of the element. `opacity` and `scale` are the element's there.
 - Files with Draco, meshopt, or KTX2 compression are refused at import, with what to do. Lines and points are not drawn.
 
+## Physics
+
+`mf.physics` lets things fall, collide, bounce, and pile up. It simulates the whole world once, while the script runs, and
+`v:physics` shows it: any frame looks the same in any order, also with `motionBlur`. Because it is done before the scenes are
+made, the script knows when things hit, and can put a sound or anything else there.
+
+```lua
+local p = mf.physics({seconds = 5}, function(w)
+  w:text('Tide', {at = {0, 3, 0}, depth = 0.3, bounce = 0.3, each = function(i)       -- one letter after another
+    return {hold = 0.15 * i, spin = {w:random(-90, 90), 0, w:random(-90, 90)}}
+  end})
+  w:sphere{name = 'ball', r = 0.4, at = {-6, 1, 0}, velocity = {9, 3, 0}, density = 3, material = 'chrome'}
+  w:box{fixed = true, w = 3, h = 0.2, at = {0, 1, 0}, turn = {0, 0, 12}}
+end)
+mf.scene({duration = 5}, function(s)
+  s:space({camera = {distance = 9, target = {0, 1, 0}}, floor = {y = 0}}, function(v) v:physics(p) end)
+  for _, c in ipairs(p:hits(0.2)) do s:sfx('knock', c.time, {gain = -16 + 16 * c.strength}) end
+end)
+```
+
+`w` has the [things](#things) of `v` with all their options, `w:group` for one body of several things, and `w:text`, where each letter is a
+body. Their places are those at the start. A body also takes:
+
+| Option | Meaning |
+| --- | --- |
+| `velocity`, `spin` | Units per second along x, y, and z, and degrees per second around them |
+| `bounce`, `friction` | 0 to 1 (0.2), and 0 for ice to 1 for rubber (0.6). Where two bodies meet, the higher bounce counts, and friction between theirs |
+| `density` or `mass` | How heavy it is (density 1). Heavy things push light ones away; all fall equally fast |
+| `hold` | Seconds for which it stays where it is before it falls |
+| `fixed = true` | Never moves: walls, ramps, shelves |
+| `hidden = true` | Is there and does not show, such as a wall that keeps things in the picture |
+| `name` | How contacts call it; otherwise `box 1`, `box 2`, and `Tide 1` for the first letter of a text |
+
+- A body whose `at` or `turn` is a function moves as that says, and pushes and carries others: `at = {0, function(u) return u end, 0}`.
+  Sizes cannot be functions. Colors and screens can.
+- `each = function(i, letter, count)` returns options for one letter: `hold`, `color`, `velocity`, and so on; `at` and `turn` move it from its place in the text.
+- `mf.physics` takes `seconds` (10, at most 60; then all stays as it is), `gravity` (9.8, or three numbers), `floor` (0, its height; `{y, bounce, friction}`;
+  `false` for none), `bounce` and `friction` for all bodies, and `seed`. `w:random(-1, 1)` gives numbers that only change with the seed.
+- `v:physics(p, {time = function(u) return 0.3 * u end})` shows it slower, and `at`, `turn`, and `scale` place the whole.
+- The floor only stops things. For its shadow, give the space `floor = {y = 0}` too.
+
+What comes back:
+
+| | |
+| --- | --- |
+| `p.contacts` | Every hit, in order: `time`, `a` and `b` (names; `floor` is always `b`), `at` (`{x, y, z}`), `speed`, and `strength` from 0 to 1, where 1 is a fall from 3 units |
+| `p:hits(strength, apart)` | Those that are at least so strong (0.15), and of several within `apart` seconds (0.08) only the strongest |
+| `p:place('ball', time)` | Where the middle of a body is: `focus = function(u) return p:place('ball', u) end` lets the camera follow it |
+| `p.rest` | When everything came to rest |
+
+A ring that spreads from each hit on the floor:
+
+```lua
+for _, c in ipairs(p:hits(0.4)) do
+  if c.b == 'floor' then
+    v:torus{r = 0.5, thick = 0.02, at = {c.at[1], 0, c.at[3]}, shadow = false, scale = function(u)
+      local age = (u - c.time) / 0.5
+      return age > 0 and age < 1 and 3 * age or 0
+    end}
+  end
+end
+```
+
+Letters collide with their own shapes, holes too, and an SVG with its outline. A cylinder and a cone have 24 sides, a model is a box around it, and a bevel
+does not count. Things that overlap at the start are pushed apart. There can be 300 bodies, letters included. Thirty letters
+for 10 seconds take about 0.2 seconds to simulate, 300 boxes and balls a second or two, and 250 letters in one pile six, once for each change of the world.
+
 ## Light
 
 `light` is what is all around, and what shiny things reflect: `studio` (default, large soft boxes), `soft` (an even day),
@@ -116,13 +183,28 @@ and `y` or is smaller than the frame, shadows fade before its edges: keep it as 
 
 ## Camera
 
-`camera = {distance = 5, orbit = {around, up}, target = {0, 0, 0}, fov = 30, roll = 0}`, with angles in degrees and `up` 10 unless
+`camera = {distance = 5, orbit = {around, up}, target = {0, 0, 0}, fov = 30, roll = 0, aperture = 0}`, with angles in degrees and `up` 10 unless
 given. Or `camera = {at = {x, y, z}, target = {x, y, z}}`. A `fov` of 20 to 30 looks like a product photo, 60 and more like
 being close.
 
 ```lua
 camera = {distance = function(u) return lerp(9, 6, mf.ease('ease-out-cubic', u / 2)) end, orbit = {function(u) return -30 + 12 * u end, 12}}
 ```
+
+### Depth of field
+
+`aperture` is how wide the lens is, in units: 0.1 is subtle and 0.5 strong at 5 units away, and without it everything is sharp.
+`focus` is what stays sharp: how far away it is, or a place `{x, y, z}`; the `target` unless given. Both can be functions, so
+focus can move from one thing to another:
+
+```lua
+camera = {distance = 7, aperture = 0.35, focus = function(u)      -- from the letters in front to those behind
+  return {0, 0, lerp(2.2, -4, mf.ease('ease-in-out-cubic', (u - 0.5) / 1.2))}
+end}
+```
+
+What is blurred in front spreads over sharp things behind it, and sharp things in front keep their edges. Bright things become
+discs. Put things far apart in `z`, or little changes. It makes a frame take two to three times as long.
 
 ## What to know
 

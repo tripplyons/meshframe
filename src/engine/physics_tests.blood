@@ -1,0 +1,136 @@
+/// `mf.physics` in scripts: the same picture in any order and at any frame rate, contacts, and what it refuses.
+namespace mf.engine
+
+/// What is wrong with a script, when it runs and when its frame at `time` is drawn, or "".
+priv fn wrong_with(script: str, time: f64) -> str needs { mf.native.Machine } {
+    let p = mf.model.Project.make_default()
+    p.settings.width = 160
+    p.settings.height = 90
+    p.script = script.clone()
+    let e = Evaluator.new()
+    let cache = mf.media.MediaCache.new(1 << 24)
+    e.set_project(p)
+    let out = if e.script.error is .Some(x) { x.message.clone() } else { "" }
+    if out.is_empty() {
+        let r = FrameRenderer.new()
+        let _ = r.render(mut e, mut cache, time, 160, 90)
+        for m in e.runtime_messages { out.push(m) }
+    }
+    cache.clear()
+    e.close()
+    out
+}
+
+/// A scene that shows the bodies of `world`, after `more`.
+priv fn showing(world: str, more: str = "") -> str { "local p = mf.physics({seconds = 3}, function(w) $world end) $more mf.scene({duration = 3}, function(s) s:space({floor = {y = 0}, camera = {distance = 9}}, function(v) v:physics(p) end) end)" }
+
+priv const PILE: str = r#"
+local p = mf.physics({seconds = 3, seed = 4}, function(w)
+  w:text('Tide', {at = {0, 2, 0}, bounce = 0.3, each = function(i) return {hold = 0.1 * i, turn = {0, 0, 10 * i}, spin = {w:random(-90, 90), 0, w:random(-90, 90)}, color = i == 2 and '#f00' or nil} end})
+  w:group({at = {0, 4, 0}, name = 'dumbbell'}, function(v) v:sphere{at = {-0.4, 0, 0}, r = 0.3} v:sphere{at = {0.4, 0, 0}, r = 0.3} v:capsule{r = 0.1, turn = {0, 0, 90}} end)
+  w:box{name = 'lift', w = 1, h = 0.2, at = {2.5, function(u) return 0.5 + 0.5 * u end, 0}}
+  w:box{w = 0.5, h = 0.5, d = 0.5, at = {2.5, 1.5, 0}, turn = 30}
+end)
+mf.scene({duration = 3, color = '#f3efe6'}, function(s)
+  for _, c in ipairs(p:hits(0.2)) do s:sfx('knock', c.time) end
+  s:space({camera = {distance = 8, target = {0, 1, 0}}, floor = {y = 0}}, function(v) v:physics(p) end)
+end)
+"#
+
+test "bodies are drawn the same in any order of frames, at any frame rate, and by a fresh start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let times: Vec<f64> = [2.5, 0.3, 1.2, 0.8, 0.3, 2.9]
+        let seen: Vec<mf.render.Image> = []
+        for fps in [30.0f64, 24.0] {
+            let p = mf.model.Project.make_default()
+            p.settings.width = 160
+            p.settings.height = 90
+            p.settings.fps = fps
+            p.script = "$PILE"
+            let e = Evaluator.new()
+            let cache = mf.media.MediaCache.new(1 << 24)
+            e.set_project(p)
+            assert e.script.error.is_none()
+            let r = FrameRenderer.new()
+            for i in 0..times.len() {
+                let k = if fps == 30.0 { i } else { times.len() - 1 - i }
+                let frame = r.render(mut e, mut cache, times[k], 160, 90)
+                if fps == 30.0 { seen.push(frame) } else { assert frame == seen[k] }
+            }
+            assert seen[1] == seen[4] && seen[0] != seen[1] && seen[1] != seen[2]
+            // The script runs again, and the world is not simulated anew.
+            let ran = e.simulated
+            p.script.push("\n-- the same")
+            e.set_project(p)
+            assert ran == 1 && e.simulated == 1 && e.simulations.len() == 1
+            assert r.render(mut e, mut cache, times[0], 160, 90) == seen[0]
+            // A world that is gone from the script is let go of.
+            p.script = "mf.scene({duration = 1}, function(s) end)"
+            e.set_project(p)
+            e.set_project(p)
+            p.script.push(" ")
+            e.set_project(p)
+            assert e.simulations.is_empty()
+            assert e.runtime_messages.is_empty()
+            cache.clear()
+            e.close()
+        }
+    }
+}
+
+test "scripts read contacts and places, and they fit what is seen" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        for (world, more) in [
+            ("w:sphere{name = 'ball', r = 0.5, at = {0, 5.4, 0}, bounce = 0.5}", r#"
+                local c = p.contacts[1]
+                -- 4.9 units down take a second.
+                assert(math.abs(c.time - 1) < 0.01 and c.a == 'ball' and c.b == 'floor' and math.abs(c.speed - 9.8) < 0.2 and c.strength == 1)
+                assert(math.abs(c.at[2]) < 0.05 and math.abs(p:place('ball', c.time)[2] - 0.5) < 0.1)
+                assert(#p.contacts >= 2 and p.contacts[2].time > 1.9 and p.contacts[2].speed < 6)
+                assert(#p:hits(0.9) == 1 and #p:hits(0.9, 9) == 1 and #p:hits(1.1) == 0)"#)
+            ("w:box{fixed = true, name = 'table', h = 0.2, w = 4, at = {0, 1, 0}} w:text('Ab', {at = {0, 3, 0}}) w:box{at = {0, 3, 9}} w:box{at = {3, 3, 9}}", r#"
+                local seen = {}
+                for _, c in ipairs(p.contacts) do seen[c.a .. ' ' .. c.b] = true; assert(c.time >= 0 and c.time <= 3 and c.speed > 0 and c.strength > 0) end
+                assert(seen['table Ab 1'] and seen['table Ab 2'] and seen['box 2 floor'] and seen['box 3 floor'])
+                assert(p.rest > 0.5 and p.rest < 3 and p:place('table', 2)[2] == 1)"#)
+            ("w:box{at = {0, 0.5, 0}}", "assert(#p.contacts == 0 and p.rest < 1)")
+            // The middle of a letter is its own, and what moves goes on as its function says.
+            ("w:text('II', {name = 'i', hold = 9, at = {0, 5, 0}}) w:box{name = 'lift', at = {0, function(u) return 1 + u end, 0}}", "local a, b = p:place('i 1', 1), p:place('i 2', 1); assert(a[1] < -0.05 and math.abs(a[1] + b[1]) < 0.02 and math.abs(a[2] - 5) < 0.01); assert(math.abs(p:place('lift', 1.503)[2] - 2.503) < 1e-6)")
+            ("w:model(mf.import('/tmp/none.glb'), {})", "")
+        ] {
+            let said = wrong_with(showing(world, more), 1.0)
+            assert said == "" || world.contains("none.glb")
+        }
+        // Gravity may point anywhere, and there may be no floor.
+        assert wrong_with("local p = mf.physics({seconds = 1, gravity = {1, 0, 0}, floor = false}, function(w) w:capsule{} w:cone{at = {9, 9, 9}, mass = 3} end) local a = p:place('capsule 1', 1); assert(math.abs(a[1] - 0.5) < 0.01 and a[2] == 0 and p:place('cone 1', 1)[1] > 9.4)", 0.0) == ""
+    }
+}
+
+test "physics tells what is wrong with a world" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        for good in [
+            "w:plane{} w:torus{at = {0, 2, 0}} w:cylinder{top = 1, at = {0, 4, 0}} w:cone{at = {0, 7, 0}} w:phone{at = {4, 2, 0}, color = 'accent'} w:laptop{at = {-4, 2, 0}, open = 90} w:capsule{mass = 3, at = {8, 1, 0}}"
+            "w:box{scale = {1, 2, -1}, radius = 0.2, color = function(u) return u > 1 and 'accent' or 'ink' end, screen = function(g) g:clear('#fff') end}"
+            "w:text('Wide\\n8&g', {each = function(i, letter, n) assert(n == 7 and (i ~= 5 or letter == '8')); return i == 1 and {velocity = {0, 3, 0}} or nil end})"
+        ] { assert wrong_with(showing(good), 1.0) == "" }
+        for (world, told) in [
+            ("", "needs bodies"), ("w:cube{}", "no 'cube'; use box, capsule"), ("w:box{wide = 1}", "no option 'wide'; use at, bevel, bounce"), ("w:box{bounce = 2}", "bounce is from 0 to 1"), ("w:box{bounce = -1}", "bounce must not be below 0")
+            ("w:box{w = function() return 1 end}", "w of a thing in physics cannot be a function"), ("w:box{friction = function() return 1 end}", "one value for the whole time"), ("w:box{mass = 0}", "mass must be above 0"), ("w:box{mass = 1, density = 1}", "not both")
+            ("w:box{fixed = true, velocity = {1, 0, 0}}", "is fixed"), ("w:box{at = {0, function(u) return u end, 0}, hold = 1}", "moves by its at and turn"), ("w:box{at = function(u) return {u, 0, 0} end, fixed = true}", "a fixed body does not move")
+            ("for i = 1, 301 do w:box{at = {0, i, 0}} end", "can have 300 bodies"), ("w:text(('ab'):rep(160))", "300 bodies"), ("w:text(' ')", "needs letters"), ("w:text('\u{1F389}')", "emoji has no outline"), ("w:text('a', {each = 3})", "write each = function")
+            ("w:text('a', {each = function() return {size = 2} end})", "size is that of the whole text"), ("w:text(function() return 'a' end)", "text of bodies cannot change"), ("w:sphere{scale = {1, 2, 1}}", "one scale for all directions"), ("w:group({}, function(v) v:light{} end)", "something solid")
+            ("w:box{scale = 0}", "scale of 0"), ("w:group({}, function(v) v:box{bounce = 1} end)", "no option 'bounce'"), ("w:box{name = 'floor'}", "is the floor"), ("w:box{color = 'acent'}", "'acent' is not a color"), ("w:box(3)", "needs a table of options"), ("w:random('a')", "write w:random")
+        ] {
+            let said = wrong_with(showing(world), 0.5)
+            if !said.contains(told) { assert said == told }
+        }
+        for (script, told) in [
+            ("mf.physics({seconds = 61}, function(w) w:box{} end)", "at most 60 seconds"), ("mf.physics({seconds = 0}, function(w) w:box{} end)", "seconds must be above 0"), ("mf.physics({floor = {z = 1}}, function(w) w:box{} end)", "use bounce, friction, y"), ("mf.physics({wind = 1}, function(w) end)", "no option 'wind'")
+            ("mf.physics{}", "write mf.physics"), ("mf.physics(function(w) w:box{} end):place('ball', 1)", "no body named 'ball'; there are 'box 1'"), ("mf.scene({duration = 1}, function(s) s:space(function(v) v:physics{} end) end)", "what mf.physics made")
+            ("mf.scene({duration = 1}, function(s) s:space(function(v) mf.physics(function(w) w:box{} end) end) end)", "script")
+        ] {
+            let said = wrong_with(script, 0.5)
+            if !said.contains(told) { assert said == told }
+        }
+    }
+}

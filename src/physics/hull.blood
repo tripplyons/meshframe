@@ -1,0 +1,244 @@
+/// What bodies are made of: convex parts with flat sides, balls and rods, and how heavy they are.
+namespace mf.physics
+
+/// A flat side, its corners counterclockwise as seen from outside.
+pub struct Side {
+    pub ring: Vec<u64>
+    /// Whether another part of the body covers it, so that nothing ever touches it.
+    pub inner: bool
+}
+
+/// Two corners and the sides that meet there.
+@derive(Copy)
+struct Edge { a: u64, b: u64, left: u64, right: u64, inner: bool }
+
+/// The round side of a cylinder, which rolls on a floor better than one with corners.
+@derive(Copy)
+pub struct Disc { pub middle: P3, pub axis: P3, pub r: f64 }
+
+/// A convex part. One point is a ball and two are a rod, `round` thick.
+pub struct Hull {
+    pub points: Vec<P3>
+    pub sides: Vec<Side>
+    edges: Vec<Edge>
+    pub round: f64
+    pub discs: Vec<Disc>
+}
+
+pub fn ball(at: P3, r: f64) -> Hull { Hull { points: [at], sides: [], edges: [], round: r, discs: [] } }
+pub fn rod(a: P3, b: P3, r: f64) -> Hull { Hull { points: [a, b], sides: [], edges: [], round: r, discs: [] } }
+
+pub fn hull(points: Vec<P3>, sides: Vec<Side>) -> Hull {
+    let edges: Vec<Edge> = []
+    let index: Map<u64, u64> = Map.new()
+    for s in 0..sides.len() {
+        let n = sides[s].ring.len()
+        for i in 0..n {
+            let a = sides[s].ring[i]
+            let b = sides[s].ring[(i + 1) % n]
+            if index.get_view((b << 32) | a) is .Some(e) {
+                let at = e.to_owned()
+                edges[at].right = s
+                edges[at].inner = edges[at].inner && sides[s].inner
+            } else {
+                index.insert((a << 32) | b, edges.len())
+                edges.push(Edge { a, b, left: s, right: s, inner: sides[s].inner })
+            }
+        }
+    }
+    Hull { points: points.clone(), sides: [Side { ring: s.ring.clone(), inner: s.inner } for s in sides], edges, round: 0.0, discs: [] }
+}
+
+/// A convex outline, counterclockwise, from `lo` to `hi` along z. `inner` tells which of its sides, each from a
+/// point to the next, are covered.
+pub fn prism(outline: Vec<(f64, f64)>, inner: Vec<bool>, lo: f64, hi: f64) -> Hull {
+    let n = outline.len()
+    let points: Vec<P3> = []
+    for z in [lo, hi] { for p in outline { points.push(p3(p.0, p.1, z)) } }
+    let back: Vec<u64> = []
+    let front: Vec<u64> = []
+    for i in 0..n {
+        back.push(n - 1 - i)
+        front.push(n + i)
+    }
+    let sides: Vec<Side> = [Side { ring: back, inner: false }, Side { ring: front, inner: false }]
+    for i in 0..n {
+        let j = (i + 1) % n
+        sides.push(Side { ring: [i, j, n + j, n + i], inner: i < inner.len() && inner[i] })
+    }
+    hull(points, sides)
+}
+
+/// Around y from -h/2 to h/2, with a point on top when `top` is 0.
+pub fn cylinder(r: f64, top: f64, h: f64, count: u64) -> Hull {
+    let points: Vec<P3> = []
+    let base: Vec<u64> = []
+    let lid: Vec<u64> = []
+    let pointed = top < r * 1e-3
+    for i in 0..count {
+        let a = std.f64.TAU * i.to_f64() / count.to_f64()
+        points.push(p3(r * a.cos(), -h / 2.0, -r * a.sin()))
+        base.push(count - 1 - i)
+    }
+    if pointed { points.push(p3(0.0, h / 2.0, 0.0)) } else {
+        for i in 0..count {
+            let a = std.f64.TAU * i.to_f64() / count.to_f64()
+            points.push(p3(top * a.cos(), h / 2.0, -top * a.sin()))
+            lid.push(count + i)
+        }
+    }
+    let sides: Vec<Side> = [Side { ring: base, inner: false }]
+    if !pointed { sides.push(Side { ring: lid, inner: false }) }
+    for i in 0..count {
+        let j = (i + 1) % count
+        sides.push(Side { ring: if pointed { [i, j, count] } else { [i, j, count + j, count + i] }, inner: false })
+    }
+    let out = hull(points, sides)
+    out.discs.push(Disc { middle: p3(0.0, -h / 2.0, 0.0), axis: p3(0.0, 1.0, 0.0), r })
+    if !pointed { out.discs.push(Disc { middle: p3(0.0, h / 2.0, 0.0), axis: p3(0.0, 1.0, 0.0), r: top }) }
+    out
+}
+
+/// Stretched and turned by `m`, then moved.
+pub fn Hull.moved(h: Hull, m: M3, at: P3) -> Hull {
+    let points = h.points.map { p => m.map(p).add(at) }
+    let k = m.size().abs().cbrt()
+    if h.sides.is_empty() { return Hull { points, sides: [], edges: [], round: h.round * k, discs: [] } }
+    // A mirror turns the corners of each side around.
+    let sides: Vec<Side> = []
+    for s in h.sides {
+        let ring = s.ring.clone()
+        if m.size() < 0.0 { ring.reverse() }
+        sides.push(Side { ring, inner: s.inner })
+    }
+    let out = hull(points, sides)
+    // Only what is stretched the same all around stays a circle.
+    let even = (m.x.length() - m.z.length()).abs() < 1e-6 * k && m.x.dot(m.z).abs() < 1e-6 * k * k && m.x.dot(m.y).abs() < 1e-6 * k * k && m.z.dot(m.y).abs() < 1e-6 * k * k
+    if even { for d in h.discs { out.discs.push(Disc { middle: m.map(d.middle).add(at), axis: m.map(d.axis).unit(), r: d.r * m.x.length() }) } }
+    out
+}
+
+/// The direction out of a side, from its corners.
+fn side_normal(points: Vec<P3>, ring: Vec<u64>) -> P3 {
+    let n = ZERO
+    let o = points[ring[0]]
+    for i in 1..ring.len() - 1 { n = n.add(points[ring[i]].sub(o).cross(points[ring[i + 1]].sub(o))) }
+    n.unit()
+}
+
+/// A whole body around its center of mass.
+pub struct Solid {
+    pub parts: Vec<Hull>
+    /// Where that center is among the places that the parts were given with.
+    pub middle: P3
+    pub volume: f64
+    /// The moment of inertia with a density of 1.
+    pub inertia: M3
+    /// How far its furthest place is from the middle.
+    pub reach: f64
+}
+
+priv struct Weight { volume: f64, sum: P3, spread: M3 }
+
+/// `v` times itself, times `k`.
+priv fn square(v: P3, k: f64) -> M3 { M3 { x: v.mul(v.x * k), y: v.mul(v.y * k), z: v.mul(v.z * k) } }
+priv fn M3.add(a: M3, b: M3) -> M3 { M3 { x: a.x.add(b.x), y: a.y.add(b.y), z: a.z.add(b.z) } }
+
+priv fn Hull.weight(h: Hull) -> Weight {
+    let r = h.round
+    if h.points.len() == 1 || (h.points.len() == 2 && h.sides.is_empty()) {
+        let ends = h.points[h.points.len() - 1].sub(h.points[0])
+        let long = ends.length()
+        let middle = h.points[0].plus(ends, 0.5)
+        let round = 4.0 / 3.0 * std.f64.PI * r * r * r
+        let tube = std.f64.PI * r * r * long
+        let across = round * r * r / 5.0 + tube * r * r / 4.0
+        let along = round * (r * r / 5.0 + long * long / 4.0 + 3.0 * long * r / 8.0) + tube * long * long / 12.0
+        let volume = round + tube
+        return Weight { volume, sum: middle.mul(volume), spread: PLAIN.times(across).add(square(ends.unit(), along - across)).add(square(middle, volume)) }
+    }
+    let out = Weight { volume: 0.0, sum: ZERO, spread: M3 { x: ZERO, y: ZERO, z: ZERO } }
+    for s in h.sides {
+        let a = h.points[s.ring[0]]
+        for i in 1..s.ring.len() - 1 {
+            let b = h.points[s.ring[i]]
+            let c = h.points[s.ring[i + 1]]
+            let k = a.dot(b.cross(c))
+            let all = a.add(b).add(c)
+            out.volume += k / 6.0
+            out.sum = out.sum.plus(all, k / 24.0)
+            out.spread = out.spread.add(square(all, k / 120.0)).add(square(a, k / 120.0)).add(square(b, k / 120.0)).add(square(c, k / 120.0))
+        }
+    }
+    out
+}
+
+pub fn solid(parts: Vec<Hull>) -> Solid {
+    let volume: f64 = 0.0
+    let sum = ZERO
+    let spread = M3 { x: ZERO, y: ZERO, z: ZERO }
+    for p in parts {
+        let w = p.weight()
+        volume += w.volume
+        sum = sum.add(w.sum)
+        spread = spread.add(w.spread)
+    }
+    let middle = sum.mul(1.0 / std.f64.max(volume, 1e-300))
+    spread = spread.add(square(middle, -volume))
+    let all = spread.x.x + spread.y.y + spread.z.z
+    let out = Solid { parts: [], middle, volume, inertia: PLAIN.times(all).add(spread.times(-1.0)), reach: 0.0 }
+    for p in parts {
+        let part = p.moved(PLAIN, middle.mul(-1.0))
+        for q in part.points { out.reach = std.f64.max(out.reach, q.length() + part.round) }
+        out.parts.push(part)
+    }
+    out
+}
+
+/// A part where the body is now.
+struct Posed {
+    points: Vec<P3>
+    normals: Vec<P3>
+    /// How far out each side is along its normal.
+    outs: Vec<f64>
+    /// For each edge its direction, and the directions between the normals of its two sides.
+    ways: Vec<P3>
+    arcs: Vec<P3>
+    middle: P3
+    lo: P3
+    hi: P3
+}
+
+fn Posed.new(h: Hull) -> Posed {
+    Posed {
+        points: h.points.clone(), normals: Vec.filled(h.sides.len(), ZERO), outs: Vec.filled(h.sides.len(), 0.0), ways: Vec.filled(h.edges.len(), ZERO), arcs: Vec.filled(h.edges.len(), ZERO)
+        middle: ZERO, lo: ZERO, hi: ZERO
+    }
+}
+
+fn Posed.place(mut p: Posed, h: Hull, turn: M3, at: P3) {
+    let far = std.f64.INFINITY
+    let lo = p3(far, far, far)
+    let hi = p3(-far, -far, -far)
+    let sum = ZERO
+    for i in 0..h.points.len() {
+        let q = turn.map(h.points[i]).add(at)
+        p.points[i] = q
+        lo = least(lo, q)
+        hi = greatest(hi, q)
+        sum = sum.add(q)
+    }
+    p.lo = p3(lo.x - h.round, lo.y - h.round, lo.z - h.round)
+    p.hi = p3(hi.x + h.round, hi.y + h.round, hi.z + h.round)
+    p.middle = sum.mul(1.0 / h.points.len().to_f64())
+    for i in 0..h.sides.len() {
+        let n = side_normal(p.points, h.sides[i].ring)
+        p.normals[i] = n
+        p.outs[i] = n.dot(p.points[h.sides[i].ring[0]])
+    }
+    for i in 0..h.edges.len() {
+        let e = h.edges[i]
+        p.ways[i] = p.points[e.b].sub(p.points[e.a])
+        p.arcs[i] = p.normals[e.right].cross(p.normals[e.left])
+    }
+}
