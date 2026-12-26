@@ -250,6 +250,8 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
 - `to look at` lists possible problems: text that is faint, covered, off the frame or too brief to read,
   overlaps, elements that pop up, still stretches, loudness. `meshframe-cli --project video.mfproj check` lists all of them.
   Judge each, and say what is meant: `check = {'off-frame'}` on the element or scene.
+- Before you deliver: `export ... flashes=true` finds flashes that can set off seizures, and `check loop=true` jumps and clicks
+  where a loop starts again. See [Flashes and loops](references/commands.md#flashes-and-loops).
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.
 - Noise behind recorded speech (fans, hiss, a room) goes with one word: `s:video('talk.mp4', {denoise = true})`,
   or `denoise = true` on `mf.clip`. It needs no setup.

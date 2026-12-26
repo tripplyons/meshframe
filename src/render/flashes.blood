@@ -1,0 +1,485 @@
+/// Finds flashes that can set off seizures, after WCAG 2.3.1: more than three in a second, over a quarter of any
+/// 10 degrees of the view. The steps and limits follow Bloodshot's `picture_qa.blood`.
+///
+/// A flash is a change of a tenth of full light and one back, where the darker of the two is below 0.8, or
+/// two such changes to and from a saturated red. The frame is taken as shown on a screen of 1024x768, where 10 degrees are
+/// 341x256 pixels, and is looked at in cells of about 8 of them. A change counts only where enough cells near
+/// each other change the same way at nearly the same time, so that things that move past are mostly not flashes. What
+/// flashes at once adds up, whether or not it touches. Red is judged by R - G - B, as before WCAG 2.2, which finds more
+/// than the newer measure by chromaticity.
+namespace mf.render
+
+@derive(Copy, Eq, Show)
+pub enum FlashKind { General, Red }
+
+/// Flashes that come too often.
+@derive(Copy)
+pub struct Flash {
+    pub kind: FlashKind
+    /// The frame of the first change, and the one after the last.
+    pub start: i64
+    pub end: i64
+    /// The most in one second.
+    pub rate: i64
+    /// The part of 10 degrees of the view that flashes, up to 1.
+    pub area: f64
+    /// Where, as left, top, right and bottom in parts of the frame.
+    pub place: [f64; 4]
+}
+
+/// More than this many flashes in a second are too many.
+pub const MOST_FLASHES: i64 = 3
+priv const SCREEN_W: f64 = 1024.0
+priv const SCREEN_H: f64 = 768.0
+priv const FIELD_W: f64 = 341.0
+priv const FIELD_H: f64 = 256.0
+priv const FIELD_PART: f64 = 0.25
+/// FlashCells along the longer side.
+priv const FLASH_CELLS: i64 = 128
+/// Seconds within which the cells of a flash change.
+priv const TOGETHER: f64 = 0.05
+priv const LIGHT_STEP: f32 = 0.1
+priv const DARKER: f32 = 0.8
+/// Of R - G - B, whose change of 20 in 320 counts.
+priv const RED_STEP: f32 = 0.0625
+priv const RED_SHARE: f32 = 0.8
+priv const ROSE: u8 = 1
+priv const FELL: u8 = 2
+priv const NEVER: i64 = -1000000
+
+/// The cells of a frame, and how many of them 10 degrees are.
+@derive(Copy)
+priv struct FlashCells {
+    w: i64
+    h: i64
+    field_w: i64
+    field_h: i64
+    /// FlashCells that have to flash.
+    least: i64
+    /// The part of 10 degrees that one cell is.
+    part: f64
+}
+
+/// Some cells near each other, and the most of them in 10 degrees.
+priv struct FlashPatch {
+    count: i64
+    x0: i64
+    y0: i64
+    x1: i64
+    y1: i64
+    cells: Vec<bool>
+}
+
+/// The changes of one kind, cell by cell.
+priv struct FlashChanges {
+    kind: FlashKind
+    step: f32
+    /// The least and greatest value since the last change, and whether a change from there can count.
+    low: Vec<f32>
+    high: Vec<f32>
+    low_counts: Vec<bool>
+    high_counts: Vec<bool>
+    /// 1 after a rise, -1 after a fall.
+    way: Vec<i8>
+    /// The frames of the last rise and fall that did not count yet.
+    rose: Vec<i64>
+    fell: Vec<i64>
+    /// Those that counted in the last second, for each cell and by frame.
+    rises: Vec<u16>
+    falls: Vec<u16>
+    second: Vec<u8>
+    most: i64
+    found: Vec<Flash>
+}
+
+pub struct FlashScan {
+    w: i64
+    h: i64
+    cells: FlashCells
+    /// Frames in a second, rounded up: from the first to the last of them is less than one.
+    second: i64
+    /// Frames back from each within which the cells of a flash change.
+    together: i64
+    linear: Vec<f32>
+    light: FlashChanges
+    red: FlashChanges
+    pub frames: i64
+    /// The last frame is followed by the first.
+    loops: bool
+    /// The first second, for a loop.
+    head: Vec<Vec<f32>>
+}
+
+/// What a scan found, by time and then kind.
+pub struct Flashes {
+    pub frames: i64
+    /// The most flashes in a second that are large enough to count, whether or not they are too many.
+    pub general: i64
+    pub red: i64
+    pub found: Vec<Flash>
+}
+
+priv fn flash_cells(w: i64, h: i64) -> FlashCells {
+    let long = std.num.max(w, h)
+    let side = std.num.min(FLASH_CELLS, long)
+    let cw = std.num.max(1, std.num.min(w, (w * side + long / 2) / long))
+    let ch = std.num.max(1, std.num.min(h, (h * side + long / 2) / long))
+    let unit = std.f64.min(SCREEN_W / w.to_f64(), SCREEN_H / h.to_f64())
+    let x = w.to_f64() * unit / cw.to_f64()
+    let y = h.to_f64() * unit / ch.to_f64()
+    let part = x * y / (FIELD_W * FIELD_H)
+    FlashCells {
+        w: cw, h: ch, field_w: std.num.clamp((FIELD_W / x).round().to_i64(), 1, cw), field_h: std.num.clamp((FIELD_H / y).round().to_i64(), 1, ch)
+        least: std.num.max(1, (FIELD_PART / part - 1e-6).ceil().to_i64()), part
+    }
+}
+
+priv fn FlashChanges.new(kind: FlashKind, step: f32, cells: u64, second: i64) -> FlashChanges {
+    FlashChanges {
+        kind, step, low: Vec.filled(cells, 0.0), high: Vec.filled(cells, 0.0), low_counts: Vec.filled(cells, false), high_counts: Vec.filled(cells, false)
+        way: Vec.filled(cells, 0), rose: Vec.filled(cells, NEVER), fell: Vec.filled(cells, NEVER), rises: Vec.filled(cells, 0), falls: Vec.filled(cells, 0)
+        second: Vec.filled(cells * second.to_u64(), 0), most: 0, found: []
+    }
+}
+
+/// A scan of frames of one size. With `loops`, flashes across the join count too.
+pub fn FlashScan.new(w: i64, h: i64, fps: f64, loops: bool = false) -> FlashScan {
+    let cells = flash_cells(w, h)
+    let count = (cells.w * cells.h).to_u64()
+    let second = std.num.max(1, (fps - 1e-6).ceil().to_i64())
+    let linear: Vec<f32> = []
+    for i in 0..256i64 {
+        let v = i.to_f64() / 255.0
+        linear.push((if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32())
+    }
+    FlashScan {
+        w, h, cells, second, together: std.num.clamp((TOGETHER * fps).round().to_i64() - 1, 0, second - 1), linear
+        light: FlashChanges.new(.General, LIGHT_STEP, count, second), red: FlashChanges.new(.Red, RED_STEP, count, second), frames: 0, loops, head: []
+    }
+}
+
+/// The mean linear red, green and blue of each cell. `px` is RGBA, premultiplied, so what is clear is black.
+priv fn FlashScan.means(s: FlashScan, px: [u8]) -> Vec<f32> {
+    let g = s.cells
+    let out: Vec<f32> = Vec.with_capacity((g.w * g.h * 3).to_u64())
+    let linear = s.linear.view_of()
+    for cy in 0..g.h {
+        let y0 = cy * s.h / g.h
+        let y1 = std.num.max(y0 + 1, (cy + 1) * s.h / g.h)
+        for cx in 0..g.w {
+            let x0 = cx * s.w / g.w
+            let x1 = std.num.max(x0 + 1, (cx + 1) * s.w / g.w)
+            let r: f32 = 0.0
+            let gr: f32 = 0.0
+            let b: f32 = 0.0
+            for y in y0..y1 {
+                let i = ((y * s.w + x0) * 4).to_u64()
+                for _ in x0..x1 {
+                    r += linear[px[i].to_u64()]
+                    gr += linear[px[i + 1].to_u64()]
+                    b += linear[px[i + 2].to_u64()]
+                    i += 4
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f32()
+            out.push(r / n)
+            out.push(gr / n)
+            out.push(b / n)
+        }
+    }
+    out
+}
+
+@inline
+priv fn flash_level(v: i32) -> u64 { std.num.clamp((v + 128) >> 8, 0, 255).to_u64() }
+
+/// The same from the Y, U and V planes of a video, in BT.709 with limited range, by blocks of 2x2 pixels.
+priv fn FlashScan.means_of_planes(s: FlashScan, px: [u8]) -> Vec<f32> {
+    let g = s.cells
+    let out: Vec<f32> = Vec.with_capacity((g.w * g.h * 3).to_u64())
+    let linear = s.linear.view_of()
+    let hw = s.w / 2
+    let hh = s.h / 2
+    let us = s.w * s.h
+    let vs = us + hw * hh
+    for cy in 0..g.h {
+        let y0 = std.num.min(hh - 1, cy * hh / g.h)
+        let y1 = std.num.max(y0 + 1, (cy + 1) * hh / g.h)
+        for cx in 0..g.w {
+            let x0 = std.num.min(hw - 1, cx * hw / g.w)
+            let x1 = std.num.max(x0 + 1, (cx + 1) * hw / g.w)
+            let r: f32 = 0.0
+            let gr: f32 = 0.0
+            let b: f32 = 0.0
+            for y in y0..y1 {
+                let i = (y * 2 * s.w + x0 * 2).to_u64()
+                let j = i + s.w.to_u64()
+                let k = (us + y * hw + x0).to_u64()
+                let l = (vs + y * hw + x0).to_u64()
+                for _ in x0..x1 {
+                    let light = px[i].to_i32() + px[i + 1].to_i32() + px[j].to_i32() + px[j + 1].to_i32() - 64
+                    let u = px[k].to_i32() - 128
+                    let v = px[l].to_i32() - 128
+                    // 255 / 219 and the like, times 256, and a quarter of it for the sum of four.
+                    let y4 = (light * 298 + 2) / 4
+                    r += linear[flash_level(y4 + 459 * v)]
+                    gr += linear[flash_level(y4 - 55 * u - 136 * v)]
+                    b += linear[flash_level(y4 + 541 * u)]
+                    i += 2
+                    j += 2
+                    k += 1
+                    l += 1
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f32()
+            out.push(r / n)
+            out.push(gr / n)
+            out.push(b / n)
+        }
+    }
+    out
+}
+
+/// Looks at the next frame: premultiplied RGBA, or with `planes` the Y, U and V planes of a video.
+pub fn FlashScan.add(mut s: FlashScan, px: [u8], planes: bool = false) {
+    let need = if planes { s.w * s.h * 3 / 2 } else { s.w * s.h * 4 }
+    if px.len() < need.to_u64() { return }
+    let means = if planes { s.means_of_planes(px) } else { s.means(px) }
+    s.take(means)
+    if s.loops && s.head.len() < s.second.to_u64() { s.head.push(means) }
+}
+
+priv fn FlashScan.take(mut s: FlashScan, means: Vec<f32>) {
+    let count = means.len() / 3
+    let light: Vec<f32> = Vec.with_capacity(count)
+    let dark: Vec<bool> = Vec.with_capacity(count)
+    let red: Vec<f32> = Vec.with_capacity(count)
+    let pure: Vec<bool> = Vec.with_capacity(count)
+    for c in 0..count {
+        let r = means[c * 3]
+        let g = means[c * 3 + 1]
+        let b = means[c * 3 + 2]
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        light.push(l)
+        dark.push(l < DARKER)
+        let more = r - g - b
+        red.push(if more > 0.0 { more } else { 0.0 })
+        // Of a red that is nearly black, rounding makes any share.
+        pure.push(r > 0.005 && r >= RED_SHARE * (r + g + b))
+    }
+    s.light.take(s.cells, s.frames, s.second, s.together, light, dark)
+    s.red.take(s.cells, s.frames, s.second, s.together, red, pure)
+    s.frames += 1
+}
+
+/// Compares a frame with the ones before. A change counts when the value on one of its sides `counts`.
+priv fn FlashChanges.take(mut c: FlashChanges, g: FlashCells, frame: i64, second: i64, together: i64, value: Vec<f32>, counts: Vec<bool>) {
+    let n = value.len()
+    let slot = (frame % second).to_u64() * n
+    let rose = false
+    let fell = false
+    for i in 0..n {
+        let old = c.second[slot + i]
+        if old != 0 {
+            if (old & ROSE) != 0 { c.rises[i] -= 1 }
+            if (old & FELL) != 0 { c.falls[i] -= 1 }
+            c.second[slot + i] = 0
+        }
+        let v = value[i]
+        let can = counts[i]
+        if frame == 0 {
+            c.low[i] = v
+            c.high[i] = v
+            c.low_counts[i] = can
+            c.high_counts[i] = can
+            continue
+        }
+        let way = c.way[i]
+        if way >= 0 {
+            if v > c.high[i] {
+                c.high[i] = v
+                c.high_counts[i] = can
+            } else if c.high[i] - v >= c.step && (can || c.high_counts[i]) {
+                c.way[i] = -1
+                c.low[i] = v
+                c.low_counts[i] = can
+                c.fell[i] = frame
+                fell = true
+                continue
+            }
+        }
+        if way <= 0 {
+            if v < c.low[i] {
+                c.low[i] = v
+                c.low_counts[i] = can
+            } else if v - c.low[i] >= c.step && (can || c.low_counts[i]) {
+                c.way[i] = 1
+                c.high[i] = v
+                c.high_counts[i] = can
+                c.rose[i] = frame
+                rose = true
+            }
+        }
+    }
+    let more = false
+    if rose { more = c.count(g, frame, second, together, true) }
+    if fell { more = c.count(g, frame, second, together, false) || more }
+    if more { c.judge(g, frame, second) }
+}
+
+/// How many of the cells above and left of each corner are set.
+priv fn FlashCells.sums(g: FlashCells, set: Vec<bool>) -> Vec<i32> {
+    let stride = (g.w + 1).to_u64()
+    let out: Vec<i32> = Vec.filled(stride * (g.h + 1).to_u64(), 0)
+    let i: u64 = 0
+    for y in 0..g.h.to_u64() {
+        let row: i32 = 0
+        for x in 0..g.w.to_u64() {
+            if set[i] { row += 1 }
+            out[(y + 1) * stride + x + 1] = out[y * stride + x + 1] + row
+            i += 1
+        }
+    }
+    out
+}
+
+/// Of the cells that are set in `sums`, those in the 10 degrees from x, y on.
+@inline
+priv fn FlashCells.within(g: FlashCells, sums: Vec<i32>, x: i64, y: i64) -> i64 {
+    let stride = g.w + 1
+    let top = (y * stride + x).to_u64()
+    let bottom = ((y + g.field_h) * stride + x).to_u64()
+    let across = g.field_w.to_u64()
+    (sums[bottom + across] - sums[bottom] - sums[top + across] + sums[top]).to_i64()
+}
+
+/// The cells of a set that lie in 10 degrees that hold enough of them, wherever those are. None when there are none.
+priv fn FlashCells.crowd(g: FlashCells, set: Vec<bool>) -> Option<FlashPatch> {
+    let sums = g.sums(set)
+    // Marks the corners of each such place, to add up below.
+    let stride = g.w + 1
+    let edges: Vec<i32> = Vec.filled((stride * (g.h + 1)).to_u64(), 0)
+    let p = FlashPatch { count: 0, x0: g.w, y0: g.h, x1: 0, y1: 0, cells: [] }
+    if sums[sums.len() - 1].to_i64() < g.least { return .None }
+    for y in 0..g.h - g.field_h + 1 {
+        for x in 0..g.w - g.field_w + 1 {
+            let count = g.within(sums, x, y)
+            if count < g.least { continue }
+            p.count = std.num.max(p.count, count)
+            edges[(y * stride + x).to_u64()] += 1
+            edges[(y * stride + x + g.field_w).to_u64()] -= 1
+            edges[((y + g.field_h) * stride + x).to_u64()] -= 1
+            edges[((y + g.field_h) * stride + x + g.field_w).to_u64()] += 1
+        }
+    }
+    if p.count == 0 { return .None }
+    p.cells = Vec.filled(set.len(), false)
+    let above: Vec<i32> = Vec.filled(g.w.to_u64(), 0)
+    for y in 0..g.h {
+        let row: i32 = 0
+        for x in 0..g.w {
+            row += edges[(y * stride + x).to_u64()]
+            above[x.to_u64()] += row
+            let i = (y * g.w + x).to_u64()
+            if above[x.to_u64()] <= 0 || !set[i] { continue }
+            p.cells[i] = true
+            p.x0 = std.num.min(p.x0, x)
+            p.y0 = std.num.min(p.y0, y)
+            p.x1 = std.num.max(p.x1, x + 1)
+            p.y1 = std.num.max(p.y1, y + 1)
+        }
+    }
+    .Some(p)
+}
+
+/// Counts the rises, or the falls, that enough cells near each other had at nearly the same time. Returns whether there
+/// were any.
+priv fn FlashChanges.count(mut c: FlashChanges, g: FlashCells, frame: i64, second: i64, together: i64, up: bool) -> bool {
+    let n = c.low.len()
+    let recent = [frame - (if up { c.rose[i] } else { c.fell[i] }) <= together for i in 0..n]
+    let .Some(p) = g.crowd(recent) else { return false }
+    for i in 0..n {
+        if !p.cells[i] { continue }
+        let at = (if up { c.rose[i] } else { c.fell[i] }) % second
+        let slot = at.to_u64() * n + i
+        if up {
+            c.second[slot] = c.second[slot] | ROSE
+            c.rises[i] += 1
+            c.rose[i] = NEVER
+        } else {
+            c.second[slot] = c.second[slot] | FELL
+            c.falls[i] += 1
+            c.fell[i] = NEVER
+        }
+    }
+    true
+}
+
+/// The cells that flashed so many times or more in the last second.
+priv fn FlashChanges.often(c: FlashChanges, rate: i64) -> Vec<bool> { [std.num.min(c.rises[i], c.falls[i]).to_i64() >= rate for i in 0..c.low.len()] }
+
+/// Notes the most flashes in the last second, and whether they are too many.
+priv fn FlashChanges.judge(mut c: FlashChanges, g: FlashCells, frame: i64, second: i64) {
+    let n = c.low.len()
+    let rate: i64 = 0
+    for i in 0..n { rate = std.num.max(rate, std.num.min(c.rises[i], c.falls[i]).to_i64()) }
+    while rate > std.num.min(c.most, MOST_FLASHES) {
+        let .Some(p) = g.crowd(c.often(rate)) else {
+            rate -= 1
+            continue
+        }
+        c.most = std.num.max(c.most, rate)
+        if rate <= MOST_FLASHES { return }
+        // The area is that of all cells that flash too often, not just of those that do most.
+        if g.crowd(c.often(MOST_FLASHES + 1)) is .Some(all) { p = all }
+        let start = frame
+        for back in 0..std.num.min(second, frame + 1) {
+            let slot = ((frame - back) % second).to_u64() * n
+            for i in 0..n {
+                if p.cells[i] && c.second[slot + i] != 0 {
+                    start = frame - back
+                    break
+                }
+            }
+        }
+        let w = g.w.to_f64()
+        let h = g.h.to_f64()
+        let flash = Flash {
+            kind: c.kind, start, end: frame + 1, rate, area: std.f64.min(1.0, p.count.to_f64() * g.part)
+            place: [p.x0.to_f64() / w, p.y0.to_f64() / h, p.x1.to_f64() / w, p.y1.to_f64() / h]
+        }
+        let k = c.found.len()
+        if k > 0 && start <= c.found[k - 1].end {
+            let last = c.found[k - 1]
+            if last.area >= flash.area {
+                flash.area = last.area
+                flash.place = last.place
+            }
+            flash.start = std.num.min(start, last.start)
+            flash.rate = std.num.max(rate, last.rate)
+            c.found[k - 1] = flash
+        } else { c.found.push(flash) }
+        return
+    }
+}
+
+/// What was found in all frames.
+pub fn FlashScan.finish(mut s: FlashScan) -> Flashes {
+    let frames = s.frames
+    if s.loops && frames > 1 {
+        let head = std.mem.replace(mut s.head, [])
+        for i in 0..s.second.to_u64() { s.take(head[i % head.len()]) }
+    }
+    let found: Vec<Flash> = []
+    for list in [s.light.found.clone(), s.red.found.clone()] {
+        for f in list {
+            // What starts after the end was found at the start.
+            if f.start >= frames { continue }
+            let kept = f
+            kept.end = std.num.min(f.end, frames)
+            found.push(kept)
+        }
+    }
+    found.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) } }
+    Flashes { frames, general: s.light.most, red: s.red.most, found }
+}

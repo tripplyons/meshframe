@@ -142,6 +142,7 @@ test "an export says which options do not go with its kind of file" {
                 (ExportOptions { path: "$dir/a.gif", fps: 60.0 }, "at most 50 frames"),
                 (ExportOptions { path: "$dir/a.gif", lufs: .Some(-14.0) }, "holds no sound"),
                 (ExportOptions { path: "$dir/a.wav", alpha: true }, "leave out alpha"),
+                (ExportOptions { path: "$dir/a.wav", flashes: true }, "leave out flashes"),
                 (ExportOptions { path: "$dir/a.wav", width: 640 }, "leave out width"),
             ]
             for (o, words) in wrong {
@@ -153,6 +154,44 @@ test "an export says which options do not go with its kind of file" {
             p.settings.background = mf.core.Color { r: 1.0 }
             let job = exported(p, ExportOptions { path: "$dir/a.mov", alpha: true })
             assert job.error.contains("background is #ff0000") && job.error.contains("background = 'none'")
+        }?
+    }
+}
+
+test "an export finds flashes in the frames of the file, at its rate and with its motion blur" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_flashes") { dir =>
+            let p = mf.model.Project.make_default()
+            p.settings.width = 256
+            p.settings.height = 144
+            p.settings.fps = 60.0
+            // White five times in the first second, four of them after black, and then a red that is as light as its gray.
+            p.script = r#"
+mf.generator('strobe', function(g)
+  local on = (t * 5 + 0.001) % 1 < 0.5
+  if t < 1 then g:rect(0, 0, 256, 144, on and '#ffffff' or '#000000')
+  elseif t >= 2 and t < 3 then g:rect(0, 0, 256, 144, on and '#ff0000' or '#7f7f7f') end
+end)
+mf.clip{generator = 'strobe', duration = 4}
+"#
+            // As planes, as RGBA, and at other rates.
+            for (name, fps) in [("a.mp4", 0.0f64), ("a.mov", 0.0), ("%03d.png", 0.0), ("b.mp4", 29.97), ("a.gif", 0.0)] {
+                let job = exported(p, ExportOptions { path: "$dir/$name", fps, flashes: true })
+                assert "$name ${job.error}" == "$name "
+                let .Some(r) = job.flashes else { assert false; return }
+                let said = [f.kind is .Red for f in r.scan.found]
+                // A GIF starts again, from black to white.
+                assert "$name ${said.len()} ${r.scan.general} ${r.scan.red}" == "$name 2 ${if name == "a.gif" { 5i64 } else { 4 }} 5"
+                assert !said[0] && said[1] && (r.time(r.scan.found[0].end) - 1.0).abs() < 0.12 && (r.time(r.scan.found[1].start) - 2.0).abs() < 0.12
+            }
+            // A part keeps the times of the project.
+            let part = exported(p, ExportOptions { path: "$dir/c.mp4", start: 1.5, flashes: true })
+            if part.flashes is .Some(r) { assert r.scan.found.len() == 1 && (r.time(r.scan.found[0].start) - 2.0).abs() < 0.02 } else { assert false }
+            // Blur over whole flashes leaves none: at 5 frames a second each frame is one flash long.
+            let blurred = exported(p, ExportOptions { path: "$dir/d.mp4", fps: 5.0, motion_blur: 16, shutter: 1.0, flashes: true })
+            if blurred.flashes is .Some(r) { assert r.scan.found.is_empty() && r.scan.frames == 20 } else { assert false }
+            // Unasked, nothing is looked at.
+            assert exported(p, ExportOptions { path: "$dir/e.mp4", end: 0.5 }).flashes.is_none()
         }?
     }
 }

@@ -1,0 +1,106 @@
+/// `check loop=true` and `check flashes=true`.
+namespace mf.session
+
+/// The kinds of the issues that a check with some options finds in a script, and the reply.
+priv fn delivery(mut s: Session, script: str, options: str) -> (str, mf.core.Json) needs { mf.native.Machine } {
+    let r = build_text(mut s, "mf.project{width = 320, height = 180, fps = 30, background = '#102030'}\n$script")
+    assert r.text_or("error", "") == ""
+    let found = done(mut s, "check $options")
+    let list = own(found.get("issues"))
+    let kinds: Vec<str> = []
+    for i in 0..list.len() {
+        let kind = own(list.at(i)).text_or("kind", "")
+        if kind.starts_with("loop") || kind.ends_with("flash") { kinds.push(kind) }
+    }
+    kinds.sort_by { a, b => std.text.cmp(a, b) }
+    (std.text.join(kinds, " "), found)
+}
+
+/// A drawing for some seconds, with `draw` as its body.
+priv fn drawing(seconds: str, draw: str) -> str { "mf.generator('g', function(g) $draw end) mf.clip{generator = 'g', duration = $seconds}\n" }
+
+priv fn humming(seconds: str, wave: str) -> str { "mf.synth('hum', function(time) return $wave end) mf.clip{synth = 'hum', duration = $seconds}\n" }
+
+test "check finds a loop whose picture jumps or rests at the join" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let circle = "g:circle(160 + 90 * cos(a), 90 + 60 * sin(a), 12, '#ff8040')"
+        let cases = [
+            // The same picture, and one that comes back to its start.
+            (drawing("2", "g:circle(160, 90, 30, '#ffffff')"), ""),
+            (drawing("2", "local a = 2 * pi * t / 2 $circle"), ""),
+            (drawing("0.5", "local a = 2 * pi * t / 0.5 $circle"), ""),
+            // It stops short of its start, or gets there a frame early.
+            (drawing("2", "local a = 2 * pi * t / 2.4 $circle"), "loop-jump"),
+            (drawing("2", "local a = 2 * pi * t / (2 - 1 / 30) $circle"), "loop-rest"),
+            // Small things that vanish, and a slow change of the whole frame.
+            (drawing("2", "if t > 1 then g:rect(10, 10, 6, 6, '#ffffff') end"), "loop-jump"),
+            (drawing("2", "g:rect(0, 0, 320, 180, 0.5 + 0.1 * sin(pi * t), 0.4, 0.4)"), ""),
+            (drawing("2", "g:rect(0, 0, 320, 180, 0.3 + 0.1 * t, 0.4, 0.4)"), "loop-jump"),
+            // A strip that moves by whole pictures of itself, faster than its parts are wide.
+            (drawing("1", "for i = -1, 20 do g:rect(i * 40 + (t * 400) % 40, 60, 8, 60, '#ffffff') end"), ""),
+            // Very short: one, two and three frames.
+            (drawing("1 / 30", "g:rect(t * 900, 60, 20, 60, '#ffffff')"), ""),
+            (drawing("2 / 30", "g:rect(t * 900, 60, 20, 60, '#ffffff')"), ""),
+            (drawing("3 / 30", "g:rect(t * 90, 60, 20, 60, '#ffffff')"), ""),
+        ]
+        for (script, want) in cases {
+            let (kinds, found) = delivery(mut s, script, "loop=true")
+            assert "$script$kinds" == "$script$want"
+            // Without sound there is none to judge.
+            assert own(found.get("loop")).get("sound").is_none() && found.get("flashes").is_none()
+        }
+        s.close()
+    }
+}
+
+test "check finds a loop whose sound clicks or jumps at the join" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let still = drawing("2", "g:circle(160, 90, 30, '#ffffff')")
+        for (wave, want) in [
+            ("0.3 * sin(2 * pi * 220 * time)", "")
+            ("0.3 * sin(2 * pi * 220.13 * time)", "loop-click")
+            ("0", "")
+            ("0.3 * sin(2 * pi * 220 * time) * min(1, time / 1.5)", "loop-level")
+        ] {
+            let (kinds, found) = delivery(mut s, "$still${humming("2", wave)}", "loop=true")
+            assert "$wave: $kinds" == "$wave: $want"
+            assert own(found.get("loop")).get("sound").is_some()
+        }
+        // The other checks of the sound stay as they are, and an issue can be left out.
+        let (none, found) = delivery(mut s, "$still${humming("2", "0.3 * sin(2 * pi * 220.13 * time)")}", "loop=true ignore=loop-click")
+        assert none == "" && found.int_or("ignored", 0) >= 1
+        assert delivery(mut s, "$still${humming("2", "0.3 * sin(2 * pi * 220.13 * time)")}", "").1.get("loop").is_none()
+        s.close()
+    }
+}
+
+test "check looks for flashes in every frame when asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        // Between the frames that a plain check draws.
+        let strobe = drawing("4", "if t > 1 and t < 2 and floor(t * 30 + 0.01) % 6 >= 3 then g:rect(80, 45, 160, 90, '#ffffff') end")
+        let (kinds, found) = delivery(mut s, strobe, "flashes=true")
+        assert kinds == "flash" && found.int_or("errors", 0) == 1
+        let r = own(found.get("flashes"))
+        assert r.int_or("frames", 0) == 120 && r.text_or("note", "").contains("does not certify") && own(r.get("most")).int_or("general", 0) == 5
+        let f = own(own(r.get("found")).at(0))
+        assert f.text_or("kind", "") == "flash" && f.int_or("rate", 0) == 5 && f.num_or("area", 0.0) == 1.0
+        assert own(f.get("box")).dump() == "[80,45,160,90]" || own(f.get("box")).dump() == "[80.0,45.0,160.0,90.0]"
+        assert (f.num_or("start", 0.0) - 1.1).abs() < 0.04 && (f.num_or("end", 0.0) - 2.0).abs() < 0.07
+        assert delivery(mut s, strobe, "").0 == ""
+        assert delivery(mut s, strobe, "flashes=true ignore=flash").0 == ""
+        // Two flashes in half a second are too many only when they come again and again.
+        let short = drawing("0.5", "if floor(t * 30 + 0.01) % 8 >= 4 then g:rect(0, 0, 320, 180, '#ffffff') end")
+        assert delivery(mut s, short, "flashes=true").0 == ""
+        assert delivery(mut s, short, "flashes=true loop=true").0.contains("flash")
+        // Nothing to draw.
+        s.close()
+        let empty = Session.new()
+        let none = done(mut empty, "check flashes=true loop=true")
+        assert own(none.get("flashes")).int_or("frames", -1) == 0 && own(none.get("loop")).dump() == "{}"
+        assert error_of(mut empty, "check flashes=maybe").contains("flashes")
+        empty.close()
+    }
+}

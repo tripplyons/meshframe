@@ -1,0 +1,125 @@
+/// What `check loop=true` finds: whether the video can start again after its last frame without a jump in the picture or
+/// the sound. It judges the step from the last frame to the first by the steps next to it, after Bloodshot's
+/// `seam_qa.blood`.
+namespace mf.session
+
+/// How much the picture changes from one frame to the next: before, at and after the join of a loop.
+struct LoopPicture {
+    before: f64
+    join: f64
+    after: f64
+    jumps: bool
+    /// The last frame is the first one again, while the picture moves before and after.
+    rests: bool
+}
+
+/// The longer side of the frames to compare, and the widths that they are also compared at. In a small picture, how far
+/// something moved shows even when it moved more than its own size.
+priv const LOOP_SIDE: i64 = 640
+priv const LOOP_WIDTHS: [i64; 3] = [640, 160, 40]
+/// Steps on each side that say what is usual.
+priv const LOOP_STEPS: i64 = 3
+/// Levels of 255 that rounding makes, and the mean change that can be seen.
+priv const LOOP_ROUNDING: i64 = 2
+priv const LOOP_CHANGE: f64 = 0.02
+
+/// The mean change of all channels, in levels of 255.
+priv fn change(a: mf.render.Image, b: mf.render.Image) -> f64 {
+    let sum: i64 = 0
+    for i in 0..a.px.len() { sum += std.num.max(0, (a.px[i].to_i64() - b.px[i].to_i64()).abs() - LOOP_ROUNDING) }
+    sum.to_f64() / std.num.max(1, a.px.len()).to_f64()
+}
+
+/// The usual one of some steps, of which the first is nearest to the join. Footage may repeat a frame there, and a cut near
+/// it is not usual.
+priv fn usual_step(steps: Vec<f64>) -> f64 {
+    if steps.is_empty() { return 0.0 }
+    let sorted = steps.clone()
+    sorted.sort_by { a, b => order(a, b) }
+    std.f64.max(steps[0], sorted[sorted.len() / 2])
+}
+
+/// Compares frames at the end and the start, each in time order.
+priv fn judge_loop(tail: Vec<mf.render.Image>, head: Vec<mf.render.Image>) -> LoopPicture {
+    let out = LoopPicture { before: 0.0, join: 0.0, after: 0.0, jumps: false, rests: false }
+    let worst = std.f64.NEG_INFINITY
+    for width in LOOP_WIDTHS {
+        let ends = [shrink(img, width) for img in tail]
+        let starts = [shrink(img, width) for img in head]
+        let n = ends.len()
+        let before = [change(ends[n - 1 - i], ends[n - 2 - i]) for i in 0..n - 1]
+        let after = [change(starts[i], starts[i + 1]) for i in 0..starts.len() - 1]
+        let join = change(ends[n - 1], starts[0])
+        if width == LOOP_WIDTHS[0] {
+            let least = std.f64.INFINITY
+            for v in before { least = std.f64.min(least, v) }
+            for v in after { least = std.f64.min(least, v) }
+            out.rests = least.is_finite() && least > LOOP_CHANGE && join < least * 0.05
+        }
+        let x = usual_step(before)
+        let y = usual_step(after)
+        // Speed changes from one step to the next, but a step is not larger than both of its neighbors together.
+        let over = join - x - y - LOOP_CHANGE
+        if over > worst {
+            worst = over
+            out.before = x
+            out.join = join
+            out.after = y
+            out.jumps = over > 0.0
+        }
+    }
+    out
+}
+
+/// Looks at the frames next to the join. None with fewer than two frames.
+fn Session.look_at_loop(mut s: Session) -> Option<LoopPicture> needs { mf.native.Machine } {
+    let st = s.evaluator.project.settings
+    let duration = s.evaluator.project.duration()
+    if duration <= 0.0 { return .None }
+    let frames = mf.engine.frame_count(duration, st.fps)
+    if frames < 2 { return .None }
+    let long = std.num.max(st.width, st.height)
+    let w = if long > LOOP_SIDE { scaled(st.width, LOOP_SIDE, long) } else { st.width }
+    let h = if long > LOOP_SIDE { scaled(st.height, LOOP_SIDE, long) } else { st.height }
+    let tail: Vec<mf.render.Image> = []
+    let head: Vec<mf.render.Image> = []
+    for i in std.num.max(0, frames - 1 - LOOP_STEPS)..frames { tail.push(s.frames.render(mut s.evaluator, mut s.cache, i.to_f64() / st.fps, w, h)) }
+    for i in 0..std.num.min(frames, 1 + LOOP_STEPS) { head.push(s.frames.render(mut s.evaluator, mut s.cache, i.to_f64() / st.fps, w, h)) }
+    .Some(judge_loop(tail, head))
+}
+
+/// Adds what is wrong with the join to `issues`. Returns what was measured.
+fn loop_issues(p: mf.model.Project, picture: Option<LoopPicture>, sound: Option<mf.audio.LoopSound>, mut issues: Vec<Issue>) -> mf.core.Json {
+    let out = mf.core.Json.object()
+    let last = std.f64.max(0.0, p.duration() - 1.0 / p.settings.fps)
+    let issue = Issue { severity: "warning", kind: "", start: last, end: p.duration(), message: "" }
+    if picture is .Some(x) {
+        out.set("picture", obj([("before", .Num(round_to(x.before, 1000.0))), ("join", .Num(round_to(x.join, 1000.0))), ("after", .Num(round_to(x.after, 1000.0)))]))
+        if x.jumps {
+            issue.kind = "loop-jump"
+            issue.message = "the picture jumps from the last frame to the first: it changes by ${mf.core.fixed(x.join, 2)} levels of 255 there, and by ${mf.core.fixed(x.before, 2)} and ${mf.core.fixed(x.after, 2)} a frame before and after"
+            issues.push(issue.clone())
+        }
+        if x.rests {
+            issue.kind = "loop-rest"
+            issue.message = "the last frame is the first one again, so what moves rests for a frame; end one frame earlier"
+            issues.push(issue.clone())
+        }
+    }
+    if sound is .Some(x) {
+        out.set("sound", obj([("click", .Num(round_to(x.click, 1000.0))), ("before", .Num(round_to(x.before, 10.0))), ("after", .Num(round_to(x.after, 10.0)))]))
+        if x.click > 0.0 {
+            issue.severity = "error"
+            issue.kind = "loop-click"
+            issue.message = "the sound clicks from the end to the start: the wave jumps by ${mf.core.fixed(x.click, 2)} of full scale; end it after whole waves, or fade both ends for 10 ms"
+            issues.push(issue.clone())
+        }
+        if x.level_jump {
+            issue.severity = "warning"
+            issue.kind = "loop-level"
+            issue.message = "the sound goes from ${mf.core.fixed(x.before, 1)} to ${mf.core.fixed(x.after, 1)} dBFS from the end to the start"
+            issues.push(issue.clone())
+        }
+    }
+    out
+}

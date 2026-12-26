@@ -28,6 +28,8 @@ pub struct ExportOptions {
     pub motion_blur: i64 = 1
     /// The part of a frame's time that motion blur covers.
     pub shutter: f64 = 0.5
+    /// Looks for flashes that can set off seizures in every frame of the file.
+    pub flashes: bool = false
 }
 
 pub struct ExportError { pub message: str }
@@ -73,6 +75,8 @@ priv struct Video {
     next: i64
     ahead: Vec<NextFrame>
     audio_done: i64
+    /// Looks for flashes, when asked to.
+    scan: Option<mf.render.FlashScan>
 }
 
 /// A loudness pass, and the gain it measures with. Pass 0 has no gain or limit.
@@ -108,6 +112,8 @@ pub struct ExportJob {
     pub notes: Vec<str> = []
     /// How the pictures are stored, such as "h264". Empty when the kind of file says it.
     pub codec: str = ""
+    /// The flashes in the file once it is done, when `options` ask for them.
+    pub flashes: Option<FlashReport> = .None
     /// The keys and messages of all of them.
     met: std.Map<str, bool> = std.Map.new()
     /// How many exports have been started.
@@ -141,6 +147,7 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.more_problems = 0
     j.notes = []
     j.codec = ""
+    j.flashes = .None
     j.met = std.Map.new()
     j.started += 1
     j.measured_lufs = std.f64.NAN
@@ -204,7 +211,7 @@ priv fn ExportJob.look_over(mut j: ExportJob, e: Evaluator) -> str needs { mf.na
         let there = mf.media.numbers_at(o.path)
         if !there.is_empty() {
             if !o.overwrite { return "${mf.media.numbered_path(o.path, there[0])} and ${there.len() - 1} more images are there; give another name, or overwrite=true to write over them" }
-            let count = std.num.max(1, ((j.end_at - j.start_at) * j.rate(e)).round().to_i64())
+            let count = frame_count(j.end_at - j.start_at, j.rate(e))
             if there[there.len() - 1] > count || there[0] < 1 { j.notes.push("images with other numbers than 1 to $count are there from before; remove them, or players take them for part of this") }
         }
     }
@@ -386,6 +393,7 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
                 let (sink, why) = std.mem.replace(mut m.sink, Sink.Images).finish()
                 m.sink = sink
                 error = why
+                if std.mem.replace(mut m.scan, .None) is .Some(scan) { j.flashes = .Some(FlashReport { start: j.start_at, fps: m.fps, scan: scan.finish() }) }
             }
             j.stage = .Video(m)
             if !error.is_empty() { fail ExportError { message: error } }
@@ -458,8 +466,14 @@ priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.n
     }
     let fps = j.rate(e)
     let m = Video {
-        sink: .Images, fps, planes: false, chunk: 0, w, h, frames: std.num.max(1, ((j.end_at - j.start_at) * fps).round().to_i64()), index: 0, next: 0, ahead: [], audio_done: 0
+        sink: .Images, fps, planes: false, chunk: 0, w, h, frames: frame_count(j.end_at - j.start_at, fps), index: 0, next: 0, ahead: [], audio_done: 0, scan: .None
     }
+    if j.output.kind is .Movie {
+        m.w = w / 2 * 2
+        m.h = h / 2 * 2
+    }
+    // A GIF plays again and again.
+    if j.options.flashes { m.scan = .Some(mf.render.FlashScan.new(m.w, m.h, fps, j.output.kind is .Gif)) }
     let path = mf.native.c_text(j.options.path)
     let err = Vec.zeroed_u8(512)
     if j.output.kind is .Images {
@@ -474,8 +488,6 @@ priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.n
         m.sink = .Gif(handle)
         return .Video(m)
     }
-    m.w = w / 2 * 2
-    m.h = h / 2 * 2
     // Encoders and the GPU both take a while to start.
     let o = mf.media.MovieOptions {
         path: j.options.path.clone(), container: j.output.name.clone(), codec: j.output.codec.clone(), alpha: j.options.alpha, width: m.w, height: m.h, fps
@@ -593,6 +605,13 @@ priv fn add_to(mut m: mf.media.Movie, chunk: i64, index: i64, image: VideoFrame,
     }
 }
 
+/// Looks for flashes in the next frame of the file.
+priv fn Video.look(mut m: Video, image: VideoFrame) {
+    let .Some(s) = std.mem.replace(mut m.scan, .None) else { return }
+    s.add(image.px, image.planes)
+    m.scan = .Some(s)
+}
+
 /// Encodes one frame while later ones render. Returns whether more remain.
 priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -> bool needs { mf.native.Machine } fails { ExportError } {
     if m.ahead.is_empty() { j.produce(mut e, mut m) }
@@ -609,6 +628,8 @@ priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -
     let error: str = scope {
         let task = fork { held.with { mut sink => encode(mut sink, chunk, index, image, audio, path, shape) } }
         while m.next < m.frames && m.ahead.len() < AHEAD { j.produce(mut e, mut m) }
+        // The encoder is at work on the same frame meanwhile.
+        if j.options.flashes { m.look(image) }
         task.join_ok()
     }
     m.sink = std.sync.Mutex.into_inner(move held)

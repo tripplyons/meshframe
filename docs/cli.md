@@ -94,6 +94,19 @@ meshframe-cli export 'frames/%04d.png' alpha=true wait=true  # numbered images
 `meshframe-cli settings background=none`. The skill's
 [command reference](../skills/meshframe/references/commands.md#what-export-writes) has the details.
 
+## Before you publish
+
+```sh
+meshframe-cli export out.mp4 flashes=true wait=true          # looks for flashes in every frame of the file
+meshframe-cli check flashes=true                             # the same without a file, at the project's rate
+meshframe-cli check loop=true                                # does the end lead back to the start?
+```
+
+`flashes=true` looks for flashes that can set off seizures: more than three in a second, of light or of saturated red, over a
+quarter of any 10 degrees of the view (WCAG 2.3.1). Finding none does not certify that a video is safe. `loop=true`
+finds jumps in the picture and clicks and jumps of level in the sound where a video starts again. The skill's
+[command reference](../skills/meshframe/references/commands.md#flashes-and-loops) has the details.
+
 ## Talking-head and screen recordings
 
 ```sh

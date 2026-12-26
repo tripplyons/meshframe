@@ -36,6 +36,10 @@ struct CheckOptions {
     ignore: Vec<str>
     /// Issues of one kind to list.
     most: i64
+    /// Looks for flashes in every frame.
+    flashes: bool = false
+    /// Compares the end with the start.
+    loops: bool = false
 }
 
 priv const LUFS_TOLERANCE: f64 = 2.0
@@ -111,7 +115,7 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
     let o = CheckOptions {
         step: a.num_or("step", 0.5), lufs: a.num_or("lufs", -14.0), true_peak: a.num_or("truePeak", -1.0),
         ignore: if a.get("ignore") is .Some(v) { name_list(v, "ignore")? } else { [] },
-        most: a.int_or("most", 8),
+        most: a.int_or("most", 8), flashes: a.bool_or("flashes", false), loops: a.bool_or("loop", false),
     }
     let kinds = [k.name.clone() for k in mf.model.check_kinds()]
     for rule in o.ignore {
@@ -126,11 +130,13 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
 struct Heard {
     analysis: mf.audio.Analysis
     errors: Vec<str>
+    /// The sound across the join of a loop.
+    join: Option<mf.audio.LoopSound>
 }
 
 /// Mixes the whole project with an evaluator of its own, so that frames can be drawn at the same
-/// time. None when it has no sound.
-fn hear(p: mf.model.Project) -> Option<Heard> needs { mf.native.Machine } {
+/// time. None when it has no sound. With `loops`, it ends with the last frame, as an export does.
+fn hear(p: mf.model.Project, loops: bool = false) -> Option<Heard> needs { mf.native.Machine } {
     let e = mf.engine.Evaluator.new()
     e.set_project(p)
     let end = e.project.duration()
@@ -141,8 +147,12 @@ fn hear(p: mf.model.Project) -> Option<Heard> needs { mf.native.Machine } {
     let heard: Option<Heard> = .None
     if audible && end > 0.0 {
         let cache = mf.media.MediaCache.new(FRAME_BUDGET)
-        let analysis = measure_mix(mut e, mut cache, p, 0.0, end, mf.audio.AnalysisOptions { step: std.f64.max(end, 1.0) })
-        heard = .Some(Heard { analysis, errors: [x.message.clone() for x in e.errors()] })
+        let rate = e.project.settings.sample_rate
+        let ends = mf.audio.LoopEnds.new(if loops { rate } else { 0 })
+        if loops { end = mf.engine.frame_count(end, e.project.settings.fps).to_f64() / e.project.settings.fps }
+        let analysis = measure_mix(mut e, mut cache, p, 0.0, end, mf.audio.AnalysisOptions { step: std.f64.max(end, 1.0) }, mut ends)
+        let join: Option<mf.audio.LoopSound> = if loops { .Some(ends.judge(rate)) } else { .None }
+        heard = .Some(Heard { analysis, errors: [x.message.clone() for x in e.errors()], join })
         cache.clear()
     }
     e.close()
@@ -155,8 +165,10 @@ fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs 
     s.sync()
     let p = s.project.clone()
     scope {
-        let sound = fork { hear(p) }
+        let sound = fork { hear(p, o.loops) }
         let seen = s.look(o)
+        if o.loops { seen.join = s.look_at_loop() }
+        if o.flashes { seen.flashes = .Some(mf.engine.find_flashes(mut s.evaluator, mut s.cache, o.loops)) }
         s.report_issues(o, seen, sound.join_ok())
     }
 }
@@ -165,6 +177,8 @@ fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs 
 struct Seen {
     issues: Vec<Issue>
     samples: u64
+    flashes: Option<mf.engine.FlashReport> = .None
+    join: Option<LoopPicture> = .None
 }
 
 fn Session.look(mut s: Session, o: CheckOptions) -> Seen needs { mf.native.Machine } {
@@ -189,6 +203,9 @@ fn Session.look(mut s: Session, o: CheckOptions) -> Seen needs { mf.native.Machi
 fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Option<Heard>) -> mf.core.Json {
     let p = s.evaluator.project
     let issues = seen.issues
+    let sound = if heard is .Some(h) { h.join } else { Option<mf.audio.LoopSound>.None }
+    let join = if o.loops { loop_issues(p, seen.join, sound, mut issues) } else { mf.core.Json.Null }
+    if seen.flashes is .Some(r) { flash_issues(r, mut issues) }
     s.check_sound(heard, o, mut issues)
     issues.sort_by { x, y =>
         let by_time = order(x.start, y.start)
@@ -231,7 +248,7 @@ fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Op
         if i.severity == "error" { errors += 1 } else { warnings += 1 }
         out.push(j)
     }
-    obj([
+    let j = obj([
         ("issues", out),
         ("samples", mf.core.Json.count(seen.samples)),
         ("errors", .Int(errors)),
@@ -239,6 +256,9 @@ fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Op
         ("ignored", .Int(skipped)),
         ("more", .Int(more)),
     ])
+    if seen.flashes is .Some(r) { j.set("flashes", flash_json(r, p.settings)) }
+    if o.loops { j.set("loop", join) }
+    j
 }
 
 /// Whether the script says, with `check`, that an issue is meant.
