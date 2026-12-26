@@ -98,6 +98,7 @@ meshframe-cli export 'frames/%04d.png' alpha=true wait=true  # numbered images
 
 ```sh
 meshframe-cli media.speech talk.mov place=0                 # jump cuts between pauses
+meshframe-cli effect.add 7 chroma_key                       # clip 7: take out its green screen
 meshframe-cli effect.add 12 denoise                         # clip 12: remove the noise behind speech
 meshframe-cli track.loudness A1 -16 peak=-3                 # static gain and a limiter
 meshframe-cli timeline.transcribe prompt="Hi, I'm Ada."     # words for the script

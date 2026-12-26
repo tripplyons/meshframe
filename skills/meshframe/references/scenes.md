@@ -197,6 +197,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
+| Footage | `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |
 | Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
 
 `meshframe-cli schema videoEffects` has every setting with its range.
@@ -232,6 +233,9 @@ light ends that many pixels away; `shine` adds highlights where a slope faces it
 ```lua
 s:adjust({{type = 'relief', reach = 900, x = function() return 800 * sin(t) end, shine = 1, map = weave}})
 ```
+
+`light_wrap` needs no map: it reads what lies below its element, in the same group if it is in one, and what is
+already drawn when it is in `g:effects`. Over nothing it changes nothing.
 
 `size` is how far apart it compares the map's light: small for crisp edges. Maps work in the effects of elements,
 groups, scenes, and `s:adjust`.

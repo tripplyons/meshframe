@@ -167,6 +167,7 @@ to fit:
 
 | Here | From |
 | --- | --- |
+| `src/render/effects/key.blood`, and its kernels in `src/render/gpu/shaders.blood` | `src/stage/effects/chroma_key.blood`, `matte_cleanup.blood`, `light_wrap.blood` and their shaders |
 
 ```text
 MIT License
