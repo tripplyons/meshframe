@@ -1,0 +1,74 @@
+/// The join of loops: what clicks or jumps, and what goes on.
+namespace mf.audio
+
+priv const LOOP_RATE: i64 = 48000
+
+/// Judges a sound given as a function of seconds, in blocks as a mixer makes them.
+priv fn loop_of(seconds: f64, wave: f64 -> f64) -> LoopSound {
+    let l = LoopEnds.new(LOOP_RATE)
+    let total = (seconds * LOOP_RATE.to_f64()).round().to_i64()
+    let done: i64 = 0
+    while done < total {
+        let block: Vec<f32> = []
+        for i in done..std.num.min(total, done + 4096) {
+            let v = wave(i.to_f64() / LOOP_RATE.to_f64()).to_f32()
+            block.push(v)
+            block.push(v)
+        }
+        done += 4096
+        l.push(block)
+    }
+    l.judge(LOOP_RATE)
+}
+
+priv fn sung(t: f64, hertz: f64) -> f64 { 0.5 * std.f64.sin(t * hertz * std.f64.TAU) }
+
+/// The same noise each time, from -1 to 1.
+priv fn hiss(t: f64) -> f64 { (std.f64.sin((t * 48000.0).round() * 12.9898) * 43758.5453).fract() }
+
+test "a tone that goes on in phase does not click, and one that does not does" {
+    for hertz in [60.0f64, 440.0, 1000.0, 5000.0, 12000.0] {
+        let whole = loop_of(2.0, { t => sung(t, hertz) })
+        assert "$hertz ${whole.click == 0.0} ${whole.level_jump}" == "$hertz true false"
+        // A quarter of a wave too long.
+        let broken = loop_of(2.0 + 0.25 / hertz, { t => sung(t, hertz) })
+        assert "$hertz ${broken.click > 0.1} ${broken.level_jump}" == "$hertz true false"
+    }
+    // Half a wave: no jump, but the wave turns back.
+    assert loop_of(2.0 + 0.5 / 440.0, { t => sung(t, 440.0) }).click > 0.03
+    // A chord, and a tone that starts anywhere in its wave.
+    assert loop_of(2.0, { t => (sung(t, 220.0) + sung(t, 277.0) + sung(t, 331.0)) / 2.0 }).click == 0.0
+    assert loop_of(1.0, { t => sung(t + 0.0007, 300.0) }).click == 0.0
+}
+
+test "a loop that starts or ends in the middle of a wave clicks, and a hit or a fade does not" {
+    assert loop_of(2.0, { t => if t < 1.0 { 0.5 * std.f64.cos(t * 1000.0) } else { 0.0 } }).click > 0.3
+    assert loop_of(2.0, { t => if t < 1.0 { 0.0 } else { 0.5 * std.f64.cos((2.0 - t) * 1000.0) } }).click > 0.3
+    // A drum on the first beat: a wave from 0, and noise.
+    assert loop_of(2.0, { t => 0.8 * std.f64.exp(t * -20.0) * std.f64.sin(t * 900.0) }).click == 0.0
+    assert loop_of(2.0, { t => 0.5 * std.f64.exp(t * -20.0) * hiss(t) }).click == 0.0
+    assert loop_of(2.0, { t => 0.3 * hiss(t) }).click == 0.0
+    assert loop_of(2.0, { t => sung(t, 443.3) * std.f64.min(1.0, std.f64.min(t, 2.0 - t) * 50.0) }).click == 0.0
+}
+
+test "a level that jumps at the join is told, and beats and even fades are not" {
+    let quiet = loop_of(4.0, { t => sung(t, 440.0) * std.f64.min(1.0, t / 3.0) })
+    assert quiet.level_jump && quiet.before > quiet.after + 12.0
+    assert !loop_of(4.0, { t => sung(t, 440.0) * std.f64.min(1.0, std.f64.min(t, 4.0 - t)) }).level_jump
+    // A beat every half second, which the last moments do not hold.
+    assert !loop_of(4.0, { t => 0.9 * std.f64.exp((t * 2.0).fract() * -15.0) * std.f64.sin(t * 700.0) }).level_jump
+}
+
+test "silence and very short sounds have a join too" {
+    let silent = loop_of(2.0, { _ => 0.0 })
+    assert silent.click == 0.0 && !silent.level_jump && silent.before == -60.0
+    for seconds in [0.0f64, 0.00002, 0.0002, 0.001, 0.02] {
+        let r = loop_of(seconds, { t => sung(t, 1000.0) })
+        assert r.click == 0.0 && !r.level_jump
+    }
+    assert loop_of(0.05, { t => sung(t, 1000.0) }).click == 0.0
+    assert loop_of(0.05025, { t => sung(t, 1000.0) }).click > 0.1
+    let none = LoopEnds.new(0)
+    none.push([0.5f32, 0.5])
+    assert none.head.is_empty() && none.tail.is_empty()
+}

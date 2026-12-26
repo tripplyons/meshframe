@@ -167,6 +167,9 @@ to fit:
 
 | Here | From |
 | --- | --- |
+| `src/render/flashes.blood` | `src/verify/picture/picture_qa.blood` |
+| `src/session/check_loop.blood` | `src/verify/picture/seam_qa.blood` |
+| `src/audio/join.blood` | `src/verify/audio/audio_sync.blood` |
 
 ```text
 MIT License

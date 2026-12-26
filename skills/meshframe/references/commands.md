@@ -296,7 +296,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -386,6 +386,8 @@ Notes:
 | `missing-glyph` | No installed font has a character, or the font that a text names lacks it. It says which font has it | element, scene |
 | `pop` | An element appears or vanishes at once in the middle of a scene. Cuts from one thing to another, elements in an even rhythm or three at once, and those on the beat of `mf.music` are fine | element, scene |
 | `hidden` | An opaque full-frame clip covers another for its whole length | element, scene |
+| `flash`, `red-flash` | With `flashes=true`: flashes that can set off seizures. See [Flashes and loops](#flashes-and-loops) | |
+| `loop-jump`, `loop-rest`, `loop-click`, `loop-level` | With `loop=true`: the end does not lead back to the start | |
 
 When something is meant, say so in the script: `check = {'contrast', 'pop'}` on an element, a group or a scene
 leaves out those kinds, there and in all that is inside, and `check = false` leaves out all of them. It works
@@ -395,6 +397,38 @@ on `mf.clip` too. The reply counts them in `ignored`.
 s:text('barely there', {color = '#eee', check = {'contrast'}})
 mf.scene({name = 'hold', duration = 5, check = {'still'}}, function(s) ... end)
 ```
+
+## Flashes and loops
+
+Neither is part of a plain `check`, since most videos need neither, and flashes take a look at every frame.
+
+```sh
+meshframe-cli --project video.mfproj export video.mp4 wait=true motionBlur=16 flashes=true
+meshframe-cli --project video.mfproj check flashes=true
+meshframe-cli --project loop.mfproj check loop=true
+```
+
+**`flashes=true`** looks for what WCAG 2.3.1 calls unsafe: more than three flashes in any second, over a quarter of any 10 degrees
+of the view, which is 341x256 pixels of a video that fills a screen of 1024x768. A flash is a change of a tenth of full light or more and one
+back, where the darker side is below 0.8, or two such changes to and from a saturated red.
+
+- With `export` it looks at the frames of the file, so its `fps`, `motionBlur`, size and range count. For a `.gif` it also counts
+  flashes across the point where the GIF starts again. With `rows`, the manifest has the result of each video.
+- With `check` it draws every frame small, at the project's rate and without motion blur. With `loop=true` too, it counts across the join.
+- `flashes` in the reply has `found`: for each, `kind` (`flash` or `red-flash`), `start`, `end`, `rate` (the most in one second), `area` (the
+  part of 10 degrees, 1 is all of it) and `box` (`x, y, w, h` in pixels of the project). `most` is the highest rate of each kind, also when it is fine.
+- Fix them with fewer flashes a second, less contrast, or a smaller area. Fast flights over patterns with high contrast can count as well.
+- **Finding none does not certify that a video is safe.** It does not look for stripes and other still patterns. For
+  broadcast, or when it matters, have the video tested.
+
+**`check loop=true`** judges the step from the last frame to the first by the steps next to it, so steady movement is fine:
+
+- `loop-jump`: the picture changes by more than in both steps next to it. A cut that is meant to be there is found too.
+- `loop-rest`: the last frame is the first one again, so what moves rests for a frame. For a loop of `d` seconds let `t / d`
+  go from 0 to 1, and do not draw 1.
+- `loop-click`: the wave jumps, as when a tone does not end after whole waves. A tone that goes on in phase and a hit on the first beat are fine.
+- `loop-level`: the level changes by more than 6 dB beyond what it does right before and after.
+- `loop` in the reply has the numbers. It judges the mix: AAC adds a few milliseconds of silence, and some players leave a gap.
 
 ## What export writes
 

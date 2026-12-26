@@ -1,0 +1,162 @@
+/// The sound across the join of a loop, where its end is followed by its start: clicks and jumps in level. The idea of
+/// judging the join by the sound next to it is from Bloodshot's `audio_sync.blood`; how it is done is not.
+namespace mf.audio
+
+/// The first and last part of a mix, kept while it goes by.
+pub struct LoopEnds {
+    /// Interleaved stereo.
+    pub head: Vec<f32>
+    pub tail: Vec<f32>
+    /// Samples of each to keep.
+    keep: u64
+}
+
+/// Seconds of each end that are looked at.
+priv const END_SECONDS: f64 = 1.0
+
+/// With a rate of 0 it keeps nothing.
+pub fn LoopEnds.new(rate: i64) -> LoopEnds { LoopEnds { head: [], tail: [], keep: (END_SECONDS * rate.to_f64()).to_u64() * 2 } }
+
+pub fn LoopEnds.push(mut l: LoopEnds, stereo: [f32]) {
+    if l.keep == 0 { return }
+    for v in stereo {
+        if l.head.len() < l.keep { l.head.push(v) }
+        l.tail.push(v)
+    }
+    // Not each time, since what stays moves.
+    if l.tail.len() > l.keep * 3 { l.cut() }
+}
+
+priv fn LoopEnds.cut(mut l: LoopEnds) {
+    if l.tail.len() <= l.keep { return }
+    let from = l.tail.len() - l.keep
+    for i in 0..l.keep { l.tail[i] = l.tail[from + i] }
+    l.tail.truncate(l.keep)
+}
+
+@derive(Copy)
+pub struct LoopSound {
+    /// How far the wave jumps from where it was going, 0 to 2 or so. 0 without a click.
+    pub click: f64
+    /// dBFS RMS of the last and first moments.
+    pub before: f64
+    pub after: f64
+    /// The level changes by more than it does right before or after.
+    pub level_jump: bool
+}
+
+/// Samples that predict the next one, those they learn from, and those next to the join that say what is usual.
+priv const ORDER: u64 = 16
+priv const LEARNED: u64 = 2048
+priv const NEAR: u64 = 480
+/// A click is this many times what the prediction misses elsewhere, and this part of the sound's peak.
+priv const CLICK_TIMES: f64 = 3.0
+priv const CLICK_PART: f64 = 0.06
+priv const LEAST_CLICK: f64 = 0.01
+priv const QUIET_PEAK: f64 = 0.001
+/// Seconds that a level is the mean of, and the change in dB that counts.
+priv const LEVEL_SECONDS: f64 = 0.4
+priv const LEVEL_STEP: f64 = 6.0
+/// Nothing is heard below.
+priv const LEAST_LEVEL: f64 = -60.0
+
+/// Factors that predict each sample of `x` from those before it, by Burg's method.
+priv fn predictor(x: [f64]) -> Vec<f64> {
+    let forward = x.to_vec()
+    let backward = x.to_vec()
+    let factors: Vec<f64> = []
+    let n = x.len()
+    for m in 1..ORDER + 1 {
+        if n <= m { break }
+        let top: f64 = 0.0
+        let all: f64 = 0.0
+        for i in m..n {
+            top += forward[i] * backward[i - 1]
+            all += forward[i] * forward[i] + backward[i - 1] * backward[i - 1]
+        }
+        if all < 1e-18 { break }
+        let k = 2.0 * top / all
+        let next: Vec<f64> = []
+        for i in 0..factors.len() { next.push(factors[i] - k * factors[factors.len() - 1 - i]) }
+        next.push(k)
+        factors = next
+        let i = n - 1
+        while i >= m {
+            let f = forward[i]
+            forward[i] = f - k * backward[i - 1]
+            backward[i] = backward[i - 1] - k * f
+            i -= 1
+        }
+    }
+    factors
+}
+
+/// How far the sound from `join` on is from what the sound before it leads to, or 0 when it misses as much elsewhere.
+priv fn miss(x: Vec<f64>, join: u64) -> f64 {
+    let factors = predictor(x[join - std.num.min(join, LEARNED)..join])
+    let at: f64 = 0.0
+    let usual: f64 = 0.0
+    let from = std.num.max(join - std.num.min(join, NEAR), ORDER)
+    for i in from..std.num.min(x.len(), join + NEAR) {
+        let guess: f64 = 0.0
+        for k in 0..factors.len() { if i > k { guess += factors[k] * x[i - 1 - k] } }
+        let off = (x[i] - guess).abs()
+        // Those right after the join are guessed from both sides.
+        if i >= join && i < join + ORDER { at = std.f64.max(at, off) } else { usual = std.f64.max(usual, off) }
+    }
+    if at > CLICK_TIMES * usual { at } else { 0.0 }
+}
+
+priv fn peak_of(x: [f64]) -> f64 {
+    let most: f64 = 0.0
+    for v in x { most = std.f64.max(most, v.abs()) }
+    most
+}
+
+/// The size of a click in one channel, or 0.
+priv fn click_of(tail: [f32], head: [f32], channel: u64) -> f64 {
+    let join = std.num.min(tail.len() / 2, LEARNED)
+    let after = std.num.min(head.len() / 2, LEARNED)
+    if join <= ORDER || after <= ORDER { return 0.0 }
+    let x: Vec<f64> = Vec.with_capacity(join + after)
+    let first = tail.len() / 2 - join
+    for i in 0..join { x.push(tail[(first + i) * 2 + channel].to_f64()) }
+    for i in 0..after { x.push(head[i * 2 + channel].to_f64()) }
+    let near = std.num.min(NEAR, std.num.min(join, after))
+    let before_peak = peak_of(x[join - near..join])
+    let after_peak = peak_of(x[join..join + near])
+    let least = std.f64.max(LEAST_CLICK, CLICK_PART * std.f64.max(before_peak, after_peak))
+    // A sound may start or end in silence, as long as the wave does not jump.
+    if std.f64.min(before_peak, after_peak) < QUIET_PEAK {
+        let step: f64 = 0.0
+        for i in join - 2..join + 2 { step = std.f64.max(step, (x[i] - x[i - 1]).abs()) }
+        if step < least { return 0.0 }
+    }
+    let back = [x[x.len() - 1 - i] for i in 0..x.len()]
+    let found = std.f64.max(miss(x, join), miss(back, after))
+    if found >= least { found } else { 0.0 }
+}
+
+priv fn level_of(stereo: [f32]) -> f64 {
+    let sum: f64 = 0.0
+    for v in stereo { sum += v.to_f64() * v.to_f64() }
+    std.f64.max(LEAST_LEVEL, db_of(std.f64.sqrt(sum / std.num.max(1, stereo.len()).to_f64())))
+}
+
+/// Judges the join of a loop.
+pub fn LoopEnds.judge(mut l: LoopEnds, rate: i64) -> LoopSound {
+    l.cut()
+    let head = l.head.view_of()
+    let tail = l.tail.view_of()
+    let click = std.f64.max(click_of(tail, head, 0), click_of(tail, head, 1))
+    // Two moments on each side, so that a beat or a fade is not a jump.
+    let n = std.num.min((LEVEL_SECONDS * rate.to_f64()).to_u64(), std.num.min(head.len(), tail.len()) / 4) * 2
+    let end = tail.len()
+    let before = level_of(tail[end - n..end])
+    let after = level_of(head[0..n])
+    let earlier = (before - level_of(tail[end - n * 2..end - n])).abs()
+    let later = (level_of(head[n..n * 2]) - after).abs()
+    // A few milliseconds have no level.
+    let level_jump = n.to_f64() / 2.0 / rate.to_f64() >= 0.02 && (after - before).abs() > LEVEL_STEP + std.f64.max(earlier, later)
+    LoopSound { click, before, after, level_jump }
+}
