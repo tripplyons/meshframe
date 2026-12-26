@@ -3,9 +3,9 @@
 /// depend on the order threads work in, and an export uses the same picture.
 namespace mf.space
 
-priv const TILE: i64 = 32
-priv const SAMPLES: u64 = 8
-priv const TILE_PIXELS: u64 = 1024
+const TILE: i64 = 32
+const SAMPLES: u64 = 8
+const TILE_PIXELS: u64 = 1024
 
 /// Places of the samples in a pixel, from its middle.
 priv const SAMPLE_X: [f32; 8] = [0.0625, -0.0625, 0.3125, -0.1875, -0.3125, -0.4375, 0.1875, 0.4375]
@@ -16,7 +16,7 @@ pub const MAX_VIEW: i64 = 8192
 
 /// A triangle on the frame. Its three edges give how far a place is from each, as shares that sum to one.
 @derive(Copy)
-priv struct Tri {
+struct Tri {
     edge: [[f64; 3]; 3]
     /// One over the depth of each corner.
     near: [f32; 3]
@@ -31,7 +31,7 @@ priv struct Tri {
 
 /// Where a corner lies on the frame.
 @derive(Copy)
-priv struct Place { x: f64, y: f64, near: f32, depth: f32 }
+struct Place { x: f64, y: f64, near: f32, depth: f32 }
 
 /// The camera's axes and how its picture is scaled.
 @derive(Copy)
@@ -155,7 +155,7 @@ priv fn set_up(mut s: Stage, v: View, w: i64, h: i64) -> Vec<Tri> needs { std.ta
 }
 
 /// Which triangles touch each tile, in order: tile i has `list[start[i]..start[i + 1]]`.
-priv struct Bins { start: Vec<u64>, list: Vec<u32> }
+struct Bins { start: Vec<u64>, list: Vec<u32> }
 
 priv fn bins_of(tris: Vec<Tri>, across: i64, down: i64) -> Bins {
     let start: Vec<u64> = Vec.filled((across * down + 1).to_u64(), 0)
@@ -178,10 +178,10 @@ priv fn bins_of(tris: Vec<Tri>, across: i64, down: i64) -> Bins {
 
 /// A clear surface over some samples of a pixel.
 @derive(Copy)
-priv struct Pane { pixel: u32, tri: u32, mask: u32, near: f32 }
+struct Pane { pixel: u32, tri: u32, mask: u32, near: f32 }
 
 /// What a tile needs while it is drawn.
-priv struct Tile {
+struct Tile {
     near: Vec<f32>
     show: Vec<u32>
     panes: Vec<Pane>
@@ -189,9 +189,13 @@ priv struct Tile {
     known: Vec<Reached>
 }
 
-/// Finds the samples a triangle covers. Solid ones go into the tile, and clear ones into its list.
+fn Tile.new() -> Tile { Tile { near: Vec.filled(TILE_PIXELS * SAMPLES, 0.0), show: Vec.filled(TILE_PIXELS * SAMPLES, 0), panes: [], known: Vec.filled(TILE_PIXELS / 4, Reached.none()) } }
+
+/// Finds the samples a triangle covers. Solid ones go into the tile, and clear ones into its list. Only what is from `lo`
+/// to `hi` in nearness is drawn.
 @overflow(wrap)
-priv fn Tile.draw(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Vec<Tri>, id: u32, tx: i64, ty: i64, clear: bool) {
+fn Tile.draw(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Vec<Tri>, id: u32, tx: i64, ty: i64, clear: bool, lo: f32 = 0.0, hi: f32 = std.f32.INFINITY) {
+    let part = lo > 0.0 || hi < std.f32.INFINITY
     let t = tris[id.to_u64()]
     let holes = scene.stage.finishes[t.finish.to_u64()].cutoff.is_some() && !clear
     let sx = std.simd.f32x8.from_array(SAMPLE_X)
@@ -222,16 +226,16 @@ priv fn Tile.draw(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Ve
     let to = std.num.min(t.x1.to_i64() - tx, TILE - 1)
     for y in std.num.max(t.y0.to_i64() - ty, 0)..std.num.min(t.y1.to_i64() - ty, TILE - 1) + 1 {
         let fy = y.to_f32()
-        let lo = from.to_f32()
-        let hi = to.to_f32()
+        let left = from.to_f32()
+        let right = to.to_f32()
         // Where the row meets the triangle, give or take a pixel.
         for i in 0..3u64 {
             let r = b[i] * fy + c[i] + most[i]
-            if a[i] > 1e-12 { lo = std.f32.max(lo, 0.0 - r / a[i] - 0.01) } else if a[i] < -1e-12 { hi = std.f32.min(hi, 0.0 - r / a[i] + 0.01) } else if r < 0.0 { hi = -1.0 }
+            if a[i] > 1e-12 { left = std.f32.max(left, 0.0 - r / a[i] - 0.01) } else if a[i] < -1e-12 { right = std.f32.min(right, 0.0 - r / a[i] + 0.01) } else if r < 0.0 { right = -1.0 }
         }
-        if !(lo <= hi) { continue }
-        let first = lo.ceil().to_i64()
-        let last = hi.floor().to_i64()
+        if !(left <= right) { continue }
+        let first = left.ceil().to_i64()
+        let last = right.floor().to_i64()
         for x in first..last + 1 {
             let fx = x.to_f32()
             let e0 = o0 + std.simd.f32x8.splat(a[0] * fx + b[0] * fy + c[0])
@@ -243,7 +247,12 @@ priv fn Tile.draw(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: Ve
             let old = std.simd.f32x8.load_slice(tile.near, at)
             // The smallest share is below zero outside.
             let least = std.simd.f32x8.min(e0, std.simd.f32x8.min(e1, e2))
-            let hit = std.simd.f32x8.select(least >= zero, z, zero) > old
+            let there = std.simd.f32x8.select(least >= zero, z, zero)
+            if part {
+                there = std.simd.f32x8.select(there >= std.simd.f32x8.splat(lo), there, zero)
+                there = std.simd.f32x8.select(there < std.simd.f32x8.splat(hi), there, zero)
+            }
+            let hit = there > old
             let mask = hit.bitmask()
             if mask == 0 { continue }
             if clear {
@@ -271,7 +280,7 @@ priv fn Tri.shares(t: Tri, x: f64, y: f64) -> [f32; 3] {
 }
 
 /// The place that stands for the samples in `mask`: the middle of the pixel or, at an edge, that of the samples.
-priv fn Scene.spot(s: Scene, t: Tri, mask: u32, x: f64, y: f64) -> Spot {
+fn Scene.spot(s: Scene, t: Tri, mask: u32, x: f64, y: f64) -> Spot {
     let px = x
     let py = y
     if mask != 255 {
@@ -414,6 +423,12 @@ priv fn Tile.finish(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: 
 
 /// Draws a space `w` x `h` pixels large. `screens` has its drawings as textures, and models are in the store.
 pub fn SpaceStore.draw(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, move screens: Vec<Texture>, w: i64, h: i64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    store.seen_from(space, mut fonts, screens, w, h, 0.0, 0.0)?
+}
+
+/// Draws a space as it is seen from a place on the lens, `right` and `up` from its middle in units. What is in focus stays
+/// where it is. From the middle, a lens with an aperture is drawn whole.
+fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, move screens: Vec<Texture>, w: i64, h: i64, right: f32, up: f32) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
     let out = mf.render.Image.new(w, h)
     if out.is_empty() { return out }
     if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
@@ -448,14 +463,28 @@ pub fn SpaceStore.draw(mut store: SpaceStore, space: Space, mut fonts: mf.render
     let _ = lights.try_pop()
     let around = if kept { shadows_around(sky, ball, space.floor.is_some(), stage.places, stage.casts) } else { ShadowSet.none() }
     let view = View.new(space.camera, w, h, ball.r)
-    let tris = set_up(mut stage, view, w, h)
+    let lens = Lens.new(space.camera, view, stage.places, w, h)
+    let pad = if lens is .Some(l) { l.pad } else { 0 }
+    let wide = view
+    wide.cx += pad.to_f64()
+    wide.cy += pad.to_f64()
+    if right != 0.0 || up != 0.0 {
+        wide.eye = view.eye.add(view.right.mul(right)).add(view.up.mul(up))
+        wide.cx += right.to_f64() * view.k / space.camera.focus.to_f64()
+        wide.cy -= up.to_f64() * view.k / space.camera.focus.to_f64()
+    }
+    let tris = set_up(mut stage, wide, w + pad * 2, h + pad * 2)
     let rows = around.rows()
-    let scene = Scene { stage, sky, sky_kept: kept, exposure: space.exposure, eye: space.camera.eye, lights, shadows, around, rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: FloorMap { near: [], far: [] } }
+    let scene = Scene { stage, sky, sky_kept: kept, exposure: space.exposure, eye: wide.eye, lights, shadows, around, rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: FloorMap { near: [], far: [] } }
     if floor_y is .Some(y) { scene.map_floor(y) }
     let size = (1.0 / view.k).to_f32()
-    let across = (w + TILE - 1) / TILE
-    let down = (h + TILE - 1) / TILE
+    let across = (w + pad * 2 + TILE - 1) / TILE
+    let down = (h + pad * 2 + TILE - 1) / TILE
     let bins = bins_of(tris, across, down)
+    if lens is .Some(l) {
+        scene.through(store.models, l, tris, bins, across, down, mut out)
+        return out
+    }
     // Tiles lie one after another here, so that each thread has its own.
     let each = TILE_PIXELS * 4
     let tiles: Vec<u8> = Vec.zeroed_u8(each * (across * down).to_u64())
@@ -466,7 +495,7 @@ pub fn SpaceStore.draw(mut store: SpaceStore, space: Space, mut fonts: mf.render
         if first < last {
             let tx = (i.to_i64() % across) * TILE
             let ty = (i.to_i64() / across) * TILE
-            let tile = Tile { near: Vec.filled(TILE_PIXELS * SAMPLES, 0.0), show: Vec.filled(TILE_PIXELS * SAMPLES, 0), panes: [], known: Vec.filled(TILE_PIXELS / 4, Reached.none()) }
+            let tile = Tile.new()
             for pass in 0..2u64 {
                 for k in first..last {
                     let id = bins.list[k]

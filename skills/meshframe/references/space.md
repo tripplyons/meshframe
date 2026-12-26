@@ -116,13 +116,28 @@ and `y` or is smaller than the frame, shadows fade before its edges: keep it as 
 
 ## Camera
 
-`camera = {distance = 5, orbit = {around, up}, target = {0, 0, 0}, fov = 30, roll = 0}`, with angles in degrees and `up` 10 unless
+`camera = {distance = 5, orbit = {around, up}, target = {0, 0, 0}, fov = 30, roll = 0, aperture = 0}`, with angles in degrees and `up` 10 unless
 given. Or `camera = {at = {x, y, z}, target = {x, y, z}}`. A `fov` of 20 to 30 looks like a product photo, 60 and more like
 being close.
 
 ```lua
 camera = {distance = function(u) return lerp(9, 6, mf.ease('ease-out-cubic', u / 2)) end, orbit = {function(u) return -30 + 12 * u end, 12}}
 ```
+
+### Depth of field
+
+`aperture` is how wide the lens is, in units: 0.1 is subtle and 0.5 strong at 5 units away, and without it everything is sharp.
+`focus` is what stays sharp: how far away it is, or a place `{x, y, z}`; the `target` unless given. Both can be functions, so
+focus can move from one thing to another:
+
+```lua
+camera = {distance = 7, aperture = 0.35, focus = function(u)      -- from the letters in front to those behind
+  return {0, 0, lerp(2.2, -4, mf.ease('ease-in-out-cubic', (u - 0.5) / 1.2))}
+end}
+```
+
+What is blurred in front spreads over sharp things behind it, and sharp things in front keep their edges. Bright things become
+discs. Put things far apart in `z`, or little changes. It makes a frame take two to three times as long.
 
 ## What to know
 
