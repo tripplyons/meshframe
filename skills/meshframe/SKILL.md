@@ -142,6 +142,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | [`mf.music`](references/scenes.md#music) | Writes music in seven styles, with sections, layers, stabs, fills, and rests; or plays the user's song and finds its tempo |
 | `mf.hit`, `mf.last`, `mf.notes`, `mf.pulse`, `mf.level` | Tell the picture what plays right now, note by note, or how loud a song or voice is |
 | [`mf.sfx`, `s:sfx`](references/scenes.md#sounds) | 20 sounds, such as `whoosh`, `impact`, `riser`, `click`, `knock`, for what lands, clicks, and passes |
+| `chroma_key`, `matte_cleanup`, `light_wrap` | A person from a green screen in front of anything. See the [recipe](references/footage.md#green-screens) |
 | `duck`, `denoise` | Music that makes way for a voice, and a voice without noise. See [references/footage.md](references/footage.md), also for transcripts, captions, and cutting by what is said |
 
 **Output**
@@ -266,7 +267,7 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
 | [recipes.md](references/recipes.md) | Whole scenes that combine features, tested, to learn from and change |
 | [scenes.md](references/scenes.md) | Every element, option, effect chain, shader, transition, sound, and drawing call |
 | [space.md](references/space.md) | 3D: models, devices, solid letters and logos, materials, light, camera |
-| [footage.md](references/footage.md) | Cutting recordings, transcripts, captions, cleaning up speech |
+| [footage.md](references/footage.md) | Cutting recordings, transcripts, captions, cleaning up speech, green screens |
 | [batch.md](references/batch.md) | One script, many videos |
 | [paths.md](references/paths.md) | SVG import, stroke reveals, morphs, motion paths, clip by clip |
 | [lua.md](references/lua.md) | Expressions, signals, generators, synths, `mf.clip` |

@@ -1,0 +1,91 @@
+/// Keys and light from behind in whole projects: with layers that move, in groups, mattes and transitions, and on video.
+namespace mf.session
+
+priv const WRAPPED: str = r#"
+mf.project{width = 320, height = 180, fps = 10, background = 'none'}
+local function scene(o, fn) o.duration, o.color, o.camera = 1, '#000', false; mf.scene(o, fn) end
+local wrap = {type = 'light_wrap', strength = 1, radius = 16}
+local function lamp(s, x) s:rect{x = x, w = 60, h = 180, fill = '#fff', enter = 'none'} end
+local function box(s, o) o.w, o.h, o.fill, o.enter = o.w or 100, o.h or 100, '#404040', 'none'; o.effects = o.effects or {wrap}; s:rect(o) end
+-- 0: the light goes from the left to the right.
+scene({}, function(s) lamp(s, function() return -100 + 200 * (t - s.start) end) box(s, {}) end)
+-- 1 to 7: light at the left of the same box, in each of the ways a box is drawn.
+scene({}, function(s) lamp(s, -80) box(s, {matte = function(m) m:rect{w = 300, h = 60} end}) end)
+scene({}, function(s) s:group({effects = {{type = 'brightness_contrast'}}}, function(g) lamp(g, -80) box(g, {}) end) end)
+scene({}, function(s) lamp(s, -80) box(s, {scale = 0.5, w = 200, h = 200, rotation = 180}) end)
+scene({}, function(s) lamp(s, -80) box(s, {effects = {wrap, {type = 'drop_shadow', x = 0, y = 0, blur = 4}}}) end)
+scene({}, function(s) lamp(s, -80) box(s, {effects = {wrap, {type = 'threshold', level = 0.4}}}) end)
+scene({}, function(s)
+  s:draw(function(g) g:rect(-110 + g.w / 2, 0, 60, g.h, '#fff') g:effects({wrap}, function() g:rect(110, 40, 100, 100, '#404040') end) end)
+end)
+scene({}, function(s) lamp(s, -80) box(s, {blend = 'screen'}) end)
+-- 8: nothing but the black of the scene is behind it, and 9: nothing at all.
+scene({}, function(s) box(s, {}) end)
+mf.scene({duration = 1, camera = false}, function(s) box(s, {}) end)
+-- 10: while its scene fades in.
+scene({transition = {'fade', duration = 0.6, sound = false}}, function(s) lamp(s, -80) box(s, {}) end)
+"#
+
+/// The gray of a frame of 320 x 180 near the left and the right edge of the box in its middle.
+priv fn sides(img: mf.render.Image) -> (i64, i64) { (img.px[img.at(113, 90)].to_i64(), img.px[img.at(206, 90)].to_i64()) }
+
+test "light from behind follows what is below, however a clip is drawn" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let r = build_text(mut s, WRAPPED)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        let early = s.render_frame(0.1, 320, 180)
+        let late = s.render_frame(0.9, 320, 180)
+        assert "${sides(early)} ${sides(early).0 > 90 && sides(early).1 == 64}" == "${sides(early)} true"
+        assert "${sides(late)} ${sides(late).1 > 90 && sides(late).0 == 64}" == "${sides(late)} true"
+        // Any order of frames gives the same ones.
+        assert s.render_frame(0.1, 320, 180).px == early.px
+        assert same_on_gpu(mut s, 0.9, late) && same_on_gpu(mut s, 0.1, early)
+        for i in 1..8u64 {
+            let t = i.to_f64() + 0.5
+            let img = s.render_frame(t, 320, 180)
+            let at = sides(img)
+            assert "$i $at ${at.0 > at.1 + 25}" == "$i $at true"
+            assert "$i ${same_on_gpu(mut s, t, img)}" == "$i true"
+        }
+        for i in 8..10u64 {
+            let img = s.render_frame(i.to_f64() + 0.5, 320, 180)
+            for x in [110i64, 111, 113, 160, 206, 209] { assert "$i $x ${img.px[img.at(x, 90)]}" == "$i $x 64" }
+            assert same_on_gpu(mut s, i.to_f64() + 0.5, img)
+        }
+        let clear = s.render_frame(9.5, 320, 180)
+        assert clear.px[clear.at(105, 90) + 3] == 0
+        let fading = s.render_frame(10.1, 320, 180)
+        assert "${sides(fading)} ${sides(fading).0 > sides(fading).1 + 15}" == "${sides(fading)} true"
+        assert same_on_gpu(mut s, 10.1, fading)
+        assert s.evaluator.errors().is_empty()
+        s.close()
+    }
+}
+
+priv const BAD_KEYS: str = r#"
+mf.project{width = 320, height = 180, fps = 10}
+mf.scene({duration = 1, color = '#000', camera = false}, function(s) s:rect{w = 100, h = 100, fill = '#0f0', enter = 'none', effects = {EFFECT}} end)
+"#
+
+test "keys say what is wrong with their settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let bad = [
+            ("{type = 'chroma_key', color = '#808080'}", "chroma_key needs a color with a hue"),
+            ("{type = 'chroma_key', color = 'greenish'}", "greenish"),
+            ("{type = 'chroma_key', tolerence = 0.2}", "tolerance"),
+            ("{type = 'chroma_key', view = 'matte'}", "mask"),
+            ("{type = 'matte_cleanup', grow = 2}", "matte_cleanup has no parameter 'grow'"),
+            ("{type = 'light_wrap', size = 3}", "light_wrap has no parameter 'size'"),
+        ]
+        for b in bad {
+            let s = Session.new()
+            let r = build_text(mut s, BAD_KEYS.replace("EFFECT", b.0))
+            let _ = s.render_frame(0.5, 320, 180)
+            let said = r.dump()
+            for e in s.evaluator.errors() { said = "$said ${e.message}" }
+            assert "${b.0} $said ${said.contains(b.1)}" == "${b.0} $said true"
+            s.close()
+        }
+    }
+}

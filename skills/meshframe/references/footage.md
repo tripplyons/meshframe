@@ -79,3 +79,45 @@ measures that track alone and sets its static `gain` and peak `limit`
   speed turns can play it several times). Use these to cut by what people say: find
   the first and last words of the part to keep, then `clip.split` and
   `clip.trim` at those times.
+
+## Green screens
+
+Three effects, in this order, put a person in front of anything:
+
+```lua
+mf.scene({name = 'talk', duration = 6, color = '#101018', camera = false}, function(s)
+  s:image('street.jpg', {w = 1920, h = 1080, enter = 'none'})
+  s:video(mf.import('green.mp4'), {enter = 'none', effects = {
+    {type = 'chroma_key', color = '#00b140'},
+    {type = 'matte_cleanup', black = 0.05, white = 0.9, shrink = 1, feather = 1},
+    {type = 'light_wrap', strength = 0.5, radius = 20},
+  }})
+end)
+```
+
+1. **Take the color from the footage**, not from the name of the paint: render a `frame` of the clip without the key
+   and read a pixel of the screen near the person. Blue, or any other color with a hue, works too. Grays do not: go by light
+   with a [matte](scenes.md#mattes) and `matteBlend = 'mask_light'`.
+2. **Look at the mask** with `view = 'mask'` in `chroma_key`: the person should be white and the screen black. Render some
+   frames, also one with fast motion. Then set `view` back.
+   - Gray in the screen: raise `tolerance` (0.3), or raise `black` in the cleanup.
+   - Gray in the person: lower `tolerance`, or lower `white` in the cleanup.
+   - Hair and glass cut too hard: raise `softness` (0.8). At 0 every pixel stays or goes.
+   - Edges in steps of two pixels, as video keeps less color than light: raise `smooth` (2 px). At 0 it is off.
+3. `spill` (1) takes the light of the screen off skin, hair and gray cloth. Whites, grays and other hues stay as they are.
+   Lower it when something that should be a little green turns gray.
+4. `matte_cleanup` works on the alpha of anything, not only of keys. `shrink` takes pixels off the edge (below 0 it adds them),
+   `feather` softens it, `specks` and `holes` remove dots and fill gaps up to that many pixels wide. It has a `view = 'mask'`
+   too. Shrink by 1 or 2 when a dark or colored line is left around the person; more eats hair.
+5. `light_wrap` goes last. It takes its light from what is below the clip and moves with it. Keep `strength` low: it should be missed when
+   it is off, and not seen when it is on.
+
+What is clear and colored at once, such as a pink veil, looks the same as something solid and gray to a key, so it comes out solid.
+Crop stands and the edges of the screen off with `crop` or a matte, and keep green clothes away from it.
+
+For a clip on the timeline:
+
+```sh
+meshframe-cli effect.add 7 chroma_key        # says the number of the effect, here 8
+meshframe-cli prop.set 8 view mask
+```

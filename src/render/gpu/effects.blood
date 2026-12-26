@@ -71,6 +71,9 @@ fn needed(steps: Vec<EffectStep>, shown: Reach) -> Vec<Reach> {
             .Bloom(b) => now = now.with(blur_needs(now, b.blur))
             .Shadow(d) => now = now.with(blur_needs(now, d.blur).moved(0.0 - d.dx.to_f32(), 0.0 - d.dy.to_f32()))
             .Warp(w) => now = w.needs(now) ?? ALL
+            .Key(k) => now = now.grown(k.reach.ceil(), k.reach.ceil())
+            .Cleanup(c) => now = now.grown(c.reach().to_f32(), c.reach().to_f32())
+            .Wrap(w) => now = now.with(blur_needs(now, w.blur))
             .Shader(_) => now = ALL
             .Merge(_) => under.push(now)
             .Branch { start } => {
@@ -127,6 +130,9 @@ pub fn Gpu.apply_effects(mut g: Gpu, s: Surface, steps: Vec<EffectStep>, maps: V
                 // Without its map, an effect changes nothing.
                 if w.map is .Some(k) { if k < maps.len() { at = g.warp(at, w, maps[k], need[i]) } } else { at = g.warp(at, w, at, need[i]) }
             }
+            .Key(k) => { at = g.key(at, k, need[i]) }
+            .Cleanup(c) => { at = g.cleanup(at, c) }
+            .Wrap(w) => if w.below < maps.len() { g.wrap(at, w, maps[w.below]) }
             .Shader(d) => { at = g.shade(at, d, maps, need[i]) }
             .Branch { start } => {
                 left.push(at)
@@ -325,4 +331,121 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> 
     }
     g.retire(s)
     out.inked(ink)
+}
+
+priv fn Gpu.key(mut g: Gpu, s: Surface, k: Key, need: Reach) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch(s.w, s.h) else { return s }
+    let ink = s.ink.meet(need)
+    let b = g.clear_around(out, ink)
+    let p: Vec<u32> = [
+        word(s.w), word(s.h), corner(b), if k.mask { 1 } else { 0 }, bits(k.color[0]), bits(k.color[1]), bits(k.color[2]), bits(k.light), bits(k.one[0]), bits(k.one[1]), bits(k.one[2]), 0
+        bits(k.two[0]), bits(k.two[1]), bits(k.two[2]), bits(k.spill), bits(k.rest[0]), bits(k.rest[1]), bits(k.rest[2]), 0, bits(k.gone), bits(k.stays), bits(k.reach), bits(SAME_LIGHT),
+    ]
+    g.run(KEY, [s, out], [p], (b.x1 - b.x0, b.y1 - b.y0), .None)
+    g.retire(s)
+    out.inked(ink)
+}
+
+/// Copies a part of a surface that `cut_out` made back to where it was.
+priv fn Gpu.put_back(mut g: Gpu, s: Surface, part: Surface, b: Bounds) needs { mf.native.Metal } {
+    g.run(COPY, [part, s], [[word(s.w), corner(b), word(part.w), word(part.h)], [word(0 - b.x0), word(0 - b.y0)]], (part.w, part.h), .None)
+}
+
+/// One pass of `matte_image`, from up to two surfaces to a new one.
+priv fn Gpu.matte_pass(mut g: Gpu, kind: u32, a: Surface, b: Surface, size: f32, flags: u32, weights: Vec<u32> = [0]) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch(a.w, a.h) else { return a }
+    g.run(MATTE, [a, b, out], [[word(a.w), word(a.h), kind, flags, bits(size), 0, 0, 0], weights.clone()], (a.w, a.h), .None)
+    out
+}
+
+/// The same steps as on the CPU. Between them, every channel of a surface holds the alpha.
+priv fn Gpu.cleanup(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { mf.native.Metal } {
+    if c.hold is .Some(b) {
+        let made = g.clean_whole(g.cut_out(s, b), c)
+        g.put_back(s, made, b)
+        g.retire(made)
+        return if c.mask { s.inked(s.ink.with(b.reach())) } else { s }
+    }
+    let made = g.clean_whole(s, c)
+    if c.mask { return made }
+    let far = c.growth().to_f32()
+    made.inked(s.ink.grown(far, far))
+}
+
+priv fn Gpu.clean_whole(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { mf.native.Metal } {
+    let a = g.matte_pass(0, s, s, c.black, 0, [bits(c.white)])
+    for turn in 0..2u32 {
+        let r = if turn == 0 { c.specks } else { c.holes }
+        if r == 0 { continue }
+        let near = g.extreme(a, r, turn == 1)
+        let kept = g.extreme(near, 3 * r, turn == 0)
+        let next = g.matte_pass(2, a, kept, 0.0, turn)
+        for old in [a, near, kept] { g.retire(old) }
+        a = next
+    }
+    if c.shrink != 0.0 {
+        let up = c.shrink < 0.0
+        let most = g.extreme(a, c.shrink.abs().ceil().to_i64(), up)
+        let next = g.matte_pass(3, a, most, c.shrink.abs(), if up { 1 } else { 0 })
+        g.retire(a)
+        g.retire(most)
+        a = next
+    }
+    if c.feather > 0.0 {
+        let weights: Vec<u32> = [bits(v) for v in feather_weights(c.feather)]
+        for along in [2u32, 0] {
+            let next = g.matte_pass(4, a, a, feather_reach(c.feather).to_f32(), along, weights)
+            g.retire(a)
+            a = next
+        }
+    }
+    if c.mask {
+        let shown = g.matte_pass(5, a, a, 0.0, 0)
+        g.retire(a)
+        g.retire(s)
+        return shown
+    }
+    let .Some(near) = g.scratch(s.w, s.h) else { return s }
+    let .Some(donor) = g.scratch(s.w, s.h) else { return s }
+    g.run(BLUR, [s, near], [[word(s.w), word(s.h), word(c.donor()), 1]], (s.w, s.h), .None)
+    let solid = g.matte_pass(6, near, near, 0.0, 0)
+    g.run(BLUR, [solid, donor], [[word(s.w), word(s.h), word(c.donor()), 0]], (s.w, s.h), .None)
+    g.retire(solid)
+    // The blur is done with it.
+    let out = near
+    g.run(MATTE_APPLY, [s, a, donor, out], [[word(s.w), word(s.h), 0, 0]], (s.w, s.h), .None)
+    for old in [s, a, donor] { g.retire(old) }
+    out
+}
+
+/// The highest or lowest value in a square around each pixel.
+priv fn Gpu.extreme(mut g: Gpu, s: Surface, r: i64, up: bool) -> Surface needs { mf.native.Metal } {
+    let flag: u32 = if up { 1 } else { 0 }
+    let half = g.matte_pass(1, s, s, r.to_f32(), flag | 2)
+    let all = g.matte_pass(1, half, half, r.to_f32(), flag)
+    g.retire(half)
+    all
+}
+
+priv fn Gpu.wrap(mut g: Gpu, s: Surface, w: Wrap, map: Surface) needs { mf.native.Metal } {
+    if map.w != s.w || map.h != s.h { return }
+    if w.hold is .Some(b) {
+        let part = g.cut_out(s, b)
+        let below = g.cut_out(map, b)
+        g.wrap_whole(part, w, below)
+        g.put_back(s, part, b)
+        g.retire(part)
+        g.retire(below)
+        return
+    }
+    g.wrap_whole(s, w, map)
+}
+
+priv fn Gpu.wrap_whole(mut g: Gpu, s: Surface, w: Wrap, map: Surface) needs { mf.native.Metal } {
+    let .Some(light) = g.scratch(s.w, s.h) else { return }
+    let p: Vec<u32> = [word(s.w), word(s.h), bits(w.strength), 0]
+    g.run(WRAP_LIGHT, [s, map, light], [p.clone()], (s.w, s.h), .None)
+    light = g.blur_whole(light, w.blur)
+    g.run(WRAP_ADD, [s, light], [p], (s.w, s.h), .None)
+    g.retire(light)
 }

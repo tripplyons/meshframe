@@ -108,6 +108,12 @@ priv struct Moment {
     around: Spot
 }
 
+/// What some clips will lie on, while each is drawn on a canvas of its own.
+priv struct Below {
+    clips: [u64; 2]
+    canvas: Canvas
+}
+
 pub struct FrameRenderer {
     /// Most recent first.
     layers: Vec<CachedLayer>
@@ -121,6 +127,8 @@ pub struct FrameRenderer {
     mattes: Vec<u64>
     /// Those of trails that are being drawn, innermost last.
     moments: Vec<Moment>
+    /// For effects that read what is below, innermost last.
+    below: Vec<Below>
     /// Clips that stay where they were at some time, whatever the time is now.
     held: Vec<(u64, Pose)>
     background: mf.core.Color
@@ -130,7 +138,7 @@ pub struct FrameRenderer {
 }
 
 pub fn FrameRenderer.new() -> FrameRenderer {
-    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], moments: [], held: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new(), watch: TextWatch {} }
+    FrameRenderer { layers: [], fill_pending: false, stage: .None, space: .None, mattes: [], moments: [], below: [], held: [], background: mf.core.Color {}, gpu: mf.render.Gpu.new(), watch: TextWatch {} }
 }
 
 /// Forgets every kept layer.
@@ -162,10 +170,11 @@ priv fn stage_of(e: Evaluator, clip: u64) -> Option<u64> {
     .None
 }
 
-/// Whether a group or adjustment has an effect that only the CPU runs.
+/// Whether a group or adjustment has an effect that only the CPU runs, or a clip one that also reads what is below it,
+/// which is then on the GPU.
 priv fn needs_cpu(e: Evaluator) -> bool {
     for c in e.project.clips {
-        if !(c.kind is .Group) && !(c.kind is .Adjustment) { continue }
+        if !(c.kind is .Group) && !(c.kind is .Adjustment) && !wraps(c) { continue }
         for fx in c.video_effects { if fx.enabled && fx.kind == "threshold" { return true } }
     }
     false
@@ -317,8 +326,10 @@ fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut cache: 
             let b = e.project.transitions[i].clip_b
             let from = r.canvas(w, h, on_gpu)
             let to = r.canvas(w, h, on_gpu)
+            let lifted = r.lift(e, mut canvas, [a, b])
             r.draw_clip(mut e, mut cache, mut from, a, t, unit, false)
             r.draw_clip(mut e, mut cache, mut to, b, t, unit, false)
+            if lifted { r.put_back(mut canvas) }
             r.watch_forget(mark)
             let mix = mf.render.transition_step(kind, e.transition_mix(tid), e.effect_params(tid, kind, .Transition), w, h)
             let blend = mf.render.parse_blend(e.text(b, "blend"))
@@ -345,6 +356,20 @@ fn FrameRenderer.draw_tracks(mut r: FrameRenderer, mut e: Evaluator, mut cache: 
     }
     r.watch_end(canvas, first)
 }
+
+/// Sets aside what is drawn so far for clips with an effect that reads it, while they are drawn on another canvas.
+/// Returns false, doing nothing, when none does or it is set aside already.
+fn FrameRenderer.lift(mut r: FrameRenderer, e: Evaluator, mut canvas: Canvas, clips: [u64; 2]) -> bool {
+    let reads = false
+    for id in clips { if e.project.clip_index(id) is .Some(i) { reads = reads || wraps(e.project.clips[i]) } }
+    if !reads { return false }
+    for b in r.below { if b.clips[0] == clips[0] || b.clips[1] == clips[0] { return false } }
+    r.finish_background(mut canvas.image)
+    r.below.push(Below { clips, canvas: std.mem.replace(mut canvas, Canvas.none()) })
+    true
+}
+
+fn FrameRenderer.put_back(mut r: FrameRenderer, mut canvas: Canvas) { if move (try r.below.pop()).ok() is .Some(b) { canvas = b.canvas } }
 
 fn FrameRenderer.finish_background(mut r: FrameRenderer, mut canvas: mf.render.Image) {
     if r.fill_pending { mf.render.fill(mut canvas, r.background) }

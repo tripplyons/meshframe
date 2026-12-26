@@ -1,0 +1,444 @@
+/// Chroma keys, cleaning up what they leave of the alpha, and light from behind that wraps around an edge.
+///
+/// How the three go together, the use of color near by for a pixel that gains alpha, and light that comes only from what
+/// the picture leaves free are from Bloodshot (chroma_key.blood, matte_cleanup.blood and light_wrap.blood with their shaders).
+///
+/// The pixel loops use `@overflow(wrap)`: slice indexes are still checked, and leaving out the
+/// overflow checks lets the compiler vectorize.
+namespace mf.render
+
+/// Takes a color out of a picture. A pixel holds as much of the screen as can be taken off before its hue is no longer that of
+/// the screen: for green, before red or blue is as high as green. So a pixel that is half screen is half clear, and
+/// grays, and hues past the nearest others (from yellow to cyan, for green), hold nothing of it.
+@derive(Copy)
+pub struct Key {
+    color: [f32; 3]
+    /// Two differences between channels, each 1 for the screen itself and 0 for a gray. The lower one is the share.
+    one: [f32; 3]
+    two: [f32; 3]
+    /// How far a color is from the middle of the hues that are not the screen's, 1 for the screen.
+    rest: [f32; 3]
+    light: f32
+    /// The shares of the screen at which a pixel is gone, and up to which all of it stays.
+    gone: f32
+    stays: f32
+    spill: f32
+    /// How far around a pixel its hue is looked for, in pixels.
+    reach: f32
+    /// Shows the matte as gray.
+    mask: bool
+}
+
+/// The least difference between the channels of a color that has a hue to look for.
+priv const LEAST_HUE: f32 = 0.1
+
+/// Whether a color can be keyed. Grays have no hue.
+pub fn has_hue(c: mf.core.Color) -> bool { std.f32.max(c.r, std.f32.max(c.g, c.b)) - std.f32.min(c.r, std.f32.min(c.g, c.b)) >= LEAST_HUE }
+
+priv fn read_key(p: mf.core.Params, unit: f64) -> Option<Key> {
+    let c = p.color("color", mf.core.Color { r: 0.0, g: 177.0 / 255.0, b: 64.0 / 255.0 })
+    if !has_hue(c) { return .None }
+    let v: [f32; 3] = [c.r, c.g, c.b]
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 1..3u64 {
+        if v[i] > v[hi] { hi = i }
+        if v[i] <= v[lo] { lo = i }
+    }
+    let mid = 3 - hi - lo
+    let one: [f32; 3] = [0.0, 0.0, 0.0]
+    let two: [f32; 3] = [0.0, 0.0, 0.0]
+    one[hi] = 1.0 / (v[hi] - v[lo])
+    one[lo] = 0.0 - one[hi]
+    // One channel stands out from two, as in green, or two from one, as in magenta.
+    let from = if v[hi] - v[mid] >= v[mid] - v[lo] { hi } else { mid }
+    let to = if from == hi { mid } else { lo }
+    two[from] = 1.0 / (v[from] - v[to])
+    two[to] = 0.0 - two[from]
+    // The channel that differs from the two others.
+    let odd = if from == hi { hi } else { lo }
+    let off = v[odd] - (v[0] + v[1] + v[2] - v[odd]) / 2.0
+    let rest: [f32; 3] = [-0.5 / off, -0.5 / off, -0.5 / off]
+    rest[odd] = 1.0 / off
+    let gone = 1.0 - mf.core.clamp(p.num("tolerance", 0.3), 0.0, 0.98).to_f32()
+    .Some(Key {
+        color: v, one, two, rest, light: luma(c.r, c.g, c.b)
+        gone, stays: gone * (1.0 - mf.core.clamp(p.num("softness", 0.8), 0.0, 1.0).to_f32())
+        spill: mf.core.clamp(p.num("spill", 1.0), 0.0, 1.0).to_f32(), reach: mf.core.clamp(p.num("smooth", 2.0) * unit, 0.0, 8.0).to_f32(), mask: p.text("view") == "mask"
+    })
+}
+
+/// How much two pixels' light may differ before the hue of one says little about the other.
+priv const SAME_LIGHT: f32 = 0.08
+
+/// Of each pixel, premultiplied: both differences, its light, and its alpha.
+@overflow(wrap)
+priv fn hue_rows(src: [u8], mut out: [f32], first: u64, k: Key) {
+    let i: u64 = 0
+    while i + 3 < out.len() {
+        let r = src[first + i].to_f32() / 255.0
+        let g = src[first + i + 1].to_f32() / 255.0
+        let b = src[first + i + 2].to_f32() / 255.0
+        out[i] = r * k.one[0] + g * k.one[1] + b * k.one[2]
+        out[i + 1] = r * k.two[0] + g * k.two[1] + b * k.two[2]
+        out[i + 2] = luma(r, g, b)
+        out[i + 3] = src[first + i + 3].to_f32() / 255.0
+        i += 4
+    }
+}
+
+priv fn key_image(mut img: Image, k: Key) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let w = img.w
+    let h = img.h
+    let chunk = row_chunk(w, h)
+    let chunk_rows = chunk.to_i64() / (w * 4)
+    let hues: Vec<f32> = Vec.filled(img.px.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut hues, chunk, { ci, mut rows => hue_rows(img.px, mut rows, ci * chunk, k) })
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows => key_rows(mut rows, ci.to_i64() * chunk_rows, w, h, hues, k) })
+}
+
+/// Video keeps color at half the size of its light, so an edge has the hue of both sides in blocks of 2 x 2 pixels. The
+/// hue that says how much stays is therefore a mean of those near by that are about as light.
+@overflow(wrap)
+priv fn key_rows(mut p: [u8], y_first: i64, w: i64, h: i64, hues: [f32], k: Key) {
+    let n = k.reach.to_i64()
+    let size = (k.reach + 1.0) * (k.reach + 1.0)
+    let i: u64 = 0
+    for row in 0..p.len().to_i64() / (w * 4) {
+        let y = y_first + row
+        for x in 0..w {
+            let at = i
+            i += 4
+            if p[at + 3] == 0 { continue }
+            let me = ((y * w + x) * 4).to_u64()
+            let a = hues[me + 3]
+            let light = hues[me + 2] / a
+            let one: f32 = 0.0
+            let two: f32 = 0.0
+            let sum: f32 = 0.0
+            let most: f32 = 0.0
+            for dy in std.num.max(0 - n, 0 - y)..std.num.min(n, h - 1 - y) + 1 {
+                for dx in std.num.max(0 - n, 0 - x)..std.num.min(n, w - 1 - x) + 1 {
+                    let far = (dx * dx + dy * dy).to_f32() / size
+                    if far >= 1.0 { continue }
+                    let q = (((y + dy) * w + x + dx) * 4).to_u64()
+                    let off = (hues[q + 2] - light * hues[q + 3]) / SAME_LIGHT
+                    let like = 1.0 / (1.0 + off * off)
+                    let weight = (1.0 - far) * (1.0 - far) * like * like
+                    one += hues[q] * weight
+                    two += hues[q + 1] * weight
+                    sum += hues[q + 3] * weight
+                    let share = std.f32.min(hues[q], hues[q + 1])
+                    if share > most * hues[q + 3] { most = share / hues[q + 3] }
+                }
+            }
+            let near = std.f32.min(one, two) / sum
+            let keep = if k.gone - k.stays < 0.0001 { if near < k.gone { 1.0f32 } else { 0.0 } } else { unit32((k.gone - near) / (k.gone - k.stays)) }
+            if k.mask {
+                for c in 0..3u64 { p[at + c] = to_byte(keep * a * 255.0) }
+                continue
+            }
+            // What the screen shows through is taken off, and what it only shines on loses the hue and stays as light.
+            let own = unit32(std.f32.min(hues[me], hues[me + 1]) / a)
+            let through = std.f32.min(own, 1.0 - keep)
+            let shine = own - through
+            let clean: [f32; 3] = [0.0, 0.0, 0.0]
+            for c in 0..3u64 { clean[c] = (p[at + c].to_f32() / 255.0 / a - through * k.color[c] - shine * (k.color[c] - k.light)) / std.f32.max(1.0 - through, 0.004) }
+            // Brown hair would still look green where the screen is near, as nothing says how red it was. Its hue
+            // goes on to the middle of the others. A pixel lighter than the screen, such as yellow, shows its hue well enough.
+            let dark = unit32(2.0 - 2.0 * light / k.light)
+            let more = std.f32.max(0.0, clean[0] * k.rest[0] + clean[1] * k.rest[1] + clean[2] * k.rest[2]) * unit32(std.f32.max(near * 3.0, most * 1.5 * dark))
+            for c in 0..3u64 {
+                let v = p[at + c].to_f32() / 255.0 / a
+                p[at + c] = to_byte((v + (unit32(clean[c] - more * (k.color[c] - k.light)) - v) * k.spill) * keep * a * 255.0)
+            }
+            p[at + 3] = to_byte(keep * a * 255.0)
+        }
+    }
+}
+
+/// Changes to a picture's alpha. Its colors stay, and where alpha grows they come from near by.
+@derive(Copy)
+pub struct Cleanup {
+    black: f32
+    white: f32
+    /// Pixels to take off the edge, or to add when it is below 0.
+    shrink: f32
+    feather: f32
+    /// Half the width of specks and holes that go.
+    specks: i64
+    holes: i64
+    mask: bool
+    hold: Option<Bounds>
+}
+
+priv fn half_size(p: mf.core.Params, name: str, unit: f64) -> i64 { (mf.core.clamp(p.num(name, 0.0), 0.0, 40.0) * unit / 2.0).ceil().to_i64() }
+
+priv fn read_cleanup(p: mf.core.Params, unit: f64, hold: Option<Bounds>) -> Option<Cleanup> {
+    let c = Cleanup {
+        black: mf.core.clamp(p.num("black", 0.0), 0.0, 1.0).to_f32(), white: mf.core.clamp(p.num("white", 1.0), 0.0, 1.0).to_f32()
+        shrink: (mf.core.clamp(p.num("shrink", 0.0), -20.0, 20.0) * unit).to_f32(), feather: (mf.core.clamp(p.num("feather", 0.0), 0.0, 50.0) * unit).to_f32()
+        specks: half_size(p, "specks", unit), holes: half_size(p, "holes", unit), mask: p.text("view") == "mask", hold
+    }
+    if c.black == 0.0 && c.white == 1.0 && c.shrink == 0.0 && c.feather == 0.0 && c.specks == 0 && c.holes == 0 && !c.mask { return .None }
+    .Some(c)
+}
+
+/// How far a feather looks: three times its sigma.
+fn feather_reach(feather: f32) -> i64 { (feather * 1.5).ceil().to_i64() }
+
+/// How far alpha can grow.
+fn Cleanup.growth(c: Cleanup) -> i64 { (if c.shrink < 0.0 { (0.0 - c.shrink).ceil().to_i64() } else { 0 }) + feather_reach(c.feather) }
+
+/// How far it looks.
+fn Cleanup.reach(c: Cleanup) -> i64 { c.shrink.abs().ceil().to_i64() + feather_reach(c.feather) + 4 * (c.specks + c.holes) + c.donor() }
+
+/// How far around a pixel its new color comes from.
+fn Cleanup.donor(c: Cleanup) -> i64 { (c.growth() + c.holes) * 3 / 2 + 2 }
+
+/// The weights of a feather from the middle out. They add up to 1 over both sides.
+fn feather_weights(feather: f32) -> Vec<f32> {
+    let sigma = std.f32.max(feather / 2.0, 0.001)
+    let out: Vec<f32> = []
+    let sum: f32 = 0.0
+    for i in 0..feather_reach(feather) + 1 {
+        let v = (0.0 - (i * i).to_f32() / (2.0 * sigma * sigma)).exp()
+        out.push(v)
+        sum += if i == 0 { v } else { 2.0 * v }
+    }
+    for i in 0..out.len() { out[i] /= sum }
+    out
+}
+
+/// How much of a pixel at a distance counts in growing by `r`.
+@inline
+priv fn disc_weight(r: f32, dx: i64, dy: i64) -> f32 { unit32(r + 1.0 - (dx * dx + dy * dy).to_f32().sqrt()) }
+
+/// One channel of a picture.
+priv struct Plane {
+    w: i64
+    h: i64
+    v: Vec<u8>
+}
+
+/// A clear plane of the same size.
+priv fn Plane.blank(p: Plane) -> Plane { Plane { w: p.w, h: p.h, v: Vec.zeroed_u8(p.v.len()) } }
+
+/// The rows that a task takes at a time.
+priv fn Plane.rows(p: Plane) -> i64 { std.num.max(8, p.h / 48 + 1) }
+
+@inline
+priv fn higher(a: u8, b: u8, up: bool) -> u8 { if (a > b) == up { a } else { b } }
+
+/// The highest or lowest of the values up to `r` pixels away along rows or columns. Past the edges is nothing.
+@overflow(wrap)
+priv fn extreme_line(s: Plane, mut out: [u8], first: i64, r: i64, up: bool, along: bool) {
+    let w = s.w
+    for row in 0..out.len().to_i64() / w {
+        let y = first + row
+        let d = (row * w).to_u64()
+        let me = (y * w).to_u64()
+        for x in 0..w.to_u64() { out[d + x] = s.v[me + x] }
+        for k in 0 - r..r + 1 {
+            if along {
+                let lo = std.num.max(0, 0 - k)
+                for x in lo..std.num.max(lo, std.num.min(w, w - k)) { out[d + x.to_u64()] = higher(out[d + x.to_u64()], s.v[(y * w + x + k).to_u64()], up) }
+            } else if y + k >= 0 && y + k < s.h {
+                let from = ((y + k) * w).to_u64()
+                for x in 0..w.to_u64() { out[d + x] = higher(out[d + x], s.v[from + x], up) }
+            }
+        }
+    }
+}
+
+priv fn extreme(s: Plane, r: i64, up: bool) -> Plane needs { std.tasks.Tasks } {
+    let half = s.blank()
+    std.tasks.par_for_chunks_mut(mut half.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_line(s, mut out, ci.to_i64() * s.rows(), r, up, true) })
+    let all = s.blank()
+    std.tasks.par_for_chunks_mut(mut all.v, (half.rows() * half.w).to_u64(), { ci, mut out => extreme_line(half, mut out, ci.to_i64() * half.rows(), r, up, false) })
+    all
+}
+
+/// Grows or shrinks by `r` pixels, round at the corners. `most` has what a square of that size around each pixel holds.
+@overflow(wrap)
+priv fn disc_rows(s: Plane, most: Plane, mut out: [u8], first: i64, r: f32, up: bool) {
+    let n = r.ceil().to_i64()
+    for i in 0..out.len() {
+        let me = (first * s.w).to_u64() + i
+        out[i] = s.v[me]
+        if most.v[me] == s.v[me] { continue }
+        let x = me.to_i64() % s.w
+        let y = me.to_i64() / s.w
+        let best: f32 = 0.0
+        for dy in std.num.max(0 - n, 0 - y)..std.num.min(n, s.h - 1 - y) + 1 {
+            for dx in std.num.max(0 - n, 0 - x)..std.num.min(n, s.w - 1 - x) + 1 {
+                let v = s.v[((y + dy) * s.w + x + dx).to_u64()].to_f32()
+                best = std.f32.max(best, (if up { v } else { 255.0 - v }) * disc_weight(r, dx, dy))
+            }
+        }
+        out[i] = to_byte(if up { best } else { 255.0 - best })
+    }
+}
+
+@overflow(wrap)
+priv fn feather_rows(s: Plane, mut out: [u8], first: i64, weights: Vec<f32>, along: bool) {
+    let n = weights.len().to_i64() - 1
+    for i in 0..out.len() {
+        let me = (first * s.w).to_u64() + i
+        let x = me.to_i64() % s.w
+        let y = me.to_i64() / s.w
+        let sum: f32 = 0.0
+        for k in 0 - n..n + 1 {
+            let at = if along { y * s.w + clamp_i(x + k, 0, s.w - 1) } else { clamp_i(y + k, 0, s.h - 1) * s.w + x }
+            sum += s.v[at.to_u64()].to_f32() * weights[(if k < 0 { 0 - k } else { k }).to_u64()]
+        }
+        out[i] = to_byte(sum)
+    }
+}
+
+/// The alpha after the cleanup.
+@overflow(wrap)
+priv fn cleaned(img: Image, c: Cleanup) -> Plane needs { std.tasks.Tasks } {
+    let a = Plane { w: img.w, h: img.h, v: Vec.zeroed_u8(img.px.len() / 4) }
+    let span = c.white - c.black
+    for i in 0..a.v.len() {
+        let v = img.px[i * 4 + 3].to_f32() / 255.0
+        a.v[i] = to_byte((if span < 0.004 { if v > c.black { 1.0f32 } else { 0.0 } } else { unit32((v - c.black) / span) }) * 255.0)
+    }
+    // What is left of a speck after shrinking is nothing, so growing far again does not reach it. That only says
+    // what stays: the shape itself keeps its edge.
+    for turn in 0..2u64 {
+        let r = if turn == 0 { c.specks } else { c.holes }
+        if r == 0 { continue }
+        let kept = extreme(extreme(a, r, turn == 1), 3 * r, turn == 0)
+        for i in 0..a.v.len() { a.v[i] = higher(a.v[i], kept.v[i], turn == 1) }
+    }
+    if c.shrink != 0.0 {
+        let up = c.shrink < 0.0
+        let r = c.shrink.abs()
+        let most = extreme(a, r.ceil().to_i64(), up)
+        let out = a.blank()
+        std.tasks.par_for_chunks_mut(mut out.v, (a.rows() * a.w).to_u64(), { ci, mut rows => disc_rows(a, most, mut rows, ci.to_i64() * a.rows(), r, up) })
+        a = out
+    }
+    if c.feather > 0.0 {
+        let weights = feather_weights(c.feather)
+        for along in [true, false] {
+            let out = a.blank()
+            std.tasks.par_for_chunks_mut(mut out.v, (a.rows() * a.w).to_u64(), { ci, mut rows => feather_rows(a, mut rows, ci.to_i64() * a.rows(), weights, along) })
+            a = out
+        }
+    }
+    a
+}
+
+/// Copies a part of an image that `cut_out` made back to where it was.
+priv fn put_back(mut img: Image, part: Image, b: Bounds) {
+    for y in 0..part.h { img.px.copy_from_slice(img.at(b.x0, b.y0 + y), part.px, part.at(0, y), (part.w * 4).to_u64()) }
+}
+
+priv fn clean_image(mut img: Image, c: Cleanup) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    if c.hold is .Some(b) {
+        let part = cut_out(img, b)
+        clean_whole(mut part, c)
+        put_back(mut img, part, b)
+    } else {
+        clean_whole(mut img, c)
+    }
+}
+
+/// Makes every pixel with a color opaque, so that rounding does not change the color of faint ones as they spread on.
+@overflow(wrap)
+priv fn make_solid(mut img: Image) {
+    let i: u64 = 0
+    while i + 3 < img.px.len() {
+        let a = img.px[i + 3]
+        if a > 0 && a < 255 {
+            for c in 0..3u64 { img.px[i + c] = to_byte(img.px[i + c].to_f32() * 255.0 / a.to_f32()) }
+            img.px[i + 3] = 255
+        }
+        i += 4
+    }
+}
+
+@overflow(wrap)
+priv fn clean_whole(mut img: Image, c: Cleanup) needs { std.tasks.Tasks } {
+    let a = cleaned(img, c)
+    if c.mask {
+        for i in 0..a.v.len() {
+            for k in 0..3u64 { img.px[i * 4 + k] = a.v[i] }
+            img.px[i * 4 + 3] = 255
+        }
+        return
+    }
+    let near = Image.new(img.w, img.h)
+    let donor = Image.new(img.w, img.h)
+    blur_rows(img, mut near, c.donor())
+    make_solid(mut near)
+    blur_cols(near, mut donor, c.donor())
+    for i in 0..a.v.len() {
+        let at = i * 4
+        let was = img.px[at + 3].to_f32()
+        let now = a.v[i].to_f32()
+        if now == was { continue }
+        if now < was {
+            for k in 0..3u64 { img.px[at + k] = to_byte(img.px[at + k].to_f32() * now / was) }
+        } else {
+            // Nothing near by has a color to give.
+            if donor.px[at + 3] == 0 { continue }
+            for k in 0..3u64 { img.px[at + k] = to_byte(std.f32.min(now, img.px[at + k].to_f32() + (now - was) * donor.px[at + k].to_f32() / donor.px[at + 3].to_f32())) }
+        }
+        img.px[at + 3] = a.v[i]
+    }
+}
+
+/// Light of what is below that spills over the edges.
+@derive(Copy)
+pub struct Wrap {
+    blur: i64
+    strength: f32
+    /// The place among the maps of what is below.
+    below: u64
+    hold: Option<Bounds>
+}
+
+/// Whether a chain reads what is below, which is then the first of its maps.
+fn reads_below(steps: Vec<EffectStep>) -> bool {
+    for step in steps { if step is .Wrap(_) { return true } }
+    false
+}
+
+priv fn wrap_image(mut img: Image, w: Wrap, map: Image) needs { std.tasks.Tasks } {
+    if img.is_empty() || map.w != img.w || map.h != img.h { return }
+    if w.hold is .Some(b) {
+        let part = cut_out(img, b)
+        wrap_whole(mut part, w, cut_out(map, b))
+        put_back(mut img, part, b)
+    } else {
+        wrap_whole(mut img, w, map.clone())
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_whole(mut img: Image, w: Wrap, move light: Image) needs { std.tasks.Tasks } {
+    // The light that the picture leaves free, spread out: in the middle of a straight edge is half of it.
+    let i: u64 = 0
+    while i + 3 < light.px.len() {
+        let free = 1.0 - img.px[i + 3].to_f32() / 255.0
+        for c in 0..4u64 { light.px[i + c] = to_byte(light.px[i + c].to_f32() * free) }
+        i += 4
+    }
+    blur(mut light, w.blur)
+    i = 0
+    while i + 3 < img.px.len() {
+        let a = img.px[i + 3].to_f32()
+        for c in 0..3u64 {
+            let v = img.px[i + c].to_f32()
+            // Light that was added may be brighter than its alpha, and stays.
+            img.px[i + c] = to_byte(v + std.f32.max(0.0, a - v) * light.px[i + c].to_f32() / 255.0 * w.strength)
+        }
+        i += 4
+    }
+}
