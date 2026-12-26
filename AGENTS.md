@@ -43,5 +43,5 @@ scripts/test.sh                 # all, before you commit or hand over work
 
   ```sh
   tree=/full/path/of/worktree
-  grep -lE "\"physical_path\":\"$tree(/\.test)?\"" ~/.cache/blood/v1/ws/*/origin | xargs -n1 dirname | xargs rm -rf
+  grep -lE "\"physical_path\":\"$tree(/\.test|/\.standalone/package)?\"" ~/.cache/blood/v1/ws/*/origin | xargs -n1 dirname | xargs rm -rf
   ```
