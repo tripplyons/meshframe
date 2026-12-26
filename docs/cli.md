@@ -8,6 +8,7 @@ saved after each change:
 meshframe-cli help                           # every command; needs no project
 meshframe-cli help clip.add                  # its arguments (--json for JSON)
 meshframe-cli schema                         # clip props, effects, eases, Lua API (--json for JSON)
+meshframe-cli schema search='torn paper'      # the few names that fit what you want
 meshframe-cli fonts                          # typefaces and weights
 export MESHFRAME_PROJECT=demo.mfproj
 meshframe-cli clip.add text V2 0 4 title 'props={"text":"Hello"}'
@@ -16,6 +17,9 @@ meshframe-cli prop.expr title y "sin(t * 2) * 20"
 meshframe-cli sheet frames.png count=12          # contact sheet
 meshframe-cli sheet cuts.png mode=cuts           # five frames around every cut
 meshframe-cli frame close.png 3 clip=title       # the part around one clip, enlarged
+meshframe-cli clip.motion title                  # its fastest moment, and if it jumps
+meshframe-cli compare before.png 3 diff.png      # what a change did to the frame at 3 s
+meshframe-cli frames video.mp4 look.png time=3   # what a finished file holds around 3 s
 meshframe-cli clip.remove title ripple=true       # pull later clips left
 ```
 

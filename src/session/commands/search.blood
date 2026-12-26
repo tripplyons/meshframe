@@ -1,0 +1,210 @@
+/// `schema search=`: finds commands, effects, elements and Lua calls by what they are for.
+namespace mf.session
+
+/// What a search can find. The lines come from the tables that the program itself works with, and from the guide,
+/// whose tests fail when something has no line.
+priv struct Findable {
+    kind: str
+    name: str
+    signature: str
+    summary: str
+    more: str
+    /// Words of less weight: options and what they do.
+    details: str
+}
+
+/// How much a word counts in the name, in what it is for, in how it is written, and in the options.
+priv const WEIGHTS: [f64; 4] = [5.0, 3.0, 1.0, 0.8]
+priv const MOST_FOUND: u64 = 8
+
+/// Words that people use for each other. A `|` parts the groups.
+priv const ALIKE: str = "blur blurry fuzzy defocus unfocused soften | wobble wobbly wiggle jitter shake tremble sway | letter character word text type font headline typography | picture image photo photograph screenshot logo still | video footage movie recording film | sound audio noise music song | loud loudness volume gain louder | silence silent quiet mute | speech voice speaker talk talking spoken | color colour hue tint grade grading | gray grey saturation desaturate monochrome | slow fast speed velocity quick retime | cut split trim shorten | delete remove erase | duplicate copy repeat clone echo | glow neon bloom shine | phone mobile cellphone smartphone iphone | laptop computer macbook | chart graph plot data | mask matte cutout stencil hole | transparent alpha clear opacity transparency | subtitle caption srt | compare difference differ diff similar similarity | move motion movement animate animation | bounce bouncy spring elastic overshoot | explosion explode burst spark | fade dissolve crossfade | tempo bpm beat rhythm | count counter countdown number tally | 3d solid depth space | background backdrop | typewriter typing | save write export render | undo revert | water wave ripple liquid | swirl twist spin rotate turn vortex | magnify zoom enlarge lens | percent percentage ring progress | celebrate confetti party | error problem mistake | screenshot frame still | grid layout column | sepia vintage retro old | dots halftone | vector svg | parallax depth | keyframe key tween | stabilize denoise clean | shade gradient | see look inspect show | follow track along"
+
+priv const IGNORED: str = " a an the of to in on with for and or how do does i my is it its that this from by at as be can me so into onto some something make made want need use using add put get like when what which where one effect effects "
+
+/// The words of a text in small letters, also the parts of names such as motionPath and lower_third.
+priv fn words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let large = c >= 'A' && c <= 'Z'
+        let plain = c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c >= 128
+        if !large && !plain || large && i > 0 && s.byte(i - 1) >= 'a' && s.byte(i - 1) <= 'z' {
+            if !word.is_empty() { out.push(word.clone()) }
+            word = ""
+        }
+        if large || plain { word.push_byte(if large { c + 32 } else { c }) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// A word without its ending, so that letters, letter and lettering are one.
+fn stem(word: str) -> str {
+    let w = word.clone()
+    let n = w.len()
+    if n > 4 && w.ends_with("ies") { w = "${w[0..n - 3]}y" }
+    else if n > 3 && w.ends_with("s") && !w.ends_with("ss") && !w.ends_with("us") { w = w[0..n - 1].clone() }
+    if w.len() > 5 && w.ends_with("ing") { w = w[0..w.len() - 3].clone() }
+    else if w.len() > 4 && w.ends_with("ed") { w = w[0..w.len() - 2].clone() }
+    if w.len() > 4 && w.ends_with("er") { w = w[0..w.len() - 2].clone() }
+    if w.len() > 3 && (w.ends_with("e") || w.ends_with("y")) { w = w[0..w.len() - 1].clone() }
+    let m = w.len()
+    if m > 3 && w.byte(m - 1) == w.byte(m - 2) { w = w[0..m - 1].clone() }
+    w
+}
+
+priv fn stems_of(s: str) -> Vec<str> { [stem(w) for w in words_of(s)] }
+
+/// Everything there is to find.
+priv fn findables() -> Vec<Findable> {
+    let out: Vec<Findable> = []
+    for c in COMMANDS {
+        let details: Vec<str> = []
+        // The examples of a search are about anything.
+        if c.name != "schema" { for a in c.args { details.push("${a.name} ${a.help}") } }
+        out.push(Findable { kind: "command", name: c.name.clone(), signature: c.usage(), summary: c.summary.clone(), more: "help ${c.name}", details: std.text.join(details, " ") })
+    }
+    for (kind, section, set) in [("video effect", "videoEffects", mf.model.EffectSet.Video), ("audio effect", "audioEffects", mf.model.EffectSet.Audio), ("clip transition", "transitions", mf.model.EffectSet.Transition)] {
+        let .List(rows) = effect_specs_json(set) else { continue }
+        for row in rows {
+            let name = row.text_or("type", "")
+            let settings = props_text(row, "params", [], false)
+            out.push(Findable {
+                kind: kind.clone(), name: name.clone(), signature: if settings.is_empty() { name.clone() } else { "$name: $settings" }, summary: mf.engine.effect_use(name)
+                more: if section == "videoEffects" { "schema videoEffects; references/scenes.md#effect-chains" } else { "schema $section" }, details: "${row.text_or("label", "")} $settings"
+            })
+        }
+    }
+    for e in mf.engine.lua_guide() { out.push(Findable { kind: "Lua ${e.kind}", name: e.name.clone(), signature: e.signature.clone(), summary: e.summary.clone(), more: "references/${e.more}", details: "" }) }
+    out
+}
+
+/// A word to look for, and how much it is worth: 1 for the word itself, less for one that means the same.
+priv struct Wanted { word: str, worth: f64 }
+
+/// A word of the question, and the ones that people use for it.
+priv fn wanted(word: str) -> Vec<Wanted> {
+    let own = stem(word)
+    let out: Vec<Wanted> = [Wanted { word: own.clone(), worth: 1.0 }]
+    for group in ALIKE.split(" | ") {
+        let others = stems_of(group)
+        if !others.contains(own) { continue }
+        for o in others { if o != own { out.push(Wanted { word: o.clone(), worth: 0.55 }) } }
+    }
+    out
+}
+
+/// How many letters two words start with together.
+priv fn shared_start(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+/// The best entries for a question, best first.
+priv fn best_matches(question: str) -> Vec<Findable> {
+    let all = findables()
+    let fields: Vec<Vec<Vec<str>>> = []
+    let known: Vec<str> = []
+    for f in all {
+        let row: Vec<Vec<str>> = [stems_of(f.name), stems_of(f.summary), stems_of(f.signature), stems_of(f.details)]
+        for k in 0..2u64 { for w in row[k] { if w.len() > 3 && !known.contains(w) { known.push(w.clone()) } } }
+        fields.push(row)
+    }
+    let asked: Vec<str> = []
+    for w in words_of(question) { if !IGNORED.contains(" $w ") && !asked.contains(w) { asked.push(w.clone()) } }
+    // Small words only, such as "at", can be a name.
+    let named = asked.is_empty()
+    if named { asked = words_of(question) }
+    let scores: Vec<f64> = Vec.filled(all.len(), 0.0)
+    let met: Vec<f64> = Vec.filled(all.len(), 0.0)
+    let whole: f64 = 0.0
+    for word in asked {
+        let list = wanted(word)
+        // A word that nothing has may be a slip of the finger.
+        if list.len() == 1 && word.len() > 4 && !known.contains(list[0].word) {
+            let near = mf.core.closest(list[0].word, known)
+            if !near.is_empty() { list.push(Wanted { word: near, worth: 0.8 }) }
+        }
+        let hits: Vec<f64> = Vec.filled(all.len(), 0.0)
+        let count: f64 = 0.0
+        for i in 0..all.len() {
+            for w in list {
+                for k in 0..(if named { 1u64 } else { 4u64 }) {
+                    for have in fields[i][k] {
+                        let fit = if have == w.word { 1.0 } else {
+                            let start = shared_start(have, w.word)
+                            if start >= 4 && start * 4 >= std.num.max(have.len(), w.word.len()) * 3 { 0.6 } else { 0.0 }
+                        }
+                        hits[i] = std.f64.max(hits[i], fit * w.worth * WEIGHTS[k])
+                    }
+                }
+            }
+            if hits[i] >= 1.0 { count += 1.0 }
+        }
+        // Rare words say more, but one that nothing has says little.
+        let rare = if count == 0.0 { 2.0 } else { std.f64.ln(1.0 + all.len().to_f64() / (count + 1.0)) }
+        whole += rare
+        for i in 0..all.len() {
+            scores[i] += hits[i] * rare
+            if hits[i] > 0.0 { met[i] += rare }
+        }
+    }
+    let order_of: Vec<(f64, u64)> = []
+    for i in 0..all.len() {
+        // An entry that answers a small part of the question is no answer.
+        if whole <= 0.0 || met[i] < whole * 0.4 { continue }
+        let score = scores[i] * met[i] / whole
+        if stems_of(question) == fields[i][0] || question == all[i].name { score *= 2.0 }
+        // Of two that fit as well, the one that says less besides.
+        order_of.push((score / (1.0 + 0.01 * fields[i][1].len().to_f64()), i))
+    }
+    order_of.sort_by { a, b => if a.0 != b.0 { order(b.0, a.0) } else if a.1 < b.1 { .Less } else { .Greater } }
+    let out: Vec<Findable> = []
+    for o in order_of {
+        if out.len() == MOST_FOUND || o.0 < order_of[0].0 * 0.2 { break }
+        out.push(all[o.1].clone())
+    }
+    out
+}
+
+/// Cuts a long line at a space.
+priv fn brief(s: str, most: u64) -> str {
+    if s.len() <= most { return s.clone() }
+    let end = most
+    while end > 0 && s.byte(end) != ' ' { end -= 1 }
+    "${s[0..end]} ..."
+}
+
+fn schema_search(question: str) -> mf.core.Json fails { mf.model.EditError } {
+    if words_of(question).is_empty() { fail bad("search needs a few words, such as search='wobbly letters'") }
+    let list = mf.core.Json.list()
+    for f in best_matches(question) {
+        list.push(obj([("kind", text(f.kind)), ("name", text(f.name)), ("use", text(f.summary)), ("signature", text(brief(f.signature, 260))), ("more", text(f.more))]))
+    }
+    let j = obj([("search", text(question))])
+    if list.len() == 0 { j.put_text("note", "nothing fits; say it in other words, or see all with schema, help and references/scenes.md") }
+    j.set("matches", list)
+    j
+}
+
+/// The result of a search as text.
+fn matches_text(r: mf.core.Json) -> str {
+    let .Some(.List(rows)) = r.get("matches") else { return "" }
+    if rows.is_empty() { return "${r.text_or("search", "")}: ${r.text_or("note", "")}\n" }
+    let out = ""
+    for row in rows {
+        out.push("${row.text_or("name", "")} (${row.text_or("kind", "")}): ${row.text_or("use", "")}\n    ${row.text_or("signature", "")}\n    more: ${row.text_or("more", "")}\n")
+    }
+    out
+}
+
+fn unknown_command(name: str) -> mf.model.EditError {
+    let names: Vec<str> = [c.name.clone() for c in COMMANDS]
+    let near = mf.core.closest(name, names)
+    // The part after the dot alone, such as split for clip.split.
+    if near.is_empty() { for n in names { if n.ends_with(".$name") && near.is_empty() { near = n.clone() } } }
+    bad("unknown command '$name'; ${if near.is_empty() { "" } else { "did you mean '$near'? " }}run 'help' for the list")
+}

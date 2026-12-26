@@ -1,0 +1,66 @@
+/// `schema search=`: what fits a question is found by what it is for.
+namespace mf.session
+
+/// The names that a search finds, best first.
+priv fn found(mut s: Session, question: str) -> Vec<str> needs { mf.native.Machine } {
+    let r = done(mut s, "schema search='$question'")
+    let out: Vec<str> = []
+    if r.get("matches") is .Some(.List(rows)) { for row in rows { out.push("${row.text_or("kind", "")}:${row.text_or("name", "")}") } }
+    out
+}
+
+test "a search finds commands, effects and Lua calls by what they are for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        for (question, best) in [
+            ("splitting clips", "command:clip.split"), ("clips split", "command:clip.split"), ("compare two renders", "command:compare"), ("kaleidoscope", "video effect:mirror"),
+            ("remove background noise from a voice", "audio effect:denoise"), ("paper tear transition", "Lua transition:torn"), ("show footage inside type", "Lua option:matte"),
+            ("wobbly letters", "Lua option:parts"), ("a frosted glass", "Lua element:adjust"), ("which moment is the fastest", "command:clip.motion"), ("3D phone", "Lua thing:phone"),
+            ("retro sunset grid", "Lua background:horizon"), ("undo", "command:undo"), ("clip.bounds", "command:clip.bounds"), ("lower_third", "Lua element:lower_third"),
+            // Slips of the finger.
+            ("kaleidoscpe", "video effect:mirror"), ("confeti", "Lua element:confetti"),
+        ] {
+            let names = found(mut s, question)
+            assert !names.is_empty() && "$question ${names[0]}" == "$question $best"
+            assert names.len() <= MOST_FOUND
+        }
+        // People's words for a thing, not its own.
+        assert found(mut s, "bar graph").contains("Lua element:bars") && found(mut s, "subtitles").contains("command:captions") && found(mut s, "slow motion").contains("command:clip.speed")
+        // Each says how it is written and where to read on.
+        let r = own(own(done(mut s, "schema search=confetti").get("matches")).at(0))
+        assert r.text_or("signature", "") == "s:confetti{at=}" && r.text_or("more", "") == "references/scenes.md#ready-made-elements" && !r.text_or("use", "").is_empty()
+        assert schema_text(done(mut s, "schema search=confetti")).starts_with("confetti (Lua element): Falling paper confetti")
+        s.close()
+    }
+}
+
+test "a search without an answer says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let r = done(mut s, "schema search='quantum banana'")
+        assert own(r.get("matches")).len() == 0 && r.text_or("note", "").starts_with("nothing fits")
+        assert schema_text(r).contains("nothing fits") && found(mut s, "the").is_empty()
+        assert error_of(mut s, "schema search=''").contains("a few words")
+        assert error_of(mut s, "schema search=' ?! '").contains("a few words")
+        assert error_of(mut s, "schema lua search=blur").contains("not both")
+        assert error_of(mut s, "schema effects").starts_with("unknown section 'effects'; use")
+        s.close()
+    }
+}
+
+test "a slip in the name of a command names the command that was meant" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        assert error_of(mut s, "clip.splitt") == "unknown command 'clip.splitt'; did you mean 'clip.split'? run 'help' for the list"
+        assert error_of(mut s, "split").contains("did you mean 'clip.split'?") && error_of(mut s, "help compre").contains("did you mean 'compare'?")
+        assert error_of(mut s, "zzzz") == "unknown command 'zzzz'; run 'help' for the list"
+        s.close()
+    }
+}
+
+test "words are compared without their endings" {
+    for (a, b) in [("letters", "letter"), ("blurry", "blur"), ("splitting", "split"), ("counted", "counts"), ("wobbling", "wobble"), ("glass", "glasses"), ("copies", "copy")] {
+        if stem(a) != stem(b) { assert "$a ${stem(a)}" == "$b ${stem(b)}" }
+    }
+    assert stem("bus") == "bus" && stem("ring") == "ring" && stem("") == ""
+}

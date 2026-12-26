@@ -189,6 +189,69 @@ arrived), and `scene` and `page` work as above. Pages stay small enough that vie
 `build video.lua mode=onion scene=NAME`, `mode=cuts`, and `mode=phone` draw the same after running the script, to
 `video-onion.png` and so on. There, `frames` is the `count` of `onion` and `phone`.
 
+## The fastest moment
+
+`clip.motion NAME [start] [end]` measures a clip, an element, or a group over its time, or over part of it:
+
+```sh
+meshframe-cli clip.motion ball start=3 end=4
+```
+
+- `fastest` has the `time` and `frame` at the end of the fastest step, `x` and `y` of the middle there, in project pixels from
+  the top left, `pixelsPerSecond`, `pixelsPerFrame`, and where the step came `from`. It is null when nothing moves. Above about
+  a tenth of the frame's width in each frame, the eye sees separate pictures: use `motionBlur`, or more time.
+- A place that changes at once is no motion, however short the time. `jumps` lists the first 8 with their time and length,
+  and `moreJumps` counts the others. `appears` is where an element comes in at once, and `note` says it in words.
+- A scene's camera is held still unless `camera=true`; `cameraHeld` says so.
+- What moves only in parts, such as letters of a reveal, or by effects, stands still for this. A drawing is `measured` by the box
+  of what it draws. `sheet mode=onion clip=NAME` gives the same numbers as `motion`.
+
+## Comparing pictures
+
+`compare A B [PATH]` tells how much two pictures differ. Each side is a picture file or a time of the project:
+
+```sh
+meshframe-cli frame before.png 3.2                     # then change something
+meshframe-cli compare before.png 3.2 diff.png          # what the change did to that frame
+meshframe-cli compare 3.2 4.7 width=960                # two times of one project
+meshframe-cli compare old.png new.png                  # two files need no project
+```
+
+- `identical` is true when every byte is the same. `psnr` is in dB, higher when more alike and null when identical: above 45
+  nobody sees a difference. `ssim` is 1 for the same picture and falls as shapes and texture change.
+- `largest` is the largest difference of a color channel, 0 to 255, with its place and both colors. `changed` is the share of pixels that
+  differ by more than 2, which is what rounding makes, and `area` the box around them.
+- The picture shows A in dark gray, and what differs from violet (little) over red to yellow (much), with that box.
+- A frame is drawn as large as the file on the other side. Files of different sizes are an error unless `scale=true`, which
+  stretches B to the size of A and says so.
+
+## Looking at a finished file
+
+`frames FILE [PATH]` reads a video file itself, not the project that made it. It needs no project:
+
+```sh
+meshframe-cli frames video.mp4 a.png                   # 9 frames from the first to the last
+meshframe-cli frames video.mp4 a.png time=3.2          # each frame around 3.2 s; time=96f is frame 96
+meshframe-cli frames video.mp4 a.png time=3.2 every=0.1 count=16
+meshframe-cli frames video.mp4 still.png time=3.2 count=1   # one plain frame, for compare
+```
+
+- The sheet names each frame by its number from 0, its exact time, and the loudest sample from it to the next one shown. Below is
+  the sound, marked where the frames start.
+- `shown` lists the same: `index`, `time`, `end`, and `peakDbfs`, null for silence. `audio.peaks` has the loudest moments with their
+  times: the hit should lie on the frame that shows what it belongs to.
+- `duration`, `fps`, `frames`, `lastFrame`, and `videoEnd` come from the frames in the file, and `audio` says where the sound starts and how long it is.
+  Times count from the first frame. `steady` is false when frames are missing or late, and `irregular` lists where.
+
+## Finding by meaning
+
+`schema search='...'` answers a few words about what you want with up to 8 commands, effects, elements, and Lua calls, best
+first: what each is for, how it is written, and where to read on. It needs no project. A `section` lists everything of a kind instead.
+
+```sh
+meshframe-cli schema search='footage inside letters'
+```
+
 ## Close-ups and names
 
 - `frame a.png 3.2 crop=600,300,400,225 zoom=3` draws only that part: `x,y,w,h` in project pixels from the top left.
@@ -283,11 +346,11 @@ Run `meshframe-cli help NAME` for exact arguments.
 
 | Area | Commands |
 | --- | --- |
-| Files | `new`, `open PATH`, `save [PATH]`, `status`, `show [WHAT]`, `schema [SECTION]`, `quit` |
+| Files | `new`, `open PATH`, `save [PATH]`, `status`, `show [WHAT]`, `schema [SECTION] [search]`, `quit` |
 | Project | `settings [width] [height] [fps] [sampleRate] [background]` |
 | Tracks | `track.add KIND [NAME]`, `track.ensure TRACKS [order]`, `track.set TRACK [name] [muted] [hidden] [locked] [gain] [limit]`, `track.loudness TRACK LUFS [peak] [start] [end]`, `track.move TRACK INDEX`, `track.remove TRACK` |
 | Media | `media.import PATH`, `media.list`, `media.refresh [force]`, `media.inspect MEDIA [sheet] [count] [threshold]`, `media.speech MEDIA [start] [end] [pad] [min] [threshold] [place] [track] [audioTrack]`, `media.transcribe MEDIA [model] [language] [force] [start] [end] [prompt]`, `transcript.get MEDIA [start] [end] [words]`, `transcript.find TEXT [media]`, `timeline.transcribe [tracks] [start] [end] [prompt] [model] [language]`, `timeline.transcript [start] [end] [words]`, `captions PATH [replace] [lineLength]`, `media.remove MEDIA` |
-| Clips | `clip.bounds CLIP [TIME]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
+| Clips | `clip.bounds CLIP [TIME]`, `clip.motion CLIP [start] [end] [camera]`, `text.measure TEXT [size] [font]`, `clip.add KIND TRACK START DURATION [NAME] [PROPS] [insert]`, `clip.media MEDIA [START] [TRACK] [AUDIOTRACK] [insert]`, `clip.get CLIP [TIME]`, `clip.move CLIP START [TRACK]`, `clip.trim CLIP START DURATION [ripple]`, `clip.split CLIP TIME`, `clip.speed`, `clip.rename`, `clip.unlink`, `clip.remove CLIP [ripple]`, `close-gaps [start] [end]` |
 | Paths | `path.import PATH TRACK START DURATION [NAME]` |
 | Properties | `prop.set TARGET NAME VALUE`, `prop.key TARGET NAME TIME VALUE [EASE]`, `prop.unkey TARGET NAME TIME`, `prop.expr TARGET NAME EXPR`, `prop.get TARGET NAME [TIME]` |
 | Effects | `effect.add TARGET TYPE [INDEX]`, `effect.enable EFFECT [ENABLED]`, `effect.move EFFECT DELTA`, `effect.remove EFFECT` |
@@ -296,7 +359,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
