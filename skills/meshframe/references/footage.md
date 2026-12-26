@@ -174,3 +174,22 @@ On the timeline, a clip takes the same as properties. After a split it follows w
 meshframe-cli prop.set label followPlace '640,360 at 1.5'
 meshframe-cli prop.set label follow '#7'       # the clip with the footage; also followMode and followLost
 ```
+
+## Steady a shaky shot
+
+```lua
+s:video('walk.mp4', {stabilize = 0.5, enter = 'none'})                 -- evens out the way of the camera over half a second
+mf.clip{media = 'walk.mp4', duration = 6, stabilize = {1, zoom = 1.3}}   -- smoother, and may zoom in by 30 %
+```
+
+- The number, from 0 to 2 seconds, says how smooth. 0.3 takes out trembling, 0.5 (also `true`) a walk, and 1 or more makes the
+  camera glide. Pans and tilts that are slower than that stay.
+- The picture is moved and turned against the shake, and enlarged so that no edge is empty. It zooms no farther than `zoom`
+  (1.2). Where that is not enough, less of the shake is taken out, and `check` says so as `shaky`.
+- It follows the file and not the clip, so splits, trims, speed ramps and reverse change nothing, and what follows a point in
+  the footage stays on it. Cuts inside the file are found, and each shot is steadied by itself.
+- The first time it reads the part of the file that is shown and some seconds around it, then the result is kept, as tracks are.
+- It cannot mend the blur of a hard shake, or a picture that bends as the camera moves past things near and far. When something
+  large moves by in front, look at the result.
+
+On the timeline: `prop.set CLIP stabilize 0.5`, and `stabilizeZoom`.

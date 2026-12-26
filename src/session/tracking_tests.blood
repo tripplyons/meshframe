@@ -12,6 +12,12 @@ priv fn camera_at(i: i64) -> mf.track.Warp {
     mf.track.Warp { a, b: -c, c, d: a, tx: 160.0 - a * 160.0 + c * 90.0 + 2.0 * k, ty: 90.0 - c * 160.0 - a * 90.0 - k }
 }
 
+/// The same, held by a hand.
+priv fn shaken_at(i: i64, k: f64) -> mf.track.Warp {
+    let t = i.to_f64()
+    mf.track.Warp { tx: k * (4.0 * (t * 1.9).sin() + 2.0 * (t * 2.9).cos()), ty: k * 4.0 * (t * 2.3).sin() }.after(camera_at(i))
+}
+
 priv fn lattice_at(grid: Vec<f64>, x: f64, y: f64) -> f64 {
     let u = std.f64.max(x + 64.0, 0.0)
     let v = std.f64.max(y + 64.0, 0.0)
@@ -25,12 +31,12 @@ priv fn lattice_at(grid: Vec<f64>, x: f64, y: f64) -> f64 {
 }
 
 /// Writes 20 pictures of 320x180, to play at 10 a second. From `hidden` on to 15 something is in front of all of it.
-fn write_footage(dir: str, hidden: i64 = 99) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
+fn write_footage(dir: str, hidden: i64 = 99, shake: f64 = 0.0) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
     let rng = std.rand.seeded(5)
     let grid: Vec<f64> = [rng.unit() for _ in 0..16384i64]
     let list: Vec<i64> = [i for i in 0..20i64]
     let made = std.tasks.par_map_dynamic(list, 1, { i =>
-        let back = camera_at(i).inverse() ?? mf.track.Warp {}
+        let back = shaken_at(i, shake).inverse() ?? mf.track.Warp {}
         let img = mf.render.Image.new(320, 180)
         for y in 0..180u64 { for x in 0..320u64 {
             let p = back.project(mf.track.Point { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }) ?? mf.track.Point { x: 0.0, y: 0.0 }
@@ -313,6 +319,100 @@ test "media.track reports positions and losses, draws them, and names what is wr
                 ("media.track %02d.png points=1,2 count=4", "count is the number of frames in the picture; add picture=PATH")
                 ("media.track %02d.png points=1,2 count=0 picture=$dir/x.png", "count must be 1 to 100")
             ] { assert "${x.0} ${error_of(mut s, x.0)}".contains(x.1) }
+            s.close()
+        }?
+    }
+}
+
+/// The largest change of the speed at which a red dot goes, in pixels a frame.
+priv fn wobble(mut s: Session, count: i64) -> f64 needs { mf.native.Machine } {
+    let at: Vec<(f64, f64)> = [red_at(s.render_frame(i.to_f64() / 10.0, 320, 180)) ?? (1e6 * i.to_f64(), 0.0) for i in 0..count]
+    let out: f64 = 0.0
+    for i in 2..at.len() { out = std.f64.max(out, std.f64.hypot(at[i].0 - 2.0 * at[i - 1].0 + at[i - 2].0, at[i].1 - 2.0 * at[i - 1].1 + at[i - 2].1)) }
+    out
+}
+
+test "stabilize takes out shake, what follows the footage goes with it, and splits and trims change nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_steady") { dir =>
+            write_footage(dir, 99, 1.0)?
+            let s = own_session(dir)
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2}\nmf.clip{$DOT}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert wobble(mut s, 20) > 8.0
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2, stabilize = {0.5, zoom = 1.5}}\nmf.clip{$DOT}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert s.evaluator.errors().is_empty()
+            assert wobble(mut s, 20) < 0.8
+            assert !done(mut s, "check").dump().contains("shaky")
+            // The dot is on the same spot of the picture as before, so the picture itself is steady too, and nothing is empty.
+            let whole: Vec<mf.render.Image> = [s.render_frame(i.to_f64() / 10.0, 320, 180) for i in 0..20i64]
+            for img in whole { for i in 0..80u64 { for k in [img.at(i.to_i64() * 4, 0), img.at(i.to_i64() * 4, 179), img.at(0, i.to_i64() * 2), img.at(319, i.to_i64() * 2)] { assert img.px[k + 1] > 15 && img.px[k + 3] == 255 } } }
+            let gpu = mf.engine.FrameRenderer.new()
+            for i in [0u64, 7, 19] {
+                let frame = gpu.begin(mut s.evaluator, mut s.cache, [i.to_f64() / 10.0], 320, 180)
+                let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
+                for k in 0..drawn.px.len() { assert (drawn.px[k].to_i64() - whole[i].px[k].to_i64()).abs() <= 3 }
+            }
+            // The same pictures from two pieces, in another order, and from a fresh start.
+            put_follow(dir, "${FOOTAGE}mf.clip{media = m, duration = 0.7, stabilize = {0.5, zoom = 1.5}}\nlocal v = mf.clip{media = m, start = 0.7, ['in'] = 0.7, duration = 1.3, stabilize = {0.5, zoom = 1.5}}\nmf.clip{$DOT}}")
+            let fresh = own_session(dir)
+            let _ = done(mut fresh, "script.set file=$dir/a.lua")
+            for i in [15u64, 3, 9, 7, 6, 19] { assert fresh.render_frame(i.to_f64() / 10.0, 320, 180) == whole[i] }
+            fresh.close()
+            // Backwards it goes with the frames.
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2, reverse = true, stabilize = {0.5, zoom = 1.5}}\nmf.clip{$DOT}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert s.render_frame(1.5, 320, 180) == whole[4]
+            // Too little zoom leaves some of the shake, which check says.
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2, stabilize = {0.5, zoom = 1.01}, name = 'hand'}\nmf.clip{$DOT}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert done(mut s, "check").dump().contains("'hand' is steadied only in part: more would take a zoom above its limit")
+            assert red_at(s.render_frame(1.0, 320, 180)).is_some()
+            for x in [
+                ("stabilize = 3", "stabilize must be at most 2 seconds")
+                ("stabilize = 'much'", "write stabilize = 0.5")
+                ("stabilize = {0.5, zoom = 9}", "the zoom of stabilize must be from 1 to 3")
+                ("stabilize = {0.5, crop = 1}", "stabilize has no option 'crop'; use zoom")
+            ] {
+                for how in ["mf.clip{media = m, ${x.0}}", "mf.scene({name = 'a', duration = 1}, function(s) s:video(m, {${x.0}}) end)"] {
+                    put_follow(dir, "$FOOTAGE$how")
+                    let _ = ask(mut s, "script.set file=$dir/a.lua")
+                    let errors = [e.message.clone() for e in s.evaluator.errors()]
+                    assert "$how: ${if errors.len() > 0 && errors[0].contains(x.1) { "" } else { "$errors" }}" == "$how: "
+                }
+            }
+            put_follow(dir, "${FOOTAGE}mf.clip{media = mf.import('00.png'), stabilize = true}")
+            let _ = ask(mut s, "script.set file=$dir/a.lua")
+            assert s.evaluator.errors().len() == 1 && s.evaluator.errors()[0].message.contains("is a still picture")
+            s.close()
+        }?
+    }
+}
+
+test "stabilize on a timeline clip holds through split, undo and saving" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_steady_edit") { dir =>
+            write_footage(dir, 99, 1.0)?
+            let s = own_session(dir)
+            let _ = done(mut s, "settings width=320 height=180 fps=30")
+            let _ = done(mut s, "media.import $dir/%02d.png")
+            let _ = done(mut s, "clip.media %02d.png 0")
+            let video = s.project.clips[0].id
+            let plain = s.render_frame(0.4, 320, 180)
+            let _ = done(mut s, "prop.set $video stabilize 0.3")
+            let steady = s.render_frame(0.4, 320, 180)
+            assert steady != plain
+            let _ = done(mut s, "clip.split $video 0.3")
+            assert s.render_frame(0.4, 320, 180) == steady
+            let _ = done(mut s, "save $dir/x.mfproj")
+            let again = own_session(dir)
+            let _ = done(mut again, "open $dir/x.mfproj")
+            assert again.render_frame(0.4, 320, 180) == steady
+            again.close()
+            let _ = done(mut s, "undo")
+            let _ = done(mut s, "undo")
+            assert s.render_frame(0.4, 320, 180) == plain
             s.close()
         }?
     }

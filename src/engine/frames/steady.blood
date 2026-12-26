@@ -1,0 +1,82 @@
+/// Footage that is made steady: how far a clip's picture moves, and where in its file that leaves each pixel.
+namespace mf.engine
+
+/// How the picture of a clip is moved to be steady at the time of the evaluator, in pixels of its file. None when it
+/// is not.
+fn Evaluator.steady_of(mut e: Evaluator, clip: u64) -> Option<mf.track.Steady> needs { mf.native.Machine } {
+    e.steady_at(clip, e.time)
+}
+
+fn Evaluator.steady_at(mut e: Evaluator, clip: u64, t: f64) -> Option<mf.track.Steady> needs { mf.native.Machine } {
+    let i = e.clip_at.lookup(clip)?
+    if !(e.project.clips[i].kind is .Media) || !e.project.clips[i].props.has("stabilize") { return .None }
+    let smooth = mf.core.clamp(e.num(clip, "stabilize", 0.0), 0.0, mf.track.MOST_SMOOTH)
+    if !(smooth > 0.0) { return .None }
+    let most = mf.core.clamp(e.num(clip, "stabilizeZoom", 1.2), 1.0, 3.0)
+    let m = e.project.media_index(e.project.clips[i].media)?
+    let key = "clip:$clip:stabilize"
+    let read = try footage_of(e.project.media[m])
+    let footage = match move read {
+        .Ok(f) => f
+        .Err(why) => {
+            e.report_runtime_error(key, "cannot stabilize: ${why.message}")
+            return .None
+        }
+    }
+    let frame = e.frame_shown(clip, footage, t)
+    let found = try e.tracks.steady(footage, frame, smooth, most)
+    match found {
+        .Ok(s) => {
+            e.clear_runtime_error(key)
+            .Some(s)
+        }
+        .Err(why) => {
+            e.report_runtime_error(key, "cannot stabilize: ${why.message}")
+            .None
+        }
+    }
+}
+
+/// Where in a layer of footage each of its pixels is read, as `steady_step` takes it.
+priv fn steady_map(mut e: Evaluator, c: Subject, layer: Layer) -> Option<[f64; 6]> needs { mf.native.Machine } {
+    if !(c.kind is .Media) { return .None }
+    let s = e.steady_of(c.id)?
+    let m = e.project.media_index(c.media)?
+    let sx = layer.w.to_f64() / e.project.media[m].width.to_f64()
+    let sy = layer.h.to_f64() / e.project.media[m].height.to_f64()
+    let back = s.warp.inverse()?
+    .Some([back.a, back.b * sx / sy, back.c * sy / sx, back.d, back.tx * sx, back.ty * sy])
+}
+
+/// A part of the timeline in which a clip's shake is not, or not all, taken out.
+pub struct ShakyPart { pub clip: u64, pub start: f64, pub end: f64, pub zoom: f64, pub limited: bool, pub why: str }
+
+pub fn Evaluator.shaky_parts(mut e: Evaluator) -> Vec<ShakyPart> needs { mf.native.Machine } {
+    let out: Vec<ShakyPart> = []
+    let step = 1.0 / std.f64.max(1.0, e.project.settings.fps)
+    for i in 0..e.project.clips.len() {
+        if !e.project.clips[i].props.has("stabilize") { continue }
+        let id = e.project.clips[i].id
+        let end = e.project.clips[i].end()
+        let at = e.project.clips[i].start
+        let begun: Option<ShakyPart> = .None
+        while at < end - 1e-6 {
+            let .Some(s) = e.steady_at(id, at) else { break }
+            // The first frame of a shot has none before it, which is no fault.
+            let why = if s.sight == .Seen || s.sight == .Cut { "" } else { s.sight.why() }
+            let limited = s.part < 0.95
+            let now = limited || !why.is_empty()
+            let taken = std.mem.replace(mut begun, .None)
+            if move taken is .Some(b) {
+                if now && b.limited == limited && b.why == why {
+                    b.end = std.f64.min(at + step, end)
+                    begun = .Some(b)
+                } else { out.push(b) }
+            }
+            if now && begun.is_none() { begun = .Some(ShakyPart { clip: id, start: at, end: std.f64.min(at + step, end), zoom: s.zoom, limited, why }) }
+            at += step
+        }
+        if move begun is .Some(b) { out.push(b) }
+    }
+    out
+}
