@@ -94,7 +94,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 
 | Feature | What it does | Good for |
 | --- | --- | --- |
-| [`s:space`, `s:model`](references/space.md) | Lit 3D with shadows, a camera with [depth of field](references/space.md#depth-of-field), and materials (`gloss`, `metal`, `chrome`, `gold`, `glass`): solid letters, SVG logos (`v:svg(mf.import('logo.svg'))`), boxes and other solids, glTF models, a phone or laptop with a live screen | A product, a logo, a title, figures as solid bars |
+| [`s:space`, `s:model`](references/space.md) | Lit 3D with shadows, a camera with [depth of field](references/space.md#depth-of-field), and materials (`gloss`, `metal`, `chrome`, `gold`, `glass`): solid letters, SVG logos (`v:svg(mf.import('logo.svg'))`), boxes and other solids, glTF models, a phone or laptop with a live screen; [physics](references/space.md#physics) lets them fall, collide and pile up, with sounds on the hits | A product, a logo, a title, figures as solid bars |
 | [`s:draw`](references/scenes.md#shapes-and-drawing) | Anything drawn anew in each frame, hundreds of shapes at once, printed with `g:shade` in grain, dots, or lines | The subject itself: instruments, maps, machines, patterns |
 | [`mf.shader`](references/scenes.md#shaders) | Your own effect, transition, or moving picture as a few lines of Metal or GLSL; code from Shadertoy and gl-transitions works | Water, ink, cloth, smoke, heat: a material that belongs to the subject |
 | [`s:image` with `parts`, `layers`, `morph`](references/scenes.md#pictures) | An SVG whose shapes draw themselves, move, recolor, or turn into other shapes | Logos, icons, diagrams |
@@ -270,7 +270,7 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
 | [art-direction.md](references/art-direction.md) | Color, type, layout, and motion that do not look generic |
 | [recipes.md](references/recipes.md) | Whole scenes that combine features, tested, to learn from and change |
 | [scenes.md](references/scenes.md) | Every element, option, effect chain, shader, transition, sound, and drawing call |
-| [space.md](references/space.md) | 3D: models, devices, solid letters and logos, materials, light, camera |
+| [space.md](references/space.md) | 3D: models, devices, solid letters and logos, falling and colliding, materials, light, camera |
 | [footage.md](references/footage.md) | Cutting recordings, transcripts, captions, cleaning up speech, green screens |
 | [batch.md](references/batch.md) | One script, many videos |
 | [paths.md](references/paths.md) | SVG import, stroke reveals, morphs, motion paths, clip by clip |

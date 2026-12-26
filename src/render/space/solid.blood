@@ -1,0 +1,274 @@
+/// The solid shapes that things of a space have in a simulation: fewer corners than what is drawn, and convex
+/// parts for letters and logos.
+namespace mf.space
+
+/// How far the simulated outline of a letter may be from the drawn one, in parts of its size.
+priv const ROUGH: f64 = 0.005
+/// More parts than this make a drawing its convex hull.
+priv const MAX_PARTS: u64 = 60
+
+/// One body of things that hold together.
+pub fn solid_of(items: Vec<Item>, mut fonts: mf.render.Fonts) -> mf.physics.Solid needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let all: Vec<(f64, bool, Vec<mf.physics.Hull>)> = []
+    let largest: f64 = 0.0
+    let solid = false
+    for item in items {
+        let parts = parts_of(item.form, mut fonts)?
+        let m = item.place
+        let turn = mf.physics.M3 { x: wide(m.x), y: wide(m.y), z: wide(m.z) }
+        if m.size().abs() < 1e-12 { fail space_error("a body in physics must not have a scale of 0") }
+        if item.form is .Sphere { .. } || item.form is .Capsule { .. } || item.form is .Torus { .. } {
+            let long = turn.x.length()
+            if (turn.y.length() - long).abs() > long * 0.001 || (turn.z.length() - long).abs() > long * 0.001 { fail space_error("round things in physics have one scale for all directions") }
+        }
+        let placed: Vec<mf.physics.Hull> = []
+        for p in parts { placed.push(p.moved(turn, wide(m.at))) }
+        let flat = item.form is .Plane { .. }
+        solid = solid || !flat
+        let volume = mf.physics.solid(placed).volume
+        if !flat { largest = std.f64.max(largest, volume) }
+        all.push((volume, flat, placed))
+    }
+    // Buttons and lenses of a device are only there to be seen, and so are cards on something solid.
+    let kept: Vec<mf.physics.Hull> = []
+    for one in move all {
+        if solid && (one.1 || one.0 < largest * 0.01) { continue }
+        for p in move one.2 { kept.push(p) }
+    }
+    if kept.is_empty() { fail space_error("a body in physics needs something solid") }
+    let out = mf.physics.solid(kept)
+    if !(out.volume > 1e-15) || !out.volume.is_finite() || !(out.inertia.size() > 0.0) { fail space_error("a body in physics needs something solid, and this one is too thin or small") }
+    out
+}
+
+priv fn wide(v: V3) -> mf.physics.P3 { mf.physics.p3(v.x.to_f64(), v.y.to_f64(), v.z.to_f64()) }
+
+priv fn slab(w: f64, h: f64, d: f64, corner: f64) -> mf.physics.Hull {
+    let r = std.f64.min(corner, std.f64.min(w, h) / 2.0)
+    let line: Vec<(f64, f64)> = []
+    let steps: u64 = if r > 0.0 { 3 } else { 0 }
+    for (x, y, from) in [(1.0f64, -1.0f64, -1.0f64), (1.0, 1.0, 0.0), (-1.0, 1.0, 1.0), (-1.0, -1.0, 2.0)] {
+        for i in 0..steps + 1 {
+            let a = (from + if steps > 0 { i.to_f64() / steps.to_f64() } else { 0.0 }) * std.f64.PI / 2.0
+            line.push((x * (w / 2.0 - r) + r * a.cos(), y * (h / 2.0 - r) + r * a.sin()))
+        }
+    }
+    let clean: Vec<(f64, f64)> = []
+    for p in line { if clean.is_empty() || std.f64.hypot(p.0 - clean[clean.len() - 1].0, p.1 - clean[clean.len() - 1].1) > 1e-9 * w { clean.push(p) } }
+    while clean.len() > 3 && std.f64.hypot(clean[0].0 - clean[clean.len() - 1].0, clean[0].1 - clean[clean.len() - 1].1) <= 1e-9 * w { clean.truncate(clean.len() - 1) }
+    mf.physics.prism(clean, [], -d / 2.0, d / 2.0)
+}
+
+priv fn parts_of(form: Form, mut fonts: mf.render.Fonts) -> Vec<mf.physics.Hull> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let none = mf.physics.p3(0.0, 0.0, 0.0)
+    match form {
+        .Box { w, h, d, round, corner } => {
+            let _ = round
+            [slab(w.to_f64(), h.to_f64(), d.to_f64(), corner.to_f64())]
+        }
+        .Plane { w, h, corner } => [slab(w.to_f64(), h.to_f64(), std.f32.min(w, h).to_f64() * 0.02, corner.to_f64())]
+        .Sphere { r } => [mf.physics.ball(none, r.to_f64())]
+        .Capsule { r, h } => {
+            let half = std.f64.max(0.0, h.to_f64() / 2.0 - r.to_f64())
+            if half > 0.0 { [mf.physics.rod(mf.physics.p3(0.0, -half, 0.0), mf.physics.p3(0.0, half, 0.0), r.to_f64())] } else { [mf.physics.ball(none, r.to_f64())] }
+        }
+        .Cylinder { r, top, h, .. } => {
+            if top > r {
+                // The wide end goes down, and the whole is turned over.
+                let over = mf.physics.M3 { x: mf.physics.p3(1.0, 0.0, 0.0), y: mf.physics.p3(0.0, -1.0, 0.0), z: mf.physics.p3(0.0, 0.0, -1.0) }
+                return [mf.physics.cylinder(top.to_f64(), r.to_f64(), h.to_f64(), 24).moved(over, none)]
+            }
+            [mf.physics.cylinder(r.to_f64(), top.to_f64(), h.to_f64(), 24)]
+        }
+        .Torus { r, thick } => {
+            let out: Vec<mf.physics.Hull> = []
+            for i in 0..20u64 {
+                let a = std.f64.TAU * i.to_f64() / 20.0
+                let b = std.f64.TAU * (i + 1).to_f64() / 20.0
+                out.push(mf.physics.rod(mf.physics.p3(r.to_f64() * a.cos(), 0.0, r.to_f64() * a.sin()), mf.physics.p3(r.to_f64() * b.cos(), 0.0, r.to_f64() * b.sin()), thick.to_f64()))
+            }
+            out
+        }
+        .Text { text, face, size, depth, align, tracking, only, .. } => {
+            let deep = std.f64.max(depth.to_f64(), size.to_f64() * 0.02)
+            let out: Vec<mf.physics.Hull> = []
+            let seen: u64 = 0
+            for s in laid_out(mut fonts, face, text, size, align, tracking)? {
+                if s.line.is_empty() { continue }
+                seen += 1
+                if only > 0 && seen != only { continue }
+                let line = clean_outline(s.line, true)?
+                for c in 0..line.len() { for i in 0..line[c].len() { line[c][i] = P2 { x: line[c][i].x + s.x, y: line[c][i].y + s.y } } }
+                out.append_move(move outline_parts(line, deep, size.to_f64()))
+            }
+            out
+        }
+        .Drawing { path, size, depth, .. } => {
+            let deep = std.f64.max(depth.to_f64(), size.to_f64() * 0.02)
+            let all: Vec<Vec<P2>> = []
+            for s in drawing_outlines(mut fonts, path, size)? { for line in clean_outline(s.line, s.nonzero)? { all.push(line.clone()) } }
+            let whole = clean_outline(all, true)?
+            let out = outline_parts(whole, deep, size.to_f64() / 2.0)
+            if out.len() > MAX_PARTS { [mf.physics.prism(around(whole), [], -deep / 2.0, deep / 2.0)] } else { out }
+        }
+        .Model { path, size, .. } => {
+            let b = (mf.gltf.load_model(path, false) catch { mf.gltf.GltfError { message } => fail space_error(message) }).bounds
+            let long = b.size().top()
+            let k = if size > 0.0 && long > 0.0 { size / long } else { 1.0 }
+            let s = b.size().mul(k)
+            let thin = s.top() * 0.02
+            let box = slab(std.f32.max(s.x, thin).to_f64(), std.f32.max(s.y, thin).to_f64(), std.f32.max(s.z, thin).to_f64(), 0.0)
+            [box.moved(mf.physics.M3 { x: mf.physics.p3(1.0, 0.0, 0.0), y: mf.physics.p3(0.0, 1.0, 0.0), z: mf.physics.p3(0.0, 0.0, 1.0) }, if size > 0.0 { none } else { wide(b.middle()) })]
+        }
+    }
+}
+
+/// The middle of each letter of a text that has a shape.
+pub fn letter_places(mut fonts: mf.render.Fonts, form: Form) -> Vec<P2> needs { mf.render.FontFiles } fails { SpaceError } {
+    let out: Vec<P2> = []
+    if form is .Text { text, face, size, align, tracking, .. } {
+        for s in laid_out(mut fonts, face, text, size, align, tracking)? {
+            if s.line.is_empty() { continue }
+            let lo = s.line[0][0]
+            let hi = lo
+            for c in s.line {
+                for p in c {
+                    lo = P2 { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+                    hi = P2 { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+                }
+            }
+            out.push(P2 { x: (lo.x + hi.x) / 2.0 + s.x, y: (lo.y + hi.y) / 2.0 + s.y })
+        }
+    }
+    out
+}
+
+/// Fewer points for a ring, none further away from it than `far`.
+priv fn fewer(c: Vec<P2>, far: f64) -> Vec<P2> {
+    let n = c.len()
+    let other: u64 = 0
+    for i in 1..n { if std.f64.hypot(c[i].x - c[0].x, c[i].y - c[0].y) > std.f64.hypot(c[other].x - c[0].x, c[other].y - c[0].y) { other = i } }
+    let keep: Vec<bool> = Vec.filled(n + 1, false)
+    keep[0] = true
+    keep[other] = true
+    keep[n] = true
+    let open: Vec<(u64, u64)> = [(0, other), (other, n)]
+    while open.len() > 0 {
+        let (a, b) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let p = c[a]
+        let q = c[b % n]
+        let long = std.f64.max(std.f64.hypot(q.x - p.x, q.y - p.y), 1e-300)
+        let most = far
+        let at = a
+        for i in a + 1..b {
+            let d = turn_of(p, q, c[i]).abs() / long
+            if d > most {
+                most = d
+                at = i
+            }
+        }
+        if at == a { continue }
+        keep[at] = true
+        open.push((a, at))
+        open.push((at, b))
+    }
+    let out: Vec<P2> = []
+    for i in 0..n { if keep[i] { out.push(c[i]) } }
+    out
+}
+
+/// Convex parts of what clean outlines cover, `depth` deep.
+fn outline_parts(contours: Vec<Vec<P2>>, depth: f64, size: f64) -> Vec<mf.physics.Hull> {
+    let rings: Vec<Vec<P2>> = []
+    let points: Vec<P2> = []
+    for c in contours {
+        // What is tiny keeps its corners.
+        let long: f64 = 0.0
+        for p in c { long = std.f64.max(long, std.f64.hypot(p.x - c[0].x, p.y - c[0].y)) }
+        let s = fewer(c, std.f64.min(size * ROUGH, long * 0.03))
+        if s.len() < 3 { continue }
+        for p in s { points.push(p) }
+        rings.push(s)
+    }
+    let index: Vec<u32> = []
+    fill_outline(rings, mut index)
+    let parts: Vec<Vec<u64>> = []
+    for t in 0..index.len() / 3 { parts.push([index[t * 3].to_u64(), index[t * 3 + 1].to_u64(), index[t * 3 + 2].to_u64()]) }
+    join_parts(points, mut parts)
+    // A side that two parts share is inside.
+    let sides: Set<u64> = Set.new()
+    for p in parts { for i in 0..p.len() { let _ = sides.insert((p[i] << 32) | p[(i + 1) % p.len()]) } }
+    let out: Vec<mf.physics.Hull> = []
+    for p in parts {
+        let area: f64 = 0.0
+        for i in 1..p.len() - 1 { area += turn_of(points[p[0]], points[p[i]], points[p[i + 1]]) }
+        if area < size * size * 1e-7 { continue }
+        let inner: Vec<bool> = []
+        for i in 0..p.len() { inner.push(sides.contains((p[(i + 1) % p.len()] << 32) | p[i])) }
+        out.push(mf.physics.prism([(points[i].x, points[i].y) for i in p], inner, -depth / 2.0, depth / 2.0))
+    }
+    out
+}
+
+/// Joins triangles into larger convex parts, over the longest shared sides first.
+priv fn join_parts(points: Vec<P2>, mut parts: Vec<Vec<u64>>) {
+    let owner: Map<u64, u64> = Map.new()
+    let shared: Vec<(f64, u64, u64)> = []
+    for k in 0..parts.len() {
+        for i in 0..3u64 {
+            let a = parts[k][i]
+            let b = parts[k][(i + 1) % 3]
+            owner.insert((a << 32) | b, k)
+            if owner.contains((b << 32) | a) { shared.push((std.f64.hypot(points[a].x - points[b].x, points[a].y - points[b].y), a, b)) }
+        }
+    }
+    shared.sort_by { x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } }
+    for s in shared {
+        let a = s.1
+        let b = s.2
+        let k = owner.get((a << 32) | b) ?? 0
+        let m = owner.get((b << 32) | a) ?? 0
+        if k == m { continue }
+        // From b around the first part to a, and then around the second one back to b.
+        let ring: Vec<u64> = []
+        for (part, start) in [(k, b), (m, a)] {
+            let n = parts[part].len()
+            let from: u64 = 0
+            for i in 0..n { if parts[part][i] == start { from = i } }
+            for i in 0..n - 1 { ring.push(parts[part][(from + i) % n]) }
+        }
+        let n = ring.len()
+        let fits = true
+        for i in 0..n {
+            let p = points[ring[i]]
+            let q = points[ring[(i + 1) % n]]
+            let r = points[ring[(i + 2) % n]]
+            let bend = turn_of(p, q, r)
+            if bend < -1e-9 * (std.f64.hypot(q.x - p.x, q.y - p.y) * std.f64.hypot(r.x - q.x, r.y - q.y)) { fits = false }
+        }
+        if !fits { continue }
+        for i in 0..parts[m].len() { owner.insert((parts[m][i] << 32) | parts[m][(i + 1) % parts[m].len()], k) }
+        parts[k] = ring
+        parts[m] = []
+    }
+    parts.retain { p => !p.is_empty() }
+}
+
+/// The convex outline around everything.
+priv fn around(all: Vec<Vec<P2>>) -> Vec<(f64, f64)> {
+    let points: Vec<P2> = []
+    for c in all { for p in c { points.push(p) } }
+    points.sort_by { a, b => if a.x < b.x || (a.x == b.x && a.y < b.y) { .Less } else if a.x == b.x && a.y == b.y { .Equal } else { .Greater } }
+    let out: Vec<P2> = []
+    for back in 0..2u64 {
+        let base = out.len()
+        for i in 0..points.len() {
+            let p = points[if back == 1 { points.len() - 1 - i } else { i }]
+            while out.len() >= base + 2 && turn_of(out[out.len() - 2], out[out.len() - 1], p) <= 0.0 { out.truncate(out.len() - 1) }
+            out.push(p)
+        }
+        out.truncate(out.len() - 1)
+    }
+    fewer(out, 0.0).map { p => (p.x, p.y) }
+}

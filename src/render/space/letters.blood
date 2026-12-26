@@ -50,14 +50,15 @@ priv fn letter(fonts: mf.render.Fonts, face: u64, index: u32) -> Vec<Vec<P2>> ne
 /// The most letters of one text.
 priv const MAX_LETTERS: u64 = 400
 
+/// A letter in its place. `at` is the number of its shape, which is the same for letters that look the same.
+struct LaidOut { line: Vec<Vec<P2>>, at: u64, x: f64, y: f64 }
+
 /// Lines of text around the middle: between the ends of the widest line, and between the capitals of the first
 /// line and the baseline of the last. `font` is what `Fonts.find` gave.
-fn text_mesh(mut fonts: mf.render.Fonts, font: u64, text: str, size: f32, depth: f32, bevel: f32, align: f32, tracking: f32) -> Mesh needs { mf.native.Ft } fails { SpaceError } {
-    let m = Mesh.new()
+fn laid_out(mut fonts: mf.render.Fonts, font: u64, text: str, size: f32, align: f32, tracking: f32) -> Vec<LaidOut> needs { mf.native.Ft } fails { SpaceError } {
     let widths: Vec<f64> = []
-    // Each glyph once, though it may be there many times.
-    let shapes: Vec<Mesh> = []
     let known: Map<u64, u64> = Map.new()
+    let shapes: Vec<Vec<Vec<P2>>> = []
     let set: Vec<(u64, u64, f64, f64)> = []
     for row in text.split("\n") {
         let line = fonts.outlined(font, row, tracking.to_f64())
@@ -70,7 +71,7 @@ fn text_mesh(mut fonts: mf.render.Fonts, font: u64, text: str, size: f32, depth:
             if at == shapes.len() {
                 let l = letter(fonts, g.face, g.index)
                 for i in 0..l.len() { for j in 0..l[i].len() { l[i][j] = P2 { x: l[i][j].x * size.to_f64(), y: l[i][j].y * size.to_f64() } } }
-                shapes.push(extruded(clean_outline(l, true)?, depth, bevel, 5))
+                shapes.push(l)
                 known.insert(key, at)
             }
             set.push((at, widths.len(), g.x * size.to_f64(), g.y * size.to_f64()))
@@ -81,9 +82,25 @@ fn text_mesh(mut fonts: mf.render.Fonts, font: u64, text: str, size: f32, depth:
     for w in widths { widest = std.f64.max(widest, w) }
     let cap = fonts.cap_height(font, size)
     let down = (widths.len() - 1).to_f32() * size * 1.1
+    let out: Vec<LaidOut> = []
     for s in set {
         let left = (widest - widths[s.1]) * align.to_f64() - widest / 2.0
-        m.append(shapes[s.0], v3((left + s.2).to_f32(), down / 2.0 - cap / 2.0 - s.1.to_f32() * size * 1.1 + s.3.to_f32(), 0.0))
+        out.push(LaidOut { line: shapes[s.0].clone(), at: s.0, x: left + s.2, y: (down / 2.0 - cap / 2.0 - s.1.to_f32() * size * 1.1 + s.3.to_f32()).to_f64() })
+    }
+    out
+}
+
+/// A text with depth, or only one of the letters that have a shape, counted from 1.
+fn text_mesh(mut fonts: mf.render.Fonts, font: u64, text: str, size: f32, depth: f32, bevel: f32, align: f32, tracking: f32, only: u64 = 0) -> Mesh needs { mf.native.Ft } fails { SpaceError } {
+    let m = Mesh.new()
+    // Each shape once, though it may be there many times.
+    let shapes: Map<u64, Mesh> = Map.new()
+    let seen: u64 = 0
+    for s in laid_out(mut fonts, font, text, size, align, tracking)? {
+        if !s.line.is_empty() { seen += 1 }
+        if only > 0 && (seen != only || s.line.is_empty()) { continue }
+        if !shapes.contains(s.at) { shapes.insert(s.at, extruded(clean_outline(s.line, true)?, depth, bevel, 5)) }
+        if shapes.get_view(s.at) is .Some(shape) { m.append(shape, v3(s.x.to_f32(), s.y.to_f32(), 0.0)) }
     }
     in_slots(mut m)
     m.spread()
@@ -105,6 +122,36 @@ priv fn in_slots(mut m: Mesh) {
     m.parts = parts
 }
 
+/// What a fill or a stroke covers.
+struct DrawnOutline { line: Vec<Vec<P2>>, stroke: bool, nonzero: bool }
+
+/// The fill and the stroke of one shape of a drawing `w` x `h` large, `k` times as large and around the middle.
+priv fn shape_outlines(s: mf.render.SvgShape, w: f64, h: f64, k: f64) -> Vec<DrawnOutline> fails { SpaceError } {
+    let out: Vec<DrawnOutline> = []
+    if s.fill.color.a > 0.0 {
+        let c: Vec<Vec<P2>> = []
+        for o in s.path.contours { c.push(o.points.map { p => P2 { x: (p.x - w / 2.0) * k, y: (h / 2.0 - p.y) * k } }) }
+        out.push(DrawnOutline { line: c, stroke: false, nonzero: s.fill_rule != "evenodd" })
+    }
+    if s.stroke.color.a > 0.0 && s.stroke_width > 0.0 {
+        let c: Vec<Vec<P2>> = []
+        let line = s.stroke_line() catch { mf.render.PathError { message } => fail space_error(message) }
+        for o in line.contours { stroke(o.points.map { p => P2 { x: (p.x - w / 2.0) * k, y: (h / 2.0 - p.y) * k } }, o.closed, s.stroke_width * k / 2.0, s.linecap, s.linejoin, s.miter_limit, mut c) }
+        out.push(DrawnOutline { line: c, stroke: true, nonzero: true })
+    }
+    out
+}
+
+/// What all shapes of an SVG cover, its longer side `size` long.
+fn drawing_outlines(mut fonts: mf.render.Fonts, path: str, size: f32) -> Vec<DrawnOutline> needs { mf.render.FontFiles } fails { SpaceError } {
+    let pic = mf.render.load_svg(path, mut fonts, 4.0) catch { mf.render.PathError { message } => fail space_error(message) }
+    let k = size.to_f64() / std.f64.max(pic.w, pic.h)
+    let out: Vec<DrawnOutline> = []
+    for s in pic.shapes { out.append_move(move shape_outlines(s, pic.w, pic.h, k)?) }
+    if out.is_empty() { fail space_error("it has no shapes to give depth") }
+    out
+}
+
 /// The shapes of an SVG, each a little in front of the one below it. `colors` gets one for each slot. Gradients
 /// become colors of the points, unless the SVG is `plain`.
 fn drawing_mesh(mut fonts: mf.render.Fonts, path: str, size: f32, depth: f32, bevel: f32, plain: bool, mut colors: Vec<mf.core.Color>) -> Mesh needs { mf.render.FontFiles } fails { SpaceError } {
@@ -115,27 +162,14 @@ fn drawing_mesh(mut fonts: mf.render.Fonts, path: str, size: f32, depth: f32, be
     let tinted = false
     let tints: Vec<[f32; 4]> = []
     for s in pic.shapes {
-        // Its outline, whether it is the stroke, and the rule for what is inside.
-        let solids: Vec<(Vec<Vec<P2>>, bool, bool)> = []
-        if s.fill.color.a > 0.0 {
-            let c: Vec<Vec<P2>> = []
-            for o in s.path.contours { c.push(o.points.map { p => P2 { x: (p.x - pic.w / 2.0) * k, y: (pic.h / 2.0 - p.y) * k } }) }
-            solids.push((c, false, s.fill_rule != "evenodd"))
-        }
-        if s.stroke.color.a > 0.0 && s.stroke_width > 0.0 {
-            let c: Vec<Vec<P2>> = []
-            let line = s.stroke_line() catch { mf.render.PathError { message } => fail space_error(message) }
-            for o in line.contours { stroke(o.points.map { p => P2 { x: (p.x - pic.w / 2.0) * k, y: (pic.h / 2.0 - p.y) * k } }, o.closed, s.stroke_width * k / 2.0, s.linecap, s.linejoin, s.miter_limit, mut c) }
-            solids.push((c, true, true))
-        }
-        for one in solids {
+        for one in shape_outlines(s, pic.w, pic.h, k)? {
             // Without a step, shapes that lie on one another would share their front.
             let extra = size * 0.0015 * layer.to_f32()
-            let solid = extruded(clean_outline(one.0, one.2)?, depth + extra * 2.0, bevel, 5)
+            let solid = extruded(clean_outline(one.line, one.nonzero)?, depth + extra * 2.0, bevel, 5)
             if solid.index.is_empty() { continue }
             m.append(solid, v3(0.0, 0.0, 0.0), 0)
             for i in 0..m.parts.len() { if i + solid.parts.len() >= m.parts.len() { m.parts[i].slot = colors.len() } }
-            let ink: view mf.render.SvgPaint = if one.1 { s.stroke } else { s.fill }
+            let ink: view mf.render.SvgPaint = if one.stroke { s.stroke } else { s.fill }
             let even = ink.is_plain()
             tinted = tinted || !even
             colors.push(if even { mf.core.Color { r: ink.color.r, g: ink.color.g, b: ink.color.b, a: ink.color.a * s.opacity.to_f32() } } else { mf.core.Color { r: 1.0, g: 1.0, b: 1.0, a: s.opacity.to_f32() } })

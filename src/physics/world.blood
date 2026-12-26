@@ -1,0 +1,746 @@
+/// Bodies that fall, collide and stack: simulated once, step by step, and then looked up by time.
+///
+/// Each step finds where bodies touch or will touch, and solves that in short substeps with soft contacts, as
+/// Box2D 3 does ("Solver2D", Erin Catto, 2024). Bodies that lie still sleep, so that they do not creep.
+namespace mf.physics
+
+/// Steps in a second, and the parts in which contacts are solved.
+pub const RATE: f64 = 120.0
+priv const PARTS: u64 = 4
+/// How stiff contacts are, in swings per second, and how well they are damped.
+priv const STIFF: f64 = 60.0
+priv const DAMPED: f64 = 10.0
+/// Bodies that move less than this, in sizes per second, for `REST` seconds fall asleep.
+priv const CALM: f64 = 0.05
+priv const REST: f64 = 0.4
+/// Slower than this nothing bounces, and nothing slower is told as a contact.
+priv const BOUNCES: f64 = 0.6
+priv const TOLD: f64 = 0.3
+/// Contacts of two bodies closer together in time than this are told as one.
+priv const APART: f64 = 0.08
+priv const ROLLING: f64 = 0.05
+priv const MAX_SPIN: f64 = 80.0
+
+@derive(Copy, Eq)
+pub struct Pose { pub at: P3, pub turn: Turn }
+
+@derive(Copy, Eq)
+pub enum Kind { Free, Fixed, Moving }
+
+/// A body as a script describes it.
+pub struct BodySpec {
+    pub kind: Kind
+    pub solid: Solid
+    /// Where the places that its parts were given with are at the start, turned and not stretched.
+    pub at: P3
+    pub turn: M3
+    pub velocity: P3 = P3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Radians per second around each axis.
+    pub spin: P3 = P3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub bounce: f64 = 0.2
+    pub friction: f64 = 0.6
+    pub mass: f64 = 1.0
+    /// Seconds for which it stays where it is.
+    pub hold: f64 = 0.0
+    /// For one that moves by itself, where it is at each step.
+    pub path: Vec<Pose> = []
+}
+
+@derive(Copy, Eq)
+pub struct Ground { pub y: f64, pub bounce: f64, pub friction: f64 }
+
+pub struct WorldSpec {
+    pub gravity: P3
+    pub seconds: f64
+    pub floor: Option<Ground>
+    pub bodies: Vec<BodySpec>
+}
+
+/// The number of the floor among the bodies of a contact.
+pub const FLOOR: u64 = 4294967295
+
+/// Two bodies that hit each other at `speed`.
+@derive(Copy, Eq)
+pub struct Hit { pub time: f64, pub a: u64, pub b: u64, pub at: P3, pub speed: f64 }
+
+/// Where all bodies are at all times.
+pub struct Motion {
+    pub steps: u64
+    pub hits: Vec<Hit>
+    /// The center of mass of each body, among the places that its parts were given with.
+    pub middles: Vec<P3>
+    /// Seven numbers for each body and step.
+    poses: Vec<f32>
+    /// Steps after which nothing moved any more.
+    pub still: u64
+}
+
+priv struct Body {
+    kind: Kind
+    x: P3
+    q: Turn
+    v: P3
+    w: P3
+    /// Its turn as a map, when the step began and now.
+    turn: M3
+    now: M3
+    /// 1 over the mass, and the same for turning: as the body is made, and as it lies now.
+    light: f64
+    own: M3
+    easy: M3
+    asleep: bool
+    held: bool
+    calm: f64
+    pile: u64
+    lo: P3
+    hi: P3
+    margin: f64
+    moved: bool
+    /// Slow and lying on something, so that it is slowed down some more until it rests.
+    settles: bool
+}
+
+@inline
+priv fn Body.awake(b: Body) -> bool { b.kind is .Free && !b.asleep && !b.held }
+
+/// One place where two bodies touch.
+@derive(Copy)
+priv struct Point {
+    /// From the middle of each body as it is made, and as it lay when the step began.
+    la: P3
+    lb: P3
+    ra: P3
+    rb: P3
+    /// The gap when both places are the same.
+    gap: f64
+    mass: f64
+    slip: f64
+    /// How fast the bodies come apart at the start of the step.
+    speed: f64
+    push: f64
+    most: f64
+    drag: P3
+}
+
+@derive(Copy)
+priv struct Contact {
+    a: u64
+    b: u64
+    /// The parts of both bodies in one number.
+    parts: u64
+    n: P3
+    first: u64
+    count: u64
+    bounce: f64
+    friction: f64
+    /// Slows down what rolls: how much it may, and what did so far.
+    roll: f64
+    rolled: P3
+    turn_mass: f64
+    active: bool
+    /// Whether the bodies meet fast in this step.
+    hits: bool = false
+}
+
+priv struct World {
+    bodies: Vec<Body>
+    contacts: Vec<Contact>
+    points: Vec<Point>
+    posed: Vec<Vec<Posed>>
+    /// What one unit of length is worth here.
+    fine: f64
+    hits: Vec<Hit>
+    last: Map<u64, u64>
+}
+
+/// Runs a world from its start to its end.
+pub fn simulate(spec: WorldSpec) -> Motion {
+    let steps = std.f64.max(1.0, (spec.seconds * RATE).ceil()).to_u64()
+    let w = World { bodies: [], contacts: [], points: [], posed: [], fine: 1.0, hits: [], last: Map.new() }
+    let count = spec.bodies.len()
+    let sizes: Vec<f64> = []
+    for b in spec.bodies {
+        let q = turn_of(b.turn)
+        let free = b.kind is .Free
+        let light: f64 = if free { 1.0 / b.mass } else { 0.0 }
+        let own = if free { b.solid.inertia.times(b.mass / b.solid.volume).inverse() } else { PLAIN.times(0.0) }
+        if free { sizes.push(b.solid.reach) }
+        w.bodies.push(Body {
+            kind: b.kind, x: b.turn.map(b.solid.middle).add(b.at), q, v: ZERO, w: ZERO, turn: q.map(), now: q.map(), light, own, easy: own, asleep: false, held: free && b.hold > 0.0
+            calm: 0.0, pile: 0, lo: ZERO, hi: ZERO, margin: 0.0, moved: true, settles: false
+        })
+        w.posed.push([Posed.new(p) for p in b.solid.parts])
+    }
+    sizes.sort_by { a, b => order_of(a, b) }
+    w.fine = if sizes.is_empty() { 1.0 } else { std.f64.max(1e-6, sizes[sizes.len() / 2]) }
+    let out = Motion { steps, hits: [], middles: [b.solid.middle for b in spec.bodies], poses: Vec.filled((steps + 1) * count * 7, 0.0f32), still: 0 }
+    for i in 0..count {
+        let b = w.bodies[i]
+        w.bodies[i].easy = b.turn.after(b.own).after(b.turn.flipped())
+        if b.kind is .Free && !b.held {
+            w.bodies[i].v = spec.bodies[i].velocity
+            w.bodies[i].w = spec.bodies[i].spin
+        }
+    }
+    w.note(mut out, 0)
+    for k in 0..steps {
+        if !w.wants_step(spec, k) {
+            // All lie still. The rest is like now.
+            w.note(mut out, k + 1)
+            continue
+        }
+        w.step(spec, k)
+        w.note(mut out, k + 1)
+        out.still = k + 1
+    }
+    w.hits.sort_by { a, b => order_of(a.time, b.time).then(a.a.cmp(b.a)).then(a.b.cmp(b.b)) }
+    out.hits = w.hits
+    out
+}
+
+/// Where the places are that a body's parts were given with, at a time. The end holds.
+pub fn Motion.pose(m: Motion, body: u64, time: f64) -> (P3, M3) {
+    let middle = m.middle(body, time)
+    let turn = m.turn(body, time).map()
+    (middle.sub(turn.map(m.middles[body])), turn)
+}
+
+/// Where a body's center of mass is.
+pub fn Motion.middle(m: Motion, body: u64, time: f64) -> P3 {
+    let k = m.around(time)
+    let a = m.kept(body, k.0).at
+    a.plus(m.kept(body, k.1).at.sub(a), k.2)
+}
+
+fn Motion.turn(m: Motion, body: u64, time: f64) -> Turn {
+    let k = m.around(time)
+    m.kept(body, k.0).turn.towards(m.kept(body, k.1).turn, k.2)
+}
+
+priv fn Motion.around(m: Motion, time: f64) -> (u64, u64, f64) {
+    let t = mf.core.clamp(time * RATE, 0.0, m.steps.to_f64())
+    let k = std.num.min(t.floor().to_u64(), m.steps)
+    (k, std.num.min(k + 1, m.steps), t - k.to_f64())
+}
+
+priv fn Motion.kept(m: Motion, body: u64, step: u64) -> Pose {
+    let i = (step * m.middles.len() + body) * 7
+    let v: view [f32] = m.poses.view_of()[i..i + 7]
+    Pose { at: p3(v[0].to_f64(), v[1].to_f64(), v[2].to_f64()), turn: Turn { x: v[3].to_f64(), y: v[4].to_f64(), z: v[5].to_f64(), w: v[6].to_f64() } }
+}
+
+priv fn World.note(w: World, mut out: Motion, step: u64) {
+    let i = step * w.bodies.len() * 7
+    for b in w.bodies {
+        for v in [b.x.x, b.x.y, b.x.z, b.q.x, b.q.y, b.q.z, b.q.w] {
+            out.poses[i] = v.to_f32()
+            i += 1
+        }
+    }
+}
+
+/// Whether something moves in a step, or starts to.
+priv fn World.wants_step(w: World, spec: WorldSpec, k: u64) -> bool {
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.awake() || (b.held && spec.bodies[i].hold <= k.to_f64() / RATE + 1e-9) { return true }
+        if b.kind is .Moving { if spec.bodies[i].path[k + 1] != spec.bodies[i].path[k] || b.v != ZERO || b.w != ZERO { return true } }
+    }
+    false
+}
+
+priv fn World.step(mut w: World, spec: WorldSpec, k: u64) {
+    let h = 1.0 / RATE
+    let now = k.to_f64() / RATE
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.held && spec.bodies[i].hold <= now + 1e-9 {
+            w.bodies[i].held = false
+            w.bodies[i].v = spec.bodies[i].velocity
+            w.bodies[i].w = spec.bodies[i].spin
+        }
+        if b.kind is .Moving {
+            let from = spec.bodies[i].path[k]
+            let to = spec.bodies[i].path[k + 1]
+            w.bodies[i].v = to.at.sub(from.at).mul(RATE)
+            w.bodies[i].w = from.turn.way(to.turn).mul(RATE)
+        }
+    }
+    w.find(spec, h)
+    w.wake(h)
+    w.prepare()
+    let s = h / PARTS.to_f64()
+    for _ in 0..PARTS {
+        for i in 0..w.bodies.len() {
+            if !w.bodies[i].awake() { continue }
+            let slower = if w.bodies[i].settles { 1.0 - 3.0 * s } else { 1.0 }
+            let v = w.bodies[i].v.mul(slower).plus(spec.gravity, s)
+            // Faster than this, things would pass through each other.
+            let most = 40.0 * RATE * w.fine
+            if v.dot(v) > most * most { v = v.mul(most / v.length()) }
+            w.bodies[i].v = v
+            let spin = w.bodies[i].w.mul(slower - 0.1 * s)
+            if spin.dot(spin) > MAX_SPIN * MAX_SPIN { spin = spin.mul(MAX_SPIN / spin.length()) }
+            w.bodies[i].w = spin
+        }
+        w.warm()
+        w.solve(s, true)
+        for i in 0..w.bodies.len() {
+            let b = w.bodies[i]
+            if !b.awake() && !(b.kind is .Moving) { continue }
+            w.bodies[i].x = b.x.plus(b.v, s)
+            if b.w == ZERO { continue }
+            w.bodies[i].q = b.q.spun(b.w.mul(s))
+            w.bodies[i].now = w.bodies[i].q.map()
+        }
+        w.solve(s, false)
+    }
+    w.spring_back()
+    w.tell(now, h)
+    for i in 0..w.bodies.len() {
+        let b = w.bodies[i]
+        if b.kind is .Moving {
+            let to = spec.bodies[i].path[k + 1]
+            w.bodies[i].moved = to.at != spec.bodies[i].path[k].at || to.turn != spec.bodies[i].path[k].turn
+            w.bodies[i].x = to.at
+            w.bodies[i].q = to.turn
+            w.bodies[i].turn = to.turn.map()
+            w.bodies[i].now = w.bodies[i].turn
+            continue
+        }
+        if !b.awake() { continue }
+        // What turns by itself keeps its momentum and not its speed, but never gets faster by that.
+        let turn = b.now
+        let easy = turn.after(b.own).after(turn.flipped())
+        let momentum = b.easy.inverse().map(b.w)
+        let spin = easy.map(momentum)
+        let was = momentum.dot(b.w)
+        let is = momentum.dot(spin)
+        if is > was && is > 0.0 { spin = spin.mul((was / is).sqrt()) }
+        w.bodies[i].turn = turn
+        w.bodies[i].easy = easy
+        w.bodies[i].w = spin
+        w.bodies[i].moved = true
+    }
+    w.rest(spec, h)
+}
+
+/// Finds the contacts of this step. Those of bodies that lie still stay as they are.
+priv fn World.find(mut w: World, spec: WorldSpec, h: f64) {
+    let n = w.bodies.len()
+    for i in 0..n {
+        let b = w.bodies[i]
+        if b.moved {
+            let far = std.f64.INFINITY
+            let lo = p3(far, far, far)
+            let hi = p3(-far, -far, -far)
+            for p in 0..spec.bodies[i].solid.parts.len() {
+                w.posed[i][p].place(spec.bodies[i].solid.parts[p], b.turn, b.x)
+                lo = least(lo, w.posed[i][p].lo)
+                hi = greatest(hi, w.posed[i][p].hi)
+            }
+            w.bodies[i].lo = lo
+            w.bodies[i].hi = hi
+            w.bodies[i].moved = false
+        }
+        let still = b.asleep || b.held
+        w.bodies[i].margin = 0.01 * w.fine + if still { 0.0 } else { (b.v.length() + b.w.length() * spec.bodies[i].solid.reach + spec.gravity.length() * h) * h }
+    }
+    // From left to right, so that only bodies close together are compared.
+    let order: Vec<u64> = Vec.from_fn(n, |i| i)
+    order.sort_by({ a, b => order_of(w.bodies[a].lo.x - w.bodies[a].margin, w.bodies[b].lo.x - w.bodies[b].margin).then(a.cmp(b)) })
+    let pairs: Vec<(u64, u64)> = []
+    for i in 0..n {
+        let a = w.bodies[order[i]]
+        for j in i + 1..n {
+            let b = w.bodies[order[j]]
+            let m = a.margin + b.margin
+            if b.lo.x - m > a.hi.x { break }
+            if !a.awake() && !b.awake() { continue }
+            if a.lo.y - m > b.hi.y || b.lo.y - m > a.hi.y || a.lo.z - m > b.hi.z || b.lo.z - m > a.hi.z { continue }
+            pairs.push((std.num.min(order[i], order[j]), std.num.max(order[i], order[j])))
+        }
+        if spec.floor is .Some(f) { if a.awake() && a.lo.y - a.margin < f.y { pairs.push((order[i], FLOOR)) } }
+    }
+    let old = std.mem.replace(mut w.contacts, [])
+    let was = std.mem.replace(mut w.points, [])
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..old.len() {
+        let c = old[i]
+        let awake = w.bodies[c.a].awake() || (c.b != FLOOR && w.bodies[c.b].awake())
+        if awake { if !known.contains((c.a << 32) | c.b) { known.insert((c.a << 32) | c.b, i) } } else {
+            // Both lie still, so nothing changed.
+            let kept = c
+            kept.first = w.points.len()
+            for k in 0..c.count { w.points.push(was[c.first + k]) }
+            w.contacts.push(kept)
+        }
+    }
+    let touches: Vec<Touch> = []
+    // The floor and what does not move come last, so that they have the last word.
+    for last in 0..2u64 {
+        for p in pairs {
+            let solid = p.1 == FLOOR || !(w.bodies[p.0].kind is .Free) || !(w.bodies[p.1].kind is .Free)
+            if solid != (last == 1) { continue }
+            let from = old.len()
+            if known.get_view((p.0 << 32) | p.1) is .Some(i) { from = i.to_owned() }
+            if p.1 == FLOOR { w.on_floor(spec, p.0, old, was, from, mut touches) } else { w.between(spec, p.0, p.1, old, was, from, mut touches) }
+        }
+    }
+}
+
+priv fn World.on_floor(mut w: World, spec: WorldSpec, i: u64, old: Vec<Contact>, was: Vec<Point>, from: u64, mut touches: Vec<Touch>) {
+    let .Some(f) = spec.floor else { return }
+    touches.clear()
+    let margin = w.bodies[i].margin
+    let turn = w.bodies[i].turn
+    let x = w.bodies[i].x
+    let round: f64 = 0.0
+    for k in 0..spec.bodies[i].solid.parts.len() {
+        let part: view Hull = spec.bodies[i].solid.parts[k]
+        if w.posed[i][k].lo.y - f.y > margin { continue }
+        for q in w.posed[i][k].points {
+            let gap = q.y - part.round - f.y
+            if gap <= margin { touches.push(Touch { at: p3(q.x, f.y + gap / 2.0, q.z), gap }) }
+        }
+        if part.sides.is_empty() { round = std.f64.max(round, part.round) }
+        for d in part.discs {
+            // The lowest place of a circle.
+            let axis = turn.map(d.axis)
+            let down = p3(0.0, -1.0, 0.0).plus(axis, axis.y)
+            if down.dot(down) < 1e-4 { continue }
+            let q = turn.map(d.middle).add(x).plus(down.unit(), d.r)
+            let gap = q.y - f.y
+            if gap <= margin { touches.push(Touch { at: p3(q.x, f.y + gap / 2.0, q.z), gap }) }
+            if down.y < -0.5 { round = std.f64.max(round, d.r) }
+        }
+    }
+    if touches.is_empty() { return }
+    thin(mut touches, 8)
+    let b: view BodySpec = spec.bodies[i]
+    w.join(i, FLOOR, 0, p3(0.0, -1.0, 0.0), touches, std.f64.max(b.bounce, f.bounce), (b.friction * f.friction).sqrt(), round, old, was, from)
+}
+
+priv fn World.between(mut w: World, spec: WorldSpec, i: u64, j: u64, old: Vec<Contact>, was: Vec<Point>, from: u64, mut touches: Vec<Touch>) {
+    let margin = w.bodies[i].margin + w.bodies[j].margin
+    let bounce = std.f64.max(spec.bodies[i].bounce, spec.bodies[j].bounce)
+    let friction = (spec.bodies[i].friction * spec.bodies[j].friction).sqrt()
+    let lo = w.bodies[j].lo
+    let hi = w.bodies[j].hi
+    for p in 0..spec.bodies[i].solid.parts.len() {
+        let a: view Hull = spec.bodies[i].solid.parts[p]
+        let al = w.posed[i][p].lo
+        let ah = w.posed[i][p].hi
+        if al.x - margin > hi.x || lo.x - margin > ah.x || al.y - margin > hi.y || lo.y - margin > ah.y || al.z - margin > hi.z || lo.z - margin > ah.z { continue }
+        for q in 0..spec.bodies[j].solid.parts.len() {
+            let bl = w.posed[j][q].lo
+            let bh = w.posed[j][q].hi
+            if al.x - margin > bh.x || bl.x - margin > ah.x || al.y - margin > bh.y || bl.y - margin > ah.y || al.z - margin > bh.z || bl.z - margin > ah.z { continue }
+            let b: view Hull = spec.bodies[j].solid.parts[q]
+            let .Some(n) = meet(a, w.posed[i][p], b, w.posed[j][q], margin, mut touches) else { continue }
+            thin(mut touches, 4)
+            let round = std.f64.max(if a.sides.is_empty() { a.round } else { 0.0 }, if b.sides.is_empty() { b.round } else { 0.0 })
+            w.join(i, j, (p << 32) | q, n, touches, bounce, friction, round, old, was, from)
+        }
+    }
+}
+
+/// Adds a contact, which starts with what held its places apart a step ago.
+priv fn World.join(mut w: World, a: u64, b: u64, parts: u64, n: P3, touches: Vec<Touch>, bounce: f64, friction: f64, round: f64, old: Vec<Contact>, was: Vec<Point>, from: u64) {
+    let c = Contact { a, b, parts, n, first: w.points.len(), count: touches.len(), bounce, friction, roll: round * ROLLING, rolled: ZERO, turn_mass: 0.0, active: true }
+    let xa = w.bodies[a].x
+    let ta = w.bodies[a].turn
+    let xb = if b == FLOOR { ZERO } else { w.bodies[b].x }
+    let tb = if b == FLOOR { PLAIN } else { w.bodies[b].turn }
+    for t in touches {
+        w.points.push(Point { la: ta.back(t.at.sub(xa)), lb: tb.back(t.at.sub(xb)), ra: ZERO, rb: ZERO, gap: t.gap, mass: 0.0, slip: 0.0, speed: 0.0, push: 0.0, most: 0.0, drag: ZERO })
+    }
+    let i = from
+    while i < old.len() && old[i].a == a && old[i].b == b && old[i].parts != parts { i += 1 }
+    if i < old.len() && old[i].a == a && old[i].b == b {
+        let o = old[i]
+        c.rolled = o.rolled
+        let used: u64 = 0
+        for k in 0..c.count {
+            let near = 0.0025 * w.fine * w.fine
+            let best = o.count
+            for m in 0..o.count {
+                if (used >> m) & 1 != 0 { continue }
+                let d = was[o.first + m].la.sub(w.points[c.first + k].la)
+                if d.dot(d) < near {
+                    near = d.dot(d)
+                    best = m
+                }
+            }
+            if best == o.count { continue }
+            used = used | (1u64 << best)
+            w.points[c.first + k].push = was[o.first + best].push
+            w.points[c.first + k].drag = was[o.first + best].drag
+        }
+    }
+    w.contacts.push(c)
+}
+
+/// How far the places of a point are apart now.
+@inline
+priv fn World.gap(w: World, c: Contact, p: Point) -> f64 {
+    let a = w.bodies[c.a].now.map(p.la).add(w.bodies[c.a].x)
+    let b = if c.b == FLOOR { p.lb } else { w.bodies[c.b].now.map(p.lb).add(w.bodies[c.b].x) }
+    b.sub(a).dot(c.n) + p.gap
+}
+
+/// How fast `b` moves away from `a` at a point.
+@inline
+priv fn World.speed(w: World, c: Contact, p: Point) -> P3 {
+    let a = w.bodies[c.a].v.add(w.bodies[c.a].w.cross(p.ra))
+    if c.b == FLOOR { return a.mul(-1.0) }
+    w.bodies[c.b].v.add(w.bodies[c.b].w.cross(p.rb)).sub(a)
+}
+
+/// Wakes the piles that something is about to touch.
+priv fn World.wake(mut w: World, h: f64) {
+    let piles: Vec<u64> = []
+    for c in w.contacts {
+        if c.b == FLOOR { continue }
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        if a.asleep == b.asleep { continue }
+        let other = if a.asleep { b } else { a }
+        let moves = other.awake() || (other.kind is .Moving && (other.v != ZERO || other.w != ZERO))
+        let pile = if a.asleep { a.pile } else { b.pile }
+        if !moves || piles.contains(pile) { continue }
+        for k in 0..c.count {
+            let p = w.points[c.first + k]
+            p.ra = a.turn.map(p.la)
+            p.rb = b.turn.map(p.lb)
+            if w.gap(c, p) + std.f64.min(0.0, w.speed(c, p).dot(c.n)) * h < 1e-3 * w.fine {
+                piles.push(pile)
+                break
+            }
+        }
+    }
+    if piles.is_empty() { return }
+    for i in 0..w.bodies.len() {
+        if w.bodies[i].asleep && piles.contains(w.bodies[i].pile) {
+            w.bodies[i].asleep = false
+            w.bodies[i].calm = 0.0
+        }
+    }
+}
+
+priv fn World.prepare(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        let a = w.bodies[c.a]
+        let far = c.b == FLOOR
+        c.active = a.awake() || (!far && w.bodies[c.b].awake())
+        w.contacts[i].active = c.active
+        w.contacts[i].hits = false
+        if !c.active { continue }
+        // What sleeps or is held is as good as fixed.
+        let ma: f64 = if a.awake() { a.light } else { 0.0 }
+        let ia = if a.awake() { a.easy } else { PLAIN.times(0.0) }
+        let bb = if far { a } else { w.bodies[c.b] }
+        let free = !far && bb.awake()
+        let mb: f64 = if free { bb.light } else { 0.0 }
+        let ib = if free { bb.easy } else { PLAIN.times(0.0) }
+        let (u, v) = (c.n.beside(), c.n.cross(c.n.beside()))
+        for k in c.first..c.first + c.count {
+            let p = w.points[k]
+            p.ra = a.turn.map(p.la)
+            p.rb = if far { p.lb } else { bb.turn.map(p.lb) }
+            let ways = [c.n, u, v]
+            let weights: [f64; 3] = [0.0; 3]
+            for m in 0..3u64 {
+                let x = p.ra.cross(ways[m])
+                let y = if free { p.rb.cross(ways[m]) } else { ZERO }
+                weights[m] = ma + mb + x.dot(ia.map(x)) + y.dot(ib.map(y))
+            }
+            p.mass = 1.0 / weights[0]
+            p.slip = 1.0 / std.f64.max(weights[1], weights[2])
+            p.most = 0.0
+            p.drag = p.drag.plus(c.n, -p.drag.dot(c.n))
+            p.speed = w.speed(c, p).dot(c.n)
+            w.points[k] = p
+            if p.speed < -BOUNCES { w.contacts[i].hits = true }
+        }
+        if c.roll > 0.0 {
+            w.contacts[i].turn_mass = 1.0 / (ia.x.x + ia.y.y + ia.z.z + ib.x.x + ib.y.y + ib.z.z)
+        } else { w.contacts[i].rolled = ZERO }
+    }
+}
+
+/// Pushes both bodies of a contact at a point.
+@inline
+priv fn World.push(mut w: World, c: Contact, p: Point, j: P3) {
+    if w.bodies[c.a].awake() {
+        w.bodies[c.a].v = w.bodies[c.a].v.plus(j, -w.bodies[c.a].light)
+        w.bodies[c.a].w = w.bodies[c.a].w.sub(w.bodies[c.a].easy.map(p.ra.cross(j)))
+    }
+    if c.b != FLOOR && w.bodies[c.b].awake() {
+        w.bodies[c.b].v = w.bodies[c.b].v.plus(j, w.bodies[c.b].light)
+        w.bodies[c.b].w = w.bodies[c.b].w.add(w.bodies[c.b].easy.map(p.rb.cross(j)))
+    }
+}
+
+priv fn World.twist(mut w: World, c: Contact, j: P3) {
+    if w.bodies[c.a].awake() { w.bodies[c.a].w = w.bodies[c.a].w.sub(w.bodies[c.a].easy.map(j)) }
+    if c.b != FLOOR && w.bodies[c.b].awake() { w.bodies[c.b].w = w.bodies[c.b].w.add(w.bodies[c.b].easy.map(j)) }
+}
+
+/// Starts with the pushes of the substep before.
+priv fn World.warm(mut w: World) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if !c.active { continue }
+        for k in c.first..c.first + c.count { w.push(c, w.points[k], c.n.mul(w.points[k].push).add(w.points[k].drag)) }
+        if c.roll > 0.0 { w.twist(c, c.rolled) }
+    }
+}
+
+priv fn World.solve(mut w: World, h: f64, soft: bool) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if !c.active { continue }
+        let both = c.b != FLOOR && w.bodies[c.a].awake() && w.bodies[c.b].awake()
+        let swing = std.f64.TAU * if both { STIFF } else { STIFF * 2.0 }
+        let a1 = 2.0 * DAMPED + h * swing
+        let a2 = h * swing * a1
+        let a3 = 1.0 / (1.0 + a2)
+        let pressed: f64 = 0.0
+        for k in c.first..c.first + c.count { pressed += w.points[k].push }
+        if c.roll > 0.0 {
+            let turn = if c.b == FLOOR { w.bodies[c.a].w.mul(-1.0) } else { w.bodies[c.b].w.sub(w.bodies[c.a].w) }
+            let all = c.rolled.plus(turn, -c.turn_mass)
+            let most = c.roll * pressed
+            if all.dot(all) > most * most { all = all.mul(most / all.length()) }
+            w.twist(c, all.sub(c.rolled))
+            w.contacts[i].rolled = all
+        }
+        for k in c.first..c.first + c.count {
+            let p = w.points[k]
+            let v = w.speed(c, p)
+            let slide = v.plus(c.n, -v.dot(c.n))
+            let all = p.drag.plus(slide, -p.slip)
+            let most = c.friction * p.push
+            if all.dot(all) > most * most { all = all.mul(most / all.length()) }
+            w.push(c, p, all.sub(p.drag))
+            w.points[k].drag = all
+        }
+        // What lands flat on several places needs more rounds to stay flat.
+        for round in 0..c.count * (if c.hits { 4u64 } else { 1 }) {
+            let k = c.first + round % c.count
+            let p = w.points[k]
+            let gap = w.gap(c, p)
+            let bias: f64 = 0.0
+            let much: f64 = 1.0
+            let give: f64 = 0.0
+            if gap > 0.0 { bias = gap / h } else if soft {
+                bias = std.f64.max(swing / a1 * gap, -2.0 * w.fine)
+                much = a2 * a3
+                give = a3
+            }
+            let all = std.f64.max(0.0, p.push - p.mass * much * (w.speed(c, p).dot(c.n) + bias) - give * p.push)
+            w.push(c, p, c.n.mul(all - p.push))
+            w.points[k].push = all
+            w.points[k].most = std.f64.max(p.most, all)
+        }
+    }
+}
+
+/// Lets things bounce that came fast enough. Several rounds let what lands flat come up flat.
+priv fn World.spring_back(mut w: World) {
+    for round in 0..4 * w.contacts.len() {
+        let i = round % w.contacts.len()
+        let c = w.contacts[i]
+        if !c.active || c.bounce <= 0.0 { continue }
+        for k in c.first..c.first + c.count {
+            let p = w.points[k]
+            if p.speed > -BOUNCES || p.most <= 0.0 { continue }
+            let all = std.f64.max(0.0, p.push - p.mass * (w.speed(c, p).dot(c.n) + c.bounce * p.speed))
+            w.push(c, p, c.n.mul(all - p.push))
+            w.points[k].push = all
+        }
+    }
+}
+
+/// Notes the bodies that hit each other in this step.
+priv fn World.tell(mut w: World, now: f64, h: f64) {
+    for i in 0..w.contacts.len() {
+        let c = w.contacts[i]
+        if !c.active { continue }
+        for k in c.first..c.first + c.count {
+            let p = w.points[k]
+            let speed = -p.speed
+            if p.most <= 0.0 || speed < TOLD { continue }
+            let at = if c.b == FLOOR { p.lb } else { w.bodies[c.b].turn.map(p.lb).add(w.bodies[c.b].x) }
+            let hit = Hit { time: now + mf.core.clamp(p.gap / speed, 0.0, h), a: c.a, b: c.b, at, speed }
+            let key = (c.a << 32) | c.b
+            if w.last.get_view(key) is .Some(l) {
+                let j = l.to_owned()
+                if hit.time - w.hits[j].time < APART {
+                    if speed > w.hits[j].speed {
+                        w.hits[j].speed = speed
+                        w.hits[j].at = hit.at
+                    }
+                    continue
+                }
+            }
+            w.last.insert(key, w.hits.len())
+            w.hits.push(hit)
+        }
+    }
+}
+
+/// Puts piles to sleep that have not moved for a while.
+priv fn World.rest(mut w: World, spec: WorldSpec, h: f64) {
+    let n = w.bodies.len()
+    let above: Vec<u64> = Vec.from_fn(n, |i| i)
+    let restless: Vec<bool> = Vec.filled(n, false)
+    let slow: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        let b = w.bodies[i]
+        if !b.awake() { continue }
+        let speed = b.v.length() + b.w.length() * spec.bodies[i].solid.reach
+        let calm = speed < CALM * w.fine
+        w.bodies[i].settles = false
+        slow[i] = speed < 5.0 * CALM * w.fine
+        w.bodies[i].calm = if calm { b.calm + h } else { 0.0 }
+        if w.bodies[i].calm < REST { restless[i] = true }
+    }
+    for c in w.contacts {
+        if !c.active { continue }
+        let pressed: f64 = 0.0
+        for k in c.first..c.first + c.count { pressed += w.points[k].push }
+        if pressed <= 0.0 { continue }
+        if slow[c.a] { w.bodies[c.a].settles = true }
+        if c.b == FLOOR { continue }
+        if slow[c.b] { w.bodies[c.b].settles = true }
+        let a = w.bodies[c.a]
+        let b = w.bodies[c.b]
+        if a.awake() && b.awake() {
+            let x = top_of(above, c.a)
+            let y = top_of(above, c.b)
+            above[std.num.max(x, y)] = std.num.min(x, y)
+            continue
+        }
+        for other in [(a, c.b), (b, c.a)] { if other.0.kind is .Moving && (other.0.v != ZERO || other.0.w != ZERO) { restless[other.1] = true } }
+    }
+    for i in 0..n { if restless[i] { restless[top_of(above, i)] = true } }
+    for i in 0..n {
+        let pile = top_of(above, i)
+        if !w.bodies[i].awake() || restless[pile] { continue }
+        w.bodies[i].asleep = true
+        w.bodies[i].pile = pile
+        w.bodies[i].v = ZERO
+        w.bodies[i].w = ZERO
+    }
+}
+
+priv fn top_of(above: Vec<u64>, i: u64) -> u64 {
+    let k = i
+    while above[k] != k { k = above[k] }
+    k
+}
+
+priv fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

@@ -1,0 +1,290 @@
+/// Bodies that fall, bounce, roll, stack and come to rest.
+namespace mf.physics
+
+priv fn block(w: f64, h: f64, d: f64) -> Solid {
+    solid([prism([(-w / 2.0, -h / 2.0), (w / 2.0, -h / 2.0), (w / 2.0, h / 2.0), (-w / 2.0, h / 2.0)], [], -d / 2.0, d / 2.0)])
+}
+priv fn body(move s: Solid, x: f64, y: f64, z: f64) -> BodySpec {
+    let mass = s.volume
+    BodySpec { kind: .Free, solid: s, at: p3(x, y, z), turn: PLAIN, mass }
+}
+priv fn world(move bodies: Vec<BodySpec>, seconds: f64) -> WorldSpec {
+    WorldSpec { gravity: p3(0.0, -9.8, 0.0), seconds, floor: .Some(Ground { y: 0.0, bounce: 0.0, friction: 0.6 }), bodies }
+}
+/// Turned around x, y and z, by so many degrees.
+priv fn turned(x: f64, y: f64, z: f64) -> M3 {
+    let k = std.f64.PI / 180.0
+    let a = M3 { x: p3(1.0, 0.0, 0.0), y: p3(0.0, (x * k).cos(), (x * k).sin()), z: p3(0.0, -(x * k).sin(), (x * k).cos()) }
+    let b = M3 { x: p3((y * k).cos(), 0.0, -(y * k).sin()), y: p3(0.0, 1.0, 0.0), z: p3((y * k).sin(), 0.0, (y * k).cos()) }
+    let c = M3 { x: p3((z * k).cos(), (z * k).sin(), 0.0), y: p3(-(z * k).sin(), (z * k).cos(), 0.0), z: p3(0.0, 0.0, 1.0) }
+    b.after(a).after(c)
+}
+/// The deepest that a body's places are below y = 0.
+priv fn lowest_of(spec: WorldSpec, m: Motion, i: u64, time: f64) -> f64 {
+    let (at, turn) = m.pose(i, time)
+    let out = std.f64.INFINITY
+    for part in spec.bodies[i].solid.parts { for p in part.points { out = std.f64.min(out, turn.map(p.add(spec.bodies[i].solid.middle)).add(at).y - part.round) } }
+    out
+}
+/// Energy of motion and height, from where a body is a little earlier and later.
+priv fn energy(spec: WorldSpec, m: Motion, time: f64) -> f64 {
+    let sum: f64 = 0.0
+    let e = 1.0 / RATE
+    for i in 0..spec.bodies.len() {
+        let b: view BodySpec = spec.bodies[i]
+        if !(b.kind is .Free) { continue }
+        let v = m.middle(i, time + e).sub(m.middle(i, time)).mul(RATE)
+        let q = m.turn(i, time)
+        let w = q.map().back(q.way(m.turn(i, time + e)).mul(RATE))
+        sum += b.mass * (v.dot(v) / 2.0 + 9.8 * (m.middle(i, time).y + m.middle(i, time + e).y) / 2.0) + w.dot(b.solid.inertia.map(w)) * b.mass / b.solid.volume / 2.0
+    }
+    sum
+}
+
+test "solids weigh what they should" {
+    let b = block(1.0, 2.0, 3.0)
+    assert (b.volume - 6.0).abs() < 1e-9 && b.middle.length() < 1e-9
+    assert (b.inertia.x.x - 6.0 * 13.0 / 12.0).abs() < 1e-9 && (b.inertia.y.y - 6.0 * 10.0 / 12.0).abs() < 1e-9
+    let c = solid([cylinder(0.5, 0.5, 2.0, 96)])
+    assert (c.volume - std.f64.PI * 0.5).abs() < 0.002
+    let r = solid([rod(p3(0.0, 1.0, 0.0), p3(0.0, 1.0, 0.0), 0.5)])
+    assert (r.volume - std.f64.PI / 6.0).abs() < 1e-9 && (r.inertia.x.x - r.volume * 0.1).abs() < 1e-9 && (r.middle.y - 1.0).abs() < 1e-9
+    // Two halves are one whole, and a mirrored part has its sides outside too.
+    let half = prism([(0.0, 0.0), (0.5, 0.0), (0.5, 1.0), (0.0, 1.0)], [false, false, false, true], -0.5, 0.5)
+    let two = solid([half, half.moved(M3 { x: p3(-1.0, 0.0, 0.0), y: PLAIN.y, z: PLAIN.z }, ZERO)])
+    assert (two.volume - 1.0).abs() < 1e-9 && (two.middle.x).abs() < 1e-9 && (two.inertia.z.z - 1.0 / 6.0).abs() < 1e-9
+    assert (solid([cylinder(1.0, 0.0, 3.0, 96)]).volume - std.f64.PI).abs() < 0.01
+}
+
+test "a box falls as things do, and lies on the floor" {
+    let spec = world([body(block(1.0, 1.0, 1.0), 0.0, 5.0, 0.0)], 3.0)
+    let m = simulate(spec)
+    // Half a second of falling: g / 2 * t^2.
+    assert (m.middle(0, 0.5).y - (5.0 - 9.8 / 8.0)).abs() < 0.02
+    let end = m.middle(0, 3.0)
+    assert (end.y - 0.5).abs() < 0.003 && end.x.abs() < 0.005 && end.z.abs() < 0.005
+    assert m.hits.len() >= 1 && m.hits[0].b == FLOOR
+    // It falls 4.5 units.
+    let when = (9.0f64 / 9.8).sqrt()
+    assert (m.hits[0].time - when).abs() < 0.01 && (m.hits[0].speed - 9.8 * when).abs() < 0.2
+    assert m.still < 260
+}
+
+test "stacks stay" {
+    let bodies: Vec<BodySpec> = []
+    for i in 0..10u64 { bodies.push(body(block(1.0, 1.0, 1.0), 0.0, 0.5 + i.to_f64(), 0.0)) }
+    // A pyramid beside it.
+    for row in 0..5u64 { for i in 0..5 - row { bodies.push(body(block(1.0, 0.5, 0.5), 5.0 + i.to_f64() * 1.05 + row.to_f64() * 0.525, 0.25 + row.to_f64() * 0.5, 0.0)) } }
+    let spec = world(bodies, 6.0)
+    let m = simulate(spec)
+    for i in 0..spec.bodies.len() {
+        let d = m.middle(i, 6.0).sub(spec.bodies[i].at)
+        assert d.length() < 0.02
+    }
+    assert m.still < 240
+}
+
+test "nothing falls through the floor or a thin wall, however fast" {
+    let bodies: Vec<BodySpec> = []
+    for i in 0..6u64 {
+        let b = body(if i % 2 == 0 { block(0.5, 0.3, 0.2) } else { solid([ball(ZERO, 0.2)]) }, i.to_f64() * 2.0, 6.0, 0.0)
+        b.turn = turned(20.0 * i.to_f64(), 30.0, 10.0)
+        b.velocity = p3(0.0, -30.0 - 25.0 * i.to_f64(), 0.0)
+        b.spin = p3(9.0, 0.0, 14.0)
+        b.bounce = 0.0
+        bodies.push(b)
+    }
+    let wall = body(block(0.04, 6.0, 6.0), 30.0, 3.0, 0.0)
+    wall.kind = .Fixed
+    bodies.push(wall)
+    let shot = body(block(0.3, 0.3, 0.3), 20.0, 3.0, 0.0)
+    shot.velocity = p3(90.0, 0.0, 0.0)
+    shot.turn = turned(10.0, 20.0, 30.0)
+    bodies.push(shot)
+    let spec = world(bodies, 4.0)
+    let m = simulate(spec)
+    for i in 0..6u64 {
+        for k in 0..4 * 120u64 { assert lowest_of(spec, m, i, k.to_f64() / 120.0) > -0.02 }
+        assert lowest_of(spec, m, i, 4.0).abs() < 0.01
+    }
+    for k in 0..4 * 120u64 { assert m.middle(7, k.to_f64() / 120.0).x < 30.0 }
+}
+
+test "energy does not grow, and what lies still does not move" {
+    let bodies: Vec<BodySpec> = []
+    for i in 0..14u64 {
+        let f = i.to_f64()
+        let s = match i % 5 {
+            0 => block(0.8, 0.5, 0.3)
+            1 => solid([ball(ZERO, 0.3)])
+            2 => solid([cylinder(0.3, 0.3, 0.7, 24)])
+            3 => solid([rod(p3(0.0, -0.3, 0.0), p3(0.0, 0.3, 0.0), 0.2)])
+            _ => solid([cylinder(0.4, 0.0, 0.8, 24)])
+        }
+        let b = body(s, (f * 1.7).sin() * 0.6, 1.0 + f * 0.8, (f * 2.3).cos() * 0.6)
+        b.turn = turned(f * 37.0, f * 71.0, f * 13.0)
+        b.bounce = 0.1 * (i % 6).to_f64()
+        bodies.push(b)
+    }
+    let spec = world(bodies, 16.0)
+    let m = simulate(spec)
+    let before = energy(spec, m, 0.0)
+    for k in 1..16 * 30u64 {
+        let now = energy(spec, m, k.to_f64() / 30.0)
+        assert now < before * 1.01 + 0.05
+        before = std.f64.min(before, now)
+    }
+    for i in 0..spec.bodies.len() {
+        for k in 0..16 * 60u64 { assert lowest_of(spec, m, i, k.to_f64() / 60.0) > -0.03 }
+        assert m.middle(i, 15.0).sub(m.middle(i, 16.0)).length() < 0.02
+    }
+    assert m.still < 1800
+}
+
+test "friction holds on a gentle slope and not on a steep one, and mass does not change that" {
+    for (angle, holds) in [(25.0f64, true), (40.0f64, false)] {
+        let ramp = body(block(20.0, 0.4, 3.0), 0.0, 6.0, 0.0)
+        ramp.kind = .Fixed
+        ramp.turn = turned(0.0, 0.0, angle)
+        let bodies: Vec<BodySpec> = [ramp]
+        for i in 0..2u64 {
+            // On the ramp, above its middle.
+            let b = body(block(0.6, 0.4, 0.5), 0.0, 0.0, 0.0)
+            b.turn = turned(0.0, 0.0, angle)
+            b.at = p3(0.0, 6.0, -0.7 + 1.4 * i.to_f64()).add(b.turn.y.mul(0.41))
+            b.mass = if i == 0 { 0.1 } else { 50.0 }
+            bodies.push(b)
+        }
+        let spec = world(bodies, 1.5)
+        let m = simulate(spec)
+        for i in 1..3u64 {
+            let way = m.middle(i, 1.5).sub(m.middle(i, 0.2)).length()
+            if holds { assert way < 0.01 } else {
+                // It speeds up by g (sin - friction cos).
+                let want = 9.8 * ((angle * std.f64.PI / 180.0).sin() - 0.6 * (angle * std.f64.PI / 180.0).cos())
+                let gain = m.middle(i, 1.5).add(m.middle(i, 0.5)).sub(m.middle(i, 1.0).mul(2.0)).length() * 4.0
+                assert (gain - want).abs() < want * 0.03
+            }
+        }
+    }
+}
+
+test "what moves by itself carries, pushes and wakes what lies on it" {
+    let lift = body(block(3.0, 0.2, 3.0), 0.0, 1.0, 0.0)
+    lift.kind = .Moving
+    // Still for two seconds, then up and to the side.
+    for k in 0..6 * 120 + 1u64 {
+        let u = mf.core.clamp((k.to_f64() / 120.0 - 2.0) / 3.0, 0.0, 1.0)
+        let e = u * u * (3.0 - 2.0 * u)
+        lift.path.push(Pose { at: p3(2.0 * e, 1.0 + 3.0 * e, 0.0), turn: turn_of(PLAIN) })
+    }
+    let top = body(block(0.5, 0.5, 0.5), 0.0, 1.35, 0.0)
+    let held = body(solid([ball(ZERO, 0.3)]), 8.0, 4.0, 0.0)
+    held.hold = 1.5
+    held.velocity = p3(1.0, 0.0, 0.0)
+    let m = simulate(world([lift, top, held], 6.0))
+    assert m.middle(1, 1.9) == m.middle(1, 1.5) && (m.middle(1, 1.9).y - 1.35).abs() < 0.01
+    let end = m.middle(1, 6.0)
+    assert (end.y - 4.35).abs() < 0.02 && (end.x - 2.0).abs() < 0.05
+    assert m.middle(2, 1.49) == p3(8.0, 4.0, 0.0) && m.middle(2, 1.8).y < 3.7 && m.middle(2, 1.8).x > 8.2
+}
+
+test "a ball bounces as high as it should, and rolls to a stop" {
+    let b = body(solid([ball(ZERO, 0.25)]), 0.0, 3.25, 0.0)
+    b.bounce = 0.8
+    let r = body(solid([ball(ZERO, 0.25)]), 5.0, 0.25, 0.0)
+    r.velocity = p3(1.5, 0.0, 0.0)
+    let m = simulate(world([b, r], 14.0))
+    let high: f64 = 0.0
+    for k in 0..60u64 { high = std.f64.max(high, m.middle(0, 0.85 + k.to_f64() / 60.0).y - 0.25) }
+    assert (high - 3.0 * 0.64).abs() < 0.12
+    let end = m.middle(1, 14.0)
+    assert end.x > 6.0 && end.x < 15.0 && m.middle(1, 13.0) == end && m.middle(0, 13.0) == m.middle(0, 14.0)
+}
+
+/// An L of two parts that share a side, and a ring of rods.
+priv fn odd(i: u64) -> Solid {
+    if i % 3 == 2 {
+        let parts: Vec<Hull> = []
+        for k in 0..12u64 {
+            let a = std.f64.TAU * k.to_f64() / 12.0
+            let b = std.f64.TAU * (k + 1).to_f64() / 12.0
+            parts.push(rod(p3(0.4 * a.cos(), 0.0, 0.4 * a.sin()), p3(0.4 * b.cos(), 0.0, 0.4 * b.sin()), 0.1))
+        }
+        return solid(parts)
+    }
+    solid([prism([(0.0, 0.0), (0.7, 0.0), (0.7, 0.2), (0.2, 0.2), (0.0, 0.2)], [false, false, false, true, false], 0.0, 0.25), prism([(0.0, 0.2), (0.2, 0.2), (0.2, 1.0), (0.0, 1.0)], [true, false, false, false], 0.0, 0.25)])
+}
+
+test "odd shapes pile up without sinking into each other, and come to rest" {
+    let bodies: Vec<BodySpec> = []
+    for i in 0..24u64 {
+        let f = i.to_f64()
+        let b = body(odd(i), (f * 2.1).sin() * 0.7, 1.0 + f * 1.1, (f * 1.3).cos() * 0.7)
+        b.turn = turned(f * 47.0, f * 31.0, f * 83.0)
+        bodies.push(b)
+    }
+    for (x, z) in [(-1.6f64, 0.0f64), (1.6, 0.0), (0.0, -1.6), (0.0, 1.6)] {
+        let wall = body(block(if x == 0.0 { 3.4 } else { 0.2 }, 40.0, if x == 0.0 { 0.2 } else { 3.4 }), x, 6.0, z)
+        wall.kind = .Fixed
+        bodies.push(wall)
+    }
+    let spec = world(bodies, 10.0)
+    let m = simulate(spec)
+    let worst: f64 = 0.0
+    let rested: f64 = 0.0
+    let touches: Vec<Touch> = []
+    for k in 0..101u64 {
+        let time = k.to_f64() / 10.0
+        let placed: Vec<Vec<Posed>> = []
+        for i in 0..spec.bodies.len() {
+            let own: Vec<Posed> = []
+            for part in spec.bodies[i].solid.parts {
+                let p = Posed.new(part)
+                p.place(part, m.turn(i, time).map(), m.middle(i, time))
+                own.push(p)
+            }
+            placed.push(own)
+        }
+        for i in 0..24u64 {
+            assert lowest_of(spec, m, i, time) > -0.03
+            for j in i + 1..spec.bodies.len() {
+                for p in 0..placed[i].len() {
+                    for q in 0..placed[j].len() {
+                        if meet(spec.bodies[i].solid.parts[p], placed[i][p], spec.bodies[j].solid.parts[q], placed[j][q], 0.0, mut touches).is_none() { continue }
+                        for t in touches {
+                            worst = std.f64.max(worst, -t.gap)
+                            if k == 100 { rested = std.f64.max(rested, -t.gap) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // A little in the heat of it, falling from up to 25 units, and next to nothing at the end.
+    assert worst < 0.05
+    assert rested < 0.002
+    assert m.still < 1000
+}
+
+test "the same world comes out the same, and time may be asked in any order" {
+    let worlds: Vec<WorldSpec> = []
+    for _ in 0..2u64 {
+        let bodies: Vec<BodySpec> = []
+        for i in 0..12u64 {
+            let b = body(odd(i), (i.to_f64() * 2.1).sin() * 0.5, 1.0 + i.to_f64() * 0.5, 0.0)
+            b.spin = p3(i.to_f64(), 1.0, 2.0)
+            bodies.push(b)
+        }
+        worlds.push(world(bodies, 4.0))
+    }
+    let a = simulate(worlds[0])
+    let b = simulate(worlds[1])
+    assert a.poses == b.poses && a.hits == b.hits && a.hits.len() > 10
+    for k in 0..40u64 {
+        let time = ((k * 17) % 40).to_f64() / 9.7
+        assert a.pose(5, time) == b.pose(5, time)
+    }
+    // Before the start and after the end it stands still.
+    assert a.middle(3, -1.0) == a.middle(3, 0.0) && a.middle(3, 99.0) == a.middle(3, 4.0)
+}

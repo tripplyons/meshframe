@@ -1,0 +1,155 @@
+/// Simulations that scripts ask for: run while the script runs, kept, and read by time while it draws.
+namespace mf.engine
+
+/// A simulation with the numbers and texts it was made from.
+pub struct KeptMotion {
+    id: u64
+    ops: Vec<f64>
+    texts: str
+    motion: mf.physics.Motion
+    /// Whether the script used it since it ran last.
+    used: bool
+}
+
+/// Lets go of what the script no longer used in its last run. What it asks for again is still there.
+fn Evaluator.forget_simulations(mut e: Evaluator) {
+    e.simulations.retain { s => s.used }
+    for i in 0..e.simulations.len() { e.simulations[i].used = false }
+}
+
+/// What another evaluator of the same project may start with, so that it need not simulate again.
+pub fn Evaluator.known_simulations(e: Evaluator) -> Vec<KeptMotion> { e.simulations.clone() }
+
+/// Starts with simulations that another evaluator has done.
+pub fn Evaluator.take_simulations(mut e: Evaluator, known: Vec<KeptMotion>) {
+    for s in known {
+        e.simulated = std.num.max(e.simulated, s.id)
+        e.simulations.push(s.clone())
+    }
+}
+
+/// Reads a world as `physics.blood` in the library writes it, and simulates it.
+priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.physics.WorldSpec needs { mf.native.Machine } fails { ScriptFailure } {
+    let seconds = r.next()
+    let out = mf.physics.WorldSpec { seconds, gravity: r.place(), floor: .None, bodies: [] }
+    let has_floor = r.flag()
+    let floor = mf.physics.Ground { y: r.next(), bounce: r.next(), friction: r.next() }
+    if has_floor { out.floor = .Some(floor) }
+    for _ in 0..r.count() {
+        let kind = r.count()
+        let turn = mf.physics.M3 { x: r.place(), y: r.place(), z: r.place() }
+        let at = r.place()
+        let velocity = r.place()
+        let spin = r.place()
+        let bounce = r.next()
+        let friction = r.next()
+        let density = r.next()
+        let mass = r.next()
+        let hold = r.next()
+        let where = op_text(co, r.next().to_i32())
+        let items: Vec<mf.space.Item> = []
+        for _ in 0..r.count() { items.push(read_item(mut r, mut fonts, [], co) catch { ScriptFailure { message } => fail ScriptFailure { message: "$where: $message" } }) }
+        let solid = mf.space.solid_of(items, mut fonts) catch { mf.space.SpaceError { message } => fail ScriptFailure { message: "$where: $message" } }
+        let path: Vec<mf.physics.Pose> = []
+        for _ in 0..r.count() {
+            let m = mf.physics.M3 { x: r.place(), y: r.place(), z: r.place() }
+            path.push(mf.physics.Pose { at: m.map(solid.middle).add(r.place()), turn: mf.physics.turn_of(m) })
+        }
+        if mass <= 0.0 { mass = density * solid.volume }
+        out.bodies.push(mf.physics.BodySpec { kind: if kind == 0 { .Free } else if kind == 1 { .Fixed } else { .Moving }, solid, at, turn, velocity, spin, bounce, friction, mass, hold, path })
+    }
+    out
+}
+
+fn OpReader.place(mut r: OpReader) -> mf.physics.P3 {
+    let x = r.next()
+    let y = r.next()
+    mf.physics.p3(x, y, r.next())
+}
+
+/// Simulates a world, or finds it done. Pushes its number, its contacts, and the middle of each body.
+fn Evaluator.simulate(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machine } {
+    let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 4).to_u64(), 0.0)
+    mf.native.Lua.numbers(co, 2, mut ops)
+    let texts = ""
+    for i in 0..mf.native.Lua.tonumber(co, 5).to_i32() {
+        let text = op_text(co, i + 1)
+        texts.push(text)
+        texts.push("\0")
+        // A file that changes makes another world.
+        if text.starts_with("/") { if mf.media.file_stamp(text) is .Some(s) { texts.push("${s.0} ${s.1}\0") } }
+    }
+    let found = e.simulations.len()
+    for i in 0..e.simulations.len() { if e.simulations[i].texts == texts && e.simulations[i].ops == ops { found = i } }
+    if found == e.simulations.len() {
+        let r = OpReader { ops: ops.clone(), at: 0 }
+        let world = try read_world(mut r, mut e.fonts, co)
+        match move world {
+            .Ok(w) => {
+                e.simulated += 1
+                e.simulations.push(KeptMotion { id: e.simulated, ops, texts, motion: mf.physics.simulate(w), used: true })
+            }
+            .Err(why) => {
+                mf.native.Lua.settop(co, 0)
+                mf.native.Lua.pushnil(co)
+                mf.native.Lua.pushlstring(co, why.message)
+                return 2
+            }
+        }
+    }
+    mf.native.Lua.settop(co, 0)
+    e.simulations[found].used = true
+    let m: view mf.physics.Motion = e.simulations[found].motion
+    mf.native.Lua.pushnumber(co, e.simulations[found].id.to_f64())
+    lua_push_json(co, .List([.List([.Num(h.time), .Num(h.a.to_f64()), .Num(h.b.to_f64()), .Num(h.at.x), .Num(h.at.y), .Num(h.at.z), .Num(h.speed)]) for h in m.hits]))
+    lua_push_json(co, .List([.List([.Num(p.x), .Num(p.y), .Num(p.z)]) for p in m.middles]))
+    mf.native.Lua.pushnumber(co, m.still.to_f64() / mf.physics.RATE)
+    4
+}
+
+/// Pushes where all bodies of a simulation are at a time: three columns and an origin for each.
+fn Evaluator.poses(e: Evaluator, co: u64) -> i32 needs { mf.native.Machine } {
+    let id = mf.native.Lua.tonumber(co, 2).to_u64()
+    let time = mf.native.Lua.tonumber(co, 3)
+    mf.native.Lua.settop(co, 0)
+    for s in e.simulations {
+        if s.id != id { continue }
+        let count = s.motion.middles.len()
+        mf.native.Lua.createtable(co, count.to_i32() * 12, 0)
+        let at: i32 = 1
+        for b in 0..count {
+            let (o, m) = s.motion.pose(b, time)
+            for v in [m.x.x, m.x.y, m.x.z, m.y.x, m.y.y, m.y.z, m.z.x, m.z.y, m.z.z, o.x, o.y, o.z] {
+                mf.native.Lua.pushnumber(co, v)
+                mf.native.Lua.rawseti(co, 1, at)
+                at += 1
+            }
+        }
+        return 1
+    }
+    mf.native.Lua.pushnil(co)
+    1
+}
+
+/// Pushes the middle of each letter of a text that has a shape, or nil and why not.
+fn Evaluator.letters(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machine } {
+    let ops: Vec<f64> = Vec.filled(mf.native.Lua.tonumber(co, 4).to_u64(), 0.0)
+    mf.native.Lua.numbers(co, 2, mut ops)
+    let r = OpReader { ops, at: 0 }
+    let item = try read_item(mut r, mut e.fonts, [], co)
+    mf.native.Lua.settop(co, 0)
+    let why = ""
+    match move item {
+        .Ok(i) => match (try mf.space.letter_places(mut e.fonts, i.form)) {
+            .Ok(list) => {
+                lua_push_json(co, .List([.List([.Num(p.x), .Num(p.y)]) for p in list]))
+                return 1
+            }
+            .Err(x) => why = x.message
+        }
+        .Err(x) => why = x.message
+    }
+    mf.native.Lua.pushnil(co)
+    mf.native.Lua.pushlstring(co, why)
+    2
+}

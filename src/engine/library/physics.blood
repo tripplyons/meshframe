@@ -1,0 +1,263 @@
+/// Bodies that fall and collide, for the scene library: `mf.physics` and `v:physics`. `simulations.blood` reads
+/// what it writes and runs it.
+namespace mf.engine
+
+const PHYSICS: str = r##"
+-- A world is simulated once, while the script runs. After that, only its poses are looked up by time.
+local D = ...
+local K = D.K
+local S = K.space
+local V, copy = K.view, K.copy
+local bad, set, check, number, above, vec, add = S.bad, S.set, S.check, S.number, S.above, S.vec, S.add
+local rad, min, max = math.rad, math.min, math.max
+
+local RATE = 120
+local MOST_SECONDS, MOST_BODIES = 60, 300
+local BODY = set'velocity spin bounce friction density mass hold fixed hidden name'
+local FREE = {'velocity', 'spin', 'density', 'mass', 'hold'}
+
+local function moves(v)
+  if type(v) == 'function' then return true end
+  if type(v) == 'table' then for _, x in pairs(v) do if type(x) == 'function' then return true end end end
+  return false
+end
+local function single(o, k)
+  if moves(o[k]) then bad(k .. ' of a body is one value for the whole time, not a function') end
+  return o[k]
+end
+local function from_zero(o, k, d)
+  local x = number(single(o, k), d, k)
+  if x < 0 then bad(k .. ' must not be below 0') end
+  return x
+end
+
+---------------------------------------------------------------- the world
+
+-- What the function of mf.physics gets.
+local W = {}
+local WORLD = {__index = function(_, k) return W[k] or bad("a world of physics has no '" .. tostring(k) .. "'; use " .. S.names(W)) end}
+
+-- Adds one body. `pose` gives where it is, as three columns and an origin, and `draw` puts it in
+-- a space.
+local function body(w, kind, o, pose, moving, draw)
+  if #w.bodies >= MOST_BODIES then bad('physics can have ' .. MOST_BODIES .. ' bodies, and each letter of a text is one') end
+  local fixed = S.flag(single(o, 'fixed'), false)
+  if fixed and moving then bad('a fixed body does not move: leave out fixed, or give at and turn without functions') end
+  if fixed or moving then
+    for _, k in ipairs(FREE) do if o[k] ~= nil then bad(k .. ' is for bodies that fall, and this one ' .. (fixed and 'is fixed' or 'moves by its at and turn')) end end
+  end
+  if o.mass ~= nil and o.density ~= nil then bad('a body has a mass or a density, not both') end
+  if o.name ~= nil and (type(o.name) ~= 'string' or o.name == 'floor') then bad("name must be a text, and 'floor' is the floor") end
+  w.kinds[kind] = (w.kinds[kind] or 0) + 1
+  local b = {name = o.name or kind .. ' ' .. w.kinds[kind], pose = pose, free = not fixed and not moving, draw = draw, hidden = S.flag(single(o, 'hidden'), false)}
+  local items, count, waits = S.shapes(w.texts, BODY, draw)
+  -- A file that is only being imported has no shape yet; the script runs again when it is there.
+  if waits then w.pending = true elseif count == 0 then bad('a body needs something solid') end
+  local list = w.list
+  add(list, fixed and 1 or moving and 2 or 0)
+  local m = S.at(0, pose)
+  for i = 1, 12 do add(list, m[i]) end
+  add(list, vec(single(o, 'velocity'), 0, 0, 0, 'velocity'))
+  local x, y, z = vec(single(o, 'spin'), 0, 0, 0, 'spin', function(v) return 0, v, 0 end)
+  add(list, rad(x), rad(y), rad(z))
+  local bounce = from_zero(o, 'bounce', w.bounce)
+  if bounce > 1 then bad('bounce is from 0 to 1') end
+  add(list, bounce, from_zero(o, 'friction', w.friction), o.density ~= nil and above(single(o, 'density'), 1, 'density') or 1,
+    o.mass ~= nil and above(single(o, 'mass'), 1, 'mass') or 0, from_zero(o, 'hold', 0))
+  local file, line = D.call_site(2)
+  w.texts[#w.texts + 1] = line > 0 and file .. ':' .. line or 'physics'
+  add(list, #w.texts, count)
+  for i = 1, items.n do list[list.n + i] = items[i] end
+  list.n = list.n + items.n
+  local steps = moving and math.ceil(w.seconds * RATE) + 1 or 0
+  add(list, steps)
+  for i = 0, steps - 1 do
+    local m = S.at(i / RATE, pose)
+    for k = 1, 12 do list[list.n + k] = m[k] end
+    list.n = list.n + 12
+  end
+  w.bodies[#w.bodies + 1] = b
+end
+-- Takes what a body has apart from what the thing itself does.
+local function split(o)
+  local own, look = {}, {}
+  for k, v in pairs(o) do if BODY[k] then own[k] = v elseif k ~= 'at' and k ~= 'turn' then look[k] = v end end
+  return own, look, {at = o.at, turn = o.turn}
+end
+local function options(o, kind)
+  if o == nil then o = {} end
+  if type(o) ~= 'table' then bad(kind .. ' needs a table of options, such as {at = {0, 3, 0}, bounce = 0.4}') end
+  return o
+end
+local function thing(kind, call)
+  W[kind] = function(w, a, b)
+    local o = call and b or a
+    o = options(o, 'a ' .. kind)
+    local own, look, place = split(o)
+    body(w, kind, own, function() return S.placed(place) end, moves(o.at) or moves(o.turn), call and function(v) V[kind](v, a, look) end or function(v) V[kind](v, look) end)
+  end
+end
+for _, k in ipairs{'box', 'sphere', 'cylinder', 'cone', 'torus', 'capsule', 'plane', 'phone', 'laptop'} do thing(k) end
+thing('svg', true)
+thing('model', true)
+-- One body of several things: w:group({at = {0, 3, 0}}, function(v) v:box{} v:sphere{at = {0, 1, 0}} end)
+function W.group(w, o, fn)
+  if type(o) == 'function' and fn == nil then o, fn = {}, o end
+  if type(fn) ~= 'function' then bad('write w:group({at = {0, 3, 0}}, function(v) v:box{} end)') end
+  o = options(o, 'a group')
+  local own, look, place = split(o)
+  body(w, 'group', own, function() return S.placed(place) end, moves(o.at) or moves(o.turn), function(v, inside)
+    V.group(v, look, function(v) if inside then inside() end; fn(v) end)
+  end)
+end
+-- Each letter is a body. each = function(i, letter, count) return {turn = 10 * i, hold = 0.1 * i} end changes one of them.
+function W.text(w, text, o)
+  if type(text) ~= 'string' and type(text) ~= 'number' then bad("write w:text('Tide', {at = {0, 3, 0}}); the text of bodies cannot change") end
+  text = tostring(text)
+  o = copy(options(o, 'text'))
+  local each = o.each
+  o.each = nil
+  if each ~= nil and type(each) ~= 'function' then bad('write each = function(i, letter, count) return {hold = 0.1 * i} end') end
+  -- The font stays what it is now, whatever theme it is shown with.
+  K.paint('ink')
+  local th = K.theme()
+  local heading = th.heading or th.font
+  if o.font == nil then
+    o.font = heading or ''
+    if o.weight == nil and heading == th.font then o.weight = 800 end
+  end
+  if type(o.font) == 'function' or type(o.align) == 'function' then bad('font and align of a text in physics cannot be functions') end
+  local own, look, place = split(o)
+  local texts = {}
+  local items, count = S.shapes(texts, copy(BODY, {each = true}), function(v) S.letters(v, text, look, 0) end)
+  if count == 0 then bad('a text in physics needs letters') end
+  local places, why = D.ask(11, items, texts, items.n)
+  if not places then bad('text: ' .. why) end
+  if #places == 0 then bad('a text in physics needs letters') end
+  local signs = {}
+  for _, c in ipairs(D.ask(8, text)) do if c[1]:find('%S') then signs[#signs + 1] = c[1] end end
+  local kx, ky = vec(look.scale, 1, 1, 1, 'scale', function(v) return v, v, v end)
+  for i, c in ipairs(places) do
+    local more = each and each(i, #signs == #places and signs[i] or '', #places) or {}
+    if type(more) ~= 'table' then bad('each returns a table of options for one letter, or nothing') end
+    local own_, look_, place_ = split(more)
+    local mine, seen = copy(own, own_), copy(look, look_)
+    for _, k in ipairs{'size', 'font', 'weight', 'align', 'tracking', 'scale'} do if more[k] ~= nil then bad(k .. ' is that of the whole text') end end
+    local x, y = c[1] * kx, c[2] * ky
+    mine.name = own_.name or (own.name or text) .. ' ' .. i
+    body(w, 'text', mine, function()
+      -- Around the letter's own middle, and then with the whole text.
+      return S.after(S.after(S.after(S.placed(place), S.placed{at = {x, y, 0}}), S.placed(place_)), S.placed{at = {-x, -y, 0}})
+    end, moves(o.at) or moves(o.turn) or moves(more.at) or moves(more.turn), function(v) S.letters(v, text, seen, i) end)
+  end
+end
+-- A number that is as good as random, and the same each time the script runs.
+function W.random(w, lo, hi)
+  lo, hi = lo or 0, hi or 1
+  if type(lo) ~= 'number' or type(hi) ~= 'number' then bad('write w:random(-1, 1)') end
+  w.dice = w.dice * 48271 % 2147483647
+  return lo + (hi - lo) * w.dice / 2147483647
+end
+
+---------------------------------------------------------------- what comes of it
+
+local P = {}
+local RESULT = {__index = P}
+local function where_all(p, time)
+  if p.seen ~= time then
+    p.poses = D.ask(10, p.id, time)
+    p.seen = time
+  end
+  return p.poses
+end
+local function pose_of(p, i, time)
+  local b = p.bodies[i]
+  if not b.free then return S.at(max(0, min(time, p.seconds)), b.pose) end
+  local all, m = where_all(p, time), {}
+  for k = 1, 12 do m[k] = all[(i - 1) * 12 + k] end
+  return m
+end
+-- Where the middle of a body is: p:place('ball', 1.5)
+function P.place(p, name, time)
+  if getmetatable(p) ~= RESULT or type(time) ~= 'number' then bad("write p:place('ball', 1.5) with the name of a body and a time") end
+  for i, b in ipairs(p.bodies) do
+    if b.name == name then
+      if not p.id then return {0, 0, 0} end
+      local m, c = pose_of(p, i, time), p.middles[i]
+      return {m[1] * c[1] + m[4] * c[2] + m[7] * c[3] + m[10], m[2] * c[1] + m[5] * c[2] + m[8] * c[3] + m[11], m[3] * c[1] + m[6] * c[2] + m[9] * c[3] + m[12]}
+    end
+  end
+  local list = {}
+  for i, b in ipairs(p.bodies) do if i <= 12 then list[i] = "'" .. b.name .. "'" end end
+  bad("no body named '" .. tostring(name) .. "'; there are " .. table.concat(list, ', ') .. (#p.bodies > 12 and ' and ' .. #p.bodies - 12 .. ' more' or ''))
+end
+-- The contacts that are at least so strong, no two closer together than `apart` seconds: the stronger one stays.
+function P.hits(p, strength, apart)
+  strength, apart = strength or 0.15, apart or 0.08
+  if getmetatable(p) ~= RESULT or type(strength) ~= 'number' or type(apart) ~= 'number' then bad('write p:hits(0.2, 0.1): how strong at least, and how many seconds apart') end
+  local out = {}
+  for _, c in ipairs(p.contacts) do
+    if c.strength >= strength then
+      local last = out[#out]
+      if last and c.time - last.time < apart then if c.strength > last.strength then out[#out] = c end
+      else out[#out + 1] = c end
+    end
+  end
+  return out
+end
+
+local OPTIONS = set'seconds gravity floor bounce friction seed'
+-- mf.physics({seconds = 6, floor = 0}, function(w) w:text('Tide', {at = {0, 4, 0}}) w:sphere{at = {0, 7, 0}} end)
+function mf.physics(o, fn)
+  if type(o) == 'function' and fn == nil then o, fn = {}, o end
+  if type(o) ~= 'table' or type(fn) ~= 'function' then bad('write mf.physics({seconds = 6}, function(w) w:box{at = {0, 3, 0}} end)') end
+  D.pending()
+  check(o, 'physics', OPTIONS)
+  local seconds = above(single(o, 'seconds'), 10, 'seconds')
+  if seconds > MOST_SECONDS then bad('physics runs for at most ' .. MOST_SECONDS .. ' seconds') end
+  local seed = number(single(o, 'seed'), 1, 'seed')
+  local w = setmetatable({bodies = {}, kinds = {}, texts = {}, list = {n = 0}, seconds = seconds, dice = math.floor(math.abs(seed) * 7919 + 12345) % 2147483646 + 1,
+    bounce = from_zero(o, 'bounce', 0.2), friction = from_zero(o, 'friction', 0.6), pending = false}, WORLD)
+  if w.bounce > 1 then bad('bounce is from 0 to 1') end
+  local gx, gy, gz = vec(single(o, 'gravity'), 0, -9.8, 0, 'gravity', function(v) return 0, -v, 0 end)
+  local floor = o.floor
+  if floor == nil or floor == true then floor = {} elseif type(floor) == 'number' then floor = {y = floor} end
+  if floor then check(floor, 'floor', set'y bounce friction') end
+  for _ = 1, 3 do w:random() end
+  fn(w)
+  if #w.bodies == 0 then bad('physics needs bodies: w:box{at = {0, 3, 0}}') end
+  local head = {n = 0}
+  add(head, seconds, gx, gy, gz, floor and 1 or 0)
+  floor = floor or {}
+  add(head, number(single(floor, 'y'), 0, 'y'), min(1, from_zero(floor, 'bounce', 0)), from_zero(floor, 'friction', w.friction), #w.bodies)
+  for i = 1, w.list.n do head[head.n + i] = w.list[i] end
+  head.n = head.n + w.list.n
+  local p = setmetatable({bodies = w.bodies, seconds = seconds, contacts = {}, rest = 0}, RESULT)
+  if w.pending then return p end
+  local id, hits, middles, rest = D.ask(9, head, w.texts, head.n, #w.texts)
+  if not id then error(hits, 0) end
+  p.id, p.middles, p.rest = id, middles, rest
+  for i, h in ipairs(hits) do
+    p.contacts[i] = {time = h[1], a = p.bodies[h[2] + 1].name, b = p.bodies[h[3] + 1] and p.bodies[h[3] + 1].name or 'floor', at = {h[4], h[5], h[6]}, speed = h[7], strength = min(1, h[7] / 8)}
+  end
+  return p
+end
+
+-- All bodies of a world, where they are now: v:physics(p, {time = function(u) return u - 1 end})
+function V.physics(v, p, o)
+  if getmetatable(p) ~= RESULT then bad('v:physics shows what mf.physics made: local p = mf.physics({}, function(w) ... end)') end
+  o = o or {}
+  check(o, 'physics', set'at turn scale time')
+  if not p.id then return end
+  local time = max(0, number(o.time, S.time(), 'time'))
+  local outer = v.m
+  local whole = S.after(outer, S.placed(o))
+  for i, b in ipairs(p.bodies) do
+    if not b.hidden then
+      v.m = S.after(whole, pose_of(p, i, time))
+      b.draw(v)
+    end
+  end
+  v.m = outer
+end
+"##

@@ -124,6 +124,11 @@ pub struct Evaluator {
     parent_errors: Vec<str>
     runtime_keys: Vec<str>
     runtime_messages: Vec<str>
+    simulations: Vec<KeptMotion>
+    /// How many there were, which numbers them.
+    simulated: u64
+    /// Nanoseconds that simulations took, which are not the script's.
+    simulating: u64
 }
 
 priv const EXPR_SECONDS: f64 = 0.5
@@ -137,7 +142,7 @@ pub fn Evaluator.new() -> Evaluator needs { mf.native.Machine } {
         lua: LuaState.new(), computes: [], time_node: 0, out_video: 0, out_audio: 0, owners: [], owner_at: std.Map.new()
         clip_times: [], clip_at: std.Map.new(), clip_names: std.Map.new(), script_ids: [], transition_nodes: std.Map.new()
         script_ran: false, last_script: "", last_markers: [], last_media: "", last_transcript: .None
-        script_errors: [], parent_errors: [], maps: [], runtime_keys: [], runtime_messages: []
+        script_errors: [], parent_errors: [], maps: [], runtime_keys: [], runtime_messages: [], simulations: [], simulated: 0, simulating: 0
     }
 }
 
@@ -251,6 +256,7 @@ priv fn Evaluator.add_layers(mut e: Evaluator, m: mf.model.MediaSource) needs { 
 priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json) needs { mf.native.Machine } {
     e.script = ScriptOutput {}
     e.data_files.clear()
+    e.forget_simulations()
     e.lua.begin_script()
     if source.is_empty() {
         if values is .Object(o) { e.script.unknown_values = o.keys.clone() }
@@ -263,6 +269,7 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json
     }
     // One time budget for the whole script, however many files it has.
     let start = std.sys.Clock.now()
+    let before = e.simulating
     let error: str = ""
     // mf places its last scene, sound and look once the script is done.
     chunks.push(ScriptChunk { name: "@mf", text: "mf.finish_()" })
@@ -275,7 +282,7 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json
                 break
             }
         }
-        let left = SCRIPT_SECONDS - (std.sys.Clock.now() - start).to_f64() / 1e9
+        let left = SCRIPT_SECONDS - (std.sys.Clock.now() - start - (e.simulating - before)).to_f64() / 1e9
         let co = e.lua.acquire()
         let _ = e.lua.push_fn(co, f)
         let failure = e.drive(co, 0, Context {}, std.f64.max(0.05, left), false)
@@ -332,7 +339,14 @@ fn Evaluator.drive(mut e: Evaluator, co: u64, args: i32, ctx: Context, seconds: 
             let m = lua_text(co, -1)
             return .Some(if m.is_empty() { "unknown Lua error" } else { m })
         }
+        // A simulation is no endless loop, and has limits of its own.
+        let asked = std.sys.Clock.now()
+        let simulates = mf.native.Lua.tonumber(co, 1) == 9.0
         n = e.answer(co)
+        if simulates {
+            begin += std.sys.Clock.now() - asked
+            e.simulating += std.sys.Clock.now() - asked
+        }
     }
 }
 
