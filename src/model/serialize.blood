@@ -103,6 +103,44 @@ pub fn curve_from_json(j: mf.core.Json) -> mf.core.Curve fails { EditError } {
     c
 }
 
+/// `{"curve": [...]}`, with `from` when the clip starts elsewhere on the curve.
+priv fn ramp_to_json(r: SpeedCurve) -> mf.core.Json {
+    let j = mf.core.Json.object()
+    j.set("curve", curve_to_json(r.curve))
+    if r.from != 0.0 { j.put_num("from", r.from) }
+    j
+}
+
+/// Refuses names of members that are not in `known`.
+priv fn check_names(j: mf.core.Json, known: Vec<str>, what: str) fails { EditError } {
+    let .Object(o) = j else { return }
+    for k in o.keys { if !known.contains(k) { fail EditError { message: "$what has no '$k'; use ${std.text.join(known, ", ")}" } } }
+}
+
+/// Reads and checks a speed that changes: a list of keys, or an object as `ramp_to_json` writes it. A key is
+/// `[t, speed]`, `[t, speed, ease]`, or an object as in other curves.
+pub fn ramp_from_json(j: mf.core.Json) -> SpeedCurve fails { EditError } {
+    check_names(j, ["curve", "from"], "a speed that changes")?
+    let ramp = SpeedCurve { curve: mf.core.Curve.new() }
+    if j.is_object() { ramp.from = read_num(j, "from", 0.0)? }
+    let list: view mf.core.Json = j
+    if j.is_object() { list = need_key(j, "curve")? }
+    if !list.is_list() { fail EditError { message: "a speed that changes is a list of keys, such as [[0, 1], [1, 0.2], [2, 1]]" } }
+    for i in 0..list.len() {
+        let k = need_item(list, i)?
+        if k.is_list() {
+            if k.len() < 2 || k.len() > 3 { fail EditError { message: "speed key ${i + 1} must be [time, speed] or [time, speed, ease]" } }
+            let ease: str = if k.len() == 3 { need_text(need_item(k, 2)?)? } else { "" }
+            ramp.curve.keys.push(speed_key(need_num(need_item(k, 0)?)?, need_num(need_item(k, 1)?)?, ease)?)
+        } else {
+            check_names(k, ["t", "v", "interp", "ease", "bezier"], "speed key ${i + 1}")?
+            ramp.curve.keys.push(key_from_json(k)?)
+        }
+    }
+    ramp.check()?
+    ramp
+}
+
 /// A constant is a plain value, a curve is `{"curve": [...]}`, an expression `{"expr": "..."}`.
 pub fn property_to_json(p: Property) -> mf.core.Json {
     match p {
@@ -192,7 +230,7 @@ pub fn clip_to_json(c: Clip) -> mf.core.Json {
     j.put_num("start", c.start)
     j.put_num("duration", c.duration)
     j.put_num("in", c.source_in)
-    j.put_num("speed", c.speed)
+    if c.ramp is .Some(r) { j.set("speed", ramp_to_json(r)) } else { j.put_num("speed", c.speed) }
     if c.loops { j.put_bool("loop", true) }
     j.set("props", props_to_json(c.props))
     if c.kind == .Media { j.put_id("media", c.media) }
@@ -416,7 +454,11 @@ priv fn clip_from_json(p: Project, j: mf.core.Json) -> Clip fails { EditError } 
     c.start = read_num(j, "start", 0.0)?
     c.duration = read_num(j, "duration", 1.0)?
     c.source_in = read_num(j, "in", 0.0)?
-    c.speed = read_num(j, "speed", 1.0)?
+    if j.get("speed") is .Some(.Object(_)) {
+        c.ramp = .Some(ramp_from_json(need_key(j, "speed")?)?)
+    } else {
+        c.speed = read_num(j, "speed", 1.0)?
+    }
     c.loops = read_bool(j, "loop", false)?
     c.link = read_id(j, "link", 0)?
     let props = props_from_json(j)?

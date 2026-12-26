@@ -8,6 +8,10 @@ priv const BLOCK: u64 = 256
 priv const WARM_UP: f64 = 0.5
 /// Release time of track and output limiters, in seconds.
 priv const RELEASE: f64 = 0.06
+/// A changing speed below this share of full speed fades out: its sound is a slow push, and then none.
+priv const SLOWEST_SOUND: f64 = 0.05
+/// How long sound takes to go before a freeze, and to come back after it, in seconds.
+priv const FREEZE_FADE: f64 = 0.005
 /// The highest sample of a mix with generated music or sounds, in dBFS. Between samples it can be
 /// about half a decibel more, and what is asked for is -1.
 priv const HEADROOM: f64 = -1.5
@@ -235,6 +239,18 @@ priv fn Mixer.run_chain(mut m: Mixer, mut e: Evaluator, chain: Vec<(u64, str)>, 
     }
 }
 
+/// How loud a clip with a changing speed is at time `t`: silent while it stands still, with nothing that clicks
+/// on the way there and back.
+priv fn moving_level(map: mf.model.SourceMap, freezes: Vec<(f64, f64)>, t: f64) -> f64 {
+    let level = std.f64.min(1.0, map.speed_at(t).abs() / SLOWEST_SOUND)
+    for z in freezes {
+        let away = std.f64.max(z.0 - t, t - z.1)
+        if away <= 0.0 { return 0.0 }
+        level *= std.f64.min(1.0, away / FREEZE_FADE)
+    }
+    level * level * (3.0 - 2.0 * level)
+}
+
 /// Writes a clip's own samples for frames from..to of a block. False when it has none.
 priv fn clip_source(mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64, t0: f64, from: u64, to: u64, mut buf: [f32]) -> bool needs { mf.native.Machine } {
     let rate = e.project.settings.sample_rate.to_f64()
@@ -259,9 +275,20 @@ priv fn clip_source(mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64
     let audio = cache.buffer(found)
     let n = audio.frames()
     if n == 0 { return false }
-    let pos = (c.source_in + (t0 + from.to_f64() / rate - c.start) * c.speed) * audio.rate.to_f64()
+    let map = c.source_map()
+    let changes = c.ramp.is_some()
+    let freezes = map.freezes()
+    if !changes && !freezes.is_empty() { return true }
+    freezes.retain { z => z.0 < t0 + to.to_f64() / rate + FREEZE_FADE && z.1 > t0 + from.to_f64() / rate - FREEZE_FADE }
+    let pos = map.source_at(t0 + from.to_f64() / rate) * audio.rate.to_f64()
     let step = c.speed * audio.rate.to_f64() / rate
     for i in from..to {
+        let level: f32 = 1.0
+        if changes {
+            let t = t0 + i.to_f64() / rate
+            pos = map.source_at(t) * audio.rate.to_f64()
+            level = moving_level(map, freezes, t).to_f32()
+        }
         let base = pos.floor()
         let k = if c.loops { (base.to_i64() % n + n) % n } else { base.to_i64() }
         if k >= 0 && k < n {
@@ -270,6 +297,10 @@ priv fn clip_source(mut e: Evaluator, mut cache: mf.media.MediaCache, index: u64
             let b = (if k + 1 < n { k + 1 } else if c.loops { 0 } else { n - 1 } * 2).to_u64()
             buf[i * 2] = audio.samples[a] + (audio.samples[b] - audio.samples[a]) * f
             buf[i * 2 + 1] = audio.samples[a + 1] + (audio.samples[b + 1] - audio.samples[a + 1]) * f
+            if changes {
+                buf[i * 2] *= level
+                buf[i * 2 + 1] *= level
+            }
         }
         pos += step
     }

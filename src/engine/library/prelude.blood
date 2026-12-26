@@ -1623,6 +1623,44 @@ function D.duck_amount(v)
 end
 D.bad_duck = 'duck must be true or how many dB to lower the music by, from 0 to 60'
 
+-- What the speed of a clip is: a number, or the keys of one that changes as they travel to Blood, and where on them
+-- the clip starts. Or nil and why not. Blood checks their order and size.
+function D.read_speed(v)
+  if type(v) ~= 'table' then
+    local n = tonumber(v)
+    if type(v) == 'function' or not n or n ~= n then return nil, 'speed must be a number, or keys such as {{0, 1}, {1, 0, "hold"}, {2, 1}}' end
+    return n
+  end
+  local from = 0
+  if v.curve ~= nil then
+    for k in pairs(v) do if k ~= 'curve' and k ~= 'from' then return nil, "speed has no '" .. tostring(k) .. "'; use curve, from" end end
+    from, v = v.from == nil and 0 or v.from, v.curve
+    if type(from) ~= 'number' or from ~= from or math.abs(from) == math.huge then return nil, 'from must be a number of seconds' end
+  end
+  if type(v) ~= 'table' or #v == 0 then return nil, 'speed needs at least one key, such as {0, 1}' end
+  local keys = {}
+  for i = 1, #v do
+    local k = v[i]
+    if type(k) ~= 'table' then return nil, 'speed key ' .. i .. ' must be {time, speed} or {time, speed, ease}' end
+    for n in pairs(k) do if n ~= 1 and n ~= 2 and n ~= 3 then return nil, 'speed key ' .. i .. " has no '" .. tostring(n) .. "'; write {time, speed} or {time, speed, ease}" end end
+    for n = 1, 2 do
+      local x = k[n]
+      if type(x) ~= 'number' or x ~= x or math.abs(x) == math.huge then return nil, 'speed key ' .. i .. ': the ' .. (n == 1 and 'time' or 'speed') .. ' must be a number' end
+    end
+    local mode = k[3] == nil and 'linear' or k[3]
+    if mode ~= 'hold' and mode ~= 'linear' and not (type(mode) == 'string' and eases[mode]) then return nil, 'speed key ' .. i .. ": unknown ease '" .. tostring(mode) .. "'; use hold, linear, ease-in-out, ..." end
+    keys[i] = '[' .. number(k[1]) .. ',' .. number(k[2]) .. ',' .. quote(mode) .. ']'
+  end
+  return '[' .. concat(keys, ',') .. ']', from
+end
+-- The speed of a clip that starts `lead` seconds before the time from which its keys count, and how far its source
+-- gets in that time.
+function D.early_speed(v, lead)
+  if type(v) ~= 'table' then return v, lead * (v or 1) end
+  local keys = v.curve or v
+  return {curve = keys, from = -lead}, lead * keys[1][2]
+end
+
 local function name_list(list)
   local parts = {}
   for i, n in ipairs(list) do parts[i] = quote(n) end
@@ -1638,8 +1676,9 @@ function mf.clip(spec)
   local track, index, kind, name, source, z = '', -1, nil, '', '', nil
   local nums, loops, audio, denoise, duck = {start = 0, duration = 1, ['in'] = 0, speed = 1}, false, false, nil, nil
   local props, effects, meant = {}, {}, nil
+  local ramp, ramp_from, reverse
   for k, v in pairs(spec) do
-    if type(k) ~= 'string' or k == '__site' then -- skipped
+    if type(k) ~= 'string' or k == '__site' or k == '__lead' then -- skipped
     elseif k == 'track' then
       if type(v) == 'number' then index = v - 1 else track = str(v, 3, 'clip', true) end
     elseif k == 'z' then z = num(v, 3, 'clip', true)
@@ -1660,7 +1699,15 @@ function mf.clip(spec)
     elseif k == 'duck' then
       duck = D.duck_amount(v)
       if not duck then error(D.bad_duck, 2) end
-    elseif nums[k] then nums[k] = num(v, 3, 'clip', true)
+    elseif k == 'speed' and type(v) == 'table' then
+      ramp, ramp_from = D.read_speed(v)
+      if not ramp then error(ramp_from, 2) end
+    elseif k == 'reverse' then
+      if type(v) ~= 'boolean' then error('reverse must be true or false', 2) end
+      reverse = v
+    elseif nums[k] then
+      nums[k] = num(v, 3, 'clip', true)
+      if k == 'speed' and not (math.abs(nums.speed) < math.huge) then error('speed must be a number', 2) end
     elseif k == 'effects' then
       if type(v) ~= 'table' then bad(3, 'clip', 'table expected, got ' .. type(v)) end
       local steps, why = D.flat_effects(v)
@@ -1698,12 +1745,16 @@ function mf.clip(spec)
   end
   if kind == 'adjustment' then for i = 1, #effects do if effects[i]:find('{"type":"trail"', 1, true) then error('a trail works in the effects of an element, a group or a scene', 2) end end end
   local clips = out.clips
+  local voice = duck and duck > 0 and out.voices[#out.voices]
   clips[#clips + 1] = concat{
     '{"track":', quote(track), z and ',"z":' .. number(z) or '', ',"index":', number(index), ',"kind":"', kind, '","name":', quote(name), ',"media":', quote(source),
-    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed), loops and ',"loop":true' or '', audio and ',"audio":true' or '',
+    ',"start":', number(nums.start), ',"duration":', number(nums.duration), ',"in":', number(nums['in']), ',"speed":', number(nums.speed), ramp and ',"ramp":' .. ramp .. ',"rampFrom":' .. number(ramp_from) or '',
+    reverse and ',"reverse":' .. number(spec.__lead or 0) or '', loops and ',"loop":true' or '', audio and ',"audio":true' or '',
     meant and ',"check":' .. name_list(meant) or '',
     ',"props":', object(props), ',"effects":[', concat(effects, ','), '],"file":', quote(file), ',"line":', line,
     ',"outerFile":', quote(outer_file), ',"outerLine":', outer_line, '}'}
+  -- Where such a clip plays its words takes more than a division.
+  if voice and (ramp or reverse or nums.speed <= 0) then voice.clip = clips[#clips] end
   return #clips
 end
 
@@ -1809,8 +1860,12 @@ function D.talks(apart, music)
   for _, v in ipairs(pending_or().voices) do
     if not music then error(v.where .. 'duck lowers the music of mf.music, and there is none', 0) end
     local found, why = {}, nil
-    if v.path then found, why = yield(7, v.path) end
+    if v.path then found, why = yield(7, v.path, v.clip or '', v.dur) end
     if not found then error(v.where .. "duck: '" .. v.name .. "': " .. why, 0) end
+    if v.clip then
+      for _, r in ipairs(found) do list[#list + 1] = {r[1], r[2], v.db} end
+      found = {}
+    end
     local turns = v.loop and v.dur > 0 and v.speed > 0
     for n = turns and floor(v.from / v.dur) or 0, turns and floor((v.from + (v.finish - v.start) * v.speed) / v.dur) or 0 do
       for _, r in ipairs(found) do

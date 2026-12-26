@@ -112,6 +112,78 @@ pub fn cubic_bezier(at: f64, x1: f32, y1: f32, x2: f32, y2: f32) -> f64 {
     bez(t, ay, by)
 }
 
+/// One coordinate of a CSS-style cubic bezier as `c * s + b * s^2 + a * s^3`.
+@derive(Copy)
+priv struct Cubic { a: f64, b: f64, c: f64 }
+
+priv fn cubic_of(p1: f32, p2: f32) -> Cubic {
+    let c = 3.0 * p1.to_f64()
+    let b = 3.0 * (p2.to_f64() - p1.to_f64()) - c
+    Cubic { a: 1.0 - c - b, b, c }
+}
+
+priv fn Cubic.at(q: Cubic, s: f64) -> f64 { ((q.a * s + q.b) * s + q.c) * s }
+
+priv fn Cubic.slope(q: Cubic, s: f64) -> f64 { (3.0 * q.a * s + 2.0 * q.b) * s + q.c }
+
+/// The area under a CSS-style cubic bezier from 0 to x, for x in 0..1 and x1, x2 in 0..1. Exact but for
+/// rounding: the area is a polynomial of the curve's own parameter.
+pub fn bezier_area(at: f64, x1: f32, y1: f32, x2: f32, y2: f32) -> f64 {
+    let x = clamp(at, 0.0, 1.0)
+    let px = cubic_of(x1, x2)
+    let py = cubic_of(y1, y2)
+    // Newton between bounds that close in, for where the curve is flat.
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    let s = if x == 1.0 { 1.0 } else { x }
+    for _ in 0..60u64 {
+        let off = px.at(s) - x
+        if off.abs() < 1e-15 { break }
+        if off < 0.0 { lo = s } else { hi = s }
+        let next = s - off / px.slope(s)
+        s = if next > lo && next < hi { next } else { (lo + hi) / 2.0 }
+    }
+    let area = (py.c * px.c / 2.0 + (py.b * px.c + 2.0 * py.c * px.b) / 3.0 * s
+        + (py.a * px.c + 2.0 * py.b * px.b + 3.0 * py.c * px.a) / 4.0 * s * s
+        + (2.0 * py.a * px.b + 3.0 * py.b * px.a) / 5.0 * s * s * s
+        + py.a * px.a / 2.0 * s * s * s * s) * s * s
+    // What the solution is still off by, as a strip of the curve's height.
+    area + py.at(s) * (x - px.at(s))
+}
+
+/// Where in 0..1 a CSS-style cubic bezier passes height y, in order.
+pub fn bezier_crossings(y: f64, x1: f32, y1: f32, x2: f32, y2: f32) -> Vec<f64> {
+    let px = cubic_of(x1, x2)
+    let py = cubic_of(y1, y2)
+    // Between the places where it turns, it passes a height once at most.
+    let ends: Vec<f64> = [0.0]
+    let half = py.b * py.b - 3.0 * py.a * py.c
+    let turns: Vec<f64> = []
+    if py.a.abs() < 1e-12 {
+        if py.b.abs() > 1e-12 { turns.push(0.0 - py.c / (2.0 * py.b)) }
+    } else if half > 0.0 {
+        let root = std.f64.sqrt(half)
+        turns.push((0.0 - py.b - root) / (3.0 * py.a))
+        turns.push((0.0 - py.b + root) / (3.0 * py.a))
+        if turns[0] > turns[1] { turns = [turns[1], turns[0]] }
+    }
+    for s in turns { if s > 0.0 && s < 1.0 { ends.push(s) } }
+    ends.push(1.0)
+    let out: Vec<f64> = []
+    for i in 1..ends.len() {
+        let lo = ends[i - 1]
+        let hi = ends[i]
+        let rises = py.at(hi) > py.at(lo)
+        if (py.at(lo) > y) == (py.at(hi) > y) { continue }
+        for _ in 0..60u64 {
+            let mid = (lo + hi) / 2.0
+            if (py.at(mid) > y) == rises { hi = mid } else { lo = mid }
+        }
+        out.push(clamp(px.at(hi), 0.0, 1.0))
+    }
+    out
+}
+
 /// Clamps, sending NaN to `lo`.
 pub fn clamp(x: f64, lo: f64, hi: f64) -> f64 { if !(x > lo) { lo } else if x > hi { hi } else { x } }
 

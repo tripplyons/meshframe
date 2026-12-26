@@ -29,7 +29,11 @@ pub fn Project.add_clip(mut p: Project, move clip: Clip) -> u64 fails { EditErro
     if !kind_fits(p, c.kind, track_kind, c.media) { fail misfit(c.kind, p.tracks[at]) }
     if !(c.duration >= MIN_DURATION) { fail refuse("clip duration must be positive") }
     if !c.start.is_finite() { fail refuse("clip start must be finite") }
-    if c.speed <= 0.0 { fail refuse("clip speed must be positive") }
+    if !(c.speed > 0.0 && c.speed.is_finite()) { check_speed(c.speed)? }
+    if c.ramp is .Some(r) {
+        if c.kind != .Media { fail refuse("only a clip that plays a file has a speed that changes") }
+        r.check()?
+    }
     if c.kind == .Media && c.name.is_empty() { c.name = p.media[media_or(p, c.media)?].name.clone() }
     if c.name.is_empty() { c.name = clip_kind_name(c.kind) }
     for i in 0..c.props.names.len() {
@@ -116,15 +120,18 @@ pub fn Project.trim_clip(
     for i in group {
         let new_start = p.clips[i].start + d_start
         if (p.clips[i].end() + d_end) - new_start < MIN_DURATION { fail refuse("trim would make a linked clip empty") }
-        if p.clips[i].kind == .Media && p.clips[i].source_in + d_start * p.clips[i].speed < -1e-9 {
-            fail refuse("cannot trim before the start of the source")
+        if p.clips[i].kind == .Media && !p.clips[i].loops {
+            let to = p.clips[i].clone()
+            to.skip(d_start)
+            if to.source_in < -1e-9 && to.source_in < p.clips[i].source_in { fail refuse("cannot trim before the start of the source") }
         }
     }
     for i in group {
         let new_start = p.clips[i].start + d_start
         let new_duration = (p.clips[i].end() + d_end) - new_start
         if p.clips[i].kind == .Media {
-            p.clips[i].source_in = std.f64.max(0.0, p.clips[i].source_in + d_start * p.clips[i].speed)
+            p.clips[i].skip(d_start)
+            if p.clips[i].source_in < 0.0 && p.clips[i].source_in > -1e-9 { p.clips[i].source_in = 0.0 }
         }
         shift_curves(mut p.clips[i].props, 0.0 - d_start)
         p.clips[i].start = new_start
@@ -149,7 +156,7 @@ pub fn Project.split_clip(mut p: Project, clip: u64, t: f64, with_linked: bool =
         let offset = t - right.start
         right.duration = right.end() - t
         right.start = t
-        right.source_in += offset * right.speed
+        right.skip(offset)
         right.link = new_link
         shift_curves(mut right.props, 0.0 - offset)
         next.clips[i].duration = offset
@@ -180,9 +187,58 @@ pub fn Project.rename_clip(mut p: Project, clip: u64, name: str) fails { EditErr
 
 /// Keeps timeline bounds and source offsets.
 pub fn Project.set_clip_speed(mut p: Project, clip: u64, speed: f64, with_linked: bool = true) fails { EditError } {
-    if !(speed > 0.01 && speed <= 100.0) { fail refuse("speed must be between 0.01 and 100") }
+    check_speed(speed)?
     let _ = clip_or(p, clip)?
-    for i in linked_indexes(p, clip, with_linked) { p.clips[i].speed = speed }
+    for i in linked_indexes(p, clip, with_linked) {
+        p.clips[i].speed = speed
+        p.clips[i].ramp = .None
+    }
+}
+
+/// The clips that `set_clip_ramp` and `reverse_clip` change with `clip`, and whether each plays the same moments of
+/// the same file as it does, as picture and sound do that were not moved apart.
+priv fn speed_group(p: Project, at: u64, with_linked: bool) -> Vec<(u64, bool)> {
+    let c = p.clips[at]
+    let m = c.source_map()
+    let out: Vec<(u64, bool)> = []
+    for i in linked_indexes(p, c.id, with_linked) {
+        let o = p.clips[i]
+        let same = o.media == c.media && (m.source_at(o.start) - o.source_in).abs() < 1e-6 && (m.source_at(o.end()) - o.source_at(o.end())).abs() < 1e-6
+        out.push((i, same))
+    }
+    out
+}
+
+/// Gives a clip a speed that changes, with times from the clip's start. Keeps timeline bounds and what the clip
+/// shows first. Linked clips follow the same curve on the timeline, so what was in sync stays so.
+pub fn Project.set_clip_ramp(mut p: Project, clip: u64, ramp: SpeedCurve, with_linked: bool = true) fails { EditError } {
+    let at = clip_or(p, clip)?
+    if p.clips[at].kind != .Media { fail refuse("only a clip that plays a file has a speed that changes") }
+    ramp.check()?
+    let group = speed_group(p, at, with_linked)
+    let main = p.clips[at].clone()
+    main.speed = 1.0
+    main.ramp = .Some(ramp.clone())
+    let map = main.source_map()
+    for g in group {
+        let start = p.clips[g.0].start
+        let own = ramp.clone()
+        own.from += start - main.start
+        p.clips[g.0].speed = 1.0
+        p.clips[g.0].ramp = .Some(own)
+        if g.1 { p.clips[g.0].source_in = map.source_at(start) }
+    }
+}
+
+/// Plays the same part of the source backwards, or forwards again.
+pub fn Project.reverse_clip(mut p: Project, clip: u64, with_linked: bool = true) fails { EditError } {
+    let at = clip_or(p, clip)?
+    if p.clips[at].kind != .Media { fail refuse("only a clip that plays a file can play backwards") }
+    let around = p.clips[at].both_ends()
+    for g in speed_group(p, at, with_linked) {
+        let own = if g.1 { around } else { p.clips[g.0].both_ends() }
+        p.clips[g.0].reverse(own)
+    }
 }
 
 /// Unlinks the whole group the clip is in.
