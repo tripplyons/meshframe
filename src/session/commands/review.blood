@@ -54,7 +54,7 @@ fn Session.note_errors(mut s: Session, t: f64, mut errors: mf.core.Json) needs {
     }
 }
 
-priv fn checked_width(a: mf.core.Json, usual: i64) -> i64 fails { mf.model.EditError } {
+fn checked_width(a: mf.core.Json, usual: i64) -> i64 fails { mf.model.EditError } {
     let w = a.int_or("width", usual)
     if w < 16 || w > 4096 { fail bad("width must be 16 to 4096") }
     w
@@ -92,7 +92,7 @@ priv fn onion_times(a: mf.core.Json, from: f64, to: f64) -> Vec<f64> fails { mf.
 
 /// The part of the timeline that an onion skin shows: about the first second of what is named, unless
 /// start and end say more.
-priv fn Session.onion_range(s: Session, a: mf.core.Json, clip: Option<u64>) -> (f64, f64) fails { mf.model.EditError } {
+fn Session.onion_range(s: Session, a: mf.core.Json, clip: Option<u64>) -> (f64, f64) fails { mf.model.EditError } {
     let p = s.evaluator.project
     let first: f64 = 0.0
     let last = p.duration()
@@ -124,19 +124,23 @@ priv fn Session.onion_range(s: Session, a: mf.core.Json, clip: Option<u64>) -> (
     (from, to)
 }
 
-priv fn seconds(t: f64) -> str { "${mf.core.fixed(t, 2)} s" }
+/// A clip whose motion can be looked at.
+fn Session.moving_clip(s: Session, v: mf.core.Json) -> u64 fails { mf.model.EditError } {
+    let p = s.evaluator.project
+    let id = resolve_clip(p, v)?
+    let c = p.clips[p.clip_index(id) ?? 0]
+    let shown = if p.track_index(c.track) is .Some(i) { p.tracks[i].kind == .Video } else { false }
+    if !shown { fail bad("clip '${c.name}' is not on a video track") }
+    if c.kind is .Adjustment { fail bad("clip '${c.name}' is an adjustment, which shows nothing of its own") }
+    id
+}
+
+fn seconds(t: f64) -> str { "${mf.core.fixed(t, 2)} s" }
 
 fn Session.onion_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     let st = s.evaluator.project.settings
     let clip: Option<u64> = .None
-    if a.get("clip") is .Some(v) {
-        let id = resolve_clip(s.evaluator.project, v)?
-        let c = s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0]
-        let shown = if s.evaluator.project.track_index(c.track) is .Some(i) { s.evaluator.project.tracks[i].kind == .Video } else { false }
-        if !shown { fail bad("clip '${c.name}' is not on a video track") }
-        if c.kind is .Adjustment { fail bad("clip '${c.name}' is an adjustment, which shows nothing of its own") }
-        clip = .Some(id)
-    }
+    if a.get("clip") is .Some(v) { clip = .Some(s.moving_clip(v)?) }
     let range = s.onion_range(a, clip)?
     let times = onion_times(a, range.0, range.1)?
     let n = times.len()
@@ -154,6 +158,11 @@ fn Session.onion_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { 
         }
     }
     let path: Vec<(f64, f64)> = if clip is .Some(id) { s.path_between(id, times, measured) } else { [] }
+    let motion = mf.core.Json.Null
+    if clip is .Some(id) {
+        // What a drawing or a loose group shows has to be drawn for each frame, which only `clip.motion` does.
+        if tried.is_ok() { if s.body_of(id, measured, times, frames, w.to_f64() / st.width.to_f64()) is .Some(body) { motion = s.motion_of(id, .Some(body), range.0, range.1) } }
+    }
     let last = if clip.is_some() { s.shown_frame(times[n - 1], w, h) } else { mf.render.Image.new(0, 0) }
     s.frames.free_cameras()
     tried?
@@ -231,12 +240,13 @@ fn Session.onion_sheet(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { 
     let j = obj([("path", text(file)), ("mode", text("onion")), ("width", .Int(out.w)), ("height", .Int(out.h)), ("cameraHeld", .Bool(held)), ("moments", list), ("errors", errors)])
     if clip is .Some(id) { j.put_id("clip", id) } else { j.put_num("changes", round_to(share, 1000.0)) }
     if busy { j.put_text("note", note) }
+    if !motion.is_null() { j.set("motion", motion) }
     j
 }
 
 /// An element at one moment.
 @derive(Copy)
-priv struct Moment {
+struct Moment {
     /// In project pixels from the frame's top-left corner.
     middle: Option<(f64, f64)>
     scale: f64
@@ -246,7 +256,7 @@ priv struct Moment {
 
 /// Whether an element moves as one. What a drawing shows can move inside it, and so can what a group
 /// holds, unless the group itself moves.
-priv fn Session.moves_whole(s: Session, id: u64, spots: Vec<Option<mf.engine.ElementSpot>>) -> bool {
+fn Session.moves_whole(s: Session, id: u64, spots: Vec<Option<mf.engine.ElementSpot>>) -> bool {
     let .Some(i) = s.evaluator.project.clip_index(id) else { return false }
     let kind = s.evaluator.project.clips[i].kind
     if !(kind is .Group) { return !(kind is .Generator) }
@@ -259,7 +269,7 @@ priv fn Session.moves_whole(s: Session, id: u64, spots: Vec<Option<mf.engine.Ele
 }
 
 /// Draws an element alone at each time, and finds its middle.
-priv fn Session.moments_of(mut s: Session, id: u64, times: Vec<f64>, w: i64, h: i64, mut layers: Vec<mf.render.Image>) -> Vec<Moment> needs { mf.native.Machine } fails { mf.model.EditError } {
+fn Session.moments_of(mut s: Session, id: u64, times: Vec<f64>, w: i64, h: i64, mut layers: Vec<mf.render.Image>) -> Vec<Moment> needs { mf.native.Machine } fails { mf.model.EditError } {
     let unit = w.to_f64() / s.evaluator.project.settings.width.to_f64()
     let spots: Vec<Option<mf.engine.ElementSpot>> = []
     let boxes: Vec<Option<mf.render.Box4>> = []
@@ -286,10 +296,19 @@ priv fn Session.moments_of(mut s: Session, id: u64, times: Vec<f64>, w: i64, h: 
     out
 }
 
-priv fn carried(p: mf.engine.ElementSpot, off: (f64, f64)) -> (f64, f64) {
+fn carried(p: mf.engine.ElementSpot, off: (f64, f64)) -> (f64, f64) {
     let cs = p.rotation.cos() * p.scale
     let sn = p.rotation.sin() * p.scale
     (p.x + off.0 * cs - off.1 * sn, p.y + off.0 * sn + off.1 * cs)
+}
+
+/// The reverse of `carried`: from an element's own origin to a point of the frame, for a scale above 0.
+fn carried_back(p: mf.engine.ElementSpot, at: (f64, f64)) -> (f64, f64) {
+    let dx = (at.0 - p.x) / p.scale
+    let dy = (at.1 - p.y) / p.scale
+    let cs = p.rotation.cos()
+    let sn = p.rotation.sin()
+    (dx * cs + dy * sn, dy * cs - dx * sn)
 }
 
 /// From an element's own origin to its middle, before scale and rotation. It comes from the moment that
@@ -326,9 +345,7 @@ priv fn Session.path_between(mut s: Session, id: u64, times: Vec<f64>, moments: 
             let .Some(at) = moments[i].middle else { continue }
             let .Some(p) = spots[i] else { continue }
             if p.scale.abs() < 1e-6 { continue }
-            let dx = (at.0 - p.x) / p.scale
-            let dy = (at.1 - p.y) / p.scale
-            off = .Some((dx * p.rotation.cos() + dy * p.rotation.sin(), dy * p.rotation.cos() - dx * p.rotation.sin()))
+            off = .Some(carried_back(p, at))
         }
     }
     for i in 0..moments.len() {

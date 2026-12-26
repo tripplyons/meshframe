@@ -1,0 +1,79 @@
+/// `compare` with files and frames of the project on either side.
+namespace mf.session
+
+priv const SQUARE: str = r#"
+mf.project{width = 320, height = 180, fps = 30, background = '#202020'}
+mf.sound(false)
+mf.scene({name = 'one', duration = 2, camera = false, background = false}, function(s)
+  s:rect{name = 'square', w = 40, h = 40, x = function() return t < 1 and -100 or 100 end, fill = '#ff8000', enter = 'none', exit = 'none'}
+end)
+"#
+
+test "compare takes files and frames of the project" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let d = dir.path().clone()
+        let s = Session.new()
+        assert (try s.use_script(SQUARE, "/tmp", mf.core.Json.object())).is_ok()
+        assert !done(mut s, "frame $d/early.png 0.5").has("error")
+        assert !done(mut s, "frame $d/late.png 1.5").has("error")
+        assert !done(mut s, "frame $d/small.png 0.5 width=160").has("error")
+
+        // A file against the frame it was made from, and two times where nothing moved.
+        for line in ["compare $d/early.png 0.5", "compare 0.5 $d/early.png", "compare 0.5 15f", "compare 0:00.5 0.5", "compare $d/small.png 0.5"] {
+            let r = done(mut s, line)
+            assert r.bool_or("identical", false) && own(r.get("psnr")).is_null() && r.num_or("ssim", 0.0) == 1.0 && !r.has("largest")
+        }
+        assert done(mut s, "compare $d/small.png 0.5").int_or("width", 0) == 160
+
+        // The square is at 40 to 80 before, and at 240 to 280 after.
+        let r = done(mut s, "compare 0.5 $d/late.png $d/diff.png")
+        assert !r.bool_or("identical", true) && r.num_or("ssim", 1.0) < 1.0 && r.num_or("psnr", 0.0) > 5.0
+        let area = own(r.get("area"))
+        assert (area.int_or("left", 0) - 40).abs() <= 1 && (area.int_or("right", 0) - 280).abs() <= 1 && (area.int_or("top", 0) - 70).abs() <= 1 && (area.int_or("bottom", 0) - 110).abs() <= 1
+        assert (r.num_or("changed", 0.0) - 3200.0 / 57600.0).abs() < 0.004
+        let most = own(r.get("largest"))
+        assert most.text_or("a", "") == "#ff8000" && most.text_or("b", "") == "#e6e7e8" && most.int_or("difference", 0) == 232
+        let shown = picture("$d/diff.png")
+        // What differs is bright, and the rest is a dark gray.
+        assert shown.w == 320 && shown.h == 180 && shown.px[shown.at(260, 100)] > 200 && shown.px[shown.at(160, 20)] < 90
+        s.close()
+    }
+}
+
+test "compare says what is wrong with its sides" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let d = dir.path().clone()
+        let s = Session.new()
+        assert error_of(mut s, "compare 0 1").contains("there is nothing in the project to draw")
+        assert (try s.use_script(SQUARE, "/tmp", mf.core.Json.object())).is_ok()
+        assert !done(mut s, "frame $d/a.png 0.5").has("error")
+        assert !done(mut s, "frame $d/small.png 0.5 width=160").has("error")
+        assert (try write_png("$d/tall.png", mf.render.Image.new(90, 160))).is_ok()
+        assert (try std.sys.Fs.write("$d/text.png", std.bytes.of_str("no picture"))).is_ok()
+
+        assert error_of(mut s, "compare $d/a.png $d/small.png") == "the pictures have different sizes: a is 320x180 and b is 160x90; add scale=true to stretch b to the size of a"
+        let r = done(mut s, "compare $d/a.png $d/small.png scale=true")
+        assert own(r.get("scaled")).dump() == "{\"from\":[160,90],\"to\":[320,180]}" && r.text_or("note", "").starts_with("b was stretched from 160x90") && r.num_or("ssim", 0.0) > 0.9
+        assert error_of(mut s, "compare $d/tall.png 0.5").contains("is 90x160, which has another shape than the project's frames of 320x180")
+        assert done(mut s, "compare $d/tall.png 0.5 scale=true").int_or("height", 0) == 160
+        assert error_of(mut s, "compare 0.5 2") == "there is no frame at 2.00 s; the project ends at 2.00 s"
+        assert error_of(mut s, "compare -1 1").contains("there is no frame at -1.00 s")
+        assert error_of(mut s, "compare $d/none.png 1").contains("no file at $d/none.png")
+        assert error_of(mut s, "compare $d/text.png 1").contains("text.png")
+        assert error_of(mut s, "compare nonsense 1").contains("'nonsense' is no time and no picture file")
+        assert error_of(mut s, "compare $d/a.png 0.5 width=200").contains("width is for two times")
+        assert error_of(mut s, "compare $d/a.png 0.5 1") == "path must end in .png, got '1'"
+        assert error_of(mut s, "compare 0.5").starts_with("missing argument 'b'")
+        s.close()
+    }
+}
+
+test "two files are compared without a project" {
+    assert reads_files_only(["compare", "a.png", "out/b"]) && reads_files_only(["compare", "b=x.png", "a=y.png", "scale=true"])
+    assert !reads_files_only(["compare", "a.png", "1.5"]) && !reads_files_only(["compare", "a.png", "path=b.png"]) && !reads_files_only(["compare", "a.png", "1.5", "c.png"])
+    assert !reads_files_only(["compare", "intro.end", "intro.start+2f"]) && !reads_files_only(["params"]) && reads_files_only(["params", "x.lua"]) && !reads_files_only(["frame", "a.png"])
+}

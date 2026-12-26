@@ -1,0 +1,301 @@
+/// `frames`: what a finished video file really holds.
+namespace mf.session
+
+/// Seconds between two values of the envelope that peaks are looked for in.
+priv const BLOCK: f64 = 0.005
+priv const STRIP_HEIGHT: i64 = 72
+priv const MOST_FRAMES: i64 = 60
+
+/// Sound from `from` to `to`, in seconds from the first frame of the video.
+priv struct FileSound {
+    /// The highest sample of each stretch, linear.
+    peaks: Vec<f64>
+    /// The loudest moments, in order of time.
+    loudest: Vec<(f64, f64)>
+    analysis: mf.audio.Analysis
+}
+
+/// The index of the frame that shows at `t`.
+fn frame_shown(frames: Vec<mf.media.FileFrame>, t: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = frames.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if frames[mid].start <= t + 1e-4 { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// A time of the file, such as 3.2, 1:05 or 96f.
+priv fn file_time(a: mf.core.Json, name: str, fps: f64) -> f64 fails { mf.model.EditError } {
+    let v = arg(a, name)?
+    if v.is_number() { return arg_num(a, name) }
+    if v is .Text(s) { if mf.core.parse_time(s, fps) is .Some(t) { return t } }
+    fail bad("argument $name: expected a time such as 3.2, 1:05 or 96f, got ${v.dump()}")
+}
+
+/// Which frames to show: `count` around `t`, or from all of the file without one. With `every`, that far apart.
+fn frames_around(frames: Vec<mf.media.FileFrame>, t: Option<f64>, count: i64, every: Option<f64>) -> Vec<u64> {
+    let n = frames.len().to_i64()
+    let out: Vec<u64> = []
+    if t is .Some(at) {
+        let here = frame_shown(frames, at).to_i64()
+        if every is .Some(step) {
+            for k in 0..count {
+                let to = at + (k - (count - 1) / 2).to_f64() * step
+                if to < -1e-4 || to >= frames[frames.len() - 1].end - 1e-6 { continue }
+                let i = frame_shown(frames, to)
+                if out.is_empty() || out[out.len() - 1] != i { out.push(i) }
+            }
+        } else {
+            let first = std.num.max(0, std.num.min(here - (count - 1) / 2, n - count))
+            for i in first..std.num.min(n, first + count) { out.push(i.to_u64()) }
+        }
+        return out
+    }
+    if every is .Some(step) {
+        for k in 0..count {
+            let to = k.to_f64() * step
+            if to >= frames[frames.len() - 1].end - 1e-6 { break }
+            let i = frame_shown(frames, to)
+            if out.is_empty() || out[out.len() - 1] != i { out.push(i) }
+        }
+        return out
+    }
+    let many = std.num.min(count, n)
+    // The first and the last one are where exports go wrong.
+    for k in 0..many { out.push((if many == 1 { 0 } else { (k * (n - 1) + (many - 1) / 2) / (many - 1) }).to_u64()) }
+    out
+}
+
+/// Reads the sound of a file from the time `starts` holds to `to`: the peak from each start to the next one, the
+/// loudest moments, and a waveform `columns` wide.
+priv fn listen(path: str, rate: i64, sound_start: f64, starts: Vec<f64>, to: f64, columns: i64) -> FileSound needs { mf.native.Av } fails { mf.model.EditError } {
+    let from = starts[0]
+    let fs = rate.to_f64()
+    let total = std.num.max(1, ((to - from) * fs).round().to_i64())
+    // Where the first sample of the file is, counted from `from`.
+    let at = ((sound_start - from) * fs).round().to_i64()
+    let analyzer = mf.audio.Analyzer.new(rate, from, total, mf.audio.AnalysisOptions { step: std.f64.max(1.0, to - from), columns: std.num.min(columns, total) })
+    let peaks: Vec<f64> = Vec.filled(starts.len(), 0.0)
+    let block = std.num.max(1, (fs * BLOCK).round().to_i64())
+    // The highest sample of each block, and where it is.
+    let blocks: Vec<(f64, i64)> = Vec.filled(((total + block - 1) / block).to_u64(), (0.0, 0))
+    let done: i64 = 0
+    let cell: u64 = 0
+    let reader = try { mf.media.AudioReader.open(path, rate)? } catch { mf.media.MediaError { message } => fail bad(message) }
+    loop {
+        let .Some(part) = reader.next() else { break }
+        let count = (part.len() / 2).to_i64()
+        let first = std.num.max(0, -at)
+        let last = std.num.min(count, total - at)
+        if last > first && at + first > done {
+            let gap: Vec<f32> = Vec.filled(((at + first - done) * 2).to_u64(), 0.0)
+            analyzer.push(gap)
+            done = at + first
+        }
+        if last > first {
+            analyzer.push(part[(first * 2).to_u64()..(last * 2).to_u64()])
+            done = at + last
+        }
+        for i in first..last {
+            let k = at + i
+            let v = std.f32.max(part[(i * 2).to_u64()].abs(), part[(i * 2 + 1).to_u64()].abs()).to_f64()
+            while cell + 1 < starts.len() && from + k.to_f64() / fs >= starts[cell + 1] - 1e-9 { cell += 1 }
+            if v > peaks[cell] { peaks[cell] = v }
+            let b = (k / block).to_u64()
+            if v > blocks[b].0 { blocks[b] = (v, k) }
+        }
+        at += count
+        if at >= total { break }
+    }
+    reader.close()
+    if done < total {
+        let gap: Vec<f32> = Vec.filled(((total - done) * 2).to_u64(), 0.0)
+        analyzer.push(gap)
+    }
+    FileSound { peaks, loudest: loudest_of(blocks, fs, from, std.f64.max(0.05, (to - from) / 12.0)), analysis: analyzer.finish() }
+}
+
+/// Up to 5 of the loudest moments, at least `apart` from each other.
+priv fn loudest_of(blocks: Vec<(f64, i64)>, fs: f64, from: f64, apart: f64) -> Vec<(f64, f64)> {
+    let found: Vec<(f64, f64)> = []
+    while found.len() < 5 {
+        let best = (0.0f64, 0.0f64)
+        for b in blocks {
+            let t = from + b.1.to_f64() / fs
+            if b.0 <= best.0 { continue }
+            let near = false
+            for f in found { near = near || (f.1 - t).abs() < apart }
+            if !near { best = (b.0, t) }
+        }
+        // Below -60 dBFS, or 30 dB below the loudest, there is no peak worth a look.
+        if best.0 < 0.001 || !found.is_empty() && best.0 < found[0].0 * 0.0316 { break }
+        found.push(best)
+    }
+    let out: Vec<(f64, f64)> = []
+    for f in found { out.push((f.1, f.0)) }
+    out.sort_by { a, b => order(a.0, b.0) }
+    out
+}
+
+/// Decibels to a tenth, or null for silence.
+priv fn peak_json(v: f64) -> mf.core.Json { if v < 1e-5 { .Null } else { .Num(round_to(mf.audio.db_of(v), 10.0)) } }
+
+/// The gaps that are not as long as the usual one: dropped, doubled or badly timed frames.
+priv fn odd_gaps(l: mf.media.VideoListing) -> (f64, Vec<u64>) {
+    let gaps: Vec<f64> = []
+    for i in 1..l.frames.len() { gaps.push(l.frames[i].start - l.frames[i - 1].start) }
+    if gaps.is_empty() { return (0.0, []) }
+    let sorted = gaps.clone()
+    sorted.sort_by { a, b => order(a, b) }
+    let usual = sorted[sorted.len() / 2]
+    // Times are whole units of the file, such as the milliseconds of WebM.
+    let room = std.f64.max(l.unit * 1.01, usual * 0.02)
+    let odd: Vec<u64> = []
+    for i in 0..gaps.len() { if (gaps[i] - usual).abs() > room { odd.push(i) } }
+    (usual, odd)
+}
+
+/// A time as exact as the file can say it.
+priv fn exact(t: f64) -> str { "${mf.core.fixed(t, 4)} s" }
+
+fn Session.file_frames(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let file = arg_text(a, "file")
+    if !exists(file) { fail bad("no file at $file") }
+    let m = probe(file)?
+    if !m.has_video { fail bad("$file has no picture; audio.analyze measures its sound") }
+    if m.kind is .Image { fail bad("$file is a picture and no video; look at it as it is, or use compare") }
+    if !(m.kind is .Video) || mf.render.is_lottie(file) || mf.media.is_sequence(file) { fail bad("$file is no video file") }
+    let count = a.int_or("count", 9)
+    if count < 1 || count > MOST_FRAMES { fail bad("count must be 1 to $MOST_FRAMES") }
+    if a.has("columns") && a.int_or("columns", 0) < 1 { fail bad("columns must be 1 or more") }
+    let path = png_path(a, "; write a time as time=")?
+    let l = try { mf.media.list_frames(file)? } catch { mf.media.MediaError { message } => fail bad(message) }
+    let total = l.frames.len()
+    if total == 0 { fail bad("$file has no frames") }
+    let last = l.frames[total - 1]
+    let odd = odd_gaps(l)
+    let span = last.start - l.frames[0].start
+    let fps = if span > 0.0 { (total - 1).to_f64() / span } else { l.stated_fps }
+
+    let time: Option<f64> = if a.has("time") { .Some(file_time(a, "time", fps)?) } else { .None }
+    // 40f is frame 40, also where frames before it are missing.
+    let word = arg_text(a, "time")
+    if word.ends_with("f") {
+        let digits = word[0..word.len() - 1].clone()
+        if (try std.num.parse_i64(digits)).ok() is .Some(i) {
+            if i < 0 || i >= total.to_i64() { fail bad("there is no frame $i; the last one is ${total - 1}, at ${exact(last.start)}") }
+            time = .Some(l.frames[i.to_u64()].start)
+        }
+    }
+    let every: Option<f64> = if a.has("every") { .Some(file_time(a, "every", if odd.0 > 0.0 { 1.0 / odd.0 } else { fps })?) } else { .None }
+    if every is .Some(step) { if !(step > 0.0) { fail bad("every must be above 0") } }
+    if time is .Some(t) {
+        if t < 0.0 || t >= last.end - 1e-6 { fail bad("there is no frame at ${exact(t)}; the last of the $total frames is at ${exact(last.start)}, and the video ends at ${exact(last.end)}") }
+    }
+    let picked = frames_around(l.frames, time, count, every)
+
+    let shown = mf.core.Json.list()
+    let starts: Vec<f64> = []
+    for i in picked { starts.push(l.frames[i].start) }
+    // Without a time and a step between them, the sound is that of all of the file.
+    let to = if picked[picked.len() - 1] == total - 1 { std.f64.max(last.end, if time.is_none() && m.has_audio { l.audio_start + l.audio_duration } else { 0.0 }) } else { l.frames[picked[picked.len() - 1]].end }
+    if time.is_none() && every.is_none() && starts[0] > l.audio_start && m.has_audio { starts[0] = l.audio_start }
+
+    let width = checked_width(a, if count == 1 { std.num.min(m.width, 4096) } else { 320 })?
+    let cells: Vec<mf.render.SheetCell> = []
+    let errors = mf.core.Json.list()
+    let decoder = try { mf.media.VideoDecoder.open(file, width, 100000)? } catch { mf.media.MediaError { message } => fail bad(message) }
+    let cell_size = (decoder.w, decoder.h)
+    let missing: Vec<u64> = []
+    for i in picked {
+        // The middle of a frame, so that rounded times find the right one.
+        let f = l.frames[i]
+        let got = decoder.frame_at((f.start + f.end) / 2.0)
+        if got.is_none() || (decoder.position - f.start).abs() > std.f64.max(0.002, (f.end - f.start) * 0.5) { missing.push(i) }
+        cells.push(mf.render.SheetCell { frame: got ?? mf.render.Image.new(cell_size.0, cell_size.1), label: "" })
+    }
+    decoder.close()
+    for i in missing { errors.push(.Text("frame $i at ${exact(l.frames[i].start)} cannot be decoded")) }
+
+    let columns = std.num.min(if a.has("columns") { a.int_or("columns", 1) } else { cells.len().to_f64().sqrt().ceil().to_i64() }, cells.len().to_i64())
+    let gap = std.num.max(2, cell_size.0 / 80)
+    let sheet_w = gap + columns * (cell_size.0 + gap)
+    let heard: Option<FileSound> = if m.has_audio { .Some(listen(file, std.num.max(1, m.sample_rate), l.audio_start, starts, to, sheet_w)?) } else { .None }
+
+    for k in 0..picked.len() {
+        let f = l.frames[picked[k]]
+        let j = obj([("index", .Int(picked[k].to_i64())), ("time", micros(f.start)), ("end", micros(f.end))])
+        let label = "#${picked[k]}  ${exact(f.start)}"
+        if heard is .Some(h) {
+            j.set("peakDbfs", peak_json(h.peaks[k]))
+            label = "$label  ${if h.peaks[k] < 1e-5 { "silent" } else { "${mf.core.fixed(mf.audio.db_of(h.peaks[k]), 1)} dB" }}"
+        }
+        cells[k].label = label
+        shown.push(j)
+    }
+    let j = obj([
+        ("file", .Text(file.clone())), ("container", .Text(l.container.clone())), ("codec", .Text(l.video_codec.clone())), ("width", .Int(m.width)), ("height", .Int(m.height))
+        ("duration", micros(m.duration)), ("fps", .Num(round_to(fps, 1000.0))), ("frames", .Int(total.to_i64())), ("lastFrame", micros(last.start)), ("videoEnd", micros(last.end))
+        ("steady", .Bool(odd.1.is_empty())), ("shown", shown), ("errors", errors),
+    ])
+    let notes: Vec<str> = []
+    if !odd.1.is_empty() {
+        let list = mf.core.Json.list()
+        for i in odd.1 { if list.len() < 8 { list.push(obj([("index", .Int(i.to_i64())), ("time", micros(l.frames[i].start)), ("lasts", micros(l.frames[i].end - l.frames[i].start))])) } }
+        j.set("irregular", obj([("usual", micros(odd.0)), ("count", .Int(odd.1.len().to_i64())), ("first", list)]))
+        notes.push("${odd.1.len()} of the $total frames ${if odd.1.len() == 1 { "lasts" } else { "last" }} longer or shorter than the usual ${exact(odd.0)}")
+    }
+    if !l.timed { notes.push("the file has no frame times; they come from the order of the frames and the rate it gives") }
+    if heard is .Some(h) {
+        let loud = mf.core.Json.list()
+        for p in h.loudest { loud.push(obj([("time", micros(p.0)), ("dbfs", peak_json(p.1))])) }
+        j.set("audio", obj([
+            ("codec", .Text(l.audio_codec.clone())), ("sampleRate", .Int(m.sample_rate)), ("channels", .Int(m.channels)), ("start", micros(l.audio_start)), ("duration", micros(l.audio_duration))
+            ("from", micros(starts[0])), ("to", micros(to)), ("peaks", loud),
+        ]))
+        if l.audio_duration > 0.0 && (l.audio_start + l.audio_duration - last.end).abs() > 0.1 { notes.push("the sound ends at ${exact(l.audio_start + l.audio_duration)} and the picture at ${exact(last.end)}") }
+    } else {
+        j.set("audio", .Null)
+        notes.push("the file has no sound")
+    }
+    if !notes.is_empty() { j.put_text("note", std.text.join(notes, "; ")) }
+    if path.is_empty() { return j }
+    if count == 1 {
+        write_png(path, cells[0].frame)?
+    } else {
+        let sheet = mf.render.compose_sheet(cells, columns, mut s.evaluator.fonts).0
+        write_png(path, if heard is .Some(h) { with_sound(sheet, h, starts, picked, mut s.evaluator.fonts) } else { sheet })?
+    }
+    j.put_text("path", path)
+    j
+}
+
+/// The sheet with the sound below it, marked where each frame starts.
+priv fn with_sound(sheet: mf.render.Image, h: FileSound, starts: Vec<f64>, picked: Vec<u64>, mut fonts: mf.render.Fonts) -> mf.render.Image needs { mf.native.Ft } {
+    let marks: Vec<mf.render.WaveMark> = []
+    let free = -1e9
+    for k in 0..starts.len() {
+        let x = (starts[k] - h.analysis.start) / h.analysis.duration * sheet.w.to_f64()
+        // Names that would cover each other are left out.
+        if x < free { continue }
+        marks.push(mf.render.WaveMark { time: starts[k], name: "#${picked[k]}" })
+        free = x + 12.0 + 8.0 * "#${picked[k]}".len().to_f64()
+    }
+    let wave = mf.render.draw_waveform(h.analysis, STRIP_HEIGHT, marks, mut fonts)
+    let out = mf.render.Image.new(sheet.w, sheet.h + wave.h)
+    let head = sheet.px.len()
+    out.px.copy_from_slice(0, sheet.px, 0, head)
+    let row = (std.num.min(wave.w, sheet.w) * 4).to_u64()
+    for y in 0..wave.h {
+        let from = wave.at(0, y)
+        out.px.copy_from_slice(out.at(0, sheet.h + y), wave.px[from..from + row], 0, row)
+    }
+    let i: u64 = head + 3
+    while i < out.px.len() {
+        out.px[i] = 255
+        i += 4
+    }
+    out
+}

@@ -120,6 +120,10 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `native/harfbuzz` | The part of HarfBuzz that is compiled in |
 | `scripts` | The build with the libraries inside, what keeps many agents from overloading a machine, and what wrote the files of HarfBuzz and Unicode |
 
+`src/engine/guide.blood` has one line about everything that scripts can use, and `lua_api()` in `src/engine/script.blood` the
+rest. `schema search=` looks through them. A new element, `mf` function, effect, transition, background or sound needs a line
+there, or a test fails.
+
 FFmpeg and FreeType pass data in large structs that Blood would have to
 declare field by field for each library version, so `native` wraps them in
 small C functions. Metal has no such glue: `src/native/metal.blood` calls it

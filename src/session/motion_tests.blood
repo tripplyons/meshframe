@@ -1,0 +1,104 @@
+/// The fastest moment of an element, and what is no motion.
+namespace mf.session
+
+priv const RUNS: str = r#"
+mf.project{width = 640, height = 360, fps = 30, background = '#ffffff'}
+mf.sound(false)
+mf.scene({name = 'one', duration = 3, camera = {from = {zoom = 1}, to = {zoom = 2}}}, function(s)
+  local function box(name, y, x, more)
+    local o = {name = name, w = 20, h = 20, y = y, x = x, enter = 'none'}
+    for k, v in pairs(more or {}) do o[k] = v end
+    s:rect(o)
+  end
+  box('even', -100, function() return -200 + 150 * clamp(t - 0.5, 0, 1) end)
+  box('eased', -80, function() return -200 + 400 * mf.ease('ease-in-out-expo', clamp(t / 2)) end)
+  box('still', -60, 0)
+  box('teleports', -40, function() return t < 1 and -3000 or 60 * (t - 1) end)
+  box('late', -20, 50, {at = 1.1})
+  box('steps', 0, function() return 20 * floor(t * 5) end)
+  box('outside', 20, function() return t < 1 and -5000 + 3000 * t or 30 * t end)
+  box('slides', 40, 100, {at = 1, enter = 'left'})
+  s:group({name = 'pair', y = 80, x = function() return 90 * t end}, function(g) g:rect{w = 20, h = 20, x = -100} g:rect{w = 20, h = 20, x = -60} end)
+  s:draw(function(g, u) g:circle(100 + 60 * u, 300, 20, '#f80') if u > 2 then g:circle(500, 300, 20, '#f80') end end, {name = 'drawn'})
+end)
+"#
+
+test "the fastest moment has its time, its speed, and its place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let s = Session.new()
+        assert (try s.use_script(RUNS, "/tmp", mf.core.Json.object())).is_ok()
+        let before = s.render_frame(1.0, 640, 360)
+        // 150 px a second at 30 frames a second. The camera, which zooms in, is held.
+        let r = done(mut s, "clip.motion even")
+        let f = own(r.get("fastest"))
+        assert f.num_or("pixelsPerSecond", 0.0) == 150.0 && f.num_or("pixelsPerFrame", 0.0) == 5.0
+        assert f.int_or("frame", 0) == 16 && f.num_or("time", 0.0) == 0.533333 && (f.num_or("x", 0.0) - 125.0).abs() < 0.6 && (f.num_or("y", 0.0) - 80.0).abs() < 0.6
+        assert own(f.get("from")).num_or("time", 0.0) == 0.5
+        assert r.bool_or("cameraHeld", false) && !r.has("jumps") && !r.has("note") && r.text_or("measured", "") == "element"
+        assert own(done(mut s, "clip.motion even camera=true").get("fastest")).num_or("pixelsPerSecond", 0.0) > 180.0
+        // In the middle of its way, and slower where only the start is looked at.
+        let eased = own(done(mut s, "clip.motion eased").get("fastest"))
+        assert (eased.num_or("time", 0.0) - 1.0).abs() < 0.04 && eased.num_or("pixelsPerSecond", 0.0) > 1300.0
+        assert own(done(mut s, "clip.motion eased end=0.5").get("fastest")).num_or("pixelsPerSecond", 1e9) < 100.0
+        assert own(done(mut s, "clip.motion pair").get("fastest")).num_or("pixelsPerSecond", 0.0) == 90.0
+        assert s.render_frame(1.0, 640, 360) == before
+        // The onion skin says the same.
+        let onion = own(own(done(mut s, "sheet ${dir.path()}/a.png mode=onion clip=even start=0 end=2 width=320").get("motion")).get("fastest"))
+        assert onion.num_or("pixelsPerSecond", 0.0) == 150.0 && onion.int_or("frame", 0) == 16
+        assert !done(mut s, "sheet ${dir.path()}/a.png mode=onion clip=drawn width=320").has("motion")
+        s.close()
+    }
+}
+
+test "what stands still, jumps or appears is not taken for motion" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        assert (try s.use_script(RUNS, "/tmp", mf.core.Json.object())).is_ok()
+        let still = done(mut s, "clip.motion still")
+        assert own(still.get("fastest")).is_null() && still.text_or("note", "") == "it stays in one place"
+        let r = done(mut s, "clip.motion teleports")
+        assert own(r.get("fastest")).num_or("pixelsPerSecond", 0.0) == 60.0
+        let jump = own(own(r.get("jumps")).at(0))
+        assert own(r.get("jumps")).len() == 1 && jump.num_or("time", 0.0) == 1.0 && jump.num_or("pixels", 0.0) == 3000.0
+        assert r.text_or("note", "") == "it jumps 3000 px at 1.00 s, with nothing in between, which is not counted as motion"
+        let late = done(mut s, "clip.motion late")
+        assert own(late.get("fastest")).is_null() && own(late.get("appears")).num_or("time", 0.0) == 1.1
+        assert late.text_or("note", "") == "it stays in one place; it appears at once at 1.10 s, which is not counted as motion"
+        let steps = done(mut s, "clip.motion steps")
+        assert own(steps.get("fastest")).is_null() && own(steps.get("jumps")).len() == 8 && steps.int_or("moreJumps", 0) == 6
+        assert steps.text_or("note", "").starts_with("it does not move, it only jumps; it jumps 14 times, first 20 px at 0.20 s")
+        // What it does where nobody sees it does not count.
+        assert own(done(mut s, "clip.motion outside").get("fastest")).num_or("pixelsPerSecond", 0.0) == 30.0
+        // It fades in while it moves, so it does not appear at once.
+        assert !done(mut s, "clip.motion slides").has("appears")
+        s.close()
+    }
+}
+
+test "a drawing is measured by the box of what it draws" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        assert (try s.use_script(RUNS, "/tmp", mf.core.Json.object())).is_ok()
+        let r = done(mut s, "clip.motion drawn")
+        assert r.text_or("measured", "") == "box" && (own(r.get("fastest")).num_or("pixelsPerSecond", 0.0) - 60.0).abs() <= 30.0
+        // A second shape appears.
+        assert own(r.get("jumps")).len() == 1 && (own(own(r.get("jumps")).at(0)).num_or("time", 0.0) - 2.0).abs() < 0.04
+        s.close()
+    }
+}
+
+test "clip.motion refuses what it cannot measure" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        assert (try s.use_script(RUNS, "/tmp", mf.core.Json.object())).is_ok()
+        assert error_of(mut s, "clip.motion nobody") == "no clip named 'nobody'"
+        assert error_of(mut s, "clip.motion even start=9 end=10") == "the range is shorter than two frames; 'even' is there from 0.00 s to 3.00 s"
+        assert error_of(mut s, "clip.motion late start=0 end=1") == "clip 'late' shows nothing from 0.00 s to 1.00 s"
+        assert error_of(mut s, "clip.motion even count=3").starts_with("no argument 'count'")
+        // A held camera goes free again after an error.
+        assert own(done(mut s, "clip.motion even camera=true").get("fastest")).num_or("pixelsPerSecond", 0.0) > 180.0
+        s.close()
+    }
+}

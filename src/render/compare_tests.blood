@@ -1,0 +1,63 @@
+/// Scores of pictures that are the same, nearly the same, and not alike at all.
+namespace mf.render
+
+/// A picture with a slope and some grain.
+priv fn grainy(w: i64, h: i64) -> Image {
+    let img = Image.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let i = img.at(x, y)
+            for c in 0..3u64 { img.px[i + c] = ((x * 3 + y * 5 + (x * 7919 + y * 104729) % 31) % 200 + 20).to_u8() }
+            img.px[i + 3] = 255
+        }
+    }
+    img
+}
+
+test "the scores of two pictures tell how much and where they differ" {
+    let a = grainy(64, 40)
+    let same = compare_images(a, a)
+    assert same.psnr.is_none() && same.ssim == 1.0 && same.largest == 0 && same.changed == 0.0 && same.area.is_none()
+
+    // One channel of one pixel: the mean square is 10 * 10 over 64 * 40 * 3 values.
+    let one = a.clone()
+    let i = one.at(50, 30)
+    one.px[i + 1] = one.px[i + 1] + 10
+    let r = compare_images(a, one)
+    assert r.largest == 10 && r.x == 50 && r.y == 30 && r.changed == 1.0 / 2560.0
+    assert ((r.psnr ?? 0.0) - 10.0 * std.f64.log10(65025.0 * 7680.0 / 100.0)).abs() < 1e-9
+    assert r.ssim < 1.0 && r.ssim > 0.999
+    assert r.area is .Some(b) && b.x0 == 50 && b.x1 == 51 && b.y0 == 30 && b.y1 == 31
+
+    // Rounding is a difference, but no change.
+    let near = a.clone()
+    near.px[0] = near.px[0] + 1
+    let n = compare_images(a, near)
+    assert n.largest == 1 && n.changed == 0.0 && n.area.is_none() && n.psnr.is_some()
+
+    // Black and white have nothing in common, and a picture smaller than the window still has a score.
+    let black = Image.new(4, 4)
+    let white = Image.new(4, 4)
+    for k in 0..white.px.len() {
+        white.px[k] = 255
+        if k % 4 == 3 { black.px[k] = 255 }
+    }
+    let far = compare_images(black, white)
+    assert (far.psnr ?? 1.0) == 0.0 && far.ssim < 0.001 && far.changed == 1.0 && far.mean == 255.0
+}
+
+test "a picture in another size keeps its colors and its places" {
+    let a = Image.new(40, 20)
+    for y in 0..20i64 { for x in 0..40i64 { paint(mut a, x, y, if x < 20 { 200 } else { 50 }) } }
+    let small = resized(a, 10, 5)
+    assert small.w == 10 && small.h == 5 && small.px[small.at(1, 2)] == 200 && small.px[small.at(8, 2)] == 50 && small.px[small.at(8, 2) + 3] == 255
+    let large = resized(small, 80, 40)
+    assert large.px[large.at(4, 20)] == 200 && large.px[large.at(76, 20)] == 50
+    assert resized(a, 40, 20) == a
+}
+
+priv fn paint(mut img: Image, x: i64, y: i64, v: u8) {
+    let i = img.at(x, y)
+    for c in 0..3u64 { img.px[i + c] = v }
+    img.px[i + 3] = 255
+}

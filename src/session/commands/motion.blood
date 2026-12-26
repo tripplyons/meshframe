@@ -1,0 +1,220 @@
+/// How fast an element moves: its fastest moment, and the places where it jumps, which are no motion.
+namespace mf.session
+
+/// What an element is like around its own origin, before scale and rotation.
+@derive(Copy)
+struct Body {
+    /// From the origin to its middle.
+    off: (f64, f64)
+    /// Half its width and height.
+    half: (f64, f64)
+}
+
+/// Where an element is on one frame.
+@derive(Copy)
+priv struct Place {
+    time: f64
+    /// The middle, in project pixels from the frame's top-left corner.
+    x: f64
+    y: f64
+    opacity: f64
+    /// Some of it is inside the frame.
+    inside: bool
+}
+
+/// From one frame to the next.
+@derive(Copy)
+priv struct Step {
+    a: Place
+    b: Place
+    far: f64
+}
+
+/// Pixels in a frame below which nothing moves, and below which nothing jumps.
+priv const LEAST_STEP: f64 = 0.05
+priv const LEAST_LEAP: f64 = 2.0
+/// Jumps that a reply lists.
+priv const MOST_LEAPS: u64 = 8
+/// Frames of a drawing, each of which has to be drawn to measure it, and how wide they are.
+priv const MOST_DRAWN: i64 = 600
+priv const MEASURED_WIDTH: i64 = 640
+
+priv fn apart(a: Place, b: Place) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// The size of an element that moves as one, from moments that `moments_of` drew. None when things move
+/// inside it.
+fn Session.body_of(mut s: Session, id: u64, moments: Vec<Moment>, times: Vec<f64>, layers: Vec<mf.render.Image>, unit: f64) -> Option<Body> needs { mf.native.Machine } {
+    let spots = [s.frames.spot_at(mut s.evaluator, id, t) for t in times]
+    if !s.moves_whole(id, spots) { return .None }
+    let out = Body { off: (0.0, 0.0), half: (0.0, 0.0) }
+    for i in 0..moments.len() {
+        let .Some(p) = spots[i] else { continue }
+        let .Some(at) = moments[i].middle else { continue }
+        if p.scale.abs() < 1e-6 { continue }
+        out.off = carried_back(p, at)
+        let .Some(b) = mf.render.layer_box(layers[i]) else { continue }
+        out.half = (
+            std.f64.max(out.half.0, (b.x1 - b.x0).to_f64() / 2.0 / unit / p.scale.abs()),
+            std.f64.max(out.half.1, (b.y1 - b.y0).to_f64() / 2.0 / unit / p.scale.abs())
+        )
+    }
+    .Some(out)
+}
+
+/// Where the element is at a time, or none when it cannot be seen.
+priv fn Session.place_at(mut s: Session, id: u64, body: Option<Body>, t: f64) -> Option<Place> needs { mf.native.Machine } {
+    if !s.evaluator.clip_visible_at(id, t) { return .None }
+    let st = s.evaluator.project.settings
+    let fw = st.width.to_f64()
+    let fh = st.height.to_f64()
+    let p = s.frames.spot_at(mut s.evaluator, id, t)?
+    if p.opacity < 0.02 { return .None }
+    if body is .Some(b) {
+        if p.scale.abs() < 1e-6 { return .None }
+        let at = carried(p, b.off)
+        let w = b.half.0 * p.scale.abs()
+        let h = b.half.1 * p.scale.abs()
+        return .Some(Place { time: t, x: at.0, y: at.1, opacity: p.opacity, inside: at.0 + w > 0.0 && at.0 - w < fw && at.1 + h > 0.0 && at.1 - h < fh })
+    }
+    let w = std.num.min(st.width, MEASURED_WIDTH)
+    let img = s.frames.render_element(mut s.evaluator, mut s.cache, id, t, w, scaled(w, st.height, st.width))
+    let b = mf.render.layer_box(img)?
+    let k = fw / w.to_f64()
+    .Some(Place { time: t, x: (b.x0 + b.x1).to_f64() / 2.0 * k, y: (b.y0 + b.y1).to_f64() / 2.0 * k, opacity: p.opacity, inside: true })
+}
+
+/// Whether a step is a jump. What moves has gone half as far in half of the time or less often, but however
+/// short a time is looked at, a jump stays as long.
+priv fn Session.leaps(mut s: Session, id: u64, body: Option<Body>, step: Step) -> bool needs { mf.native.Machine } {
+    if step.far < LEAST_LEAP { return false }
+    let lo = step.a
+    let hi = step.b
+    for _ in 0..(if body.is_some() { 14u64 } else { 6u64 }) {
+        // Gone in between, so it did not go there on a way that can be seen.
+        let .Some(m) = s.place_at(id, body, (lo.time + hi.time) / 2.0) else { return true }
+        if apart(lo, m) >= apart(m, hi) { hi = m } else { lo = m }
+    }
+    apart(lo, hi) > step.far * 0.5
+}
+
+priv fn point_json(p: Place) -> mf.core.Json { obj([("time", micros(p.time)), ("x", .Num(round_to(p.x, 10.0))), ("y", .Num(round_to(p.y, 10.0)))]) }
+
+/// The fastest moment of an element between two times, and its jumps. Cameras are as the caller holds them.
+fn Session.motion_of(mut s: Session, id: u64, body: Option<Body>, from: f64, to: f64) -> mf.core.Json needs { mf.native.Machine } {
+    let fps = s.evaluator.project.settings.fps
+    let first = (from * fps - 1e-4).ceil().to_i64()
+    let last = (to * fps + 1e-4).floor().to_i64()
+    let steps: Vec<Step> = []
+    let before: Option<Place> = .None
+    // When it was first seen, if that is here and at once.
+    let came: Option<Place> = .None
+    let seen = false
+    for i in first..last + 1 {
+        let now = s.place_at(id, body, i.to_f64() / fps)
+        if now is .Some(b) {
+            if !seen {
+                let new = i > 0 && s.place_at(id, body, (i - 1).to_f64() / fps).is_none()
+                if new && b.opacity >= 0.5 && b.inside { came = now }
+                seen = true
+            }
+            if before is .Some(a) { if a.inside || b.inside { steps.push(Step { a, b, far: apart(a, b) }) } }
+        }
+        before = now
+    }
+    let turn: Vec<u64> = [i for i in 0..steps.len()]
+    turn.sort_by { i, k => order(steps[k].far, steps[i].far) }
+    let fastest: Option<Step> = .None
+    let jumps: Vec<Step> = []
+    let looked: u64 = 0
+    for i in turn {
+        let x = steps[i]
+        if x.far < LEAST_STEP { break }
+        // Below the fastest, only what stands out from the frames around it.
+        let stands_out = (i == 0 || steps[i - 1].far * 3.0 < x.far) && (i + 1 == steps.len() || steps[i + 1].far * 3.0 < x.far)
+        if fastest.is_some() && !stands_out { continue }
+        // Each look at a drawing draws it.
+        looked += 1
+        if body.is_none() && looked > 24 && fastest.is_some() { break }
+        if s.leaps(id, body, x) { jumps.push(x) } else if fastest.is_none() { fastest = .Some(x) }
+    }
+    // Of a steady speed, the first moment.
+    if fastest is .Some(x) {
+        for y in steps {
+            if (y.far - x.far).abs() > x.far * 1e-3 || s.leaps(id, body, y) { continue }
+            fastest = .Some(y)
+            break
+        }
+    }
+    jumps.sort_by { x, y => order(x.a.time, y.a.time) }
+    let j = mf.core.Json.object()
+    let said: Vec<str> = []
+    if fastest is .Some(x) {
+        let f = point_json(x.b)
+        f.put_int("frame", mf.core.lround(x.b.time * fps))
+        f.put_num("pixelsPerSecond", round_to(x.far * fps, 10.0))
+        f.put_num("pixelsPerFrame", round_to(x.far, 100.0))
+        f.set("from", point_json(x.a))
+        j.set("fastest", f)
+    } else {
+        j.set("fastest", .Null)
+        said.push(if !jumps.is_empty() { "it does not move, it only jumps" } else if steps.is_empty() { "it is not seen on two frames in a row" } else { "it stays in one place" })
+    }
+    if !jumps.is_empty() {
+        let list = mf.core.Json.list()
+        for x in jumps {
+            if list.len() >= MOST_LEAPS { break }
+            list.push(obj([("time", micros(x.b.time)), ("pixels", .Num(round_to(x.far, 10.0))), ("from", point_json(x.a)), ("to", point_json(x.b))]))
+        }
+        j.set("jumps", list)
+        if jumps.len() > MOST_LEAPS { j.put_int("moreJumps", (jumps.len() - MOST_LEAPS).to_i64()) }
+        let x = jumps[0]
+        let many = if jumps.len() > 1 { "${jumps.len()} times, first " } else { "" }
+        said.push("it jumps $many${mf.core.fixed(x.far, 0)} px at ${seconds(x.b.time)}, with nothing in between, which is not counted as motion")
+    }
+    if came is .Some(p) {
+        j.set("appears", point_json(p))
+        said.push("it appears at once at ${seconds(p.time)}, which is not counted as motion")
+    }
+    if !said.is_empty() { j.put_text("note", std.text.join(said, "; ")) }
+    j
+}
+
+/// The command `clip.motion`.
+fn Session.clip_motion(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    s.sync()
+    let id = s.moving_clip(arg(a, "clip")?)?
+    let st = s.evaluator.project.settings
+    let c = s.evaluator.project.clips[s.evaluator.project.clip_index(id) ?? 0]
+    let name = c.name.clone()
+    let end = c.end() - 1.0 / st.fps
+    let asked = a.clone()
+    if !a.has("end") { asked.put_num("end", end) }
+    let range = s.onion_range(asked, .Some(id))?
+    let first = (range.0 * st.fps - 1e-4).ceil().to_i64()
+    let last = (range.1 * st.fps + 1e-4).floor().to_i64()
+    if last <= first { fail bad("the range is shorter than two frames; '$name' is there from ${seconds(c.start)} to ${seconds(c.end())}") }
+    let frames = [i.to_f64() / st.fps for i in first..last + 1]
+    // A few moments tell its size.
+    let some = std.num.min(last - first, 7)
+    let times = [(first + (last - first) * i / some).to_f64() / st.fps for i in 0..some + 1]
+    let held = !a.bool_or("camera", false) && s.frames.hold_cameras(mut s.evaluator, frames)
+    let w = std.num.min(st.width, MEASURED_WIDTH)
+    let layers: Vec<mf.render.Image> = []
+    let measured = try s.moments_of(id, times, w, scaled(w, st.height, st.width), mut layers)
+    if measured is .Err(_) { s.frames.free_cameras() }
+    let moments = measured?
+    let body = s.body_of(id, moments, times, layers, w.to_f64() / st.width.to_f64())
+    if body.is_none() && last - first >= MOST_DRAWN {
+        s.frames.free_cameras()
+        fail bad("things move inside '$name', so each frame has to be drawn to measure it, at most $MOST_DRAWN; give start and end")
+    }
+    let j = s.motion_of(id, body, range.0, range.1)
+    s.frames.free_cameras()
+    j.put_id("clip", id)
+    j.set("start", micros(first.to_f64() / st.fps))
+    j.set("end", micros(last.to_f64() / st.fps))
+    j.put_bool("cameraHeld", held)
+    j.put_text("measured", if body.is_some() { "element" } else { "box" })
+    j.set("errors", s.errors_at(range.1))
+    j
+}

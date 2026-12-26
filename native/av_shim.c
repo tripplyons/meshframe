@@ -143,6 +143,94 @@ int32_t mf_av_probe(const char *path, double fps, double *out, char *err, size_t
     return 1;
 }
 
+// ---- Listing ----
+
+typedef struct {
+    double *at; // the start and the length of each frame, in seconds; a length is 0 when unknown
+    size_t count, room;
+} FrameList;
+
+void mf_list_close(FrameList *l) {
+    if (!l) return;
+    av_free(l->at);
+    av_free(l);
+}
+
+// The frames of a file's video in the order in which the file stores them, without decoding any.
+// out: the rate that the file gives, the start of the video, the start of the sound (NAN when it says none), the
+// length of the sound, whether the frames have timestamps, seconds per timestamp unit.
+// names: the container, the video's codec and the sound's, one on each line.
+FrameList *mf_list_open(const char *path, double fps, double *out, char *names, size_t names_size, char *err, size_t n) {
+    AVFormatContext *f = open_input(path, fps, err, n);
+    if (!f) return NULL;
+    FrameList *l = av_mallocz(sizeof *l);
+    AVPacket *pkt = av_packet_alloc();
+    int v = av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    int a = av_find_best_stream(f, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    if (v < 0) {
+        snprintf(err, n, "%s has no video stream", path);
+        goto fail;
+    }
+    AVStream *st = f->streams[v];
+    double base = av_q2d(st->time_base);
+    AVRational r = frame_rate(st);
+    double usual = r.num && r.den ? 1.0 / av_q2d(r) : 1.0 / 30;
+    int timed = st->start_time != AV_NOPTS_VALUE;
+    out[0] = 1.0 / usual;
+    out[1] = timed ? st->start_time * base : 0;
+    out[2] = NAN;
+    out[3] = 0;
+    out[4] = timed;
+    out[5] = base;
+    if (a >= 0) {
+        AVStream *sound = f->streams[a];
+        if (sound->start_time != AV_NOPTS_VALUE) out[2] = sound->start_time * av_q2d(sound->time_base);
+        if (sound->duration > 0) out[3] = sound->duration * av_q2d(sound->time_base);
+    }
+    snprintf(names, names_size, "%s\n%s\n%s", f->iformat->name, avcodec_get_name(st->codecpar->codec_id), a >= 0 ? avcodec_get_name(f->streams[a]->codecpar->codec_id) : "");
+    double next = 0, heard = 0;
+    while (av_read_frame(f, pkt) >= 0) {
+        // Those marked are cut off by the file itself, and only there to decode others.
+        if (pkt->stream_index == v && !(pkt->flags & AV_PKT_FLAG_DISCARD)) {
+            if (l->count == l->room) {
+                size_t room = l->room ? l->room * 2 : 1024;
+                double *more = av_realloc_array(l->at, room * 2, sizeof(double));
+                if (!more) {
+                    snprintf(err, n, "%s has too many frames", path);
+                    goto fail;
+                }
+                l->at = more;
+                l->room = room;
+            }
+            double at = timed && pkt->pts != AV_NOPTS_VALUE ? pkt->pts * base - out[1] : next;
+            double length = pkt->duration > 0 ? pkt->duration * base : 0;
+            next = at + (length > 0 ? length : usual);
+            l->at[l->count * 2] = at;
+            l->at[l->count * 2 + 1] = length;
+            ++l->count;
+        }
+        if (pkt->stream_index == a && pkt->pts != AV_NOPTS_VALUE) heard = FFMAX(heard, (pkt->pts + pkt->duration) * av_q2d(f->streams[a]->time_base));
+        av_packet_unref(pkt);
+    }
+    // WebM does not say how long its sound is.
+    if (out[3] == 0 && heard > 0) out[3] = FFMAX(0, heard - (isnan(out[2]) ? 0 : out[2]));
+    av_packet_free(&pkt);
+    avformat_close_input(&f);
+    return l;
+fail:
+    av_packet_free(&pkt);
+    avformat_close_input(&f);
+    mf_list_close(l);
+    return NULL;
+}
+
+int64_t mf_list_count(FrameList *l) { return (int64_t)l->count; }
+
+void mf_list_take(FrameList *l, double *out, size_t size) {
+    size_t have = l->count * 2;
+    if (have) memcpy(out, l->at, (size < have ? size : have) * sizeof(double));
+}
+
 // ---- Video decoding ----
 
 typedef struct {

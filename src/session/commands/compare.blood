@@ -1,0 +1,160 @@
+/// `compare`: how much two pictures differ, each a file or a frame of the project.
+namespace mf.session
+
+priv const MOST_PIXELS: u64 = 100000000
+
+/// A picture file, with premultiplied alpha.
+fn load_picture(path: str) -> mf.render.Image needs { mf.native.Machine } fails { mf.model.EditError } {
+    if !exists(path) { fail bad("no file at $path") }
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? []
+    if (try image.decode(bytes, image.Caps { max_pixels: MOST_PIXELS })).ok() is .Some(i) {
+        let img = mf.render.Image { w: i.w.to_i64(), h: i.h.to_i64(), px: i.pixels.clone() }
+        let at: u64 = 0
+        while at + 3 < img.px.len() {
+            let a = img.px[at + 3].to_u32()
+            if a < 255 { for c in 0..3u64 { img.px[at + c] = ((img.px[at + c].to_u32() * a + 127) / 255).to_u8() } }
+            at += 4
+        }
+        return img
+    }
+    // Others, such as TIFF and EXR, with FFmpeg.
+    let m = probe(path)?
+    if m.has_video && !(m.kind is .Image) { fail bad("$path is a video; write a frame of it with: frames $path still.png TIME count=1") }
+    if !m.has_video { fail bad("$path is not a picture") }
+    let img = try {
+        let d = mf.media.VideoDecoder.open(path, m.width, m.height)?
+        d.w = m.width
+        d.h = m.height
+        let got = d.frame_at(0.0)
+        d.close()
+        got
+    } catch { mf.media.MediaError { message } => fail bad(message) }
+    let .Some(found) = img else { fail bad("cannot read $path") }
+    found
+}
+
+/// Whether what `compare` is given is a file, before a project says what its times are.
+pub fn names_picture(word: str) -> bool {
+    word.contains("/") || !extension(word).is_empty() && mf.core.parse_time(word, 30.0).is_none() && !word.starts_with("@") && !names_edge(word)
+}
+
+/// Whether a command from the command line works on files alone, so that no project has to be found for it.
+pub fn reads_files_only(words: Vec<str>) -> bool {
+    if words[0] == "params" { return words.len() > 1 }
+    if words[0] == "frames" { return true }
+    if words[0] != "compare" { return false }
+    let files: u64 = 0
+    let places: u64 = 0
+    for k in 1..words.len() {
+        let word = words[k]
+        let named = word.starts_with("a=") || word.starts_with("b=")
+        // The first two words without a name are the sides.
+        if !named && (word.contains("=") || places == 2) { continue }
+        if !named { places += 1 }
+        if names_picture(if named { word[2..word.len()] } else { word }) { files += 1 }
+    }
+    files >= 2
+}
+
+/// A clip edge such as intro.end or intro.start+2f.
+priv fn names_edge(word: str) -> bool {
+    let end = extension(word)
+    for edge in [".start", ".end"] { if end == edge || end.starts_with("$edge+") || end.starts_with("$edge-") { return true } }
+    false
+}
+
+priv fn hex_at(img: mf.render.Image, x: i64, y: i64) -> str {
+    let i = img.at(x, y)
+    let digits: str = "0123456789abcdef"
+    let out = "#"
+    for c in 0..(if img.px[i + 3] == 255 { 3u64 } else { 4u64 }) {
+        let v = img.px[i + c].to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+/// Where to write a picture; empty for nowhere. A time in its place would make a file with a strange name.
+fn png_path(a: mf.core.Json, hint: str) -> str fails { mf.model.EditError } {
+    let path = arg_text(a, "path")
+    if path.is_empty() || extension(path) == ".png" { return path }
+    let word = std.path.file_name(path) ?? path.clone()
+    fail bad("path must end in .png, got '$word'${if hint.is_empty() { "" } else { "$hint$word" }}")
+}
+
+fn Session.compare(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let path = png_path(a, "")?
+    let sides: [str; 2] = ["a", "b"]
+    let pictures: Vec<Option<mf.render.Image>> = []
+    let times: Vec<Option<f64>> = []
+    for name in sides {
+        if arg(a, name)? is .Text(path) {
+            let file = path.clone()
+            pictures.push(.Some(load_picture(file)?))
+            times.push(.None)
+        } else {
+            pictures.push(.None)
+            times.push(.Some(arg_num(a, name)))
+        }
+    }
+    let scale = a.bool_or("scale", false)
+    let framed = times[0].is_some() || times[1].is_some()
+    if a.has("width") && !(times[0].is_some() && times[1].is_some()) { fail bad("width is for two times; a frame is drawn as large as the file it is compared with") }
+    let errors = mf.core.Json.list()
+    if framed {
+        s.sync()
+        let st = s.evaluator.project.settings
+        let end = s.evaluator.project.duration()
+        for t in times {
+            let .Some(at) = t else { continue }
+            if end <= 0.0 { fail bad("${mf.core.shortest(at)} is a time, and there is nothing in the project to draw; name a project with --project FILE, or write ./${mf.core.shortest(at)} for a file") }
+            if at < 0.0 || at >= end - 1e-6 { fail bad("there is no frame at ${seconds(at)}; the project ends at ${seconds(end)}") }
+        }
+        let w = checked_width(a, std.num.min(st.width, 4096))?
+        if !a.has("width") { w = st.width }
+        let h = if w == st.width { st.height } else { scaled(w, st.height, st.width) }
+        for k in 0..2u64 {
+            let .Some(f) = pictures[k] else { continue }
+            let fits = (scaled(f.w, st.height, st.width) - f.h).abs() <= 1 || (scaled(f.h, st.width, st.height) - f.w).abs() <= 1
+            if fits {
+                w = f.w
+                h = f.h
+            } else if !scale { fail bad("${arg_text(a, sides[k])} is ${f.w}x${f.h}, which has another shape than the project's frames of ${st.width}x${st.height}; add scale=true to stretch b to the size of a") }
+        }
+        if w > 16384 || h > 16384 { fail bad("the picture is too large to draw a frame for it") }
+        for k in 0..2u64 {
+            let .Some(t) = times[k] else { continue }
+            pictures[k] = .Some(s.render_frame(t, w, h))
+            s.note_errors(t, mut errors)
+        }
+    }
+    let one = std.mem.take(mut pictures[0]) ?? mf.render.Image.new(0, 0)
+    let two = std.mem.take(mut pictures[1]) ?? mf.render.Image.new(0, 0)
+    let own_size = (two.w, two.h)
+    let stretched = one.w != two.w || one.h != two.h
+    if stretched {
+        if !scale { fail bad("the pictures have different sizes: a is ${one.w}x${one.h} and b is ${two.w}x${two.h}; add scale=true to stretch b to the size of a") }
+        two = mf.render.resized(two, one.w, one.h)
+    }
+    let r = mf.render.compare_images(one, two)
+    let j = obj([
+        ("width", .Int(one.w)), ("height", .Int(one.h)), ("identical", .Bool(r.largest == 0)), ("psnr", if r.psnr is .Some(v) { .Num(round_to(v, 100.0)) } else { .Null })
+        // Never 1 for pictures that differ.
+        ("ssim", .Num(if r.largest == 0 { 1.0 } else { (r.ssim * 1e5).floor() / 1e5 })), ("meanDifference", .Num(round_to(r.mean, 1000.0))), ("changed", .Num(round_to(r.changed, 1e5))), ("errors", errors),
+    ])
+    for k in 0..2u64 { j.set(sides[k], if times[k] is .Some(t) { obj([("time", micros(t))]) } else { obj([("file", text(arg_text(a, sides[k])))]) }) }
+    if stretched { j.set("scaled", obj([("from", .List([.Int(own_size.0), .Int(own_size.1)])), ("to", .List([.Int(one.w), .Int(one.h)]))])) }
+    if r.largest > 0 {
+        j.set("largest", obj([("difference", .Int(r.largest)), ("x", .Int(r.x)), ("y", .Int(r.y)), ("a", .Text(hex_at(one, r.x, r.y))), ("b", .Text(hex_at(two, r.x, r.y)))]))
+    }
+    if r.area is .Some(b) { j.set("area", obj([("left", .Int(b.x0)), ("top", .Int(b.y0)), ("right", .Int(b.x1)), ("bottom", .Int(b.y1))])) }
+    let note = if r.largest == 0 { "the pictures are the same" } else if r.largest <= mf.render.ROUNDING { "they differ by rounding only" } else { "" }
+    if stretched { note = "b was stretched from ${own_size.0}x${own_size.1}, which itself makes differences${if note.is_empty() { "" } else { "; $note" }}" }
+    if !note.is_empty() { j.put_text("note", note) }
+    if !path.is_empty() {
+        write_png(path, mf.render.draw_differences(one, two, r, mut s.evaluator.fonts))?
+        j.put_text("path", path)
+    }
+    j
+}

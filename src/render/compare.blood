@@ -1,0 +1,252 @@
+/// How much two pictures differ: PSNR, SSIM, the largest difference and where it is, and a picture of the
+/// differences. The SSIM, with its Gaussian window of 11x11, is ported from Bloodshot's
+/// src/host/measure/measure_metrics.blood.
+namespace mf.render
+
+/// What two pictures of the same size have in common.
+pub struct Likeness {
+    /// Decibels over red, green, blue, and alpha where there is some. None when they are the same.
+    pub psnr: Option<f64>
+    /// 1 for the same picture, over its light.
+    pub ssim: f64
+    /// The mean difference of a channel, 0 to 255.
+    pub mean: f64
+    /// The largest difference of a channel, 0 to 255, and the first pixel that has it.
+    pub largest: i64
+    pub x: i64
+    pub y: i64
+    /// The share of pixels that differ by more than rounding does, and the box around them.
+    pub changed: f64
+    pub area: Option<Bounds>
+}
+
+/// Differences up to this come from rounding, such as between the CPU and the GPU.
+pub const ROUNDING: i64 = 2
+
+/// The largest difference of a channel between the pixels at byte `i` of two pictures.
+@inline
+priv fn difference(a: [u8], b: [u8], i: u64) -> i64 {
+    let most: i64 = 0
+    for c in 0..4u64 { most = std.num.max(most, (a[i + c].to_i64() - b[i + c].to_i64()).abs()) }
+    most
+}
+
+/// Compares two pictures of the same size, which is not 0.
+pub fn compare_images(a: Image, b: Image) -> Likeness {
+    let squares: i64 = 0
+    let sum: i64 = 0
+    let changed: i64 = 0
+    let clear = false
+    let largest: i64 = 0
+    let at = (0i64, 0i64)
+    let x0 = a.w
+    let y0 = a.h
+    let x1: i64 = -1
+    let y1: i64 = -1
+    let i: u64 = 0
+    for y in 0..a.h {
+        for x in 0..a.w {
+            let most: i64 = 0
+            for c in 0..4u64 {
+                let d = (a.px[i + c].to_i64() - b.px[i + c].to_i64()).abs()
+                squares += d * d
+                sum += d
+                most = std.num.max(most, d)
+            }
+            if a.px[i + 3] != 255 || b.px[i + 3] != 255 { clear = true }
+            if most > largest {
+                largest = most
+                at = (x, y)
+            }
+            if most > ROUNDING {
+                changed += 1
+                x0 = std.num.min(x0, x)
+                x1 = std.num.max(x1, x)
+                y0 = std.num.min(y0, y)
+                y1 = y
+            }
+            i += 4
+        }
+    }
+    let pixels = (a.w * a.h).to_f64()
+    let values = pixels * (if clear { 4.0 } else { 3.0 })
+    Likeness {
+        psnr: if squares == 0 { .None } else { .Some(10.0 * std.f64.log10(255.0 * 255.0 * values / squares.to_f64())) }
+        ssim: if squares == 0 { 1.0 } else { ssim(a, b) }
+        mean: sum.to_f64() / values, largest, x: at.0, y: at.1, changed: changed.to_f64() / pixels
+        area: if x1 < 0 { .None } else { .Some(Bounds { x0, y0, x1: x1 + 1, y1: y1 + 1 }) }
+    }
+}
+
+// (0.01 * 255) and (0.03 * 255), squared.
+priv const C1: f64 = 6.5025
+priv const C2: f64 = 58.5225
+priv const WINDOW: u64 = 11
+
+/// The likeness of one window, from the means of x, y, x*x, y*y and x*y.
+@inline
+priv fn window_ssim(m: [f64; 5]) -> f64 {
+    let xx = m[0] * m[0]
+    let yy = m[1] * m[1]
+    let xy = m[0] * m[1]
+    (2.0 * xy + C1) * (2.0 * (m[4] - xy) + C2) / ((xx + yy + C1) * (std.f64.max(0.0, m[2] - xx) + std.f64.max(0.0, m[3] - yy) + C2))
+}
+
+@inline
+priv fn luma_at(img: Image, i: u64) -> f64 { 0.2126 * img.px[i].to_f64() + 0.7152 * img.px[i + 1].to_f64() + 0.0722 * img.px[i + 2].to_f64() }
+
+/// The mean SSIM (Wang and others, 2004) of the light of two pictures. One that is smaller than the window is
+/// one window.
+priv fn ssim(a: Image, b: Image) -> f64 {
+    let w = a.w.to_u64()
+    let h = a.h.to_u64()
+    if w < WINDOW || h < WINDOW {
+        let m: [f64; 5] = [0.0; 5]
+        for i in 0..w * h {
+            let x = luma_at(a, i * 4)
+            let y = luma_at(b, i * 4)
+            m[0] += x
+            m[1] += y
+            m[2] += x * x
+            m[3] += y * y
+            m[4] += x * y
+        }
+        for k in 0..5u64 { m[k] /= (w * h).to_f64() }
+        return window_ssim(m)
+    }
+    let weight: [f64; 11] = [0.0; 11]
+    let sum: f64 = 0.0
+    for k in 0..WINDOW {
+        let d = k.to_f64() - 5.0
+        weight[k] = std.f64.exp(-d * d / 4.5)
+        sum += weight[k]
+    }
+    for k in 0..WINDOW { weight[k] /= sum }
+    let across = w - WINDOW + 1
+    // The last 11 rows, each already averaged along the row.
+    let rows: Vec<f64> = Vec.filled(WINDOW * across * 5, 0.0)
+    let light: Vec<f64> = Vec.filled(w * 2, 0.0)
+    let total: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            light[x * 2] = luma_at(a, (y * w + x) * 4)
+            light[x * 2 + 1] = luma_at(b, (y * w + x) * 4)
+        }
+        let row = (y % WINDOW) * across * 5
+        for x in 0..across {
+            let m: [f64; 5] = [0.0; 5]
+            for k in 0..WINDOW {
+                let p = light[(x + k) * 2]
+                let q = light[(x + k) * 2 + 1]
+                let g = weight[k]
+                m[0] += g * p
+                m[1] += g * q
+                m[2] += g * p * p
+                m[3] += g * q * q
+                m[4] += g * p * q
+            }
+            for c in 0..5u64 { rows[row + x * 5 + c] = m[c] }
+        }
+        if y + 1 < WINDOW { continue }
+        for x in 0..across {
+            let m: [f64; 5] = [0.0; 5]
+            for k in 0..WINDOW {
+                let from = ((y + 1 + k) % WINDOW) * across * 5 + x * 5
+                for c in 0..5u64 { m[c] += weight[k] * rows[from + c] }
+            }
+            total += window_ssim(m)
+        }
+    }
+    total / (across * (h - WINDOW + 1)).to_f64()
+}
+
+/// The first picture in dark gray, with what differs in color: violet for little, over red, to yellow for much.
+/// A box is around all that differs by more than rounding, and a dot on the largest difference.
+pub fn draw_differences(a: Image, b: Image, found: Likeness, mut fonts: Fonts) -> Image needs { mf.native.Ft } {
+    let out = Image.new(a.w, a.h)
+    let i: u64 = 0
+    while i + 3 < out.px.len() {
+        let d = difference(a.px, b.px, i)
+        let gray = (luma_at(a, i) * 0.28 + 12.0).to_f32()
+        // The root shows small differences, which would be black otherwise.
+        let k = (d.to_f32() / 255.0).sqrt()
+        let hot: [f32; 3] = if k < 0.5 { [120.0 + 270.0 * k, 40.0, 220.0 - 340.0 * k] } else { [255.0, 40.0 + 400.0 * (k - 0.5), 50.0] }
+        let much = if d == 0 { 0.0f32 } else { 0.35 + 0.65 * k }
+        for c in 0..3u64 { out.px[i + c] = to_byte(std.f32.clamp(gray * (1.0 - much) + hot[c] * much, 0.0, 255.0)) }
+        out.px[i + 3] = 255
+        i += 4
+    }
+    if found.largest == 0 { return out }
+    let px = std.f32.clamp(a.w.to_f32() / 70.0, 11.0, 24.0)
+    let white = mf.core.Color.gray(1.0)
+    if found.area is .Some(r) {
+        let room = 2.0f32
+        let box = Box4 {
+            x0: std.f32.max(0.0, r.x0.to_f32() - room), y0: std.f32.max(0.0, r.y0.to_f32() - room)
+            x1: std.f32.min(a.w.to_f32(), r.x1.to_f32() + room), y1: std.f32.min(a.h.to_f32(), r.y1.to_f32() + room)
+        }
+        draw_box(mut out, box, std.f32.max(1.0, px / 10.0), white)
+    }
+    // A label would hide a small picture.
+    if a.w < 160 || a.h < 90 { return out }
+    let x = found.x.to_f32() + 0.5
+    let y = found.y.to_f32() + 0.5
+    let ink = mf.core.Color { r: 0.0, g: 0.38, b: 0.90, a: 1.0 }
+    draw_dot(mut out, x, y, std.f32.max(2.0, px / 6.0), ink)
+    let text = "largest: ${found.largest} of 255 at ${found.x}, ${found.y}"
+    let size = label_size(mut fonts, text, px)
+    let places = Places.new([])
+    let to = places.put([Vec2 { x: x + px * 0.6, y: y - size.1 - px * 0.4 }, Vec2 { x: x - size.0 - px * 0.6, y: y - size.1 - px * 0.4 }, Vec2 { x: x + px * 0.6, y: y + px * 0.4 }], size.0, size.1, a.w.to_f32(), a.h.to_f32())
+    draw_label(mut out, mut fonts, text, to.x, to.y, px, ink)
+    out
+}
+
+/// For each pixel of `to` along a side of `from`: the first one that it is made of, and the weights from there on.
+priv fn shares(from: i64, to: i64) -> Vec<(i64, Vec<f32>)> {
+    let step = from.to_f64() / to.to_f64()
+    let reach = std.f64.max(1.0, step)
+    let out: Vec<(i64, Vec<f32>)> = []
+    for i in 0..to {
+        let middle = (i.to_f64() + 0.5) * step - 0.5
+        let first = std.num.max(0, (middle - reach).ceil().to_i64())
+        let last = std.num.min(from - 1, (middle + reach).floor().to_i64())
+        let list: Vec<f32> = []
+        let sum: f64 = 0.0
+        for k in first..last + 1 { sum += std.f64.max(0.0, 1.0 - (k.to_f64() - middle).abs() / reach) }
+        for k in first..last + 1 { list.push((std.f64.max(0.0, 1.0 - (k.to_f64() - middle).abs() / reach) / sum).to_f32()) }
+        out.push((first, list))
+    }
+    out
+}
+
+/// A picture in another size: every pixel is the mean of what it covers, or between its neighbors.
+pub fn resized(img: Image, w: i64, h: i64) -> Image {
+    if img.w == w && img.h == h || img.is_empty() { return img.clone() }
+    let across = shares(img.w, w)
+    let down = shares(img.h, h)
+    let middle: Vec<f32> = Vec.filled((w * img.h * 4).to_u64(), 0.0)
+    for y in 0..img.h {
+        for x in 0..w {
+            let to = ((y * w + x) * 4).to_u64()
+            let from = img.at(across[x.to_u64()].0, y)
+            for k in 0..across[x.to_u64()].1.len() {
+                let g = across[x.to_u64()].1[k]
+                for c in 0..4u64 { middle[to + c] += g * img.px[from + k * 4 + c].to_f32() }
+            }
+        }
+    }
+    let out = Image.new(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [f32; 4] = [0.0; 4]
+            for k in 0..down[y.to_u64()].1.len() {
+                let g = down[y.to_u64()].1[k]
+                let from = (((down[y.to_u64()].0 + k.to_i64()) * w + x) * 4).to_u64()
+                for c in 0..4u64 { sum[c] += g * middle[from + c] }
+            }
+            let to = out.at(x, y)
+            for c in 0..4u64 { out.px[to + c] = to_byte(sum[c]) }
+        }
+    }
+    out
+}

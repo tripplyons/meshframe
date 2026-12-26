@@ -207,12 +207,16 @@ priv fn prop_spec_json(p: mf.model.PropSpec) -> mf.core.Json {
 
 priv fn prop_specs_json(list: Vec<mf.model.PropSpec>) -> mf.core.Json { .List([prop_spec_json(p) for p in list]) }
 
-priv fn effect_specs_json(set: mf.model.EffectSet) -> mf.core.Json {
+fn effect_specs_json(set: mf.model.EffectSet) -> mf.core.Json {
     let specs = mf.model.effect_specs(set)
     .List([obj([("type", text(e.kind)), ("label", text(e.label)), ("params", prop_specs_json(e.props))]) for e in specs])
 }
 
 priv fn api_json(list: Vec<mf.engine.ApiEntry>) -> mf.core.Json {
+    .List([obj([("name", text(e.name)), ("signature", text(e.signature)), ("summary", text(e.summary))]) for e in list])
+}
+
+priv fn guide_json(list: Vec<mf.engine.GuideEntry>) -> mf.core.Json {
     .List([obj([("name", text(e.name)), ("signature", text(e.signature)), ("summary", text(e.summary))]) for e in list])
 }
 
@@ -222,6 +226,10 @@ priv const CLIP_ROWS: [(mf.model.ClipKind, mf.model.TrackKind); 9] = [
 
 /// Everything a client needs to name things correctly, from the tables the engine itself uses.
 fn schema(a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
+    if a.has("search") {
+        if a.has("section") { fail bad("give section or search, not both; a search looks through everything") }
+        return schema_search(arg_text(a, "search"))?
+    }
     let clips = mf.core.Json.list()
     for row in CLIP_ROWS {
         clips.push(obj([
@@ -251,13 +259,19 @@ fn schema(a: mf.core.Json) -> mf.core.Json fails { mf.model.EditError } {
     ])
     if a.get("section") is .Some(.Text(section)) {
         if j.get(section) is .Some(part) { return part.to_owned() }
-        fail bad("unknown section '$section'")
+        // Only by name, so that all of the schema stays short.
+        if section == "elements" { return guide_json(mf.engine.guide_elements()) }
+        if section == "things" { return guide_json(mf.engine.guide_things()) }
+        let names: Vec<str> = ["elements", "things"]
+        if j is .Object(o) { for k in o.keys { names.push(k.clone()) } }
+        fail bad("unknown section '$section'; use ${std.text.join(names, ", ")}, or search='what you want to do'")
     }
     j
 }
 
 /// Plain text for a `schema` result, or for one section of it: a line for each name.
 pub fn schema_text(r: mf.core.Json) -> str {
+    if r.has("matches") { return matches_text(r) }
     if r is .Object(sections) {
         let out = ""
         for i in 0..sections.keys.len() {
@@ -305,7 +319,7 @@ priv fn has_prop(row: mf.core.Json, name: str) -> bool {
 
 /// `name=default` for each property, with its choices or its range. `only` keeps the `shared`
 /// ones; otherwise they are left out, unless the row lacks some of them.
-priv fn props_text(row: mf.core.Json, key: str, shared: Vec<str>, only: bool) -> str {
+fn props_text(row: mf.core.Json, key: str, shared: Vec<str>, only: bool) -> str {
     let .Some(.List(props)) = row.get(key) else { return "" }
     let leave_out = !only && !shared.is_empty()
     for name in shared { if !has_prop(row, name) { leave_out = false } }

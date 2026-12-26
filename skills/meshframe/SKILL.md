@@ -154,16 +154,20 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 
 ## Look closer
 
-Each of these draws one picture. All but the first need `--project video.mfproj` or `MESHFRAME_PROJECT`.
+Most draw one picture. All but `build`, `frames`, `schema`, and `compare` of two files need `--project video.mfproj` or `MESHFRAME_PROJECT`.
 
 | To judge | Run |
 | --- | --- |
 | Motion: easing, path, overshoot | `build video.lua scene=NAME mode=onion` lays eight moments over each other. Even gaps are linear, shrinking gaps ease out |
 | One element's motion | `sheet a.png mode=onion clip=NAME start=3 end=3.8` (give it a `name`), with its path, and its places in the reply |
+| Where it is fastest, and if it jumps | `clip.motion NAME`: the time, the place, and the speed in pixels per second and per frame |
 | Cuts and transitions | `sheet a.png mode=cuts`, five frames for each. Look for flashes, empty frames, and jumps |
 | If text can be read on a phone | `sheet a.png mode=phone` |
 | Fine detail | `frame a.png 3.2 crop=600,300,400,225 zoom=3`, or `clip=NAME` for the part around an element |
 | What is what, and which line drew it | `frame a.png 3.2 ids=true` |
+| What a change did | `compare before.png 3.2 diff.png` scores a picture and a frame, or two of either, and shows what differs |
+| The finished file | `frames video.mp4 a.png time=3.2`: its real frames with their times, over the sound |
+| What there is for an idea | `schema search='torn paper'` names the few effects, elements, and commands that fit |
 
 ## What makes the difference
 

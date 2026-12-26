@@ -32,7 +32,7 @@ if [[ -n $brew && " $* " != *" --update "* ]]; then
     to="$copy/libs/lib$lib.dylib"
     cmp -s "$from" "$to" || cp -fL "$from" "$to"
   done
-  rsync -a --delete src native package.lock "$copy/"
+  rsync -a --delete src native skills package.lock "$copy/"
   sed 's|ld_flags: \["-L/opt/homebrew/lib", "-L/usr/local/lib"\]|lib_dirs: ["libs"]|' package.blood > "$copy/package.new"
   grep -q 'lib_dirs: \["libs"\]' "$copy/package.new" || { echo "package.blood has no ld_flags that this script knows" >&2; exit 1; }
   cmp -s "$copy/package.new" "$copy/package.blood" || cp "$copy/package.new" "$copy/package.blood"
