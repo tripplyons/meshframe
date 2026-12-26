@@ -44,6 +44,12 @@ pub fn Session.run_sync(mut s: Session, request: mf.core.Json) -> mf.core.Json n
 }
 
 priv fn Session.perform(mut s: Session, request: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
+    if request.text_or("cmd", "") == "batch" { return .Done(s.run_batch(request)?) }
+    s.perform_one(request)?
+}
+
+/// Runs any command but a batch, which has several of these.
+priv fn Session.perform_one(mut s: Session, request: mf.core.Json) -> Outcome needs { mf.native.Machine } fails { mf.model.EditError } {
     let .Some(.Text(name)) = request.get("cmd") else { fail bad("request needs a string 'cmd'") }
     let .Some(spec) = s.find_command(name) else { fail bad("unknown command '$name'; run 'help' for the list") }
     let cwd = request.text_or("cwd", "")
@@ -71,7 +77,6 @@ priv fn Session.command(mut s: Session, name: str, a: mf.core.Json, cwd: str) ->
     match name {
         "help" => s.help(a)?
         "schema" => schema(a)?
-        "batch" => s.run_batch(a, cwd)?
         "diff" => s.revision_diff(a.int_or("since", 0))?
         "status" => s.status()
         "show" => s.show(a)?
@@ -173,7 +178,10 @@ priv const NOT_IN_BATCH: Vec<str> = [
 ]
 
 /// Runs commands as one undo step. If one fails, none take effect.
-priv fn Session.run_batch(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+priv fn Session.run_batch(mut s: Session, request: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let .Some(spec) = s.find_command("batch") else { fail bad("unknown command 'batch'") }
+    let cwd = request.text_or("cwd", "")
+    let a = read_args(spec, request, cwd, s.project)?
     let .List(list) = arg(a, "commands")? else { fail bad("commands must be a list") }
     let requests: Vec<mf.core.Json> = []
     for item in list {
@@ -188,13 +196,21 @@ priv fn Session.run_batch(mut s: Session, a: mf.core.Json, cwd: str) -> mf.core.
     s.begin_batch()
     let results: Vec<mf.core.Json> = []
     for i in 0..requests.len() {
-        let r = s.run_sync(requests[i])
-        if !r.bool_or("ok", false) {
-            s.rollback_batch()
-            let name = requests[i].text_or("cmd", "")
-            fail bad("command ${i + 1} ($name) failed: ${r.text_or("error", "unknown error")}; no changes were made")
+        let done = try { s.perform_one(requests[i])? } catch {
+            mf.model.EditError { message } => {
+                s.pull_logs()
+                s.abandon()
+                s.rollback_batch()
+                let name = requests[i].text_or("cmd", "")
+                fail bad("command ${i + 1} ($name) failed: $message; no changes were made")
+            }
         }
-        results.push(own(r.get("result")))
+        s.pull_logs()
+        match move done {
+            .Done(j) => results.push(j)
+            // Commands that answer later are not in batches.
+            .Later(work) => work.stop()
+        }
     }
     let label = a.text_or("label", "batch")
     let edited = s.commit_batch(label)

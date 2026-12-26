@@ -11,7 +11,7 @@ lays them end to end, writes the music, checks the result, and exports an MP4.
 ## Setup
 
 If `meshframe-cli` is not on `PATH`, build it from the repository root with
-[Blood](https://github.com/anomalyco/blood) 0.0.23:
+[Blood](https://github.com/anomalyco/blood) 0.0.24:
 
 ```sh
 brew install meson ninja pkgconf

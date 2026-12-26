@@ -1,7 +1,7 @@
 # Building meshframe
 
 meshframe is written in [Blood](https://github.com/anomalyco/blood) and uses
-LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.23. HarfBuzz, which shapes text, is in `native/harfbuzz` and is
+LuaJIT, FFmpeg, and FreeType. It needs Blood 0.0.24. HarfBuzz, which shapes text, is in `native/harfbuzz` and is
 compiled into the program, so there is nothing to install for it. It makes the first build take about 10 seconds.
 
 On a Mac with Apple silicon, use the [standalone program](#build-one-file-that-needs-nothing-else), with x264. The

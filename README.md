@@ -23,7 +23,7 @@ meshframe-cli --project examples/opus-intro.mfproj export intro.mp4 wait=true lu
 ## Set up
 
 These steps are for Macs with Apple silicon, with Homebrew and
-[Blood](https://github.com/anomalyco/blood) 0.0.23. See
+[Blood](https://github.com/anomalyco/blood) 0.0.24. See
 [Building meshframe](docs/building.md) for details.
 
 ```sh
