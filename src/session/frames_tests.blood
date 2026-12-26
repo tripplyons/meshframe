@@ -1,0 +1,96 @@
+/// `frames`: what a finished file holds.
+namespace mf.session
+
+// The square turns from red to blue at 1 s, with a sound.
+priv const FLIP: str = r#"
+mf.project{width = 160, height = 90, fps = 30, background = '#202020'}
+mf.scene({name = 'one', duration = 2, camera = false, background = false}, function(s)
+  s:rect{w = 160, h = 90, fill = '#ff0000', enter = 'none', exit = 'none'}
+  s:rect{w = 160, h = 90, at = 1, fill = '#0000ff', enter = 'none', exit = 'none'}
+  s:sfx('impact', 1)
+end)
+"#
+
+test "frames shows the real frames of a file with their times and the sound" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let d = dir.path().clone()
+        let s = Session.new()
+        assert (try s.use_script(FLIP, "/tmp", mf.core.Json.object())).is_ok()
+        let _ = done(mut s, "export $d/a.mp4 motionBlur=1 wait=true")
+        s.close()
+
+        // No project is needed.
+        let none = Session.new()
+        let r = done(mut none, "frames $d/a.mp4 $d/a.png time=1 count=4 width=80")
+        assert r.num_or("fps", 0.0) == 30.0 && r.int_or("frames", 0) == 60 && r.num_or("duration", 0.0) == 2.0 && r.num_or("lastFrame", 0.0) == 1.966667 && r.bool_or("steady", false)
+        assert r.text_or("codec", "") == "h264" && r.int_or("width", 0) == 160 && own(r.get("errors")).len() == 0 && !r.has("note")
+        let shown = own(r.get("shown"))
+        assert shown.len() == 4 && own(shown.at(0)).int_or("index", 0) == 29 && own(shown.at(1)).num_or("time", 0.0) == 1.0 && own(shown.at(1)).num_or("end", 0.0) == 1.033333
+        // Silent before the sound, and loud with it.
+        assert own(shown.at(1)).num_or("peakDbfs", -99.0) > -30.0 && own(shown.at(0)).num_or("peakDbfs", -99.0) < own(shown.at(1)).num_or("peakDbfs", -99.0) - 20.0
+        let audio = own(r.get("audio"))
+        assert audio.text_or("codec", "") == "aac" && audio.num_or("duration", 0.0) == 2.0 && own(audio.get("peaks")).len() > 0 && own(own(audio.get("peaks")).at(0)).num_or("time", 0.0) >= 0.99
+        // Two in a row: the first is still red, the second blue.
+        let sheet = picture("$d/a.png")
+        assert sheet.w == 2 + 2 * 82 && sheet.px[sheet.at(20, 20)] > 200 && sheet.px[sheet.at(105, 20) + 2] > 200 && sheet.px[sheet.at(105, 20)] < 60
+
+        // From all of the file, with the first and the last frame. A number of frames is a time too.
+        let all = own(done(mut none, "frames $d/a.mp4 count=3").get("shown"))
+        assert all.len() == 3 && own(all.at(0)).int_or("index", -1) == 0 && own(all.at(2)).int_or("index", 0) == 59
+        assert own(own(done(mut none, "frames $d/a.mp4 time=45f count=1").get("shown")).at(0)).num_or("time", 0.0) == 1.5
+        let apart = own(done(mut none, "frames $d/a.mp4 time=1 every=0.5 count=5").get("shown"))
+        assert apart.len() == 4 && own(apart.at(3)).num_or("time", 0.0) == 1.5
+        // At the end the frames before it fill the count.
+        let late = own(done(mut none, "frames $d/a.mp4 time=1.99 count=5").get("shown"))
+        assert late.len() == 5 && own(late.at(4)).int_or("index", 0) == 59
+        // One frame is the plain picture.
+        assert !done(mut none, "frames $d/a.mp4 $d/one.png 0.5 count=1").has("error")
+        assert picture("$d/one.png").w == 160 && picture("$d/one.png").h == 90
+
+        assert error_of(mut none, "frames $d/a.mp4 time=2") == "there is no frame at 2.0000 s; the last of the 60 frames is at 1.9667 s, and the video ends at 2.0000 s"
+        assert error_of(mut none, "frames $d/a.mp4 time=60f") == "there is no frame 60; the last one is 59, at 1.9667 s"
+        assert error_of(mut none, "frames $d/a.mp4 time=-1").contains("there is no frame at -1.0000 s")
+        assert error_of(mut none, "frames $d/a.mp4 time=soon").contains("expected a time such as 3.2")
+        assert error_of(mut none, "frames $d/a.mp4 0.5") == "path must end in .png, got '0.5'; write a time as time=0.5"
+        assert error_of(mut none, "frames $d/a.mp4 count=0") == "count must be 1 to 60"
+        assert error_of(mut none, "frames $d/a.mp4 time=1 every=0") == "every must be above 0"
+        assert error_of(mut none, "frames $d/a.mp4 width=5").contains("16 to 4096")
+        assert error_of(mut none, "frames $d/b.mp4") == "no file at $d/b.mp4"
+        assert error_of(mut none, "frames $d/one.png").contains("is a picture and no video")
+        assert error_of(mut none, "compare $d/a.mp4 $d/one.png").contains("is a video; write a frame of it with: frames $d/a.mp4")
+        none.close()
+    }
+}
+
+test "frames tells what a file lacks: sound, or times" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let dir = std.test.TempDir.new()?
+        defer { dir.close_quiet() }
+        let d = dir.path().clone()
+        let s = Session.new()
+        // Its times start at 1.44 s, and count from the first frame here.
+        let late = done(mut s, "frames src/media/testdata/late.ts $d/late.png 0.5 count=3")
+        assert own(late.get("audio")).is_null() && late.text_or("note", "") == "the file has no sound" && late.num_or("fps", 0.0) == 24.0
+        assert own(own(late.get("shown")).at(1)).num_or("time", 0.0) == 0.5 && !own(own(late.get("shown")).at(1)).has("peakDbfs")
+        assert own(late.get("errors")).len() == 0
+        let bare = done(mut s, "frames src/media/testdata/bare.h264 time=0.5 count=3")
+        assert bare.int_or("frames", 0) == 48 && bare.text_or("note", "").starts_with("the file has no frame times")
+        s.close()
+    }
+}
+
+test "frames that are missing or late are found" {
+    let l = mf.media.VideoListing { frames: [], timed: true, unit: 0.001, stated_fps: 30.0, container: "", video_codec: "", audio_codec: "", audio_start: 0.0, audio_duration: 0.0 }
+    // Whole milliseconds, as in WebM, are steady.
+    for i in 0..30 { l.frames.push(mf.media.FileFrame { start: (i.to_f64() * 1000.0 / 30.0).round() / 1000.0, end: ((i + 1).to_f64() * 1000.0 / 30.0).round() / 1000.0 }) }
+    assert odd_gaps(l).1.is_empty()
+    let _ = l.frames.remove(10)?
+    l.frames[9].end = l.frames[10].start
+    let odd = odd_gaps(l)
+    assert odd.1.len() == 1 && odd.1[0] == 9 && (odd.0 - 0.0333).abs() < 0.001
+    // A time in the gap shows the frame before it.
+    assert frame_shown(l.frames, 0.34) == 9 && frame_shown(l.frames, 0.0) == 0 && frame_shown(l.frames, 9.0) == 28
+    assert frames_around(l.frames, .Some(0.0), 4, .None) == [0, 1, 2, 3] && frames_around(l.frames, .None, 100, .None).len() == 29
+}

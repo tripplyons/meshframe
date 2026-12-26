@@ -167,6 +167,7 @@ to fit:
 
 | Here | From |
 | --- | --- |
+| `src/render/compare.blood` | `src/host/measure/measure_metrics.blood` |
 
 ```text
 MIT License
