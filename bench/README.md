@@ -7,7 +7,7 @@ build of another branch:
 ```sh
 bench/make-media.sh                 # once, needs ffmpeg
 bench/run.sh
-bench/run.sh bin/meshframe-cli ../other/bin/meshframe-cli
+bench/run.sh bin/standalone/meshframe-cli ../other/bin/standalone/meshframe-cli
 ```
 
 - `make-media.sh` generates three test videos in `bench/media` with ffmpeg:

@@ -14,8 +14,8 @@ If `meshframe-cli` is not on `PATH`, build it from the repository root with
 [Blood](https://github.com/anomalyco/blood) 0.0.23:
 
 ```sh
-brew install luajit ffmpeg freetype
-mkdir -p bin && blood build --release -o bin/meshframe-cli && export PATH="$PWD/bin:$PATH"
+brew install meson ninja pkgconf
+scripts/build-standalone.sh && export PATH="$PWD/bin/standalone:$PATH"
 ```
 
 ## Make a video

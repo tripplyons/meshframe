@@ -22,20 +22,20 @@ meshframe-cli --project examples/opus-intro.mfproj export intro.mp4 wait=true lu
 
 ## Set up
 
-These steps are for macOS with Homebrew and
+These steps are for Macs with Apple silicon, with Homebrew and
 [Blood](https://github.com/anomalyco/blood) 0.0.23. See
 [Building meshframe](docs/building.md) for details.
 
 ```sh
-brew install luajit ffmpeg freetype
-mkdir -p bin
-blood build --release -o bin/meshframe-cli
-export PATH="$PWD/bin:$PATH"
+brew install meson ninja pkgconf
+scripts/build-standalone.sh        # writes bin/standalone/meshframe-cli
+export PATH="$PWD/bin/standalone:$PATH"
 examples/demo.sh        # writes demo-out/demo.mp4
 ```
 
-To make one program file that runs on Macs without Homebrew, use
-[`scripts/build-standalone.sh`](docs/building.md#build-one-file-that-needs-nothing-else).
+The program has its libraries inside, FFmpeg and x264 among them, and runs on Macs
+without Homebrew. For other computers, see
+[Build from source](docs/building.md#build-from-source).
 
 To let an AI agent use it, link the skill into the agent's skills directory.
 For Claude Code:

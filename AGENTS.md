@@ -9,7 +9,7 @@ benchmark each want all cores and the GPU, so start them through `scripts/heavy.
 run at a time on the whole machine:
 
 ```sh
-scripts/heavy.py bin/meshframe-cli --project video.mfproj export video.mp4 wait=true
+scripts/heavy.py bin/standalone/meshframe-cli --project video.mfproj export video.mp4 wait=true
 scripts/heavy.py --alone COMMAND        # for timings: nothing else under heavy.py runs meanwhile
 ```
 
