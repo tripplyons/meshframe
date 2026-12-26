@@ -1,0 +1,319 @@
+/// Elements that follow a place in footage, from scripts and commands to pictures. The footage is made here, so that
+/// where everything is in it is known.
+namespace mf.session
+
+/// How the footage has moved in one of its frames: a slow turn and zoom around the middle, and a pan.
+priv fn camera_at(i: i64) -> mf.track.Warp {
+    let k = i.to_f64()
+    let turn = 0.012 * k
+    let size = 1.0 + 0.012 * k
+    let a = size * turn.cos()
+    let c = size * turn.sin()
+    mf.track.Warp { a, b: -c, c, d: a, tx: 160.0 - a * 160.0 + c * 90.0 + 2.0 * k, ty: 90.0 - c * 160.0 - a * 90.0 - k }
+}
+
+priv fn lattice_at(grid: Vec<f64>, x: f64, y: f64) -> f64 {
+    let u = std.f64.max(x + 64.0, 0.0)
+    let v = std.f64.max(y + 64.0, 0.0)
+    let i = std.num.min(u.to_u64(), 126)
+    let j = std.num.min(v.to_u64(), 126)
+    let a = std.f64.min(u - i.to_f64(), 1.0)
+    let b = std.f64.min(v - j.to_f64(), 1.0)
+    let top = grid[j * 128 + i] * (1.0 - a) + grid[j * 128 + i + 1] * a
+    let low = grid[j * 128 + 128 + i] * (1.0 - a) + grid[j * 128 + 129 + i] * a
+    top * (1.0 - b) + low * b
+}
+
+/// Writes 20 pictures of 320x180, to play at 10 a second. From `hidden` on to 15 something is in front of all of it.
+fn write_footage(dir: str, hidden: i64 = 99) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, image.Error } {
+    let rng = std.rand.seeded(5)
+    let grid: Vec<f64> = [rng.unit() for _ in 0..16384i64]
+    let list: Vec<i64> = [i for i in 0..20i64]
+    let made = std.tasks.par_map_dynamic(list, 1, { i =>
+        let back = camera_at(i).inverse() ?? mf.track.Warp {}
+        let img = mf.render.Image.new(320, 180)
+        for y in 0..180u64 { for x in 0..320u64 {
+            let p = back.project(mf.track.Point { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }) ?? mf.track.Point { x: 0.0, y: 0.0 }
+            let v = 30.0 + 110.0 * lattice_at(grid, p.x / 5.0 - 30.0, p.y / 5.0) + 60.0 * lattice_at(grid, p.y / 17.0, p.x / 17.0)
+            if i >= hidden && i < 15 { v = 90.0 }
+            let k = (y * 320 + x) * 4
+            for n in 0..3u64 { img.px[k + n] = v.to_u8() }
+            img.px[k + 3] = 255
+        } }
+        img
+    })
+    for i in 0..20u64 { std.sys.Fs.write("$dir/${if i < 10 { "0" } else { "" }}$i.png", mf.render.encode_png(made[i])?)? }
+}
+
+priv fn put_follow(dir: str, text: str) needs { std.sys.Fs } {
+    let done = try std.sys.Fs.write("$dir/a.lua", std.bytes.of_str(text))
+    assert done.is_ok()
+}
+
+/// The middle of what is drawn in pure red, and None when nothing is.
+priv fn red_at(img: mf.render.Image) -> Option<(f64, f64)> {
+    let sum: f64 = 0.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for j in 0..img.h { for i in 0..img.w {
+        let k = img.at(i, j)
+        let v = std.f64.max(0.0, img.px[k].to_f64() - img.px[k + 1].to_f64()) / 255.0
+        if v < 0.05 { continue }
+        sum += v
+        x += v * (i.to_f64() + 0.5)
+        y += v * (j.to_f64() + 0.5)
+    } }
+    if sum < 1.0 { return .None }
+    .Some((x / sum, y / sum))
+}
+
+priv fn own_session(dir: str) -> Session needs { mf.native.Machine } {
+    let s = Session.new()
+    s.evaluator.tracks.folder = "$dir/cache"
+    s
+}
+
+/// How far the red dot is from a place in the footage's frame `i` that is shown by a video with this pose.
+priv fn miss(img: mf.render.Image, i: i64, point: (f64, f64), pose: [f64; 4]) -> f64 {
+    let now = camera_at(i)
+    // The place is given in frame 8.
+    let world = (camera_at(8).inverse() ?? mf.track.Warp {}).project(mf.track.Point { x: point.0, y: point.1 }) ?? mf.track.Point { x: 0.0, y: 0.0 }
+    let p = now.project(world) ?? world
+    let c = (pose[3] * std.f64.PI / 180.0).cos() * pose[2]
+    let d = (pose[3] * std.f64.PI / 180.0).sin() * pose[2]
+    let x = 160.0 + pose[0] + c * (p.x - 160.0) - d * (p.y - 90.0)
+    let y = 90.0 + pose[1] + d * (p.x - 160.0) + c * (p.y - 90.0)
+    let .Some(at) = red_at(img) else { return 1e9 }
+    ((at.0 - x) * (at.0 - x) + (at.1 - y) * (at.1 - y)).sqrt()
+}
+
+priv const FOOTAGE: str = "mf.project{width = 320, height = 180, fps = 10}\nmf.sound(false)\nlocal m = mf.import('%02d.png', {fps = 10})\nlocal p = mf.track(m, {point = {140, 80}, at = 0.8})\n"
+priv const DOT: str = "kind = 'path', shape = 'ellipse', width = 8, height = 8, fill = '#ff0000', duration = 2, follow = {v, p"
+
+test "a clip follows a point through trims, ramps, freezes, reverse and loops, on the CPU and the GPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_follow") { dir =>
+            write_footage(dir)?
+            let s = own_session(dir)
+            let still = [0.0f64, 0.0, 1.0, 0.0]
+            let placed = [12.0f64, -8.0, 0.8, 20.0]
+            let gpu = mf.engine.FrameRenderer.new()
+            for x in [
+                ("", still, [0i64, 5, 13, 19])
+                ("x = 12, y = -8, scale = 0.8, rotation = 20", placed, [0, 5, 13, 19])
+                ("['in'] = 0.4", still, [4, 9, 17, 19])
+                ("reverse = true, x = 12, y = -8, scale = 0.8, rotation = 20", placed, [19, 14, 6, 0])
+                ("speed = {{0, 1, 'hold'}, {0.5, 0, 'hold'}, {1, 2}}", still, [0, 5, 11, 19])
+                ("speed = 0, ['in'] = 0.7", still, [7, 7, 7, 7])
+                ("loop = true, speed = 2", still, [0, 10, 6, 18])
+                ("effects = {{type = 'crop', left = 0.1, top = 0.2}, {type = 'blur', radius = 1}}", still, [0, 5, 13, 19])
+            ] {
+                put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2, ${x.0}}\nmf.clip{$DOT}}")
+                let r = ask(mut s, "script.set file=$dir/a.lua")
+                assert "${x.0}: ${[e.message.clone() for e in s.evaluator.errors()]}" == "${x.0}: []"
+                assert r.text_or("error", "") == ""
+                for n in [3u64, 0, 2, 1] {
+                    let t = [0.0f64, 0.5, 1.3, 1.9][n]
+                    let img = s.render_frame(t, 320, 180)
+                    let far = miss(img, x.2[n], (140.0, 80.0), x.1)
+                    assert "${x.0} at $t: ${if far < 0.35 { "right" } else { mf.core.fixed(far, 2) }}" == "${x.0} at $t: right"
+                    let frame = gpu.begin(mut s.evaluator, mut s.cache, [t], 320, 180)
+                    let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
+                    assert miss(drawn, x.2[n], (140.0, 80.0), x.1) < 0.35
+                }
+                // Asked in another order, and with the track from its file, a fresh start draws the same.
+                let fresh = own_session(dir)
+                let _ = done(mut fresh, "script.set file=$dir/a.lua")
+                assert fresh.render_frame(1.3, 320, 180) == s.render_frame(1.3, 320, 180)
+                fresh.close()
+            }
+            s.close()
+        }?
+    }
+}
+
+test "an element in a scene follows a video in it, through the camera and groups, and turns and grows with it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_follow_scene") { dir =>
+            write_footage(dir)?
+            let s = own_session(dir)
+            let dot = "s:circle{r = 4, fill = '#ff0000', enter = 'none', follow = {v, p"
+            for x in [
+                ("local v = s:video(m, {w = 320, h = 180, enter = 'none'}) $dot}}", [0.0f64, 0.0, 1.0, 0.0])
+                ("local v = s:video(m, {w = 160, h = 90, x = 30, y = 10, rotation = -30, enter = 'none'}) $dot}}", [30.0, 10.0, 0.5, -30.0])
+                ("local v = s:video(m, {w = 320, h = 180, enter = 'none'}) s:group({x = 20, scale = 1.5, rotation = 30, enter = 'none'}, function(s) $dot}} end)", [0.0, 0.0, 1.0, 0.0])
+            ] {
+                put_follow(dir, "${FOOTAGE}mf.scene({name = 'a', duration = 2, camera = false}, function(s) ${x.0} end)")
+                let _ = ask(mut s, "script.set file=$dir/a.lua")
+                assert "${[e.message.clone() for e in s.evaluator.errors()]}" == "[]"
+                for i in [0i64, 9, 18] {
+                    let far = miss(s.render_frame(i.to_f64() / 10.0, 320, 180), i, (140.0, 80.0), x.1)
+                    assert "${x.0} $i: ${if far < 0.35 { "right" } else { mf.core.fixed(far, 2) }}" == "${x.0} $i: right"
+                }
+            }
+            // A mark beside the point keeps its distance, or goes around it and grows with the picture.
+            for x in [("position", 0.0f64, 0.0f64), ("rotation", 1.0, 0.0), ("scale", 0.0, 1.0), ("all", 1.0, 1.0)] {
+                put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2}\nmf.clip{$DOT, mode = '${x.0}'}, x = 30}")
+                let _ = done(mut s, "script.set file=$dir/a.lua")
+                for i in [0i64, 18] {
+                    let k = (i - 8).to_f64()
+                    let turn = x.1 * 0.012 * k
+                    let size = if x.2 > 0.0 { (1.0 + 0.012 * i.to_f64()) / (1.0 + 0.012 * 8.0) } else { 1.0 }
+                    let world = (camera_at(8).inverse() ?? mf.track.Warp {}).project(mf.track.Point { x: 140.0, y: 80.0 }) ?? mf.track.Point { x: 0.0, y: 0.0 }
+                    let p = camera_at(i).project(world) ?? world
+                    let at = red_at(s.render_frame(i.to_f64() / 10.0, 320, 180)) ?? (0.0, 0.0)
+                    assert "${x.0} $i ${(at.0 - p.x - 30.0 * size * turn.cos()).abs() < 0.4} ${(at.1 - p.y - 30.0 * size * turn.sin()).abs() < 0.4}" == "${x.0} $i true true"
+                }
+            }
+            s.close()
+        }?
+    }
+}
+
+test "a lost point hides what follows it or holds it, and check says when and why" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_follow_lost") { dir =>
+            write_footage(dir, 12)?
+            let s = own_session(dir)
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2}\nmf.clip{$DOT}, name = 'mark'}\nlocal l = p:lost()\nmf.log('lost ' .. #l .. ' ' .. l[1][1] .. ' ' .. l[1][2])\nlocal x, why = p:at(1.3)\nmf.log(tostring(x) .. ' as ' .. why)\nlocal x, y, turn, size = p:at(0.8)\nmf.log(string.format('%.2f %.2f %.2f %.2f', x, y, turn, size))")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert red_at(s.render_frame(1.1, 320, 180)).is_some() && red_at(s.render_frame(1.3, 320, 180)).is_none() && red_at(s.render_frame(1.6, 320, 180)).is_some()
+            let told = done(mut s, "check").dump()
+            assert told.contains("lost-track")
+            assert told.contains("'mark' does not show here, as what it follows is lost: ")
+            let printed = std.text.join([l.text.clone() for l in s.log], "\n")
+            let right = printed.contains("lost 1 1.2 1.5") && printed.contains("nil as the footage cuts to another shot") && printed.contains("140.00 80.00 0.00 1.00")
+            assert "${s.log[s.log.len() - 3].text} | ${s.log[s.log.len() - 2].text} | ${s.log[s.log.len() - 1].text} $right".ends_with(" true")
+            put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m, duration = 2}\nmf.clip{$DOT, lost = 'hold'}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert miss(s.render_frame(1.3, 320, 180), 11, (140.0, 80.0), [0.0, 0.0, 1.0, 0.0]) < 0.35
+            assert !done(mut s, "check").dump().contains("lost-track")
+            // Outside the part to track it is not known, which is said too.
+            put_follow(dir, "${FOOTAGE.replace("at = 0.8", "at = 0.8, from = 0.5, to = 1")}local v = mf.clip{media = m, duration = 2}\nmf.clip{$DOT}}")
+            let _ = done(mut s, "script.set file=$dir/a.lua")
+            assert red_at(s.render_frame(0.4, 320, 180)).is_none() && red_at(s.render_frame(0.5, 320, 180)).is_some()
+            assert done(mut s, "check").dump().contains("outside the part of the file that was tracked, 0.50 to 1.10 s")
+            s.close()
+        }?
+    }
+}
+
+test "commands attach a clip to a point, which holds through split, trim, undo and saving" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_follow_edit") { dir =>
+            write_footage(dir)?
+            let s = own_session(dir)
+            let still = [0.0f64, 0.0, 1.0, 0.0]
+            let _ = done(mut s, "settings width=320 height=180 fps=30")
+            let _ = done(mut s, "media.import $dir/%02d.png")
+            let _ = done(mut s, "clip.media %02d.png 0")
+            let video = s.project.clips[0].id
+            let _ = done(mut s, "clip.add path V2 0 0.666 mark")
+            for x in ["shape ellipse", "width 8", "height 8", "fill #ff0000", "followPlace '140,80 at 0.267'", "follow #$video"] { let _ = done(mut s, "prop.set mark ${x}") }
+            assert "${s.evaluator.errors().len()}" == "0"
+            for i in [0i64, 7, 19] { assert miss(s.render_frame(i.to_f64() / 30.0, 320, 180), i, (140.0, 80.0), still) < 0.35 }
+            // A split of the footage leaves the mark on whichever piece shows.
+            let before = mf.model.project_to_json(s.project).dump()
+            let _ = done(mut s, "clip.split $video 0.33333333")
+            for i in [0i64, 9, 10, 19] { assert miss(s.render_frame(i.to_f64() / 30.0, 320, 180), i, (140.0, 80.0), still) < 0.35 }
+            let _ = done(mut s, "undo")
+            assert mf.model.project_to_json(s.project).dump() == before
+            let _ = done(mut s, "clip.split mark 0.33333333")
+            let _ = done(mut s, "clip.trim $video 0.1666 0.5")
+            for i in [5i64, 12, 19] { assert miss(s.render_frame(i.to_f64() / 30.0, 320, 180), i, (140.0, 80.0), still) < 0.35 }
+            let _ = done(mut s, "save $dir/x.mfproj")
+            let again = own_session(dir)
+            let _ = done(mut again, "open $dir/x.mfproj")
+            assert again.render_frame(0.4, 320, 180) == s.render_frame(0.4, 320, 180)
+            again.close()
+            s.close()
+        }?
+    }
+}
+
+test "what is wrong with a track or what follows it is told with the line" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_follow_errors") { dir =>
+            write_footage(dir)?
+            let s = own_session(dir)
+            for x in [
+                ("mf.track('nothing', {point = {1, 2}})", "no media named 'nothing'")
+                ("mf.track(m)", "write mf.track(video, {point = {640, 360}, at = 1.5})")
+                ("mf.track(m, {point = {1, 2}, time = 3})", "track has no option 'time'; use point, points, surface, at, size, from, to")
+                ("mf.track(m, {at = 1})", "track needs one of point")
+                ("mf.track(m, {point = {1}})", "a point is {x, y}")
+                ("mf.track(m, {point = {400, 20}})", "the point 400,20 is outside the picture, which is 320x180 pixels")
+                ("mf.track(m, {point = {1, 2}, at = 5})", "at = 5 is outside the file, which is 2 seconds long")
+                ("mf.track(m, {point = {1, 2}, size = 1})", "size must be from")
+                ("mf.track(m, {surface = {{0, 0}, {50, 50}, {50, 0}, {0, 50}}})", "must go around it in order")
+                ("mf.clip{media = m, follow = {v}}", "write follow = {video, mf.track(")
+                ("mf.clip{media = m, follow = {v, p, mode = 'spin'}}", "follow has no mode 'spin'; use position, rotation, scale, all")
+                ("mf.clip{media = m, follow = {v, p, lost = 'stop'}}", "lost must be 'hide' or 'hold'")
+                ("mf.clip{media = m, follow = {v, mf.track(m, {points = {ear = {90, 90}}})}}", "follow takes one track; choose one of the points: ear")
+                ("local a = mf.clip{kind = 'solid', duration = 1} mf.clip{kind = 'solid', duration = 1, follow = {a, p}}", "which shows no footage")
+                ("local g = mf.clip{kind = 'group', duration = 1, follow = {v, p}} v.parent = g", "")
+            ] {
+                if x.1.is_empty() { continue }
+                put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m}\n${x.0}")
+                let _ = ask(mut s, "script.set file=$dir/a.lua")
+                let errors = [e.message.clone() for e in s.evaluator.errors()]
+                assert "${x.0}: ${if errors.len() > 0 && errors[0].contains(x.1) { "" } else { "$errors" }}" == "${x.0}: "
+            }
+            for x in [
+                ("local v = s:rect{w = 10, h = 10} s:circle{r = 4, follow = {v, p}}", "an element follows a place in a video of s:video")
+                ("s:circle{r = 4, follow = p}", "write follow = {video, mf.track(")
+            ] {
+                put_follow(dir, "${FOOTAGE}mf.scene({name = 'a', duration = 1}, function(s) ${x.0} end)")
+                let _ = ask(mut s, "script.set file=$dir/a.lua")
+                let errors = [e.message.clone() for e in s.evaluator.errors()]
+                assert "${x.0}: ${if errors.len() > 0 && errors[0].contains(x.1) { "" } else { "$errors" }}" == "${x.0}: "
+            }
+            // One that is placed by what it places.
+            let t = own_session(dir)
+            let _ = done(mut t, "media.import $dir/%02d.png")
+            let _ = done(mut t, "clip.media %02d.png 0")
+            let video = t.project.clips[0].id
+            let _ = done(mut t, "clip.add group V2 0 0.6 g")
+            let _ = done(mut t, "prop.set $video parent g")
+            let _ = done(mut t, "prop.set g followPlace '9,9 at 0'")
+            let _ = done(mut t, "prop.set g follow #$video")
+            t.sync()
+            assert t.evaluator.errors().len() == 1 && t.evaluator.errors()[0].message.contains("is placed by the clip itself")
+            t.close()
+            s.close()
+        }?
+    }
+}
+
+test "media.track reports positions and losses, draws them, and names what is wrong" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        std.test.with_temp_dir("mf_track_command") { dir =>
+            write_footage(dir, 12)?
+            let s = own_session(dir)
+            let _ = done(mut s, "media.import $dir/%02d.png")
+            let r = done(mut s, "media.track %02d.png points='140,80 200,60' at=0.267 picture=$dir/t.png count=5")
+            let list = own(r.get("tracks"))
+            assert list.len() == 2
+            let first = own(list.at(0))
+            assert first.int_or("frames", 0) == 20 && first.int_or("found", 0) == 17
+            let lost = own(own(first.get("lost")).at(0))
+            assert lost.num_or("start", 0.0) == 0.4 && lost.num_or("end", 0.0) == 0.5 && !lost.text_or("why", "").is_empty()
+            assert own(first.get("positions")).len() == 5
+            let img = picture("$dir/t.png")
+            assert img.w > 640
+            // The second time it comes from what was kept, and is the same.
+            let fresh = own_session(dir)
+            let _ = done(mut fresh, "media.import $dir/%02d.png")
+            assert own(done(mut fresh, "media.track %02d.png points='140,80 200,60' at=0.267 count=5 picture=$dir/u.png").get("tracks")).dump() == list.dump()
+            fresh.close()
+            for x in [
+                ("media.track %02d.png points=here", "'here' is not a point; write points='640,360 700,350'")
+                ("media.track %02d.png points=1,2 surface=true", "a surface needs its four corners as points, in order around it, and this has 1")
+                ("media.track %02d.png points=1,2 at=9", "at = 9 is outside the file")
+                ("media.track %02d.png points=1,2 count=4", "count is the number of frames in the picture; add picture=PATH")
+                ("media.track %02d.png points=1,2 count=0 picture=$dir/x.png", "count must be 1 to 100")
+            ] { assert "${x.0} ${error_of(mut s, x.0)}".contains(x.1) }
+            s.close()
+        }?
+    }
+}

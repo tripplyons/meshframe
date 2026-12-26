@@ -1,0 +1,229 @@
+/// Keeps tracks once they are made: in memory, and in files that hold for as long as the footage does not change.
+namespace mf.track
+
+/// Says how tracks are made. A change of it makes files that were kept before count for nothing.
+priv const VERSION: str = "meshframe track 1"
+/// Files kept; beyond it the oldest go.
+priv const KEPT: u64 = 500
+priv const ENDING: str = ".track"
+
+priv struct Known {
+    path: str
+    stamp: Option<(i64, i64)>
+    place: Place
+    track: Track
+}
+
+/// The tracks made so far.
+pub struct Tracks {
+    known: Vec<Known>
+    /// Where the files are; empty for none.
+    pub folder: str
+    /// What was worked out since the caller last emptied it, for people who waited.
+    pub made: Vec<str>
+}
+
+pub fn Tracks.new() -> Tracks needs { mf.native.Mem } {
+    let home = mf.native.env("HOME") ?? ""
+    let folder = mf.native.env("MESHFRAME_TRACK_CACHE") ?? if home.is_empty() { "" } else { "$home/.cache/meshframe/tracks" }
+    Tracks { known: [], folder, made: [] }
+}
+
+/// Forgets the tracks of files that have changed.
+pub fn Tracks.refresh(mut t: Tracks) needs { std.sys.Fs } {
+    let i = t.known.len()
+    while i > 0 {
+        i -= 1
+        if mf.media.file_stamp(t.known[i].path) != t.known[i].stamp { let _ = try t.known.remove(i) }
+    }
+}
+
+/// Where the track of a place is in memory.
+pub fn Tracks.find(t: Tracks, path: str, place: Place) -> Option<u64> {
+    for i in 0..t.known.len() { if t.known[i].path == path && t.known[i].place == place { return .Some(i) } }
+    .None
+}
+
+pub fn Tracks.at(t: Tracks, i: u64) -> view Track { t.known[i].track }
+
+/// Reads the track of a place from its file, if there is one.
+pub fn Tracks.recall(mut t: Tracks, f: Footage, place: Place) -> Option<u64> needs { std.sys.Fs } {
+    if t.find(f.path, place) is .Some(i) { return .Some(i) }
+    if t.folder.is_empty() { return .None }
+    let stamp = mf.media.file_stamp(f.path)
+    let key = key_of(f, stamp, place)
+    let bytes = (try std.sys.Fs.read(t.file_of(key))).ok()?
+    let track = unpack(bytes, key)?
+    t.known.push(Known { path: f.path.clone(), stamp, place: place.clone(), track })
+    .Some(t.known.len() - 1)
+}
+
+/// Keeps the tracks that a job has finished.
+pub fn Tracks.keep(mut t: Tracks, f: Footage, places: Vec<Place>, move tracks: Vec<Track>) needs { std.sys.Fs } {
+    let stamp = mf.media.file_stamp(f.path)
+    let n: u64 = 0
+    for track in move tracks {
+        let place = places[n].clone()
+        n += 1
+        if !t.folder.is_empty() {
+            let key = key_of(f, stamp, place)
+            let _ = try std.sys.Fs.make_dir_all(t.folder)
+            let _ = try std.sys.Fs.write_atomic(t.file_of(key), pack(track, key))
+        }
+        if t.find(f.path, place) is .None { t.known.push(Known { path: f.path.clone(), stamp, place, track }) }
+    }
+    t.tidy()
+}
+
+/// The track of a place, worked out now if it must be, together with those of others in the same file.
+pub fn Tracks.get(mut t: Tracks, f: Footage, place: Place, others: Vec<Place>) -> u64 needs { std.sys.Fs, std.sys.Clock, mf.native.Av, mf.native.Mem, std.tasks.Tasks } fails { TrackError } {
+    if t.recall(f, place) is .Some(i) { return i }
+    check_place(f, place)?
+    let places: Vec<Place> = [place.clone()]
+    for p in others { if !places.contains(p) && (try check_place(f, p)).is_ok() { if t.recall(f, p) is .None { places.push(p.clone()) } } }
+    let start = std.sys.Clock.now()
+    let job = Job.open(f.clone(), places.clone())?
+    let told = start
+    while job.go_on() { tell_progress(mut told, f.path, job.fraction()) }
+    job.close()
+    t.keep(f, places, job.finish())
+    t.made.push("tracked ${places.len()} ${if places.len() == 1 { "place" } else { "places" }} in ${f.path} in ${mf.core.fixed((std.sys.Clock.now() - start).to_f64() / 1e9, 1)} s")
+    t.find(f.path, place) ?? 0
+}
+
+priv fn key_of(f: Footage, stamp: Option<(i64, i64)>, p: Place) -> str {
+    let s = stamp ?? (-1, 0)
+    "$VERSION|${f.path}|${s.0}|${s.1}|${f.width}x${f.height}|${mf.core.shortest(f.fps)}|${mf.core.shortest(f.duration)}|${p.text()}"
+}
+
+@overflow(wrap)
+priv fn hash_of(s: str, seed: u64) -> u64 {
+    let h: u64 = 14695981039346656037 ^ seed
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211 }
+    std.rand.splitmix_mix(h)
+}
+
+/// A file's name is from a hash, and the key inside says whose it is.
+priv fn Tracks.file_of(t: Tracks, key: str) -> str { std.path.join(t.folder, "${hash_of(key, 0)}-${hash_of(key, 77)}$ENDING") }
+
+priv fn Tracks.tidy(t: Tracks) needs { std.sys.Fs } {
+    if t.folder.is_empty() { return }
+    let files: Vec<(i64, str)> = []
+    for e in (try std.sys.Fs.list(t.folder)).ok() ?? [] {
+        if !e.name.ends_with(ENDING) { continue }
+        let path = std.path.join(t.folder, e.name)
+        if (try std.sys.Fs.stat(path)).ok() is .Some(s) { files.push((s.modified.ns, path)) }
+    }
+    if files.len() <= KEPT { return }
+    files.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for i in 0..files.len() - KEPT { let _ = try std.sys.Fs.remove(files[i].1) }
+}
+
+priv fn pack(t: Track, key: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(key)
+    out.push_byte(10)
+    out.push_u64_le(std.f64.to_bits(t.fps))
+    for v in [t.first, t.anchor, t.corners, t.steps.len().to_i64()] { out.push_u64_le(v.to_u64()) }
+    for s in t.steps {
+        let w = s.warp
+        out.push_u64_le(s.sight.code().to_u64())
+        for v in [w.a, w.b, w.tx, w.c, w.d, w.ty, w.p, w.q, s.alike.to_f64()] { out.push_u64_le(std.f64.to_bits(v)) }
+    }
+    out
+}
+
+priv fn unpack(bytes: Vec<u8>, key: str) -> Option<Track> {
+    let n = key.len()
+    if bytes.len() < n + 41 || bytes[n] != 10 { return .None }
+    for i in 0..n { if bytes[i] != key.byte(i) { return .None } }
+    let words: Vec<u64> = []
+    let at = n + 1
+    while at + 8 <= bytes.len() {
+        let v: u64 = 0
+        for k in 0..8u64 { v = v | (bytes[at + k].to_u64() << (8 * k)) }
+        words.push(v)
+        at += 8
+    }
+    let count = words[4]
+    if words.len() != 5 + count * 10 { return .None }
+    let t = Track { fps: std.f64.from_bits(words[0]), first: words[1].to_i64(), anchor: words[2].to_i64(), corners: words[3].to_i64(), steps: Vec.with_capacity(count) }
+    for i in 0..count {
+        let k = 5 + i * 10
+        let v: [f64; 9] = [0.0; 9]
+        for j in 0..9u64 { v[j] = std.f64.from_bits(words[k + 1 + j]) }
+        t.steps.push(Step { warp: Warp { a: v[0], b: v[1], tx: v[2], c: v[3], d: v[4], ty: v[5], p: v[6], q: v[7] }, sight: sight_of(std.num.min(words[k], 255).to_u8()), alike: v[8].to_f32() })
+    }
+    .Some(t)
+}
+
+// ---- places as text ----
+
+priv const PLACE_FORM: str = "write a place as '640,360 at 1.5', or four corners as '10,10 200,12 198,90 12,88 at 0'; after it can come size N, from T and to T"
+
+/// A place as `parse_place` reads it.
+pub fn Place.text(p: Place) -> str {
+    let out = ""
+    for q in p.outline { out.push("${mf.core.shortest(q.x)},${mf.core.shortest(q.y)} ") }
+    out.push("at ${mf.core.shortest(p.at)}")
+    if p.size != 0.0 { out.push(" size ${mf.core.shortest(p.size)}") }
+    if p.from is .Some(t) { out.push(" from ${mf.core.shortest(t)}") }
+    if p.to is .Some(t) { out.push(" to ${mf.core.shortest(t)}") }
+    out
+}
+
+pub fn parse_place(text: str) -> Place fails { TrackError } {
+    let out = Place { outline: [] }
+    let name = ""
+    for word in text.split(" ") {
+        if word.is_empty() { continue }
+        if !name.is_empty() {
+            let .Some(v) = mf.core.parse_number(word) else { fail TrackError { message: "'$word' after $name is not a number; $PLACE_FORM" } }
+            match name {
+                "at" => { out.at = v }
+                "size" => { out.size = v }
+                "from" => { out.from = .Some(v) }
+                _ => { out.to = .Some(v) }
+            }
+            name = ""
+            continue
+        }
+        if word == "at" || word == "size" || word == "from" || word == "to" {
+            name = word.clone()
+            continue
+        }
+        let parts = word.split(",")
+        if parts.len() == 2 {
+            if mf.core.parse_number(parts[0]) is .Some(x) {
+                if mf.core.parse_number(parts[1]) is .Some(y) {
+                    out.outline.push(Point { x, y })
+                    continue
+                }
+            }
+        }
+        fail TrackError { message: "'$word' is not a point; $PLACE_FORM" }
+    }
+    if !name.is_empty() { fail TrackError { message: "$name needs a number; $PLACE_FORM" } }
+    if out.outline.len() != 1 && out.outline.len() != 4 { fail TrackError { message: "'$text' has ${out.outline.len()} points, not one or four; $PLACE_FORM" } }
+    out
+}
+
+test "a place reads back from its text, and one that is wrong says how to write it" {
+    for text in ["640,360 at 1.5", "10,10.5 200,12 198,90 12,88 at 0 size 90 from 0.5 to 3"] { assert parse_place(text)?.text() == text }
+    assert parse_place(" 1,2 ")?.at == 0.0
+    for text in ["", "1,2 3,4", "1,2,3", "x,2", "1,2 at", "1,2 at noon", "1,2 for 3"] {
+        let e = (try parse_place(text)).err()
+        assert e is .Some(why) && why.message.contains("write a place as")
+    }
+}
+
+test "a track reads back from its file, which another file or place cannot take" {
+    let t = Track { fps: 25.0, first: -0, anchor: 1, corners: 9, steps: [Step { warp: Warp { tx: 1.25, p: 0.001 }, sight: .Seen, alike: 0.5 }, Step { warp: Warp {}, sight: .Gone, alike: 0.0 }] }
+    let bytes = pack(t, "key")
+    let back = unpack(bytes, "key") ?? Track { fps: 0.0, first: 0, anchor: 0, corners: 0, steps: [] }
+    assert back.steps.len() == 2 && back.steps[0].warp.tx == 1.25 && back.steps[0].warp.p == 0.001 && back.steps[1].sight == .Gone && back.anchor == 1
+    assert unpack(bytes, "kex").is_none()
+    bytes.push_byte(0)
+    let _ = try bytes.remove(0)
+    assert unpack(bytes, "key").is_none()
+}

@@ -147,6 +147,7 @@ In a scene: `s:beat(n)`, `s:bar(n)`, `s.duration`, `s.start`, `s.w`, `s.h`, `s:s
 | `hold` or `out` | How long it stays, or when it goes. To the end of the scene and through its transition unless given |
 | `enter`, `exit` | `false`, `'none'`, `'fade'`, `'up'`, `'down'`, `'left'`, `'right'`, `'pop'`, `'spring'`, `'grow'`, `'zoom'`, `'far'`, `'slam'`, `'drop'`, `'spin'`, `'swing'`, `'blur'`, `'draw'` (strokes). With a length: `{'grow', time = 0.3}` |
 | `z` | Depth, from -900 (near) up. Shifts and scales with the camera |
+| `follow` | `{video, track}` puts it on a point in footage; see [Follow something in footage](footage.md#follow-something-in-footage) |
 | `float`, `pulse`, `sway`, `spin` | Constant motion. Use sparingly |
 | `shadow`, `glow`, `tilt` | `shadow = 0.4` or `{opacity, x, y, blur, color}`, `glow = 0.6` or `{intensity, radius, threshold}`, `tilt = {x, y}` in degrees |
 | `effects` | A list such as `{{type = 'blur', radius = 8}}`; see [Effect chains](#effect-chains) |

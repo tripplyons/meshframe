@@ -121,3 +121,56 @@ For a clip on the timeline:
 meshframe-cli effect.add 7 chroma_key        # says the number of the effect, here 8
 meshframe-cli prop.set 8 view mask
 ```
+
+## Follow something in footage
+
+`mf.track` finds a point again in every frame of a video file, and `follow` puts an element on it:
+
+```lua
+local clip = mf.import('street.mp4')
+local ball = mf.track(clip, {point = {640, 360}, at = 1.5})   -- pixels of the file's picture, seconds of the file
+mf.scene({name = 'match', duration = 6}, function(s)
+  local v = s:video(clip, {w = 1500, radius = 40, speed = {{0, 1}, {2, 0.3}}, enter = 'none'})
+  s:label('Ball', {follow = {v, ball}, y = -60, enter = 'none'})
+end)
+```
+
+1. **Find the point.** `media.inspect street.mp4 sheet=s.png`, or a `frame` of the file, shows what is there. `point` counts
+   from the top left corner of the picture in the file's own size, and `at` is the time in the file at which it is there.
+   Choose a place with corners and marks: a window, a sign, an eye. Sky, plain walls and a straight edge cannot be followed.
+2. **Look at how it went**, before you build on it:
+
+   ```sh
+   meshframe-cli media.track street.mp4 points='640,360 900,200' at=1.5 picture=tracks.png
+   ```
+
+   The picture has a cross on the point in each frame, its way in the last second, and `lost` below frames without it. The
+   reply lists the positions, how many frames were `found`, the lowest `likeness` to the first frame (1 is the same), and
+   each time in which it was `lost`, with the reason.
+3. **Attach things.** `x` and `y` of the element now count from the point. It follows wherever the video is placed, scaled and
+   turned, and through trims, splits, speed ramps, freezes, reverse and loops. The video must come first, in the same scene.
+
+| Option | Meaning |
+| --- | --- |
+| `point`, or `points = {nose = {640, 360}, ear = {700, 350}}` | What to follow. Several give `track.nose`, `track.ear` |
+| `at` | The time in the file at which it is there (0) |
+| `size` | The side of the square around it whose details are followed, in pixels; a twelfth of the longer side. Larger for blurred or plain places, smaller when things around it move by themselves |
+| `from`, `to` | The part of the file to follow it in. Without them, a minute each way |
+| `follow = {video, track, mode = 'all'}` | `position` (the default), or also `rotation`, `scale`, or `all` of them, as the thing turns and comes nearer |
+| `follow = {video, track, lost = 'hold'}` | While it is lost, the element hides; with `hold` it stays where the point was last seen |
+
+- When something passes in front, the point is lost and found again after it. It is never guessed. `check` tells of each such
+  time as `lost-track`. Start from a later `at`, or end the element there.
+- A cut to another shot ends a track. Track in each shot by itself.
+- A track is worked out once for a file and its settings, at a few hundred frames a second, and kept in `~/.cache/meshframe/tracks`
+  (or `$MESHFRAME_TRACK_CACHE`). Ask for all points of a file at once: reading the file takes most of the time.
+- `track:at(time)` gives `x, y, rotation, scale` at a time in the file, for drawings, or `nil` and the reason. `track:lost()` lists
+  `{from, to, why}`.
+- Effects that bend the picture, such as `lens` or `transform`, are not counted in.
+
+On the timeline, a clip takes the same as properties. After a split it follows whichever piece shows:
+
+```sh
+meshframe-cli prop.set label followPlace '640,360 at 1.5'
+meshframe-cli prop.set label follow '#7'       # the clip with the footage; also followMode and followLost
+```

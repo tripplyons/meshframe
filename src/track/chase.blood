@@ -1,0 +1,443 @@
+/// Follows a place of a picture through the frames after it. A place is the corners in the region around a point, or
+/// on a flat surface. They go from frame to frame together: what most of them do is how the place moves, and each
+/// is checked against the first picture, so that small errors do not add up.
+namespace mf.track
+
+/// Why a place has no position in a frame, or Seen when it has one.
+@derive(Copy, Eq, Show)
+pub enum Sight { Seen, Plain, Gone, Hidden, Cut, Unread }
+
+pub fn Sight.why(s: Sight) -> str {
+    match s {
+        .Seen => ""
+        .Plain => "there is too little detail around it to follow; try a larger size or another place"
+        .Gone => "it left the picture"
+        .Hidden => "something is in front of it, or it changed too much"
+        .Cut => "the footage cuts to another shot"
+        .Unread => "the footage cannot be read there"
+    }
+}
+
+pub fn Sight.code(s: Sight) -> u8 {
+    match s { .Seen => 0, .Plain => 1, .Gone => 2, .Hidden => 3, .Cut => 4, .Unread => 5 }
+}
+
+pub fn sight_of(code: u8) -> Sight {
+    match code { 0 => .Seen, 1 => .Plain, 2 => .Gone, 3 => .Hidden, 4 => .Cut, _ => .Unread }
+}
+
+/// One frame of a track: where the first picture's pixels are now, and how much of the place looks as it did there.
+@derive(Copy)
+pub struct Step { pub warp: Warp, pub sight: Sight, pub alike: f32 }
+
+/// How far the way back may miss, and how far a corner may lie from where the others say, in pixels of the
+/// grey picture.
+priv const SLACK: f64 = 0.7
+priv const NEAR: f64 = 1.5
+/// Half of the side of the picture that searching compares.
+priv const LOOK: i64 = 8
+
+pub struct Chase {
+    /// Whether four corners bound a flat surface, rather than one point.
+    flat: bool
+    /// The place in the first picture: its outline's corners, or one point.
+    outline: Vec<Point>
+    middle: Point
+    half: f64
+    refs: Vec<Point>
+    now: Vec<Point>
+    live: Vec<bool>
+    /// Whether each corner was found alike in the last frame.
+    alike: Vec<bool>
+    warp: Warp
+    sight: Sight
+    /// Frames since it was lost.
+    away: i64
+    /// How many corners usually look as they did, from 0 to 1.
+    steady: f64
+}
+
+pub fn Chase.clone_of(c: Chase) -> Chase {
+    Chase { flat: c.flat, outline: c.outline.clone(), middle: c.middle, half: c.half, refs: c.refs.clone(), now: c.now.clone(), live: c.live.clone(), alike: c.alike.clone(), warp: c.warp, sight: c.sight, away: c.away, steady: c.steady }
+}
+
+priv fn in_outline(o: [Point], p: Point) -> bool {
+    let sign: f64 = 0.0
+    for i in 0..o.len {
+        let a = o[i]
+        let b = o[(i + 1) % o.len]
+        let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+        if c * sign < 0.0 { return false }
+        if c != 0.0 { sign = c }
+    }
+    true
+}
+
+/// Finds what to follow. `outline` is one point or four corners, and `size` the side of the square around a point.
+pub fn Chase.new(first: GaussianPyramid, outline: Vec<Point>, size: f64) -> Chase {
+    let g = first.levels[0]
+    let flat = outline.len() == 4
+    let x0 = outline[0].x
+    let y0 = outline[0].y
+    let x1 = x0
+    let y1 = y0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    for p in outline {
+        x0 = std.f64.min(x0, p.x)
+        y0 = std.f64.min(y0, p.y)
+        x1 = std.f64.max(x1, p.x)
+        y1 = std.f64.max(y1, p.y)
+        sx += p.x
+        sy += p.y
+    }
+    let n = outline.len().to_f64()
+    let middle = Point { x: sx / n, y: sy / n }
+    let half = if flat { std.f64.max(8.0, std.f64.min(x1 - x0, y1 - y0) / 2.0) } else { size / 2.0 }
+    let c = Chase { flat, outline: outline.clone(), middle, half, refs: [], now: [], live: [], alike: [], warp: Warp {}, sight: .Plain, away: 0, steady: 1.0 }
+    // The edges of a surface are often the best that there is to see of it.
+    let wider: Vec<Point> = []
+    for p in outline { wider.push(Point { x: p.x + std.f64.clamp((p.x - middle.x) * 0.2, -4.0, 4.0), y: p.y + std.f64.clamp((p.y - middle.y) * 0.2, -4.0, 4.0) }) }
+    let room = if flat { 4.0 } else { half }
+    x0 -= room
+    y0 -= room
+    x1 += room
+    y1 += room
+    let left = mf.core.clamp(x0.floor(), 0.0, g.width.to_f64()).to_u64()
+    let top = mf.core.clamp(y0.floor(), 0.0, g.height.to_f64()).to_u64()
+    let right = mf.core.clamp(x1.ceil() + 1.0, 0.0, g.width.to_f64()).to_u64()
+    let bottom = mf.core.clamp(y1.ceil() + 1.0, 0.0, g.height.to_f64()).to_u64()
+    if right < left + 9 || bottom < top + 9 { return c }
+    let w = right - left
+    let h = bottom - top
+    let part = GrayImage { width: w, height: h, pixels: Vec.with_capacity(w * h) }
+    for y in top..bottom { part.pixels.append_copy(g.pixels.slice(y * g.width + left, y * g.width + right)) }
+    let most: u64 = if flat { 120 } else { 48 }
+    let area = (w * h).to_f64()
+    let spacing = std.num.clamp((std.f64.sqrt(area / most.to_f64()) * 0.7).to_u64(), 4, 40)
+    let found: Vec<Point> = Vec.filled(400, Point { x: 0.0, y: 0.0 })
+    let made = try CornerDetector.new(part)
+    let .Ok(detector) = made else { return c }
+    let count = (try detector.detect(part, CornerOptions { spacing, quality: 0.01, border: 3 }, mut found)).ok() ?? 0
+    for i in 0..count {
+        let p = Point { x: found[i].x + left.to_f64(), y: found[i].y + top.to_f64() }
+        if c.refs.len() >= most { break }
+        if !inside(p, g.width, g.height, REACH) { continue }
+        if flat { if !in_outline(wider.view_of(), p) { continue } }
+        // It must be found where it is.
+        if follow_patch(first, first, p, p, SLACK) is .None { continue }
+        c.refs.push(p)
+    }
+    c.now = c.refs.clone()
+    c.live = Vec.filled(c.refs.len(), true)
+    c.alike = Vec.filled(c.refs.len(), true)
+    if c.refs.len() >= c.least() { c.sight = .Seen }
+    c
+}
+
+/// How many corners a position takes.
+priv fn Chase.least(c: Chase) -> u64 { if c.flat { 6 } else { 4 } }
+
+/// How a warp changes a small patch at p: the way back, for reading the first picture.
+priv fn turn_at(w: Warp, p: Point) -> Option<(Turn, f64)> {
+    let z = w.p * p.x + w.q * p.y + 1.0
+    let at = w.project(p)?
+    if z.abs() < 1e-6 { return .None }
+    let a = (w.a - w.p * at.x) / z
+    let b = (w.b - w.q * at.x) / z
+    let c = (w.c - w.p * at.y) / z
+    let d = (w.d - w.q * at.y) / z
+    let det = a * d - b * c
+    if !(det > 1e-4 && det < 1e4) { return .None }
+    .Some((Turn { xx: d / det, xy: -b / det, yx: -c / det, yy: a / det }, det.sqrt()))
+}
+
+/// How many levels coarser the first picture is read when the place has become smaller.
+priv fn lift_of(scale: f64) -> u64 { mf.core.clamp((-(scale.log2()) + 0.5).floor(), 0.0, 6.0).to_u64() }
+
+/// Finds a corner as it was in the first picture, near where a warp puts it.
+priv fn alike_at(first: GaussianPyramid, cur: GaussianPyramid, w: Warp, p: Point, top: u64, far: f64) -> Option<Point> {
+    let guess = w.project(p)?
+    let g = cur.levels[0]
+    if !inside(guess, g.width, g.height, REACH) { return .None }
+    let turn = turn_at(w, p)?
+    let q = seek_patch(first, cur, p, guess, turn.0, top, lift_of(turn.1), 0.4)?
+    if (q.x - guess.x) * (q.x - guess.x) + (q.y - guess.y) * (q.y - guess.y) > far * far { return .None }
+    .Some(q)
+}
+
+priv fn Chase.fit(c: Chase, pairs: [Pair]) -> Option<Fit> {
+    let model: Model = if !c.flat { .Similarity } else if pairs.len >= 10 { .Homography } else { .Affine }
+    (try estimate(pairs, model, NEAR, 7)).ok()
+}
+
+/// The corners of the first picture that a warp puts inside this one.
+priv fn Chase.in_view(c: Chase, w: Warp, g: GrayImage) -> u64 {
+    let n: u64 = 0
+    for p in c.refs { if w.project(p) is .Some(q) { if inside(q, g.width, g.height, REACH) { n += 1 } } }
+    n
+}
+
+/// Whether the place itself is in the picture. A surface may be partly outside.
+priv fn Chase.on_picture(c: Chase, w: Warp, g: GrayImage) -> bool {
+    let .Some(m) = w.project(c.middle) else { return false }
+    let far = if c.flat { c.half } else { 0.5 }
+    m.x >= -far && m.y >= -far && m.x <= g.width.to_f64() - 1.0 + far && m.y <= g.height.to_f64() - 1.0 + far
+}
+
+/// Whether a warp is one that a camera can make of the place.
+priv fn Chase.sane(c: Chase, w: Warp) -> bool {
+    let sign: f64 = 0.0
+    for p in c.outline {
+        if w.p * p.x + w.q * p.y + 1.0 <= 0.05 { return false }
+        let .Some(t) = turn_at(w, p) else { return false }
+        if t.1 < 0.05 || t.1 > 20.0 { return false }
+    }
+    true
+}
+
+priv fn Chase.lose(mut c: Chase, why: Sight) {
+    c.sight = why
+    c.away = 0
+}
+
+/// Goes on to the next frame.
+pub fn Chase.step(mut c: Chase, first: GaussianPyramid, prev: GaussianPyramid, cur: GaussianPyramid, cut: bool) -> Step {
+    if c.sight == .Plain { return Step { warp: c.warp, sight: .Plain, alike: 0.0 } }
+    if c.sight == .Seen { c.go_on(first, prev, cur, cut) } else {
+        c.away += 1
+        c.search(first, cur)
+        if cut && c.sight != .Seen { c.sight = .Cut }
+    }
+    let n: u64 = 0
+    for a in c.alike { if a { n += 1 } }
+    Step { warp: c.warp, sight: c.sight, alike: n.to_f32() / std.num.max(1, c.refs.len()).to_f32() }
+}
+
+priv fn Chase.go_on(mut c: Chase, first: GaussianPyramid, prev: GaussianPyramid, cur: GaussianPyramid, cut: bool) {
+    let g = cur.levels[0]
+    let pairs: Vec<Pair> = []
+    // A corner starts from where the last one that was found went.
+    let gone = Point { x: 0.0, y: 0.0 }
+    for i in 0..c.refs.len() {
+        if !c.live[i] { continue }
+        let p = c.now[i]
+        let found = follow_patch(prev, cur, p, Point { x: p.x + gone.x, y: p.y + gone.y }, SLACK)
+        if found.is_none() && (gone.x != 0.0 || gone.y != 0.0) { found = follow_patch(prev, cur, p, p, SLACK) }
+        match found {
+            .Some(q) => {
+                gone = Point { x: q.x - p.x, y: q.y - p.y }
+                c.now[i] = q
+                pairs.push(Pair { src: c.refs[i], dst: q })
+            }
+            .None => { c.live[i] = false }
+        }
+    }
+    let lost: Sight = if cut { .Cut } else { .Hidden }
+    let fit = if pairs.len() >= c.least() { c.fit(pairs.view_of()) } else { Option<Fit>.None }
+    let .Some(f) = fit else {
+        c.lose(if !cut && c.leaving(g) { .Gone } else { lost })
+        return
+    }
+    if !c.settle(first, cur, f.transform, 1, 2.5) { c.lose(if !cut && c.leaving(g) { .Gone } else { lost }) }
+}
+
+/// Whether the place was at the edge of the picture when last seen.
+priv fn Chase.leaving(c: Chase, g: GrayImage) -> bool {
+    let .Some(m) = c.warp.project(c.middle) else { return true }
+    let scale = if turn_at(c.warp, c.middle) is .Some(t) { t.1 } else { 1.0 }
+    let near = std.f64.max(12.0, c.half * scale * 0.6)
+    m.x < near || m.y < near || m.x > g.width.to_f64() - near || m.y > g.height.to_f64() - near
+}
+
+/// Checks the corners against the first picture around a first idea of the warp, and takes the warp that they
+/// agree on. False when too few do.
+priv fn Chase.settle(mut c: Chase, first: GaussianPyramid, cur: GaussianPyramid, rough: Warp, top: u64, far: f64) -> bool {
+    if !c.sane(rough) { return false }
+    let g = cur.levels[0]
+    let pairs: Vec<Pair> = []
+    let same: u64 = 0
+    for i in 0..c.refs.len() {
+        c.alike[i] = false
+        let p = c.refs[i]
+        let .Some(guess) = rough.project(p) else {
+            c.live[i] = false
+            continue
+        }
+        if alike_at(first, cur, rough, p, top, far) is .Some(q) {
+            c.now[i] = q
+            c.live[i] = true
+            c.alike[i] = true
+            same += 1
+        } else if c.live[i] {
+            let dx = c.now[i].x - guess.x
+            let dy = c.now[i].y - guess.y
+            if dx * dx + dy * dy > NEAR * NEAR { c.live[i] = false }
+        }
+        if c.live[i] { pairs.push(Pair { src: p, dst: c.now[i] }) }
+    }
+    if pairs.len() < c.least() { return false }
+    let .Some(f) = c.fit(pairs.view_of()) else { return false }
+    let view = c.in_view(f.transform, g)
+    if f.inliers < c.least() || f.inliers * 4 < view || !c.sane(f.transform) { return false }
+    // When suddenly almost nothing looks as before, what moves here is something else.
+    let share = same.to_f64() / std.num.max(1, view).to_f64()
+    if share < c.steady * 0.3 && same < c.least() * 2 { return false }
+    c.steady += (share - c.steady) * 0.1
+    for i in 0..c.refs.len() {
+        if c.live[i] && !f.is_inlier(Pair { src: c.refs[i], dst: c.now[i] }) {
+            c.live[i] = false
+            c.alike[i] = false
+        }
+    }
+    c.warp = f.transform
+    if !c.on_picture(c.warp, g) {
+        c.lose(.Gone)
+        return true
+    }
+    c.sight = .Seen
+    c.away = 0
+    true
+}
+
+@derive(Copy)
+priv struct Candidate { x: f64, y: f64, score: f32 }
+
+/// Looks for a lost place, which must look as it did in the first picture.
+priv fn Chase.search(mut c: Chase, first: GaussianPyramid, cur: GaussianPyramid) {
+    let why = c.sight
+    let .Some(turned) = turn_at(c.warp, c.middle) else { return }
+    let half = c.half * turned.1
+    let level = mf.core.clamp((half / LOOK.to_f64()).log2().round(), 0.0, (cur.levels.len() - 1).to_f64()).to_u64()
+    let lift = lift_of(turned.1)
+    if level + lift >= first.levels.len() { return }
+    let g = cur.levels[level]
+    let from = first.levels[level + lift]
+    let step = (1u64 << level).to_f64()
+    let base = (1u64 << (level + lift)).to_f64()
+    let k = step / base
+    // The place as it was when last seen, as a small picture without its mean.
+    let look: Vec<f32> = []
+    let sum: f32 = 0.0
+    let px = c.middle.x / base
+    let py = c.middle.y / base
+    for y in -LOOK..LOOK + 1 {
+        for x in -LOOK..LOOK + 1 {
+            let u = px + (turned.0.xx * x.to_f64() + turned.0.xy * y.to_f64()) * k
+            let v = py + (turned.0.yx * x.to_f64() + turned.0.yy * y.to_f64()) * k
+            if !inside(Point { x: u, y: v }, from.width, from.height, 0.0) { return }
+            let s = from.between(u, v)
+            look.push(s)
+            sum += s
+        }
+    }
+    let n = look.len().to_f32()
+    let power: f32 = 0.0
+    for s in mut look {
+        s -= sum / n
+        power += s * s
+    }
+    if power < n * 4.0 { return }
+    let .Some(last) = c.warp.project(c.middle) else { return }
+    // It can have gone farther the longer it is away.
+    let reach = std.f64.min(60.0 + 8.0 * c.away.to_f64(), 400.0)
+    let w = g.width.to_i64()
+    let h = g.height.to_i64()
+    let cx = mf.core.lround(mf.core.clamp(last.x / step, 0.0, w.to_f64()))
+    let cy = mf.core.lround(mf.core.clamp(last.y / step, 0.0, h.to_f64()))
+    let x0 = std.num.max(LOOK, cx - reach.to_i64())
+    let x1 = std.num.min(w - LOOK, cx + reach.to_i64() + 1)
+    let y0 = std.num.max(LOOK, cy - reach.to_i64())
+    let y1 = std.num.min(h - LOOK, cy + reach.to_i64() + 1)
+    if x1 <= x0 || y1 <= y0 { return }
+    let best: Vec<Candidate> = []
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let score = likeness(look.view_of(), g, x.to_u64(), y.to_u64(), power)
+            if score < 0.6 { continue }
+            keep_best(mut best, Candidate { x: x.to_f64(), y: y.to_f64(), score })
+        }
+    }
+    let kept: Option<Chase> = .None
+    for b in best {
+        if b.score < best[0].score - 0.15 { break }
+        // The same turn and size, with the middle at the candidate.
+        let w = Warp {
+            a: turned.0.yy * turned.1 * turned.1, b: -turned.0.xy * turned.1 * turned.1, c: -turned.0.yx * turned.1 * turned.1, d: turned.0.xx * turned.1 * turned.1
+        }
+        w.tx = b.x * step - w.a * c.middle.x - w.b * c.middle.y
+        w.ty = b.y * step - w.c * c.middle.x - w.d * c.middle.y
+        let t = c.clone_of()
+        for l in mut t.live { l = false }
+        t.steady = 0.0
+        if !t.settle(first, cur, w, level + 1, 4.0 * step) { continue }
+        // Again from close by, which finds the corners that the first idea missed.
+        let better = t.warp
+        for l in mut t.live { l = false }
+        if !t.settle(first, cur, better, 1, 2.5) || t.sight != .Seen { continue }
+        let same: u64 = 0
+        for a in t.alike { if a { same += 1 } }
+        if same < c.least() || same * 2 < t.in_view(t.warp, cur.levels[0]) { continue }
+        if kept is .Some(other) {
+            let a = other.warp.project(c.middle) ?? last
+            let d = t.warp.project(c.middle) ?? last
+            // Two places look like it, so neither is sure.
+            if (a.x - d.x).abs() + (a.y - d.y).abs() > 3.0 { return }
+            continue
+        }
+        kept = .Some(t)
+    }
+    if kept is .Some(t) {
+        c.now = t.now.clone()
+        c.live = t.live.clone()
+        c.alike = t.alike.clone()
+        c.warp = t.warp
+        c.sight = .Seen
+        c.away = 0
+        c.steady = 0.8
+    } else { c.sight = why }
+}
+
+/// How alike a small picture and the one around a pixel are, from -1 to 1, whatever their brightness.
+@overflow(wrap)
+priv fn likeness(look: [f32], g: GrayImage, x: u64, y: u64, power: f32) -> f32 {
+    let side = (LOOK * 2 + 1).to_u64()
+    let sum: i64 = 0
+    let squares: i64 = 0
+    let both: f32 = 0.0
+    for j in 0..side {
+        let row = (y - LOOK.to_u64() + j) * g.width + x - LOOK.to_u64()
+        for i in 0..side {
+            let v = g.pixels[row + i].to_i64()
+            sum += v
+            squares += v * v
+            both += look[j * side + i] * v.to_f32()
+        }
+    }
+    let n = (side * side).to_f32()
+    let own = squares.to_f32() - sum.to_f32() * sum.to_f32() / n
+    if own < n * 4.0 { return 0.0 }
+    both / (own * power).sqrt()
+}
+
+/// Keeps the best few that are not next to each other, best first.
+priv fn keep_best(mut best: Vec<Candidate>, c: Candidate) {
+    for i in 0..best.len() {
+        if (best[i].x - c.x).abs() <= 4.0 && (best[i].y - c.y).abs() <= 4.0 {
+            if best[i].score >= c.score { return }
+            best[i].score = -2.0
+        }
+    }
+    best.retain { b => b.score > -2.0 }
+    let at = best.len()
+    for i in 0..best.len() { if at == best.len() && best[i].score < c.score { at = i } }
+    if at >= 4 { return }
+    best.push(c)
+    let i = best.len() - 1
+    while i > at {
+        best[i] = best[i - 1]
+        i -= 1
+    }
+    best[at] = c
+    best.truncate(4)
+}

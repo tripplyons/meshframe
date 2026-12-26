@@ -108,6 +108,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/audio` | Audio effects, loudness and silence analysis |
 | `src/media` | Decoding, writing movies, caches, scene cuts, transcription |
 | `src/media/gltf` | 3D models: reading glTF files |
+| `src/track` | Motion tracking: following points and surfaces through footage, and keeping the results |
 | `src/h264` | The [H.264 encoder](#h264) |
 | `src/engine` | Lua, the reactive graph, mixing, export |
 | `src/engine/evaluator` | Properties over time, and what scripts declare and draw |

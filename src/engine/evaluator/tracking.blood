@@ -1,0 +1,272 @@
+/// Finds which clips follow a place in the footage of another one, and where that is at a time.
+namespace mf.engine
+
+/// How a clip takes the motion of what it follows.
+@derive(Copy, Eq)
+enum FollowMode { Position, Rotation, Scale, All }
+
+/// A clip that follows a place in the footage that another clip shows.
+struct Follow {
+    clip: u64
+    /// The clip with the footage.
+    video: u64
+    footage: mf.track.Footage
+    place: mf.track.Place
+    mode: FollowMode
+    /// Stays where the place was last seen, rather than hiding.
+    hold: bool
+}
+
+/// The facts of a video file for tracking; fails when there is nothing to track in it.
+pub fn footage_of(m: mf.model.MediaSource) -> mf.track.Footage fails { mf.track.TrackError } {
+    if !(m.kind is .Video) || !m.has_video || m.width <= 0 || mf.render.is_lottie(m.path) { fail mf.track.TrackError { message: "'${m.name}' is not a video file, so nothing can be tracked in it" } }
+    mf.track.Footage { path: m.path.clone(), width: m.width, height: m.height, fps: if m.fps > 0.0 { m.fps } else { 30.0 }, duration: m.duration }
+}
+
+/// A text property that is a constant.
+priv fn constant_text(p: mf.model.Props, name: str) -> str {
+    match p.get(name) {
+        .Some(.Constant(v)) => if v is .None { "" } else { mf.core.as_text(v) }
+        _ => ""
+    }
+}
+
+priv fn Evaluator.read_follow(e: Evaluator, i: u64, video: Option<u64>) -> Option<Follow> fails { ClipProblem } {
+    let c = e.project.clips[i]
+    let words = constant_text(c.props, "followPlace")
+    let .Some(v) = video else {
+        if words.is_empty() { return .None }
+        fail ClipProblem { message: "clip '${c.name}': followPlace needs follow, the clip that shows the footage" }
+    }
+    if words.is_empty() { fail ClipProblem { message: "clip '${c.name}': follow needs followPlace, a place in that footage such as '640,360 at 1.5'" } }
+    let on = e.project.clips[v]
+    let .Some(m) = (if on.kind is .Media { e.project.media_index(on.media) } else { Option<u64>.None }) else {
+        fail ClipProblem { message: "clip '${c.name}': it follows '${on.name}', which shows no footage" }
+    }
+    let footage = footage_of(e.project.media[m]) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': $message" } }
+    let place = mf.track.parse_place(words) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': followPlace: $message" } }
+    mf.track.check_place(footage, place) catch { mf.track.TrackError { message } => fail ClipProblem { message: "clip '${c.name}': followPlace: $message" } }
+    if place.flat() { fail ClipProblem { message: "clip '${c.name}': followPlace must be a point" } }
+    let mode: FollowMode = match constant_text(c.props, "followMode") {
+        "rotation" => .Rotation
+        "scale" => .Scale
+        "all" => .All
+        _ => .Position
+    }
+    .Some(Follow { clip: c.id, video: on.id, footage, place, mode, hold: constant_text(c.props, "followLost") == "hold" })
+}
+
+/// Finds the clips that follow footage. A clip must not wait for its own place.
+fn Evaluator.resolve_follows(mut e: Evaluator) {
+    e.follows.clear()
+    e.follow_errors.clear()
+    for i in 0..e.project.clips.len() {
+        if !e.project.clips[i].props.has("follow") && !e.project.clips[i].props.has("followPlace") { continue }
+        let link = try e.find_link(i, e.project.clips[i].props, "follow")
+        let video: Option<u64> = match link {
+            .Ok(v) => v
+            .Err(why) => {
+                e.follow_errors.push(why.message.clone())
+                continue
+            }
+        }
+        let read = try e.read_follow(i, video)
+        match move read {
+            .Ok(f) => if move f is .Some(x) { e.follows.push(x) }
+            .Err(why) => e.follow_errors.push(why.message.clone())
+        }
+    }
+    let k = e.follows.len()
+    while k > 0 {
+        k -= 1
+        if !e.waits_for(e.follows[k].video, e.follows[k].clip) { continue }
+        let name = if e.clip_at.lookup(e.follows[k].clip) is .Some(i) { e.project.clips[i].name.clone() } else { "" }
+        e.follow_errors.push("clip '$name': the footage that it follows is placed by the clip itself")
+        let _ = try e.follows.remove(k)
+    }
+}
+
+/// Whether the place of a clip takes that of another one.
+priv fn Evaluator.waits_for(e: Evaluator, clip: u64, other: u64) -> bool {
+    let known: Vec<u64> = [clip]
+    let i: u64 = 0
+    while i < known.len() {
+        let at = known[i]
+        i += 1
+        if at == other { return true }
+        if e.parent_of(at) is .Some(p) { if !known.contains(p) { known.push(p) } }
+        if e.follow_of(at) is .Some(f) { if !known.contains(e.follows[f].video) { known.push(e.follows[f].video) } }
+    }
+    false
+}
+
+/// Which of `follows` is a clip's.
+fn Evaluator.follow_of(e: Evaluator, clip: u64) -> Option<u64> {
+    for i in 0..e.follows.len() { if e.follows[i].clip == clip { return .Some(i) } }
+    .None
+}
+
+/// The track of what a clip follows. The others in the same footage are worked out with it, as reading the file
+/// takes most of the time.
+fn Evaluator.track_of(mut e: Evaluator, f: u64) -> Option<u64> needs { mf.native.Machine } {
+    if e.tracks.find(e.follows[f].footage.path, e.follows[f].place) is .Some(i) { return .Some(i) }
+    let key = "clip:${e.follows[f].clip}:track"
+    let others = [x.place.clone() for x in e.follows if x.footage.path == e.follows[f].footage.path]
+    let found = try e.tracks.get(e.follows[f].footage, e.follows[f].place, others)
+    match found {
+        .Ok(i) => {
+            e.clear_runtime_error(key)
+            .Some(i)
+        }
+        .Err(why) => {
+            e.report_runtime_error(key, "cannot track: ${why.message}")
+            .None
+        }
+    }
+}
+
+/// The frame of its footage that a clip shows at a time.
+fn Evaluator.frame_shown(e: Evaluator, clip: u64, f: mf.track.Footage, t: f64) -> i64 {
+    let .Some(i) = e.clip_at.lookup(clip) else { return 0 }
+    let c = e.project.clips[i]
+    f.frame_of(c.source_map().picture_at(t, c.loops, f.duration, f.fps))
+}
+
+/// The clip that shows what a clip follows at a time: the one it names or, when that is over, another piece of the
+/// same footage on its track, as a split leaves.
+fn Evaluator.video_of(e: Evaluator, f: u64, t: f64) -> Option<u64> {
+    let named = e.follows[f].video
+    if e.clip_visible_at(named, t) { return .Some(named) }
+    let i = e.clip_at.lookup(named)?
+    let c = e.project.clips[i]
+    for k in 0..e.project.clips.len() {
+        let x = e.project.clips[k]
+        if x.id == named || x.media != c.media || x.track != c.track || !(x.kind is .Media) || t < x.start || t >= x.end() { continue }
+        // One with a place of another kind could wait for the clip that asks.
+        if e.parent_of(x.id) != e.parent_of(named) || x.id == e.follows[f].clip || e.follow_of(x.id) is .Some(_) { continue }
+        if e.clip_visible_at(x.id, t) { return .Some(x.id) }
+    }
+    .None
+}
+
+/// How a place that a clip follows has moved since the frame it was given in. None while it is lost.
+fn Evaluator.followed(mut e: Evaluator, f: u64) -> Option<mf.track.Warp> needs { mf.native.Machine } {
+    let video = e.video_of(f, e.time)?
+    let i = e.track_of(f)?
+    let frame = e.frame_shown(video, e.follows[f].footage, e.time)
+    let track = e.tracks.at(i)
+    if e.follows[f].hold { return track.last_seen(frame) }
+    let s = track.step(frame)?
+    if s.sight == .Seen { .Some(s.warp) } else { .None }
+}
+
+/// A time in which a clip that follows a place does not know where that is.
+pub struct LostPlace {
+    pub clip: u64
+    pub start: f64
+    pub end: f64
+    pub why: str
+}
+
+/// When the clips that follow something have lost it, in the project's time.
+pub fn Evaluator.lost_places(mut e: Evaluator) -> Vec<LostPlace> needs { mf.native.Machine } {
+    let out: Vec<LostPlace> = []
+    for f in 0..e.follows.len() {
+        let .Some(i) = e.track_of(f) else { continue }
+        let t = e.tracks.at(i)
+        let .Some(own) = e.clip_at.lookup(e.follows[f].clip) else { continue }
+        // One that holds its place still shows, unless the place was never found.
+        if e.follows[f].hold && t.last_seen(t.anchor).is_some() { continue }
+        let from = e.project.clips[own].start
+        let to = e.project.clips[own].end()
+        let footage = e.follows[f].footage
+        // Before the first frame and after the last one it is not known either.
+        if t.gaps().is_empty() && t.first == 0 && t.steps.len().to_i64() >= footage.frames() { continue }
+        let step = 1.0 / std.f64.max(1.0, e.project.settings.fps)
+        let begun: Option<f64> = .None
+        let was = ""
+        let at = from
+        while at < to + step {
+            let why = ""
+            if at < to - 1e-6 {
+                if e.video_of(f, at) is .Some(video) {
+                    why = match t.step(e.frame_shown(video, footage, at)) {
+                        .Some(s) => s.sight.why()
+                        .None => "it is outside the part of the file that was tracked, ${mf.core.fixed(t.first.to_f64() / t.fps, 2)} to ${mf.core.fixed((t.first + t.steps.len().to_i64()).to_f64() / t.fps, 2)} s"
+                    }
+                }
+            }
+            if why != was {
+                if begun is .Some(b) { out.push(LostPlace { clip: e.follows[f].clip, start: b, end: std.f64.min(at, to), why: was.clone() }) }
+                begun = if why.is_empty() { Option<f64>.None } else { .Some(at) }
+                was = why
+            }
+            at += step
+        }
+    }
+    out
+}
+
+priv fn push_failure(co: u64, message: str, flags: i32 = 0) -> i32 needs { mf.native.Lua } {
+    mf.native.Lua.pushnil(co)
+    mf.native.Lua.pushlstring(co, message)
+    if flags == 0 { return 2 }
+    mf.native.Lua.pushboolean(co, 1)
+    3
+}
+
+/// What a script asks about a track: whether its place is right, where it is at a time, or when it is lost.
+fn Evaluator.answer_track(mut e: Evaluator, co: u64, path: str) -> i32 needs { mf.native.Machine } {
+    let words = lua_text(co, 3)
+    let with = lua_text(co, 4)
+    let time = mf.native.Lua.tonumber(co, 5)
+    let what = mf.native.Lua.tonumber(co, 6).to_i64()
+    mf.native.Lua.settop(co, 0)
+    // The script runs before the project's own media are set, so these are the ones it was told about.
+    let found: Option<mf.track.Footage> = .None
+    for m in e.told_media { if m.path == path {
+        let read = try footage_of(m)
+        match read {
+            .Ok(f) => { found = .Some(f.clone()) }
+            .Err(why) => return push_failure(co, why.message, 1)
+        }
+    } }
+    let .Some(footage) = found else { return push_failure(co, "there is no such file", 1) }
+    let read = try mf.track.parse_place(words)
+    let .Ok(place) = move read else { return push_failure(co, "$words is not a place", 1) }
+    if what == 0 {
+        if (try mf.track.check_place(footage, place)).err() is .Some(why) { return push_failure(co, why.message) }
+        mf.native.Lua.pushboolean(co, 1)
+        return 1
+    }
+    let others: Vec<mf.track.Place> = []
+    for w in with.split("\n") { if (try mf.track.parse_place(w)).ok() is .Some(p) { others.push(p) } }
+    let begin = std.sys.Clock.now()
+    let made = try e.tracks.get(footage, place, others)
+    e.waited += std.sys.Clock.now() - begin
+    let i = match move made {
+        .Ok(n) => n
+        .Err(why) => return push_failure(co, why.message, 1)
+    }
+    let t = e.tracks.at(i)
+    if what == 2 {
+        lua_push_json(co, .List([.List([.Num(g.start), .Num(g.end), .Text(g.why.why())]) for g in t.gaps()]))
+        return 1
+    }
+    let .Some(s) = (if time >= 0.0 && time <= footage.duration { t.step(footage.frame_of(time)) } else { Option<mf.track.Step>.None }) else {
+        return push_failure(co, "that time is outside the part of the file that was tracked")
+    }
+    if s.sight != .Seen { return push_failure(co, s.sight.why()) }
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    for q in place.outline {
+        x += q.x / place.outline.len().to_f64()
+        y += q.y / place.outline.len().to_f64()
+    }
+    let at = s.warp.project(mf.track.Point { x, y }) ?? mf.track.Point { x, y }
+    let beside = s.warp.project(mf.track.Point { x: x + 1.0, y }) ?? at
+    let dx = beside.x - at.x
+    let dy = beside.y - at.y
+    for v in [at.x, at.y, dy.atan2(dx) * 180.0 / std.f64.PI, (dx * dx + dy * dy).sqrt()] { mf.native.Lua.pushnumber(co, v) }
+    4
+}
