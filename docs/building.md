@@ -206,7 +206,8 @@ Metal would take 235 MB for the driver alone, so shadow maps are drawn by a kern
 how blurred things are (`src/render/space/lens.blood`), one after another from the nearest on, so that only one is in
 memory. For glass that bends light, the GPU first draws all but the glass, and Metal sorts the triangles into a tree,
 which stays while nothing moves; without Metal's ray tracing, such a space is drawn on the CPU as a whole, as all spaces
-in `frame` and `sheet` are. Both give the same picture but for rounding, a few pixels on edges, and some more at narrow
+in `frame` and `sheet` are. Metal takes about 340 MB for itself as soon as a kernel looks for triangles on a line,
+however small the space is. Both give the same picture but for rounding, a few pixels on edges, and some more at narrow
 edges of glass.
 
 Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which
