@@ -179,7 +179,7 @@ body. Their places are those at the start. A body also takes:
   Sizes cannot be functions. Colors and screens can.
 - `each = function(i, letter, count)` returns options for one letter: `hold`, `color`, `velocity`, and so on; `at` and `turn` move it from its place in the text.
 - `mf.physics` takes `seconds` (10, at most 60; then all stays as it is), `gravity` (9.8, or three numbers), `floor` (0, its height; `{y, bounce, friction}`;
-  `false` for none), `bounce` and `friction` for all bodies, and `seed`. `w:random(-1, 1)` gives numbers that only change with the seed.
+  `false` for none), `bounce` and `friction` for all bodies, `seed`, and `wind` for [cloth](#cloth). `w:random(-1, 1)` gives numbers that only change with the seed.
 - `v:physics(p, {time = function(u) return 0.3 * u end})` shows it slower, and `at`, `turn`, and `scale` place the whole.
 - The floor only stops things. For its shadow, give the space `floor = {y = 0}` too.
 
@@ -232,6 +232,38 @@ w:sphere{at = {0, 3, 0}, hold = 9, breaks = {pieces = 40, time = 1.5, push = 2}}
 Boxes, balls, rods, cones, rings, letters, and SVG files can break, also when they are `fixed` or move by a function. Groups, models,
 phones, laptops, and planes cannot. A piece does not break again. `p.breaks` has the times, for a sound: `s:sfx('impact', p.breaks[1].time)`.
 
+### Cloth
+
+`w:cloth` is a sheet that hangs from pins, falls over bodies and the floor, and moves in the wind:
+
+```lua
+local p = mf.physics({seconds = 6, floor = false, wind = {5, 0, 1}, gusts = 0.6}, function(w)
+  w:cloth{w = 3, h = 1.9, at = {0, 1.5, 0}, pins = 'left', screen = function(g) g:clear('accent') g:text('TIDE', g.cx, g.cy, 160, 'panel') end}
+end)
+```
+
+It stands upright at `at` with its front to the camera, and `turn = {-90, 0, 0}` lays it flat. It takes the options of
+[materials](#materials) with `screen` and `texture`, and `side` for its back.
+
+| Option | Meaning |
+| --- | --- |
+| `w`, `h`, `detail` | Its size (2, 2), and how many squares its longer side has (40; 4 to 100). Folds get as fine as those |
+| `pins` | What is held: `'top'` (default), `'bottom'`, `'left'`, `'right'`, `'corners'` (the upper two), `'all'` four corners, `false`, places like `{{0, 0}, {0.5, 0}}` from the upper left corner to `{1, 1}`, or `function(x, y)` |
+| `release` | When the pins let go, in seconds |
+| `gather` | By how much the sheet is pushed together into folds, like a curtain (0 to 0.7) |
+| `stiffness`, `weight` | 0 for silk to 1 for canvas (0.3), and how little the air moves it (1) |
+
+With functions in `at` or `turn`, the pins move and take the cloth along: `at = {function(u) return -3 + u end, 2, 0}`.
+
+`wind` of the world is a speed: `{4, 0, 0}`, a number along x, or functions of time. 3 is a breeze and 8 blows a flag out. `gusts`
+from 0 to 1 let it come and go. Bodies do not feel it.
+
+
+### Limits
+
+Cloth feels the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel it,
+and two sheets do not feel each other. A world can have 20 of them, each up to 100 squares a side. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces, and 1 for cloth
+(8 with `detail = 100`), once for each change of the world.
 
 ## Light
 

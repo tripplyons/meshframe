@@ -1,0 +1,280 @@
+/// Cloth: a sheet of points that keep their distance from each other, solved in many small steps (after "Small Steps in
+/// Physics Simulation", Macklin et al., 2019). It feels wind, its own weight, the floor and the bodies, which do not feel it.
+namespace mf.physics
+
+/// Parts of a step.
+priv const SMALL: u64 = 6
+/// Of so many steps one is kept. In between, points go straight.
+priv const KEEP: u64 = 2
+/// The most points in a sheet, and numbers that are kept of all soft things in a world.
+pub const MAX_POINTS: u64 = 10000
+pub const MAX_KEPT: u64 = 48000000
+
+pub struct ClothSpec {
+    pub w: f64
+    pub h: f64
+    /// How many squares it has across and down.
+    pub cols: u64
+    pub rows: u64
+    pub at: P3
+    pub turn: M3
+    /// Where it would be at each step if it were stiff, for pins that move, or empty.
+    pub path: Vec<Pose> = []
+    /// Points that stay, by their number: row by row from the upper left corner.
+    pub pins: Vec<u64>
+    /// When the pins let go. Infinite for never.
+    pub release: f64
+    /// From 0, silk, to 1, canvas.
+    pub stiff: f64
+    /// How heavy it is for the air. 1 is cotton.
+    pub weight: f64
+    pub friction: f64
+    /// By how much of its width it is gathered into folds.
+    pub gather: f64 = 0.0
+    pub seed: u64 = 1
+}
+
+/// Where the points of a sheet are at all times.
+pub struct ClothMotion {
+    pub cols: u64
+    pub rows: u64
+    /// Three numbers for each point and kept step.
+    points: Vec<f32>
+    kept: u64
+}
+
+/// Two points that keep a distance, and how much they give.
+@derive(Copy)
+priv struct Tie { a: u64, b: u64, long: f64, soft: f64 }
+
+/// How many numbers a sheet keeps.
+pub fn ClothSpec.keeps(c: ClothSpec, seconds: f64) -> u64 { (c.cols + 1) * (c.rows + 1) * 3 * ((seconds * RATE).ceil().to_u64() / KEEP + 2) }
+
+priv struct Cloth {
+    x: Vec<P3>
+    v: Vec<P3>
+    was: Vec<P3>
+    free: Vec<bool>
+    ties: Vec<Tie>
+}
+
+/// Where the points are at the start, when the sheet lies at 0 and faces z.
+priv fn ClothSpec.laid(c: ClothSpec) -> Vec<P3> {
+    let out: Vec<P3> = []
+    let dice = Dice.new(c.seed)
+    let folds = (c.cols.to_f64() / 8.0).floor().to_u64()
+    let wave = std.num.max(folds, 1).to_f64() * std.f64.TAU
+    // A wave of this height is longer by what the sheet gets narrower.
+    let narrow = 1.0 - c.gather
+    let high = c.w * 2.0 / wave * (1.0 / (narrow * narrow) - 1.0).sqrt() * narrow * 0.707
+    let fine = std.f64.min(c.w / c.cols.to_f64(), c.h / c.rows.to_f64())
+    for j in 0..c.rows + 1 {
+        for i in 0..c.cols + 1 {
+            let u = i.to_f64() / c.cols.to_f64()
+            // A little uneven, or it would never know to which side to fall.
+            out.push(p3((u - 0.5) * c.w * narrow, (0.5 - j.to_f64() / c.rows.to_f64()) * c.h, high * (u * wave).sin() + fine * dice.between(-0.01, 0.01)))
+        }
+    }
+    out
+}
+
+pub fn drape(world: WorldSpec, motion: Motion, wind: Wind, c: ClothSpec) -> ClothMotion {
+    let line = c.cols + 1
+    let count = line * (c.rows + 1)
+    let flat = c.laid()
+    let s = Cloth { x: [c.turn.map(p).add(c.at) for p in flat], v: Vec.filled(count, ZERO), was: [], free: Vec.filled(count, true), ties: [] }
+    for i in c.pins { s.free[i] = false }
+    s.was = s.x.clone()
+    let dx = c.w / c.cols.to_f64()
+    let dy = c.h / c.rows.to_f64()
+    let cell = std.f64.min(dx, dy)
+    // Folds give more than threads, by the fourth power of how much softer it is.
+    let loose = 1.0 - mf.core.clamp(c.stiff, 0.0, 1.0)
+    let bend = 1e-5 + 0.03 * loose * loose * loose * loose + 0.004 * loose
+    for j in 0..c.rows + 1 {
+        for i in 0..line {
+            let a = j * line + i
+            if i < c.cols { s.ties.push(Tie { a, b: a + 1, long: dx, soft: 0.0 }) }
+            if j < c.rows { s.ties.push(Tie { a, b: a + line, long: dy, soft: 0.0 }) }
+            if i < c.cols && j < c.rows {
+                let long = (dx * dx + dy * dy).sqrt()
+                s.ties.push(Tie { a, b: a + line + 1, long, soft: 2e-5 + bend * 0.02 })
+                s.ties.push(Tie { a: a + 1, b: a + line, long, soft: 2e-5 + bend * 0.02 })
+            }
+            if i + 2 <= c.cols { s.ties.push(Tie { a, b: a + 2, long: 2.0 * dx, soft: bend }) }
+            if j + 2 <= c.rows { s.ties.push(Tie { a, b: a + 2 * line, long: 2.0 * dy, soft: bend }) }
+        }
+    }
+    let steps = std.f64.max(1.0, (world.seconds * RATE).ceil()).to_u64()
+    let out = ClothMotion { cols: c.cols, rows: c.rows, points: Vec.with_capacity<f32>((steps / KEEP + 2) * count * 3), kept: 0 }
+    let whirl = Whirl.new(c.seed + wind.seed * 7919, std.f64.max(c.w, c.h) * 1.2)
+    let thick = cell * 0.35
+    let h = 1.0 / RATE / SMALL.to_f64()
+    let push: Vec<P3> = Vec.filled(count, ZERO)
+    let normals: Vec<P3> = Vec.filled(count, ZERO)
+    let touches: Vec<(u64, Surface, P3)> = []
+    let found: Vec<Surface> = []
+    let pairs: Vec<(u64, u64)> = []
+    s.keep(mut out)
+    for k in 0..steps {
+        let now = k.to_f64() / RATE
+        if now + 1e-9 >= c.release { for i in c.pins { s.free[i] = true } }
+        // The air pushes square to the sheet.
+        let blows = wind.at(now)
+        let strong = blows.length()
+        let lo = s.x[0]
+        let hi = s.x[0]
+        let fast: f64 = 0.0
+        for i in 0..count {
+            lo = least(lo, s.x[i])
+            hi = greatest(hi, s.x[i])
+            fast = std.f64.max(fast, s.v[i].dot(s.v[i]))
+            let col = i % line
+            let row = i / line
+            let across = s.x[if col < c.cols { i + 1 } else { i }].sub(s.x[if col > 0 { i - 1 } else { i }])
+            let down = s.x[if row < c.rows { i + line } else { i }].sub(s.x[if row > 0 { i - line } else { i }])
+            normals[i] = down.cross(across).unit(ZERO)
+            push[i] = if wind.gusts > 0.0 && strong > 0.0 { blows.mul(1.0 + wind.gusts * (whirl.waves[0].way.dot(s.x[i]) - whirl.waves[0].way.length() * strong * now * 0.7).sin() * 0.5).plus(whirl.at(s.x[i], now), wind.gusts * strong * 0.6) } else { blows }
+        }
+        fast = fast.sqrt()
+        // What it may touch in this step.
+        let reach = thick + (fast + world.gravity.length() / RATE) / RATE + cell * 0.5
+        let near = around(world, motion, k, lo, hi, reach + thick)
+        touches.clear()
+        for i in 0..count {
+            if !s.free[i] { continue }
+            near.near(world, s.x[i], reach, mut found)
+            for t in found {
+                let gap = t.gap
+                if gap < thick {
+                    // What is too deep comes out slowly and does not get faster by it.
+                    let out = t.n.mul(std.f64.min((thick - gap) * 0.35, cell * 0.5))
+                    s.x[i] = s.x[i].add(out)
+                    gap += out.length()
+                }
+                let q = t
+                q.gap = std.f64.min(gap, thick)
+                touches.push((i, q, s.x[i].plus(t.n, -gap)))
+            }
+        }
+        s.near_itself(cell * 0.8 + fast / RATE * 0.5, line, mut pairs)
+        for part in 0..SMALL {
+            let share = (part + 1).to_f64() / SMALL.to_f64()
+            for i in 0..count {
+                if !s.free[i] { continue }
+                let v = s.v[i].plus(world.gravity, h)
+                let n = normals[i]
+                let blow = push[i].sub(v).dot(n)
+                v = v.plus(n, blow * std.f64.min(1.0, (1.5 + 0.5 * blow.abs()) / c.weight * h)).mul(1.0 - 0.25 * h)
+                s.was[i] = s.x[i]
+                s.x[i] = s.x[i].plus(v, h)
+            }
+            if !c.path.is_empty() {
+                let a = c.path[k]
+                let b = c.path[k + 1]
+                let turn = a.turn.towards(b.turn, share).map()
+                let at = a.at.plus(b.at.sub(a.at), share)
+                for i in c.pins { if !s.free[i] { s.x[i] = turn.map(flat[i]).add(at) } }
+            }
+            // There and back: one way alone would add energy.
+            s.hold(h, false)
+            s.hold(h, true)
+            for (a, b) in pairs { s.part(a, b, cell * 0.8) }
+            for (i, t, at) in touches {
+                let passed = share / RATE
+                let d = s.x[i].sub(at.plus(t.v, passed)).dot(t.n) - t.gap
+                if d >= 0.0 { continue }
+                s.x[i] = s.x[i].plus(t.n, -d)
+                let slide = s.x[i].sub(s.was[i]).plus(t.v, -h)
+                slide = slide.plus(t.n, -slide.dot(t.n))
+                let long = slide.length()
+                if long > 1e-12 { s.x[i] = s.x[i].plus(slide, -std.f64.min(1.0, (t.friction * c.friction).sqrt() * -d / long)) }
+            }
+            for i in 0..count {
+                if !s.free[i] { continue }
+                let v = s.x[i].sub(s.was[i]).mul(1.0 / h)
+                let most = cell * RATE * 2.0
+                if v.dot(v) > most * most { v = v.mul(most / v.length()) }
+                s.v[i] = v
+            }
+        }
+        if (k + 1) % KEEP == 0 || k + 1 == steps { s.keep(mut out) }
+    }
+    out
+}
+
+/// Pulls and pushes tied points to their distance.
+priv fn Cloth.hold(mut s: Cloth, h: f64, back: bool) {
+    let n = s.ties.len()
+    for k in 0..n {
+        let t = s.ties[if back { n - 1 - k } else { k }]
+        let wa: f64 = if s.free[t.a] { 1.0 } else { 0.0 }
+        let wb: f64 = if s.free[t.b] { 1.0 } else { 0.0 }
+        if wa + wb == 0.0 { continue }
+        let d = s.x[t.b].sub(s.x[t.a])
+        let long = d.length()
+        if long < 1e-12 { continue }
+        let j = (long - t.long) / (long * (wa + wb + t.soft / (h * h * 1e3)))
+        s.x[t.a] = s.x[t.a].plus(d, j * wa)
+        s.x[t.b] = s.x[t.b].plus(d, -j * wb)
+    }
+}
+
+/// Finds points that are close to each other and not neighbors in the sheet.
+priv fn Cloth.near_itself(s: Cloth, reach: f64, line: u64, mut out: Vec<(u64, u64)>) {
+    out.clear()
+    let grid = Cells.new(s.x, reach)
+    for i in 0..s.x.len() {
+        for (from, to) in grid.around(s.x[i]) {
+            for q in from..to {
+                let j = grid.list[q].to_u64()
+                if j <= i { continue }
+                let d = s.x[i].sub(grid.at[q])
+                if d.dot(d) >= reach * reach { continue }
+                let across = std.num.max(i % line, j % line) - std.num.min(i % line, j % line)
+                if across <= 2 && j / line - i / line <= 2 { continue }
+                out.push((i, j))
+            }
+        }
+    }
+}
+
+/// Keeps two points of the sheet from passing through each other.
+@inline
+priv fn Cloth.part(mut s: Cloth, a: u64, b: u64, apart: f64) {
+    let d = s.x[b].sub(s.x[a])
+    let long = d.length()
+    if long >= apart || long < 1e-12 { return }
+    let j = d.mul((apart - long) / long * 0.25)
+    // They stop, and do not jump apart.
+    if s.free[a] {
+        s.x[a] = s.x[a].sub(j)
+        s.was[a] = s.was[a].plus(j, -0.9)
+    }
+    if s.free[b] {
+        s.x[b] = s.x[b].add(j)
+        s.was[b] = s.was[b].plus(j, 0.9)
+    }
+}
+
+priv fn Cloth.keep(s: Cloth, mut out: ClothMotion) {
+    for p in s.x { for v in [p.x, p.y, p.z] { out.points.push(v.to_f32()) } }
+    out.kept += 1
+}
+
+/// Where all points are at a time, row by row. The end holds.
+pub fn ClothMotion.at(m: ClothMotion, time: f64) -> Vec<P3> {
+    let count = (m.cols + 1) * (m.rows + 1)
+    let t = mf.core.clamp(time * RATE / KEEP.to_f64(), 0.0, (m.kept - 1).to_f64())
+    let k = t.floor().to_u64()
+    let a = k * count * 3
+    let b = std.num.min(k + 1, m.kept - 1) * count * 3
+    let share = t - k.to_f64()
+    let out: Vec<P3> = Vec.with_capacity<P3>(count)
+    for i in 0..count {
+        let p = p3(m.points[a + i * 3].to_f64(), m.points[a + i * 3 + 1].to_f64(), m.points[a + i * 3 + 2].to_f64())
+        let q = p3(m.points[b + i * 3].to_f64(), m.points[b + i * 3 + 1].to_f64(), m.points[b + i * 3 + 2].to_f64())
+        out.push(p.plus(q.sub(p), share))
+    }
+    out
+}

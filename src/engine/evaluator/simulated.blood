@@ -1,0 +1,57 @@
+/// Cloth of a simulation: read from what the script asks for, and made into triangles to draw.
+namespace mf.engine
+
+/// Reads the wind of a world, and what moves in it without moving its bodies.
+fn read_soft(mut r: OpReader, seconds: f64) -> (mf.physics.Wind, Vec<mf.physics.SoftSpec>) fails { ScriptFailure } {
+    let wind = mf.physics.Wind { speeds: [], gusts: r.next(), seed: r.count() }
+    for _ in 0..r.count() { wind.speeds.push(r.place()) }
+    let out: Vec<mf.physics.SoftSpec> = []
+    let kept: u64 = 0
+    for _ in 0..r.count() {
+        let kind = r.count()
+        let s: mf.physics.SoftSpec = if kind == 0 { .Cloth(read_cloth(mut r)) } else { fail ScriptFailure { message: "physics has no such thing" } }
+        kept += s.keeps(seconds)
+        out.push(s)
+    }
+    if kept > mf.physics.MAX_KEPT { fail ScriptFailure { message: "this is ${kept / (mf.physics.MAX_KEPT / 100)}% of what the cloth of a world can remember: use fewer seconds, or less detail" } }
+    (wind, out)
+}
+
+priv fn OpReader.turned(mut r: OpReader) -> mf.physics.M3 { mf.physics.M3 { x: r.place(), y: r.place(), z: r.place() } }
+
+priv fn read_cloth(mut r: OpReader) -> mf.physics.ClothSpec {
+    let c = mf.physics.ClothSpec {
+        w: r.next(), h: r.next(), cols: r.count(), rows: r.count(), turn: r.turned(), at: r.place(), pins: [], release: r.next()
+        stiff: r.next(), weight: r.next(), friction: r.next(), gather: r.next(), seed: r.count()
+    }
+    if c.release < 0.0 { c.release = std.f64.INFINITY }
+    for _ in 0..r.count() { c.pins.push(r.count()) }
+    for _ in 0..r.count() {
+        let turn = mf.physics.turn_of(r.turned())
+        c.path.push(mf.physics.Pose { at: r.place(), turn })
+    }
+    c
+}
+
+/// Gives a store the triangles of what simulations made for a space, and lets go of others.
+fn Evaluator.make_simulated(e: Evaluator, mut store: mf.space.SpaceStore, v: mf.space.Space) needs { std.tasks.Tasks } {
+    store.made.retain { m => wants(v, m) }
+    for item in v.items {
+        let mf.space.Form.Simulated { id, part, time, look } = item.form else { continue }
+        let known = false
+        for m in store.made { if m.is(id, part, time, look) { known = true } }
+        if known { continue }
+        for s in e.simulations {
+            if s.id != id || part >= s.soft.len() { continue }
+            let mesh = match s.soft[part] {
+                .Cloth(c) => mf.space.sheet_mesh(c.cols, c.rows, c.at(time), item.face != item.body)
+            }
+            store.made.push(mf.space.MadeMesh { id, part, time, look: look.clone(), mesh, kind: .Sheet })
+        }
+    }
+}
+
+priv fn wants(v: mf.space.Space, m: mf.space.MadeMesh) -> bool {
+    for item in v.items { if item.form is .Simulated { id, part, time, look } { if m.is(id, part, time, look) { return true } } }
+    false
+}

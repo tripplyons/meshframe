@@ -1,0 +1,91 @@
+/// Triangles of what simulations make: cloth.
+namespace mf.space
+
+/// What a simulation made at a time, ready to be put in a space.
+pub struct MadeMesh {
+    pub id: u64
+    pub part: u64
+    pub time: f64
+    pub look: Vec<f32>
+    pub mesh: Mesh
+    pub kind: MadeKind
+}
+
+@derive(Copy, Eq)
+pub enum MadeKind { Sheet, Solid }
+
+pub fn MadeMesh.is(m: MadeMesh, id: u64, part: u64, time: f64, look: Vec<f32>) -> bool { m.id == id && m.part == part && m.time == time && m.look == look }
+
+fn Stage.add_made(mut s: Stage, m: MadeMesh, item: Item, face: Material, body: Material) needs { std.tasks.Tasks } fails { SpaceError } {
+    let f = finish_of(face, true)
+    if m.kind is .Sheet { f.two_sided = item.face == item.body }
+    let finishes: Vec<u64> = [s.finish(f), s.finish(finish_of(body, false))]
+    s.add(m.mesh, m.mesh.places, m.mesh.normals, item.place, finishes, item.shadow)?
+}
+
+/// A smooth sheet through a grid of points, row by row from the upper left. With `both`, its back is a part of its own.
+pub fn sheet_mesh(cols: u64, rows: u64, points: Vec<mf.physics.P3>, both: bool) -> Mesh {
+    let fine: u64 = if points.len() < 1500 { 3 } else if points.len() < 5000 { 2 } else { 1 }
+    // Between the points of each row, and then between the rows.
+    let across = cols * fine + 1
+    let wide: Vec<V3> = Vec.with_capacity<V3>(across * (rows + 1))
+    for j in 0..rows + 1 {
+        for i in 0..across {
+            let k = std.num.min(i / fine, cols - 1)
+            let at = j * (cols + 1) + k
+            wide.push(through(narrow(points[if k > 0 { at - 1 } else { at }]), narrow(points[at]), narrow(points[at + 1]), narrow(points[if k + 2 <= cols { at + 2 } else { at + 1 }]), k == 0, k + 1 == cols, (i - k * fine).to_f32() / fine.to_f32()))
+        }
+    }
+    let down = rows * fine + 1
+    let m = Mesh.new()
+    for j in 0..down {
+        let k = std.num.min(j / fine, rows - 1)
+        let share = (j - k * fine).to_f32() / fine.to_f32()
+        for i in 0..across {
+            let at = k * across + i
+            let p = through(wide[if k > 0 { at - across } else { at }], wide[at], wide[at + across], wide[if k + 2 <= rows { at + 2 * across } else { at + across }], k == 0, k + 1 == rows, share)
+            let _ = m.point(p, v3(0.0, 0.0, 1.0), i.to_f32() / (across - 1).to_f32(), j.to_f32() / (down - 1).to_f32())
+        }
+    }
+    for j in 0..down {
+        for i in 0..across {
+            let at = j * across + i
+            let u = m.places[if i + 1 < across { at + 1 } else { at }].sub(m.places[if i > 0 { at - 1 } else { at }])
+            let v = m.places[if j + 1 < down { at + across } else { at }].sub(m.places[if j > 0 { at - across } else { at }])
+            m.normals[at] = v.cross(u).unit()
+        }
+    }
+    let line = across.to_u32()
+    for side in 0..2u32 {
+        if side == 1 && !both { break }
+        let base = m.places.len().to_u32() * side
+        if side == 1 {
+            for i in 0..across * down { let _ = m.point(m.places[i], m.normals[i].mul(-1.0), m.uv[i][0], m.uv[i][1]) }
+        }
+        for j in 0..(down - 1).to_u32() {
+            for i in 0..line - 1 {
+                let a = base + j * line + i
+                if side == 0 {
+                    m.triangle(a, a + line, a + line + 1)
+                    m.triangle(a, a + line + 1, a + 1)
+                } else {
+                    m.triangle(a, a + line + 1, a + line)
+                    m.triangle(a, a + 1, a + line + 1)
+                }
+            }
+        }
+        m.close(side.to_u64())
+    }
+    m
+}
+
+/// A curve through `b` and `c`. At an end of the sheet it goes on as it came.
+priv fn through(a: V3, b: V3, c: V3, d: V3, first: bool, last: bool, k: f32) -> V3 {
+    if k <= 0.0 { return b }
+    if k >= 1.0 { return c }
+    let p = if first { b.mul(2.0).sub(c) } else { a }
+    let q = if last { c.mul(2.0).sub(b) } else { d }
+    let k2 = k * k
+    let k3 = k2 * k
+    p.mul(-0.5 * k3 + k2 - 0.5 * k).add(b.mul(1.5 * k3 - 2.5 * k2 + 1.0)).add(c.mul(-1.5 * k3 + 2.0 * k2 + 0.5 * k)).add(q.mul(0.5 * k3 - 0.5 * k2))
+}

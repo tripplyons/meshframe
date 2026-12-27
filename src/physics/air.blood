@@ -1,0 +1,122 @@
+/// What soft things and particles feel: wind that comes and goes, whirls in it, and the bodies around them.
+namespace mf.physics
+
+/// A wave that blows across the way it runs, so that air neither gathers nor thins out.
+@derive(Copy)
+priv struct Wave { way: P3, along: P3, pace: f64, start: f64 }
+
+/// Whirls about as large as `size`, with a speed of about 1.
+pub struct Whirl { waves: Vec<Wave> }
+
+pub fn Whirl.new(seed: u64, size: f64) -> Whirl {
+    let dice = Dice.new(seed)
+    let out = Whirl { waves: [] }
+    for i in 0..8u64 {
+        let way = dice.in_ball().unit()
+        let fine: f64 = if i < 4 { 1.0 } else { 2.3 }
+        let across = way.cross(dice.in_ball()).unit()
+        out.waves.push(Wave { way: way.mul(std.f64.TAU * fine * dice.between(0.7, 1.3) / size), along: across.mul(if i < 4 { 0.62 } else { 0.3 }), pace: dice.between(-2.0, 2.0) * fine, start: dice.between(0.0, std.f64.TAU) })
+    }
+    out
+}
+
+pub fn Whirl.at(w: Whirl, p: P3, time: f64) -> P3 {
+    let out = ZERO
+    for q in w.waves { out = out.plus(q.along, (q.way.dot(p) + q.pace * time + q.start).sin()) }
+    out
+}
+
+/// The wind of a world.
+pub struct Wind {
+    /// One, or one for each `WIND_RATE`th of a second.
+    pub speeds: Vec<P3>
+    /// How much it comes and goes, from 0 to 1.
+    pub gusts: f64
+    pub seed: u64
+}
+pub const WIND_RATE: f64 = 30.0
+
+pub fn Wind.none() -> Wind { Wind { speeds: [], gusts: 0.0, seed: 1 } }
+
+/// The wind without its gusts.
+fn Wind.at(w: Wind, time: f64) -> P3 {
+    if w.speeds.is_empty() { return ZERO }
+    let t = mf.core.clamp(time * WIND_RATE, 0.0, (w.speeds.len() - 1).to_f64())
+    let k = t.floor().to_u64()
+    let a = w.speeds[k]
+    a.plus(w.speeds[std.num.min(k + 1, w.speeds.len() - 1)].sub(a), t - k.to_f64())
+}
+
+/// The bodies of a world in one step, as far as something soft may touch them.
+struct Around {
+    parts: Vec<Near>
+    floor: Option<Ground>
+}
+
+struct Near {
+    body: u64
+    part: u64
+    posed: Posed
+    /// The body's middle, and how fast it moves and turns.
+    middle: P3
+    v: P3
+    w: P3
+    friction: f64
+}
+
+/// A surface close to a place: the direction out of it, how far away it is, how fast it moves there, and its friction.
+@derive(Copy)
+struct Surface { n: P3, gap: f64, v: P3, friction: f64 }
+
+/// The parts of bodies within `reach` of a box, in step `k`.
+fn around(spec: WorldSpec, m: Motion, k: u64, lo: P3, hi: P3, reach: f64) -> Around {
+    let out = Around { parts: [], floor: spec.floor }
+    let time = k.to_f64() / RATE
+    for i in 0..spec.bodies.len() {
+        if !m.there(i, time) { continue }
+        let b: view BodySpec = spec.bodies[i]
+        let x = m.kept(i, std.num.min(k, m.steps)).at
+        let far = b.solid.reach + reach
+        if x.x + far < lo.x || x.x - far > hi.x || x.y + far < lo.y || x.y - far > hi.y || x.z + far < lo.z || x.z - far > hi.z { continue }
+        let now = m.kept(i, std.num.min(k, m.steps))
+        let next = m.kept(i, std.num.min(k + 1, m.steps))
+        let turn = now.turn.unit()
+        let map = turn.map()
+        for p in 0..b.solid.parts.len() {
+            let posed = Posed.new(b.solid.parts[p])
+            posed.place(b.solid.parts[p], map, x)
+            if posed.hi.x + reach < lo.x || posed.lo.x - reach > hi.x || posed.hi.y + reach < lo.y || posed.lo.y - reach > hi.y || posed.hi.z + reach < lo.z || posed.lo.z - reach > hi.z { continue }
+            out.parts.push(Near { body: i, part: p, posed, middle: x, v: next.at.sub(x).mul(RATE), w: turn.way(next.turn.unit()).mul(RATE), friction: b.friction })
+        }
+    }
+    out
+}
+
+/// Whether a body is there: not broken yet, or a piece of what broke.
+pub fn Motion.there(m: Motion, body: u64, time: f64) -> bool {
+    if m.broke[body] <= time { return false }
+    for i in 0..m.pieces.len() { if body >= m.pieces[i].0 && body < m.pieces[i].0 + m.pieces[i].1 { return m.broke[i] <= time } }
+    true
+}
+
+/// The surfaces that a place is closer to than `reach`. Inside a body, `gap` is below 0.
+fn Around.near(a: Around, spec: WorldSpec, p: P3, reach: f64, mut out: Vec<Surface>) {
+    out.clear()
+    if a.floor is .Some(f) { if p.y - f.y < reach { out.push(Surface { n: p3(0.0, 1.0, 0.0), gap: p.y - f.y, v: ZERO, friction: f.friction }) } }
+    for q in a.parts {
+        if p.x < q.posed.lo.x - reach || p.x > q.posed.hi.x + reach || p.y < q.posed.lo.y - reach || p.y > q.posed.hi.y + reach || p.z < q.posed.lo.z - reach || p.z > q.posed.hi.z + reach { continue }
+        let part: view Hull = spec.bodies[q.body].solid.parts[q.part]
+        let (gap, n) = if part.sides.is_empty() {
+            let (s, e) = ends(q.posed)
+            let d = e.sub(s)
+            let long = d.dot(d)
+            let c = if long > 1e-18 { s.plus(d, mf.core.clamp(p.sub(s).dot(d) / long, 0.0, 1.0)) } else { s }
+            let way = p.sub(c)
+            (way.length() - part.round, way.unit())
+        } else {
+            let .Some(t) = part.towards(q.posed, p) else { continue }
+            t
+        }
+        if gap < reach { out.push(Surface { n, gap, v: q.v.add(q.w.cross(p.plus(n, -gap).sub(q.middle))), friction: q.friction }) }
+    }
+}

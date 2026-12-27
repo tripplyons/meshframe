@@ -7,6 +7,7 @@ pub struct KeptMotion {
     ops: Vec<f64>
     texts: str
     motion: mf.physics.Motion
+    soft: Vec<mf.physics.Soft>
     /// Whether the script used it since it ran last.
     used: bool
 }
@@ -17,8 +18,11 @@ fn Evaluator.forget_simulations(mut e: Evaluator) {
     for i in 0..e.simulations.len() { e.simulations[i].used = false }
 }
 
-/// What another evaluator of the same project may start with, so that it need not simulate again.
-pub fn Evaluator.known_simulations(e: Evaluator) -> Vec<KeptMotion> { e.simulations.clone() }
+/// What another evaluator of the same project may start with, so that it need not simulate again when it only makes
+/// sound: cloth takes much memory, and is left out.
+pub fn Evaluator.known_simulations(e: Evaluator) -> Vec<KeptMotion> {
+    [KeptMotion { id: s.id, ops: s.ops.clone(), texts: s.texts.clone(), motion: s.motion.clone(), soft: [], used: s.used } for s in e.simulations]
+}
 
 /// Starts with simulations that another evaluator has done.
 pub fn Evaluator.take_simulations(mut e: Evaluator, known: Vec<KeptMotion>) {
@@ -29,7 +33,7 @@ pub fn Evaluator.take_simulations(mut e: Evaluator, known: Vec<KeptMotion>) {
 }
 
 /// Reads a world as `physics.blood` in the library writes it, and simulates it.
-priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.physics.WorldSpec needs { mf.native.Machine } fails { ScriptFailure } {
+priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> (mf.physics.WorldSpec, mf.physics.Wind, Vec<mf.physics.SoftSpec>) needs { mf.native.Machine } fails { ScriptFailure } {
     let seconds = r.next()
     let out = mf.physics.WorldSpec { seconds, gravity: r.place(), floor: .None, bodies: [] }
     let has_floor = r.flag()
@@ -82,7 +86,8 @@ priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.p
         out.bodies.push(mf.physics.BodySpec { kind: if kind == 0 { .Free } else if kind == 1 { .Fixed } else { .Moving }, solid, at, turn, velocity, spin, bounce, friction, mass, hold, path, breaks })
     }
     for b in move shards { out.bodies.push(b) }
-    out
+    let (wind, soft) = read_soft(mut r, seconds)?
+    (out, wind, soft)
 }
 
 fn OpReader.place(mut r: OpReader) -> mf.physics.P3 {
@@ -109,9 +114,12 @@ fn Evaluator.simulate(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machin
         let r = OpReader { ops: ops.clone(), at: 0 }
         let world = try read_world(mut r, mut e.fonts, co)
         match move world {
-            .Ok(w) => {
+            .Ok(all) => {
+                let (w, wind, specs) = move all
                 e.simulated += 1
-                e.simulations.push(KeptMotion { id: e.simulated, ops, texts, motion: mf.physics.simulate(w), used: true })
+                let motion = mf.physics.simulate(w)
+                let soft = mf.physics.simulate_soft(w, motion, wind, specs)
+                e.simulations.push(KeptMotion { id: e.simulated, ops, texts, motion, soft, used: true })
             }
             .Err(why) => {
                 mf.native.Lua.settop(co, 0)

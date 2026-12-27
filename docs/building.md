@@ -105,7 +105,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/render/svg` | SVG files: reading and drawing |
 | `src/render/lottie` | Lottie files: reading and drawing |
 | `src/render/space` | Things with depth: shapes, letters, light, shadows, depth of field, and drawing them |
-| `src/physics` | Simulations: rigid bodies and how they break |
+| `src/physics` | Simulations: rigid bodies, how they break, and cloth |
 | `src/audio` | Audio effects, loudness and silence analysis |
 | `src/media` | Decoding, writing movies, caches, scene cuts, transcription |
 | `src/media/gltf` | 3D models: reading glTF files |

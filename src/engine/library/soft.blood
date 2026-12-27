@@ -1,0 +1,96 @@
+/// Cloth in the worlds of `physics.blood`: `w:cloth`. `made.blood`
+/// reads what it writes.
+namespace mf.engine
+
+const SOFT: str = r##"
+-- They feel the bodies of their world, and bodies do not feel them.
+local D = ...
+local K = D.K
+local S, P = K.space, K.physics
+local W, single, from_zero, moves = P.W, P.single, P.from_zero, P.moves
+local bad, set, check, number, above, vec, add = S.bad, S.set, S.check, S.number, S.above, S.vec, S.add
+local min, max, floor, ceil = math.min, math.max, math.floor, math.ceil
+
+local function whole(o, k, d, lo, hi)
+  local x = number(single(o, k), d, k)
+  if x < lo or x > hi or x % 1 ~= 0 then bad(k .. ' is a whole number from ' .. lo .. ' to ' .. hi) end
+  return x
+end
+local function options(o, kind, own)
+  if o == nil then o = {} end
+  check(o, kind, own)
+  return o
+end
+-- What only says how it looks.
+local function look_of(o)
+  local out = {}
+  for k in pairs(S.LOOK) do out[k] = o[k] end
+  out.shadow = o.shadow
+  return out
+end
+local function soft(w, list, draw)
+  if #w.soft >= 20 then bad('physics can have 20 pieces of cloth') end
+  w.soft[#w.soft + 1] = {list = list, draw = draw}
+end
+
+---------------------------------------------------------------- cloth
+
+local CLOTH = S.things'w h detail pins release stiffness weight friction gather'
+CLOTH.scale = nil
+local PINS = {
+  top = function(_, y) return y == 0 end, bottom = function(_, y) return y == 1 end, left = function(x) return x == 0 end, right = function(x) return x == 1 end,
+  corners = function(x, y) return y == 0 and (x == 0 or x == 1) end, all = function(x, y) return (x == 0 or x == 1) and (y == 0 or y == 1) end,
+}
+-- w:cloth{w = 3, h = 2, at = {0, 2, 0}, pins = 'top', color = 'accent'}
+function W.cloth(w, o)
+  o = options(o, 'cloth', CLOTH)
+  local wide, high = above(single(o, 'w'), 2, 'w'), above(single(o, 'h'), 2, 'h')
+  local detail = whole(o, 'detail', 40, 4, 100)
+  local long = max(wide, high)
+  local cols, rows = max(4, floor(detail * wide / long + 0.5)), max(4, floor(detail * high / long + 0.5))
+  local pins = o.pins
+  if pins == nil then pins = 'top' end
+  local held = {}
+  if type(pins) == 'table' then
+    -- Places on the sheet: {{0, 0}, {0.5, 0}}.
+    for _, p in ipairs(pins) do
+      if type(p) ~= 'table' or type(p[1]) ~= 'number' or type(p[2]) ~= 'number' or min(p[1], p[2]) < 0 or max(p[1], p[2]) > 1 then bad('pins are places on the sheet, from its upper left corner to {1, 1}: pins = {{0, 0}, {1, 0}}') end
+      held[floor(p[2] * rows + 0.5) * (cols + 1) + floor(p[1] * cols + 0.5)] = true
+    end
+  elseif pins then
+    local fn = type(pins) == 'function' and pins or PINS[pins] or bad("no pins '" .. tostring(pins) .. "'; use " .. S.names(PINS) .. ', false, a list of places, or a function(x, y)')
+    for j = 0, rows do for i = 0, cols do if fn(i / cols, j / rows) then held[j * (cols + 1) + i] = true end end end
+  end
+  local list = {n = 0}
+  local pose = function() return S.placed{at = o.at, turn = o.turn} end
+  local gather = from_zero(o, 'gather', 0)
+  if gather > 0.7 then bad('gather is from 0 to 0.7') end
+  local stiff = from_zero(o, 'stiffness', 0.3)
+  if stiff > 1 then bad('stiffness is from 0, like silk, to 1, like canvas') end
+  add(list, 0, wide, high, cols, rows)
+  local m = S.at(0, pose)
+  for i = 1, 12 do add(list, m[i]) end
+  add(list, o.release ~= nil and from_zero(o, 'release', 0) or -1, stiff, above(single(o, 'weight'), 1, 'weight'), from_zero(o, 'friction', w.friction), gather, w.seed * 100 + #w.soft)
+  local all = {}
+  for i in pairs(held) do all[#all + 1] = i end
+  table.sort(all)
+  add(list, #all)
+  for _, i in ipairs(all) do add(list, i) end
+  local steps = (moves(o.at) or moves(o.turn)) and ceil(w.seconds * P.RATE) + 1 or 0
+  if steps > 0 and #all == 0 then bad('cloth without pins cannot move by its at and turn') end
+  add(list, steps)
+  for i = 0, steps - 1 do
+    local m = S.at(i / P.RATE, pose)
+    for k = 1, 12 do list[list.n + k] = m[k] end
+    list.n = list.n + 12
+  end
+  local look = look_of(o)
+  soft(w, list, function(v, id, part, time)
+    local face, back = S.materials(v, look, 'cloth', 'accent', wide / high)
+    -- Its back is like its front, unless it has a side of its own.
+    if look.side == nil then back = face end
+    S.item(v, 10, {shadow = look.shadow}, face, back, false, id, part, time, 0)
+  end)
+end
+
+"##
