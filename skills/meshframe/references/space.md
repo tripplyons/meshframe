@@ -450,7 +450,7 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 
 | Option | Meaning |
 | --- | --- |
-| `samples` | The most paths for a pixel, 1 to 4096 (64). Edges, glass and noisy places get them all, even ones about an eighth. Four times as many leave half the noise. 16 is enough to try things out |
+| `samples` | The most paths for a pixel, 1 to 4096 (64). Edges, glass and noisy places get them all, even ones about an eighth, or half of that with `motionBlur`. Four times as many leave half the noise. 16 is enough to try things out |
 | `bounces` | How often light goes from one thing to the next, 0 to 32 (4). More for rooms and things that hold light; passing through glass does not count |
 | `denoise = false` | Leaves the noise in |
 
@@ -469,7 +469,7 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 - A picture is the same each time it is drawn, but for the last digit of a color. Noise changes only when something moves, and a space where nothing does is traced once.
 - With `motionBlur`, the moments of a frame share the samples. What moves fast gets few for each moment: raise both together.
 - It needs a Mac whose GPU can trace rays: all with Apple silicon can, and those from M3 on are much faster. Others tell so, and leave the space out. A 1080p frame
-  with 64 samples takes an M3 Max about a fifth of a second, and twice that with much glass.
+  with 64 samples takes an M3 Max about a tenth of a second, and twice that with much glass.
 
 ## What to know
 

@@ -210,20 +210,29 @@ in `frame` and `sheet` are. Metal takes about 340 MB for itself as soon as a ker
 however small the space is. Both give the same picture but for rounding, a few pixels on edges, and some more at narrow
 edges of glass.
 
-Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which
-are read back. `src/render/space/trace.blood` writes down what is in the space, `src/render/gpu/trace.blood` builds the
-structure that Metal finds triangles with, and `trace_shaders.blood` follows the light. Metal's own test finds the
-triangles; on edges its answers change with the way the structure was built, so what the camera sees is looked up again
-within a hair's breadth, and the first triangle in order wins.
+Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels. In a
+frame that the GPU draws they stay there, and nobody waits for them: up to three pictures are under way, each with its
+own copy of what the CPU writes, on the same queue as the frame. `src/render/space/trace.blood` writes down what is in
+the space, `src/render/gpu/trace.blood` builds the structure that Metal finds triangles with, and `trace_shaders.blood`
+follows the light. Metal's own test finds the triangles; on edges its answers change with the way the structure was
+built, so what the camera sees is looked up again within a hair's breadth, and the first triangle in order wins.
 
 Light is only followed as far as it shows:
 
 - A pixel gets an eighth of its samples first. `trace_judge` looks at how much those differ around it, and only edges,
   glass and noisy places get more.
-- With motion blur, the moments of a frame share the samples, and one denoiser cleans the sum.
+- With motion blur, the moments of a frame share the samples. From four moments on, each follows light for half of the
+  pixels only, like the black fields of a chessboard, and the next one for the others. The rest just look what is there,
+  with a much shorter kernel, and take the light from the pixels around. Mirrors, bumps, haze and glass do not take part.
+- The first samples of 8 x 8 pixels lie evenly together, which leaves less for the denoiser to do.
+- After the first samples, only pixels that want more are in the lists that the kernel runs over, those of glass apart.
 - Of all lights, each sample takes one that matters there, by weighing a few of them. Paths that carry little end early,
   and from the third surface on, the sky that is hidden is stood in for by the color of the surface.
-- The first glass splits a path into what goes through, always, and what it mirrors, now and then.
+- The first glass splits a path into what goes through, always, and what it mirrors, now and then. All samples find out
+  what is seen through it and how the lights shine on that, and every third follows light further.
+- `trace_light` is compiled for what a space has (`TRACE_HAS_...`), as code that never runs makes it slower, too. A new kind
+  of space takes a moment for that, once on each machine.
+- Triangles that let no light through come first and are marked, so that the GPU ends shadows there by itself.
 
 Without `traced`, a smooth surface is shaded once for each pixel, however many of its triangles meet there. The moments of a
 frame, whose mean is all that shows, also share their work:

@@ -24,10 +24,10 @@ struct Frame {
     Lamp lamps[8];
     float4 ground;                                    // the color of the scene behind
     float4 fog, fog_at;                               // color, density; start, height, how it falls, how far away the background is
-    uint4 picture;                                    // width, height and copies of a picture of the sky
+    uint4 picture;                                    // width, height and copies of a picture of the sky; triangles that let no light through, which come first
     float4 spin;                                      // cosine and sine of its turn, and its power
 };
-struct Part { uint first, count, top, unused; };      // samples and the first row of one run
+struct Part { uint first, count, top, side, turn; };  // samples and the first row of one run; which half of the pixels, from 1, and the moment
 struct Map { uint texture, bits; float a, b, c, d, e, f; };
 struct Material {
     float4 color;                                     // and opacity
@@ -40,6 +40,20 @@ struct Material {
 struct Corner { uint normal; packed_float2 uv, uv2; uint tangent; uint color[2]; };
 struct Picture { uint w, h, levels, bits, first; };
 struct Glow { uint triangle; float sum; };
+
+// `trace_light` is made for what a space has, as it is much faster without the rest.
+constant bool LOOKS [[function_constant(0)]];         // it only finds out what is there
+constant bool HAS_LAMPS [[function_constant(1)]];     // more than one
+constant bool HAS_PICTURE [[function_constant(2)]];   // of the sky
+constant bool HAS_FOG [[function_constant(3)]];
+constant bool HAS_LENS [[function_constant(4)]];
+constant bool HAS_MAPS [[function_constant(5)]];
+constant bool HAS_SMOKE [[function_constant(6)]];
+constant bool HAS_GLOWS [[function_constant(7)]];     // things that shine
+constant bool HAS_EXTRAS [[function_constant(8)]];
+constant bool HAS_PATTERNS [[function_constant(9)]];
+constant bool HAS_CLEAR [[function_constant(10)]];
+constant bool HAS_PASSES [[function_constant(11)]];   // things that a shadow may go through
 
 constant uint CLEAR = 1, THIN = 2, TWO_SIDED = 4, UNLIT = 8, GLOWS = 16, DRAWN = 32, SHINES = 64, HOLES = 128, SOFT = 256, BENDS = 512;
 constant uint NO_MAP = 0xffffffff;
@@ -85,10 +99,22 @@ static float2 roll(thread Dice &r) {
     return min(float2(x, y) * 0x1p-32f, 0.99999994f);
 }
 
+// The moments of a frame may take turns with the light on what is smooth: each follows it for half of the pixels, like the
+// black fields of a chessboard. The others only find out what is there, and this says so next to how many samples they want.
+constant ushort UNSEEN = 0x8000;
+// What is clear, or haze, is not smooth. It waits until it is known how many samples it wants, and gets all of them then.
+constant ushort WAITS = 0x4000, WANTED = 0x3fff;
+
 // Samples for what is seen through glass: as many red as green and blue.
 static uint through_glass(constant Frame &f) { return min(f.size.z, 3 * max((7 + f.seed.z) / f.seed.z, (f.size.z + 5) / 6)); }
 
 // ---- Small things.
+
+// What `trace_judge` compares, in few bytes: where a thing faces, and the share of samples that meet it; how bright its light
+// and the shadow on the floor look, below zero when that is not known; its color with whether it is glass, and what is shown.
+struct Hint { half4 facing; half2 seen; uint paint, shown; };
+// About how bright a light looks.
+static float seen_as(float x) { return pow(min(x, 4.0f), 0.45f); }
 
 static bool sound(float3 c) { return all((as_type<uint3>(c) & 0x7f800000u) != 0x7f800000u); }
 static float3 unit(float3 v, float3 other) { float n = dot(v, v); return n > 1e-24 ? v / sqrt(n) : other; }
@@ -215,28 +241,28 @@ static Look look(thread const World &w, const device Material &m, thread const S
     Look l;
     l.color = m.color.xyz * s.color.xyz;
     l.grain = {0, 1, 0};
-    if (m.extra && any(d != 0)) {
+    if (HAS_EXTRAS && m.extra && any(d != 0)) {
         const device Extra &x = w.extras[m.extra - 1];
         l.own = x.sheet.x > 0 ? float3(s.uv.x * x.sheet.x, (1 - s.uv.y) * x.sheet.y, 0) : turned(x, s.at) + x.at.xyz;
         l.foot = wide / x.at.w / clamp(abs(dot(s.normal, d)), 0.25f, 1.0f);
-        if (x.x.w > 0) { l.grain = grain(x, l.own, facing_of(x, s.normal), l.foot); l.color = mix(l.color, x.other.xyz, l.grain.mix); }
+        if (HAS_PATTERNS && x.x.w > 0) { l.grain = grain(x, l.own, facing_of(x, s.normal), l.foot); l.color = mix(l.color, x.other.xyz, l.grain.mix); }
     }
     l.opacity = m.color.w * s.color.w;
     l.emission = m.emission.xyz;
     l.metal = m.emission.w;
     l.rough = m.look.x;
     l.shown = 0;
-    if (m.maps[0].texture != NO_MAP) {
+    if (HAS_MAPS && m.maps[0].texture != NO_MAP) {
         float4 t = map(w, m, 0, s, wide, u);
         float3 c = light(t.xyz);
         if (!(m.flags & DRAWN)) { l.color *= c; l.opacity *= t.w; }
         else if (m.flags & GLOWS) { l.shown = c * t.w; l.color *= 1 - t.w; }
         else l.color = mix(l.color, c, t.w);
     }
-    if (m.flags & SOFT) { float2 p = s.uv * 2 - 1; float k = max(1 - dot(p, p), 0.0f); l.opacity *= k * k; }
-    l.hole = (m.flags & HOLES) && l.opacity < m.cutoff;
-    if (m.maps[1].texture != NO_MAP) { float4 t = map(w, m, 1, s, wide, u); l.rough *= t.y; l.metal *= t.z; }
-    if (m.maps[3].texture != NO_MAP) l.emission *= light(map(w, m, 3, s, wide, u).xyz);
+    if (HAS_SMOKE && (m.flags & SOFT)) { float2 p = s.uv * 2 - 1; float k = max(1 - dot(p, p), 0.0f); l.opacity *= k * k; }
+    l.hole = HAS_PASSES && (m.flags & HOLES) && l.opacity < m.cutoff;
+    if (HAS_MAPS && m.maps[1].texture != NO_MAP) { float4 t = map(w, m, 1, s, wide, u); l.rough *= t.y; l.metal *= t.z; }
+    if (HAS_MAPS && m.maps[3].texture != NO_MAP) l.emission *= light(map(w, m, 3, s, wide, u).xyz);
     if (m.flags & UNLIT) { l.shown += l.color + l.emission; l.color = 0; l.emission = 0; }
     return l;
 }
@@ -269,7 +295,7 @@ static float3 pictured(constant Frame &f, const device float4 *around, float3 d,
 static float3 sky(constant Frame &f, const device float4 *around, float3 d, bool matte = false, float chance = 0) {
     if (f.sky_side.w == 0) return 0;
     // Its sun is a light of its own for what is matte.
-    if (f.picture.z > 0) return matte ? around[part_of(on_picture(f, d))].xyz * f.spin.z : pictured(f, around, d, chance);
+    if (HAS_PICTURE) return matte ? around[part_of(on_picture(f, d))].xyz * f.spin.z : pictured(f, around, d, chance);
     return boxed(f.sky_up.xyz, f.sky_side.xyz, f.sky_down.xyz, f.boxes, f.count.x, d, 0.004);
 }
 static float3 falling(constant Frame &f, float3 d) { return fallen(f.falls, d); }
@@ -282,7 +308,7 @@ static float box_shares(constant Frame &f, float3 n, thread float *share) {
     return sum;
 }
 static float sky_chance(constant Frame &f, const device float4 *around, float3 n, float3 d) {
-    if (f.picture.z > 0) {
+    if (HAS_PICTURE) {
         float2 p = on_picture(f, d);
         uint i = part_of(p);
         float share = around[i].w - (i > 0 ? around[i - 1].w : 0);
@@ -304,7 +330,7 @@ static float sky_chance(constant Frame &f, const device float4 *around, float3 n
     return EVERYWHERE * all + (1 - EVERYWHERE) * out;
 }
 static float3 sky_place(constant Frame &f, const device float4 *around, float3 n, float2 u, float which) {
-    if (f.picture.z > 0) {
+    if (HAS_PICTURE) {
         if (which < EVERYWHERE) return round_cosine(u, n);
         float k = (which - EVERYWHERE) / (1 - EVERYWHERE);
         uint lo = 0, hi = 2047;
@@ -323,6 +349,7 @@ static float3 sky_place(constant Frame &f, const device float4 *around, float3 n
 
 // ---- Lamps, seen from a place: the direction, how far, the square of the sine of their size, and what they shine with.
 
+static uint lamps_of(constant Frame &f) { return HAS_LAMPS ? f.count.y : min(f.count.y, 1u); }
 struct Seen { float3 to, light; float far, s2; };
 static Seen lamp(constant Lamp &l, float3 p) {
     Seen s;
@@ -341,8 +368,8 @@ static Seen lamp(constant Lamp &l, float3 p) {
 }
 
 // How likely each light is taken for a place: the sky, its sun, what shines, and then the lamps.
-constant uint FIRST_LAMP = 3, LIGHTS = 11;
-struct Choice { float share[LIGHTS]; };
+constant uint FIRST_LAMP = 3, LIGHTS = HAS_LAMPS ? 11 : 4;
+struct Choice { float share[11]; };
 static Choice choose(constant Frame &f, float3 p, float3 n, bool glows) {
     Choice c;
     for (uint i = 0; i < LIGHTS; i++) c.share[i] = 0;
@@ -350,8 +377,8 @@ static Choice choose(constant Frame &f, float3 p, float3 n, bool glows) {
         c.share[0] = power(falling(f, n)) + 0.1 * power(f.sky_side.xyz);
         c.share[1] = f.sun.w * max(dot(n, f.sun_to.xyz) + f.sun_to.w, 0.0f);
     }
-    if (glows && f.count.z > 0) { float3 d = f.glow.xyz - p; c.share[2] = f.glow.w / (M_PI_F * max(dot(d, d), max(0.25f * f.more.z * f.more.z, 1e-6f))); }
-    for (uint i = 0; i < f.count.y; i++) {
+    if (HAS_GLOWS && glows) { float3 d = f.glow.xyz - p; c.share[2] = f.glow.w / (M_PI_F * max(dot(d, d), max(0.25f * f.more.z * f.more.z, 1e-6f))); }
+    for (uint i = 0; i < lamps_of(f); i++) {
         constant Lamp &l = f.lamps[i];
         float3 to = l.way.xyz;
         float k = l.color.w, wide = l.at.w;
@@ -380,7 +407,7 @@ static bool take(thread const World &w, thread const Choice &c, float3 p, float3
         t.to = sky_place(f, w.around, n, u, which.y);
         t.chance = sky_chance(f, w.around, n, t.to);
         t.matte = sky(f, w.around, t.to, true);
-        t.gloss = (f.picture.z > 0 ? sky(f, w.around, t.to, false, t.chance) : t.matte) * f.sky_up.w;
+        t.gloss = (HAS_PICTURE ? sky(f, w.around, t.to, false, t.chance) : t.matte) * f.sky_up.w;
         t.sky = true;
     } else if (k == 1) {
         float s2 = f.sun_to.w * f.sun_to.w;
@@ -390,27 +417,38 @@ static bool take(thread const World &w, thread const Choice &c, float3 p, float3
         t.gloss = 0;
         t.chance = cone_chance(s2);
         t.alone = true;
-    } else if (k == 2) {
+    } else if (HAS_GLOWS && k == 2) {
         uint lo = 0, hi = f.count.z - 1;
         while (lo < hi) { uint m = (lo + hi) / 2; if (w.glows[m].sum > which.y) hi = m; else lo = m + 1; }
         float q = sqrt(u.x);
         uint id = w.glows[lo].triangle;
         float2 b = float2(q * (1 - u.y), q * u.y);
-        Spot s = spot(w, id, b, float3(0));
+        const device Material &m = w.materials[w.marks[id] & 0x7fffffff];
+        // Most of what shines does so evenly, and then its place is all there is to know.
+        bool even = !(m.flags & (CLEAR | SOFT | HOLES | UNLIT | GLOWS)) && !(HAS_MAPS && m.maps[3].texture != NO_MAP);
+        Spot s;
+        if (even) {
+            uint3 k = uint3(w.index[id]);
+            float3 p0 = w.places[k.x], e1 = float3(w.places[k.y]) - p0, e2 = float3(w.places[k.z]) - p0;
+            s.at = p0 + e1 * b.x + e2 * b.y;
+            s.flat = unit(cross(e1, e2), float3(0, 0, 1));
+        } else s = spot(w, id, b, float3(0));
         float3 d = s.at - p;
         float far2 = dot(d, d);
         if (far2 < 1e-12) return false;
         t.far = sqrt(far2);
         t.to = d / t.far;
-        const device Material &m = w.materials[w.marks[id] & 0x7fffffff];
         float lean = -dot(s.flat, t.to);
         if (lean <= 0 && !(m.flags & TWO_SIDED)) return false;
         lean = abs(lean);
         if (lean < 1e-5) return false;
-        s.front = true;
-        Look l = look(w, m, s, 0, 0.5);
-        if (l.hole) return false;
-        t.matte = (l.emission + l.shown / f.more.y) * (m.flags & (CLEAR | SOFT) ? saturate(l.opacity) : 1);
+        if (even) t.matte = m.emission.xyz;
+        else {
+            s.front = true;
+            Look l = look(w, m, s, 0, 0.5);
+            if (l.hole) return false;
+            t.matte = (l.emission + l.shown / f.more.y) * (m.flags & (CLEAR | SOFT) ? saturate(l.opacity) : 1);
+        }
         t.gloss = t.matte;
         t.chance = m.pick * far2 / lean;
         t.far *= 0.9995;
@@ -456,6 +494,8 @@ static float to_floor(constant Frame &f, float3 o, float3 d, thread float &there
     there = saturate((1 - length(p) / f.floor.z) * 3);
     return there > 0 ? t : INFINITY;
 }
+// Which triangle this is, among all of them.
+static uint nth(constant Frame &f, uint group, uint id) { return group > 0 ? f.picture.w + id : id; }
 struct Met { bool none; uint id; float2 b; float far; };
 static bool meets_any(thread const World &w, float3 o, float3 d, float limit) {
     intersector<triangle_data> any;
@@ -478,13 +518,13 @@ static Met meet(thread const World &w, float3 o, float3 d, bool exact) {
     first.force_opacity(forced_opacity::opaque);
     auto hit = first.intersect(ray(o, d, 0, INFINITY), w.things);
     if (hit.type == intersection_type::none) return {true, 0, float2(0), INFINITY};
-    Met best = {false, hit.primitive_id, hit.triangle_barycentric_coord, hit.distance};
+    Met best = {false, nth(w.f, hit.geometry_id, hit.primitive_id), hit.triangle_barycentric_coord, hit.distance};
     if (!exact) return best;
     float slack = 4e-6 * (length(o) + best.far);
     intersection_query<triangle_data> near;
     near.reset(ray(o, d, max(best.far - slack, 0.0f), best.far + slack), w.things, each_triangle());
     while (near.next()) {
-        uint id = near.get_candidate_primitive_id();
+        uint id = nth(w.f, near.get_candidate_geometry_id(), near.get_candidate_primitive_id());
         if (id < best.id) best = {false, id, near.get_candidate_triangle_barycentric_coord(), near.get_candidate_triangle_distance()};
     }
     return best;
@@ -495,12 +535,16 @@ static float3 through(thread const World &w, float3 o, float3 d, float far, bool
     passed = false;
     float there;
     if (to_sky && to_floor(w.f, o, d, there) < INFINITY) return 0;
-    if (w.f.count.w == 0) return meets_any(w, o, d, far) ? 0.0 : 1.0;
+    if (!HAS_PASSES) return meets_any(w, o, d, far) ? 0.0 : 1.0;
     float3 left = 1, dark = 0;                        // dark: what light loses on its way inside glass, from where it goes in to where it comes out
     intersection_query<triangle_data> all;
-    all.reset(ray(o, d, 0, far), w.things, each_triangle());
+    intersection_params how;
+    how.assume_geometry_type(geometry_type::triangle);
+    how.accept_any_intersection(true);
+    all.reset(ray(o, d, 0, far), w.things, how);
     while (all.next()) {
-        uint id = all.get_candidate_primitive_id(), mark = w.marks[id];
+        // Only what may let light through comes here. Solid things end this by themselves.
+        uint id = nth(w.f, all.get_candidate_geometry_id(), all.get_candidate_primitive_id()), mark = w.marks[id];
         if (!(mark >> 31)) { passed = true; continue; }
         const device Material &m = w.materials[mark & 0x7fffffff];
         if (!(m.flags & (CLEAR | HOLES))) { all.abort(); return 0; }
@@ -509,12 +553,13 @@ static float3 through(thread const World &w, float3 o, float3 d, float far, bool
         if (l.hole) continue;
         if (!(m.flags & CLEAR)) { all.abort(); return 0; }
         float k = saturate(l.opacity);
-        bool bends = (m.flags & BENDS) && !(m.flags & THIN);
+        bool bends = HAS_EXTRAS && (m.flags & BENDS) && !(m.flags & THIN);
         left *= (bends ? float3(1) : mix(float3(1), l.color, m.flags & BENDS ? 1 : k)) * ((1 - k) * (1 - bare(abs(dot(s.normal, d)), m.look.z)));
         if (bends) dark += -log(max(l.color, 1e-4)) * (w.extras[m.extra - 1].more.x * all.get_candidate_triangle_distance() * (s.front ? -1 : 1));
         passed = true;
         if (top(left) < 1e-3) { all.abort(); return 0; }
     }
+    if (all.get_committed_intersection_type() != intersection_type::none) return 0;
     return left * exp(-max(dark, 0.0f));
 }
 
@@ -573,21 +618,54 @@ struct Sums {
     device float *depth;
 };
 
+// Which pixels still want samples: those of glass from the start of the list, and the others from its end.
+struct Counts { uint found[4]; uint groups[2][4]; };
+struct Counting { atomic_uint found[4]; uint groups[2][4]; };
+kernel void trace_gather(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], constant Part &part [[buffer(1)]], device Counting &counts [[buffer(2)]],
+    device uint *list [[buffer(3)]], const device ushort *wanted [[buffer(4)]], const device half4 *facing [[buffer(5)]]) {
+    uint at = (g.y + part.top) * f.size.x + g.x, last = f.size.x * f.size.y - 1;
+    bool more = (wanted[at] & WANTED) > part.first || (part.first == f.seed.w && (wanted[at] & WAITS)), glass = facing[at].w > 0;
+    uint a = more && glass, b = more && !glass, all_a = simd_sum(a), all_b = simd_sum(b);
+    uint own_a = simd_prefix_exclusive_sum(a), own_b = simd_prefix_exclusive_sum(b), from_a = 0, from_b = 0;
+    if (simd_is_first()) {
+        if (all_a) from_a = atomic_fetch_add_explicit(&counts.found[0], all_a, memory_order_relaxed);
+        if (all_b) from_b = atomic_fetch_add_explicit(&counts.found[1], all_b, memory_order_relaxed);
+    }
+    from_a = simd_broadcast_first(from_a); from_b = simd_broadcast_first(from_b);
+    if (a) list[from_a + own_a] = at;
+    if (b) list[last - (from_b + own_b)] = at;
+}
+// Clears the counts, or says how many groups they need.
+kernel void trace_count(constant Part &part [[buffer(1)]], device Counts &counts [[buffer(2)]]) {
+    if (part.first != 0xffffffff) { counts.found[0] = 0; counts.found[1] = 0; return; }
+    for (uint i = 0; i < 2; i++) { counts.groups[i][0] = (counts.found[i] + 63) / 64; counts.groups[i][1] = 1; counts.groups[i][2] = 1; }
+}
+
 kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_acceleration_structure things [[buffer(0)]], constant Frame &f [[buffer(1)]],
     const device packed_float3 *places [[buffer(2)]], const device packed_uint3 *index [[buffer(3)]], const device Corner *corners [[buffer(4)]],
     const device uint *marks [[buffer(5)]], const device Material *materials [[buffer(6)]], const device Picture *pictures [[buffer(7)]],
     const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]], const device Glow *glows [[buffer(10)]],
     device float4 *sum_lit [[buffer(11)]], device float4 *sum_dark [[buffer(12)]], device half4 *mean_shown [[buffer(13)]], device half4 *mean_paint [[buffer(14)]],
     device half4 *mean_facing [[buffer(15)]], device float *sum_depth [[buffer(16)]], constant Part &part [[buffer(17)]],
-    const device Extra *extras [[buffer(18)]], const device float4 *around [[buffer(19)]], const device ushort *wanted [[buffer(20)]]) {
+    const device Extra *extras [[buffer(18)]], const device float4 *around [[buffer(19)]], device ushort *wanted [[buffer(20)]],
+    const device uint *list [[buffer(21)]], const device Counts &counts [[buffer(22)]], device Hint *hints [[buffer(23)]]) {
     World w = {things, f, places, index, corners, marks, materials, pictures, own, screens, glows, extras, around};
     uint2 pixel = uint2(g.x, g.y + part.top);
+    if (part.side > 2) {
+        uint k = part.side - 3, last = f.size.x * f.size.y - 1;
+        if (g.x >= counts.found[k]) return;
+        uint i = list[k == 0 ? g.x : last - g.x];
+        pixel = uint2(i % f.size.x, i / f.size.x);
+    } else if (part.side > 0) pixel.x = 2 * g.x + ((pixel.y + part.side + part.turn) & 1);
+    if (pixel.x >= f.size.x) return;
     uint at = pixel.y * f.size.x + pixel.x;
-    bool begins = part.first == 0;
     // Only the pixels that need it get more than the first few.
-    uint most = wanted[at], count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
+    uint most = wanted[at] & WANTED, before = part.first, count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
+    if (part.side > 2 && part.first == f.seed.w && (wanted[at] & WAITS)) { before = 0; count = min(part.first + part.count, most); }
+    bool begins = before == 0;
     if (count == 0) return;
     float clears = 0;
+    bool unseen = false, waits_on = false;
     float4 lit = begins ? float4(0) : sum_lit[at], dark = begins ? float4(0) : sum_dark[at];
     float4 shown = 0, paint = 0;
     float3 facing = 0;
@@ -600,11 +678,20 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     fade = f.floor_color.w > 0 ? fade * fade * (3 - 2 * fade) : 1;
 
     for (uint n = 0; n < count; n++) {
-        Dice dice = {f.seed.y + part.first + n, seed, 0};
+        Dice dice = {f.seed.y + before + n, seed, 0};
         float2 j = roll(dice), lens = roll(dice);
+        if (part.first < f.seed.w && f.seed.w < f.size.z) {
+            // The first samples of 8 x 8 pixels lie evenly together (after Ahmed and Wonka), as the pixels around say more
+            // than each one does.
+            uint2 q = part.side > 0 ? g : pixel, t = q & 7;
+            uint m = 0;
+            for (uint i = 0; i < 3; i++) m |= (t.x >> i & 1) << (2 * i) | (t.y >> i & 1) << (2 * i + 1);
+            dice.index = (part.turn * f.seed.w + before + n) * 64 + m;
+            dice.seed = mixed(q.x / 8 + mixed(q.y / 8 + mixed(f.seed.x + 77)));
+        }
         float2 q = (float2(pixel) + j - float2(f.right.w, f.up.w)) / f.back.w;
         float3 d = f.right.xyz * q.x - f.up.xyz * q.y - f.back.xyz, o = f.eye.xyz;
-        if (f.eye.w > 0) {
+        if (HAS_LENS && f.eye.w > 0) {
             float a = 2 * M_PI_F * lens.x, r = f.eye.w * sqrt(lens.y);
             float3 move = f.right.xyz * (r * cos(a)) + f.up.xyz * (r * sin(a));
             d = d * f.more.x - move;
@@ -646,7 +733,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             float far = hit.far;
 
             if (!straight && !lost) {
-                for (uint i = 0; i < f.count.y; i++) {
+                for (uint i = 0; i < lamps_of(f); i++) {
                     constant Lamp &l = f.lamps[i];
                     if (counted && l.more.z == 0) continue;
                     Seen s = lamp(l, o);
@@ -663,7 +750,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 Choice c = choose(f, p, up, false);
                 float all = 0, got = 0;
                 // One place more makes shadows much cleaner, and costs little.
-                for (uint i = 0; i < (straight && f.seed.z < 4 ? 2 : 1); i++) {
+                for (uint i = 0; i < (LOOKS ? 0 : straight && f.seed.z < 4 ? 2 : 1); i++) {
                     Taken t;
                     float2 u = roll(dice), which = roll(dice);
                     if (!take(w, c, p, up, u, which, t) || t.to.y <= 0) continue;
@@ -674,10 +761,10 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 }
                 if (straight) {
                     // It may lie over something further down.
-                    floor_k = there * fade * min((1 - haze_of(f, p)) / clearer, 1.0f); floor_got = got; floor_all = all;
+                    floor_k = there * fade * min((1 - (HAS_FOG ? haze_of(f, p) : 0)) / clearer, 1.0f); floor_got = got; floor_all = all;
                 } else {
                     float usual = power(falling(f, up)) + f.sun.w * max(f.sun_to.y, 0.0f);
-                    for (uint i = 0; i < f.count.y; i++) { Seen s = lamp(f.lamps[i], p); usual += power(s.light) * s.s2 * max(s.to.y, 0.0f); }
+                    for (uint i = 0; i < lamps_of(f); i++) { Seen s = lamp(f.lamps[i], p); usual += power(s.light) * s.s2 * max(s.to.y, 0.0f); }
                     if (!lost) {
                         float3 c = left * sky(f, around, d, soft_sky, counted ? chance : 0) * shine * mix(1.0f, min(got / max(usual * M_PI_F, 1e-6f), 4.0f), there);
                         sum += c * min(1.0f, (later_on ? later : bright) / max(power(c), 1e-6f));
@@ -690,7 +777,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     // What is bent far away shows the sky around, and all else the scene behind, which has the tint of the glass.
                     float side = 1 - smoothstep(0.25f, 0.7f, dot(d, first)), away = 0;
                     if (side > 0) { sum += left * sky(f, around, d) * f.sky_up.w * side; left *= 1 - side; }
-                    if (f.fog_at.w > 0) {
+                    if (HAS_FOG && f.fog_at.w > 0) {
                         float far = f.fog_at.w;
                         if (f.floor.w != 0 && d.y < 0 && o.y > f.floor.x) far = min(far, (f.floor.x - f.eye.y) / d.y);
                         away = max(1 - (1 - haze_of(f, f.eye.xyz + d * max(far, 0.0f))) / clearer, 0.0f);
@@ -720,19 +807,26 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             if (straight && !s.front && !(m.flags & (TWO_SIDED | CLEAR))) { o = off(s.at, -out); continue; }
             Look l = look(w, m, s, wide, straight ? min(pick.x, 0.75f) * 0.99f : pick.x, d);
             if (l.hole) { o = off(s.at, -out); continue; }
-            bool haze = m.flags & SOFT;
+            bool haze = HAS_SMOKE && (m.flags & SOFT);
             if (straight && floor_k > 0) {
-                float a = saturate(floor_k * f.floor.y * (1 - floor_got / max(floor_all, 1e-6f)));
+                float a = floor_all > 0 ? saturate(floor_k * f.floor.y * (1 - floor_got / floor_all)) : 0;
                 left *= 1 - a;
                 floor_k = 1e-9;
             }
             if (!met) { met = true; hits += 1; deep += dot(start - s.at, f.back.xyz); }
-            bool clear = m.flags & CLEAR, thin = m.flags & THIN;
+            bool clear = HAS_CLEAR && (m.flags & CLEAR), thin = m.flags & THIN;
             if (clear && straight && !told) clears += 1;
+            if (part.side > 0 && part.side < 3 && straight && (clear || haze)) {
+                waits_on = true;
+                if (!told) { told = true; paint.xyz += 1; facing += s.front ? s.normal : -s.normal; }
+                break;
+            }
+            // From here on, the short kernel knows that this is solid.
+            if (LOOKS) { clear = false; haze = false; }
             float opacity = clear || haze ? saturate(l.opacity) : 1;
 
             // Haze lies over what the viewer sees, as much as that covers.
-            if (straight && f.fog.w > 0) {
+            if (HAS_FOG && straight && f.fog.w > 0) {
                 bool bends = m.flags & BENDS;
                 float kept = min((1 - haze_of(f, s.at)) / clearer, 1.0f), k = (1 - kept) * (bends ? 1 : opacity);
                 shown.xyz += left * f.fog.xyz * k;
@@ -777,17 +871,17 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
 
             // The surface, turned to the viewer.
             float3 v = -d, normal = s.front ? s.normal : -s.normal, smooth = normal;
-            if (m.maps[2].texture != NO_MAP) {
+            if (HAS_MAPS && m.maps[2].texture != NO_MAP) {
                 float3 t = map(w, m, 2, s, wide, pick.x).xyz * 2 - 1;
                 float3 across = s.tangent.xyz, up = cross(normal, across) * s.tangent.w;
                 if (!s.front) across = -across;
                 normal = unit(across * (t.x * m.look.w) + up * (t.y * m.look.w) + normal * max(t.z, 0.05f), normal);
             }
             float lacquer = m.look.y, stretch = 0;
-            if (m.extra) {
+            if (HAS_EXTRAS && m.extra) {
                 const device Extra &x = extras[m.extra - 1];
                 l.rough *= l.grain.rough;
-                normal = bumped(x, l.own, normal, facing_of(x, smooth), s.tangent.xyz, l.foot, l.grain);
+                if (HAS_PATTERNS) normal = bumped(x, l.own, normal, facing_of(x, smooth), s.tangent.xyz, l.foot, l.grain);
                 stretch = x.line.w;
                 if (x.more.z > 0) {
                     // Water makes what it soaks darker, and is smooth on top.
@@ -805,7 +899,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             Bumps b;
             b.a = rough * rough;
             frame_of(normal, b.x, b.y);
-            if (stretch > 0) {
+            if (HAS_EXTRAS && stretch > 0) {
                 const device Extra &x = extras[m.extra - 1];
                 float3 along = x.turn.w > 0 ? x.line.xyz * l.own.z - x.turn.xyz * l.own.x : x.line.xyz, flat = along - normal * dot(normal, along);
                 if (dot(flat, flat) >= 1e-4 * dot(along, along)) { b.x = unit(flat, b.x); b.y = cross(normal, b.x); }
@@ -820,8 +914,8 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 float c = saturate(dot(v, h)), back = bare(c, ior);
                 if (thin) back = 2 * back / (1 + back);
                 float3 sent = back;
-                if (m.extra && extras[m.extra - 1].sheet.z > 0) { sent = min(filmed(extras[m.extra - 1], sent, c), 1.0f); back = max(back, power(sent)); }
-                bool bends = m.flags & BENDS;
+                if (HAS_EXTRAS && m.extra && extras[m.extra - 1].sheet.z > 0) { sent = min(filmed(extras[m.extra - 1], sent, c), 1.0f); back = max(back, power(sent)); }
+                bool bends = HAS_EXTRAS && (m.flags & BENDS);
                 float p = back;
                 if (straight && !split && back < 0.9) {
                     // What is behind has no noise when all samples go on. Few are enough for the little that comes back.
@@ -886,7 +980,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                                 if (band < -8) {
                                     // They take turns, and each counts for as much as there are few of it, so that white stays white.
                                     // What is seen through glass gets all samples.
-                                    uint shift = seed % 3, i = (part.first + n + shift) % 3, all = max(through_glass(f), f.seed.w), have = (all + 2 - (i + 3 - shift) % 3) / 3;
+                                    uint shift = seed % 3, i = (before + n + shift) % 3, all = max(through_glass(f), f.seed.w), have = (all + 2 - (i + 3 - shift) % 3) / 3;
                                     band = float(i) + min((which.x - p) / (1 - p), 0.999999f) - 1.5;
                                     left *= float3(i == 0, i == 1, i == 2) * (straight && all >= 3 ? float(all) / float(have) : 3.0);
                                 }
@@ -917,7 +1011,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 b.f0 = mix(float3(0.04), l.color, l.metal);
                 float hair = 0;
                 float3 hairs = 0;
-                if (m.extra) {
+                if (HAS_EXTRAS && m.extra) {
                     const device Extra &x = extras[m.extra - 1];
                     if (x.sheet.z > 0) b.f0 = filmed(x, b.f0, nv);
                     hair = x.sheen.w * haired(nv);
@@ -932,18 +1026,22 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 float pc = coat > 0 ? (straight ? clamp(coat, 0.2f, 0.7f) : coat) : 0;
                 float ks = power(kept), kd = power(matte), ps = kd <= 0 ? 1 : clamp(ks / (ks + kd), 0.1f, 0.95f);
                 bool mirror = b.a.y < MIRROR;
+                // Only where the pixels around can tell what light there is.
+                if (part.side == 2 && b.a.x >= 0.04 && b.a.y >= 0.04 && lacquer == 0 && !(HAS_MAPS && m.maps[3].texture != NO_MAP) && dot(normal, smooth) > 0.9999) unseen = true;
                 if (!told) {
                     float3 c = (straight ? 1 : left) * min(matte + kept, 1.0);
                     // In a mirror, what it shows says more than it does.
                     if (!mirror || kd > 0.01) { told = true; paint.xyz += c; facing += normal; }
                 }
+                if (unseen) break;
+                if (LOOKS) { waits_on = true; break; }
                 // Light that comes this far is soft and faint. What the lights give here is enough of it, and where the sky is
                 // hidden, something of about the same color is taken to be lit by it.
                 bool last = bounce >= 2 && f.size.w <= SHORT && b.a.y > 0.02;
                 if (!mirror || kd > 0) {
                     choice = choose(f, s.at, normal, true);
                     Best best = {};
-                    uint tries = straight ? 4 : 1;
+                    uint tries = straight && !(HAS_CLEAR && split) ? 4 : 1;
                     for (uint i = 0; i < tries; i++) {
                         Taken t;
                         float2 place = roll(dice), one = roll(dice);
@@ -969,6 +1067,12 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     }
                 }
                 if (last) break;
+                if (HAS_CLEAR && straight && split) {
+                    // Few of the many samples that glass gets go on from what is seen through it, and neighbors do so together.
+                    uint all = max(through_glass(f), f.seed.w);
+                    if ((before + n) % 3 != 0) break;
+                    left *= float(all) / float((all + 2) / 3);
+                }
                 straight = false; lost = false; soft_sky = false;
                 bounce++;
                 if (which.x < pc) {
@@ -1018,89 +1122,109 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
         }
         }
         if (met && !told) { paint.xyz += 1; facing -= d; }
-        if (!sound(sum)) sum = 0;
+        if (!sound(sum) || unseen) sum = 0;
         float s = power(sum);
         lit += float4(sum, s * s);
         if (met) { paint.w += passes; dark.w += passes * passes; }
     }
+    if (part.first == 0) wanted[at] = waits_on ? WAITS : unseen ? UNSEEN : 0;
     sum_lit[at] = lit;
     sum_dark[at] = dark;
-    float share = 1 / float(part.first + count), old = begins ? 0 : float(part.first) * share;
+    float share = 1 / float(before + count), old = float(before) * share;
     shown.w = hits;
     mean_shown[at] = half4((begins ? float4(0) : float4(mean_shown[at]) * old) + shown * share);
     mean_paint[at] = half4((begins ? float4(0) : float4(mean_paint[at]) * old) + paint * share);
     mean_facing[at] = half4((begins ? float4(0) : float4(mean_facing[at]) * old) + float4(facing, clears) * share);
     sum_depth[at] = (begins ? 0 : sum_depth[at]) + deep;
+    if (part.first < f.seed.w) {
+        half4 all_shown = mean_shown[at], turned = mean_facing[at];
+        float met = float(all_shown.w) * float(before + count);
+        hints[at] = {half4(half3(normalize(float3(turned.xyz) + float3(0, 0, 1e-6))), all_shown.w),
+            half2(unseen || waits_on || met <= 0 ? -1 : seen_as(power(lit.xyz) / met * f.more.y), dark.x > 0 ? (dark.z > 0 ? f.floor.y * (1 - dark.y / dark.z) : -1) : -2),
+            pack_float_to_unorm4x8(float4(float3(mean_paint[at].xyz), turned.w > 0 ? 1 : 0)), pack_float_to_unorm4x8(float4(float3(all_shown.xyz), 0))};
+    }
 }
 
 // ---- Taking out what noise is left, and what the frame gets.
 
 // Light without the color of things, and how far off it may be; then the dark of the floor and what passes, with theirs.
 struct Clean { half4 light, other; };
+// What tells surfaces apart: where they face, and the share of samples that meet one; their color, and whether there is floor.
+struct Guide { half4 facing; float depth; uint color; };
 struct Step { uint size; };
 // How far apart two pixels may be, in what each may be off by, to be taken for the same.
-constant float ALIKE = 4, ALIKE_DARK = 5;
+// With the many moments of a frame, the noise of each may be larger, and so may this.
+static float likeness(constant Frame &f) { return f.seed.z < 4 ? 5 : 8; }
 
 // Whether two pixels show the same surface.
 static bool alike(half4 facing, half4 other) { return dot(normalize(float3(facing.xyz) + float3(0, 0, 1e-6)), normalize(float3(other.xyz) + float3(0, 0, 1e-6))) > 0.9; }
-// About how bright a light looks.
-static float seen_as(float x) { return pow(min(x, 4.0f), 0.45f); }
-
 // Noise that a pixel may have before it is taken out, which leaves about a tenth.
 constant float ROUGHLY = 0.08;
 
 // How many samples each pixel needs, after the first few. Smooth places need no more, as what is around them helps. Edges
 // need some, and what is seen through glass gets all.
-kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], const device float4 *dark [[buffer(2)]],
-    const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], const device half4 *facing [[buffer(5)]], device ushort *wanted [[buffer(6)]]) {
+kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Hint *hints [[buffer(1)]], device ushort *wanted [[buffer(2)]]) {
     int w = f.size.x, h = f.size.y, at = int(g.y) * w + int(g.x);
-    float first = f.seed.w, moments = f.seed.z, hits = shown[at].w;
-    bool all = facing[at].w > 0, edge = false;
+    float first = f.seed.w, moments = f.seed.z;
+    Hint own = hints[at];
+    half4 color = unpack_unorm4x8_to_half(own.paint), shown = unpack_unorm4x8_to_half(own.shown);
+    bool there = own.facing.w > 0, all = color.w > 0, edge = false;
     float2 sum = 0, square = 0, n = 0;
-    float3 color = float3(paint[at].xyz), own = float3(shown[at].xyz);
     for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
         int2 q = int2(g) + int2(x, y);
         if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
-        int i = q.y * w + q.x;
-        float there = shown[i].w;
-        bool near = abs(x) <= 1 && abs(y) <= 1, same = hits > 0 && there > 0 && alike(facing[at], facing[i]);
-        if (near) {
-            all = all || facing[i].w > 0;
-            edge = edge || abs(there - hits) > 0.01 || (hits > 0 && (!same || top(abs(float3(paint[i].xyz) - color)) > 0.1 || top(abs(float3(shown[i].xyz) - own)) > 0.1));
+        Hint o = hints[q.y * w + q.x];
+        bool same = there && o.facing.w > 0 && dot(own.facing.xyz, o.facing.xyz) > 0.9h;
+        if (abs(x) <= 1 && abs(y) <= 1) {
+            half4 its = unpack_unorm4x8_to_half(o.paint), says = unpack_unorm4x8_to_half(o.shown);
+            all = all || its.w > 0;
+            half3 a = abs(its.xyz - color.xyz), b = abs(says.xyz - shown.xyz);
+            edge = edge || abs(o.facing.w - own.facing.w) > 0.01h || (there && (!same || max(max(a.x, max(a.y, a.z)), max(b.x, max(b.y, b.z))) > 0.1h));
         }
-        if (same) { float v = seen_as(power(lit[i].xyz) / (there * first) * f.more.y); sum.x += v; square.x += v * v; n.x += 1; }
-        if (dark[at].x > 0 && dark[i].x > 0 && dark[i].z > 0) { float v = f.floor.y * (1 - dark[i].y / dark[i].z); sum.y += v; square.y += v * v; n.y += 1; }
+        if (same && o.seen.x >= 0) { float v = o.seen.x; sum.x += v; square.x += v * v; n.x += 1; }
+        if (own.seen.y > -2 && o.seen.y >= 0) { float v = o.seen.y; sum.y += v; square.y += v * v; n.y += 1; }
     }
     float2 off = sqrt(max(square / max(n, 1.0f) - (sum / max(n, 1.0f)) * (sum / max(n, 1.0f)), 0.0f));
     float noise = max(off.x, off.y) / ROUGHLY, need = noise * noise * first / moments;
     if (edge) need = max(need, 16 / moments);
     if (all) need = through_glass(f);
-    wanted[at] = ushort(clamp(ceil(need), first, float(f.size.z)));
+    wanted[at] = (wanted[at] & ~WANTED) | ushort(clamp(ceil(need), first, float(f.size.z)));
 }
 
-// After this, `dark` and `depth` are means as well.
+// After this, `dark` has means as well.
 kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], device float4 *dark [[buffer(2)]],
     const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device Clean *to [[buffer(5)]], const device half4 *facing [[buffer(6)]],
-    device float *depth [[buffer(7)]], const device ushort *wanted [[buffer(8)]]) {
+    const device float *depth [[buffer(7)]], const device ushort *wanted [[buffer(8)]], device Guide *guide [[buffer(9)]]) {
     int w = f.size.x, h = f.size.y;
     uint at = g.y * f.size.x + g.x;
-    float n = wanted[at], hits = float(shown[at].w) * n;
+    float n = wanted[at] & WANTED, hits = float(shown[at].w) * n, seen = hits - (wanted[at] & UNSEEN ? 1 : 0);
     Clean c = {half4(0), half4(0)};
     if (hits > 0.5) {
-        float3 mean = lit[at].xyz / hits, color = max(float3(paint[at].xyz) * n / hits, 0.02);
-        float p = power(mean), off = hits < 2 ? 0 : min(sqrt(max(lit[at].w / hits - p * p, 0.0f) / hits) / power(color), 1e3f);
-        if (hits < 8) {
+        float3 color = max(float3(paint[at].xyz) * n / hits, 0.02), mean = 0;
+        float off = 0;
+        if (seen > 0.5) {
+            mean = lit[at].xyz / seen;
+            float p = power(mean);
+            off = seen < 2 ? 0 : min(sqrt(max(lit[at].w / seen - p * p, 0.0f) / seen) / power(color), 1e3f);
+        }
+        if (seen < 8) {
             // A few samples may agree by chance, and then the pixels around know better.
-            float sum = 0, square = 0, all = 0;
+            float sum = 0, square = 0, all = 0, close = 0;
+            float3 around = 0;
             for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
                 int2 q = int2(g) + int2(x, y);
                 if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
                 int i = q.y * w + q.x;
                 float there = shown[i].w;
                 if (!(there > 0) || !alike(facing[at], facing[i])) continue;
-                float v = power(lit[i].xyz) / (there * float(wanted[i])) / power(max(float3(paint[i].xyz) / there, 0.02));
+                float met = there * float(wanted[i] & WANTED) - (wanted[i] & UNSEEN ? 1 : 0);
+                if (met < 0.5) continue;
+                float3 other = max(float3(paint[i].xyz) / there, 0.02);
+                float v = power(lit[i].xyz) / met / power(other);
                 sum += v; square += v * v; all += 1;
+                if (seen < 0.5 && abs(x) + abs(y) <= 2) { float k = abs(x) + abs(y) == 1 ? 4 : 1; around += lit[i].xyz / met / other * k; close += k; }
             }
+            if (seen < 0.5 && close > 0) mean = around / close * color;
             off = max(off, all < 4 ? power(mean / color) : min(sqrt(max(square / all - (sum / all) * (sum / all), 0.0f)), 1e3f));
         }
         c.light = half4(float4(min(mean / color, 6e4), off));
@@ -1110,72 +1234,94 @@ kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f 
     if (dark[at].x > 0 && dark[at].z > 0) {
         float k = saturate(1 - dark[at].y / dark[at].z);
         c.other.xy = half2(k, sqrt(max(k * (1 - k), 0.25 / n) / n));
+    } else if (dark[at].x > 0) {
+        // The pixels around know what shadow there is.
+        float2 sum = 0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            int2 q = int2(g) + int2(x, y);
+            if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
+            float4 o = dark[q.y * w + q.x];
+            if (o.x > 0 && o.z > 0) sum += float2(saturate(1 - o.y / o.z), 1);
+        }
+        if (sum.y > 0) { float k = sum.x / sum.y; c.other.xy = half2(k, sqrt(max(k * (1 - k), 0.25f))); }
     }
     dark[at].x /= n;
-    depth[at] /= max(hits, 1e-6f);
+    float share = shown[at].w;
+    guide[at] = {half4(half3(normalize(float3(facing[at].xyz) + float3(0, 0, 1e-6))), half(share)), depth[at] / max(hits, 1e-6f),
+        pack_float_to_unorm4x8(float4(share > 0 ? float3(paint[at].xyz) / share : float3(0), dark[at].x > 0 ? 1 : 0))};
     to[at] = c;
 }
 
 kernel void trace_spread(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Clean *from [[buffer(1)]], device Clean *to [[buffer(2)]],
-    const device float4 *dark [[buffer(3)]], const device half4 *shown [[buffer(4)]], const device half4 *paint [[buffer(5)]], const device half4 *facing [[buffer(6)]],
-    const device float *depth [[buffer(7)]], constant Step &by [[buffer(8)]]) {
+    const device Guide *guide [[buffer(3)]], constant Step &by [[buffer(8)]]) {
     int w = f.size.x, h = f.size.y, at = int(g.y) * w + int(g.x);
     Clean c = from[at];
-    float hits = shown[at].w, ground = dark[at].x;
-    if (hits <= 0 && ground <= 0) { to[at] = c; return; }
+    Guide own = guide[at];
+    half4 color = unpack_unorm4x8_to_half(own.color);
+    bool there = own.facing.w > 0, ground = color.w > 0;
+    if (!there && !ground) { to[at] = c; return; }
     // How far off it may be, from the pixels around as well.
     float3 off3 = 0;
     float all = 0, mine = 0, mines = 0;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         int2 q = int2(g) + int2(x, y);
         if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
-        Clean o = from[q.y * w + q.x];
+        int i = q.y * w + q.x;
+        Clean o = from[i];
         float k = (x == 0 ? 2 : 1) * (y == 0 ? 2 : 1);
         float3 e = float3(o.light.w, o.other.y, o.other.w);
         off3 += e * e * k;
         all += k;
         // How bright it is itself, which one bright sample must not decide.
-        int i = q.y * w + q.x;
-        if (hits > 0 && shown[i].w > 0 && alike(facing[at], facing[i])) { mine += power(float3(o.light.xyz)) * k; mines += k; }
+        half4 facing = guide[i].facing;
+        if (there && facing.w > 0 && dot(facing.xyz, own.facing.xyz) > 0.9h) { mine += power(float3(o.light.xyz)) * k; mines += k; }
     }
     off3 = sqrt(off3 / all);
-    float3 normal = normalize(float3(facing[at].xyz) + float3(0, 0, 1e-6)), color = float3(paint[at].xyz) / max(hits, 1e-6f);
-    float z = depth[at], p = mines > 0 ? mine / mines : power(float3(c.light.xyz));
+    float z = own.depth, p = mines > 0 ? mine / mines : power(float3(c.light.xyz));
     // How depth changes from one pixel to the next.
     float2 slope = 1e9;
-    for (int k = -1; k <= 1; k += 2) {
+    if (there) for (int k = -1; k <= 1; k += 2) {
         int2 a = int2(g) + int2(k, 0), b = int2(g) + int2(0, k);
-        if (a.x >= 0 && a.x < w) { int i = a.y * w + a.x; if (shown[i].w > 0) { float e = depth[i] - z; if (abs(e) < abs(slope.x)) slope.x = e * k; } }
-        if (b.y >= 0 && b.y < h) { int i = b.y * w + b.x; if (shown[i].w > 0) { float e = depth[i] - z; if (abs(e) < abs(slope.y)) slope.y = e * k; } }
+        if (a.x >= 0 && a.x < w) { Guide o = guide[a.y * w + a.x]; if (o.facing.w > 0) { float e = o.depth - z; if (abs(e) < abs(slope.x)) slope.x = e * k; } }
+        if (b.y >= 0 && b.y < h) { Guide o = guide[b.y * w + b.x]; if (o.facing.w > 0) { float e = o.depth - z; if (abs(e) < abs(slope.y)) slope.y = e * k; } }
     }
     slope = select(slope, float2(0), abs(slope) > 1e8);
+    // The corners of the 5 x 5 pixels count so little that they are left out after the first time.
     const float weights[3] = {0.375, 0.25, 0.0625};
+    int reach = by.size > 1 ? 2 : 4;
+    // Most things let nothing through, and most pixels show a thing or the floor.
+    bool passes = there && (c.other.z > 0 || off3.z > 0);
+    float3 near = 1 / (likeness(f) * off3 + 1e-4);
+    float seen = near.x, below = near.y, through = near.z;
     float4 light = 0, other = 0;
     float kl = 0, kd = 0, kp = 0;
     for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
         int2 e = int2(x, y) * int(by.size), q = int2(g) + e;
-        if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
+        if (abs(x) + abs(y) > reach || q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
         int i = q.y * w + q.x;
         Clean o = from[i];
+        Guide n = guide[i];
+        half4 its = unpack_unorm4x8_to_half(n.color);
         float k = weights[abs(x)] * weights[abs(y)];
         bool same = x == 0 && y == 0;
-        float there = shown[i].w;
-        if (hits > 0 && there > 0) {
-            float s = k;
+        if (there && n.facing.w > 0) {
+            float apart = 0, s = k;
             if (!same) {
-                float turn = saturate(dot(normal, normalize(float3(facing[i].xyz) + float3(0, 0, 1e-6))));
-                float far = depth[i] - z - dot(slope, float2(e));
-                float3 paler = float3(paint[i].xyz) / there - color;
-                s *= pow(turn, 96.0f) * exp(-abs(far) / (0.5 * dot(abs(slope), abs(float2(e))) + 0.002 * max(z, 1e-3f)) - dot(paler, paler) * 60) * min(there / max(hits, 1e-3f), 1.0f);
+                float far = n.depth - z - dot(slope, float2(e));
+                half3 paler = its.xyz - color.xyz;
+                apart = 96 * (1 - saturate(float(dot(own.facing.xyz, n.facing.xyz)))) + abs(far) / (0.5 * dot(abs(slope), abs(float2(e))) + 0.002 * max(z, 1e-3f)) + float(dot(paler, paler)) * 60;
+                s *= min(float(n.facing.w / own.facing.w), 1.0f);
             }
-            float a = s * exp(-abs(power(float3(o.light.xyz)) - p) / (ALIKE * off3.x + 1e-4));
-            float b = s * (same ? 1 : exp(-abs(float(o.other.z) - float(c.other.z)) / (ALIKE * off3.z + 1e-4)));
-            light.xyz += float3(o.light.xyz) * a; light.w += float(o.light.w) * float(o.light.w) * a * a; kl += a;
-            other.z += float(o.other.z) * b; other.w += float(o.other.w) * float(o.other.w) * b * b; kp += b;
+            float a = s * exp(-apart - abs(power(float3(o.light.xyz)) - p) * seen);
+            light += float4(float3(o.light.xyz) * a, float(o.light.w) * float(o.light.w) * a * a); kl += a;
+            if (passes) {
+                float b = s * exp(-apart - (same ? 0 : abs(float(o.other.z) - float(c.other.z)) * through));
+                other.zw += float2(float(o.other.z) * b, float(o.other.w) * float(o.other.w) * b * b); kp += b;
+            }
         }
-        if (ground > 0 && dark[i].x > 0) {
-            float a = k * (same ? 1 : exp(-abs(float(o.other.x) - float(c.other.x)) / (ALIKE_DARK * off3.y + 1e-4)));
-            other.x += float(o.other.x) * a; other.y += float(o.other.y) * float(o.other.y) * a * a; kd += a;
+        if (ground && its.w > 0) {
+            float a = k * (same ? 1 : exp(-abs(float(o.other.x) - float(c.other.x)) * below));
+            other.xy += float2(float(o.other.x) * a, float(o.other.y) * float(o.other.y) * a * a); kd += a;
         }
     }
     if (kl > 0) c.light = half4(half3(light.xyz / kl), half(sqrt(light.w) / kl));
