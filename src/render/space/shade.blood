@@ -23,6 +23,10 @@ struct Scene {
     fog: Option<Fog> = .None
     /// The height of the floor.
     floor_y: Option<f32> = .None
+    /// The color of what is behind the space, as far as it is known.
+    ground: V3
+    solids: Solids
+    behind: Behind
 }
 
 /// How dark the floor is: once around the things on it, and once as far as it goes, with fewer places.
@@ -41,7 +45,12 @@ fn Reached.none() -> Reached { Reached { at: v3(0.0, 0.0, 0.0), normal: v3(0.0, 
 
 /// A color as the frame will have it, in linear light and not multiplied by alpha, and alpha.
 @derive(Copy)
-struct Shaded { color: V3, alpha: f32 }
+struct Shaded {
+    color: V3
+    alpha: f32
+    /// Glass that bends light shows what is behind it by itself.
+    instead: bool = false
+}
 
 fn Scene.texture(s: Scene, models: Vec<KeptModel>, r: MapRef) -> view Texture {
     if r.model is .Some(m) { models[m].model.textures[r.use.texture] } else { s.screens[r.use.texture] }
@@ -143,7 +152,7 @@ fn tone(c: V3) -> V3 {
 /// `known` is what a pixel close by found out about the light.
 fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached) -> Shaded {
     let c = if f.look > 0 { s.looked(models, f, p, size, mut known) } else { s.plain(models, f, p, size, mut known) }
-    if s.fog is .Some(g) {
+    if s.fog is .Some(g) && !c.instead {
         let k = g.between(s.eye, p.at)
         // A shadow is no thing of its own, and fades.
         if f.floor { c.alpha *= 1.0 - k } else { c.color = c.color.mix(g.color, k) }
@@ -241,6 +250,10 @@ priv fn Scene.surface(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size
     let deep = v3(0.0, 0.0, 0.0)
     if look {
         let l = s.stage.looks[f.look - 1]
+        if l.bends() {
+            let r = (l.ior - 1.0) / (l.ior + 1.0)
+            f0 = v3(r * r, r * r, r * r)
+        }
         if l.film > 0.0 { f0 = l.filmed(f0, nv) }
         deep = matte.mul(l.subsurface)
         matte = matte.sub(deep)
@@ -326,6 +339,11 @@ priv fn Scene.surface(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size
             soft_light = soft_light.add(more.0.times(v3(1.0 - kept.x, 1.0 - kept.y, 1.0 - kept.z))).mul(hair).add(more.1)
         }
     }
+    if look {
+        let l = s.stage.looks[f.look - 1]
+        // As for a rough surface, less is lost than comes straight back.
+        if l.bends() { return s.glass(models, l, color, f.opacity, rough, p.at, n, flat, size, soft_light.add(emission), gloss, clampf(brightness(kept), 0.0, 1.0)) }
+    }
     if coat > 0.0 {
         let k = fresnel(v3(0.04, 0.04, 0.04), std.f32.max(flat.dot(v), 0.0)).x * coat
         let m = flat.mul(2.0 * flat.dot(v)).sub(v)
@@ -342,7 +360,7 @@ priv fn Scene.surface(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size
 }
 
 /// The floor shows how much light is missing.
-priv fn Scene.shade_floor(s: Scene, at: V3) -> Shaded {
+fn Scene.shade_floor(s: Scene, at: V3) -> Shaded {
     let .Some(f) = s.floor else { return Shaded { color: v3(0.0, 0.0, 0.0), alpha: 0.0 } }
     let x = (at.x - s.ball.at.x) / s.ball.r
     let z = (at.z - s.ball.at.z) / s.ball.r

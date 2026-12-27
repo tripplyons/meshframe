@@ -99,7 +99,7 @@ spaces show at that time, `space=2` chooses one.
 ## Materials
 
 `material` is where to start: `matte`, `plastic`, `gloss` (lacquer), `metal`, `chrome`, `gold`, `glass`,
-`wood`, `marble`, `stone`, `concrete`, `brushed`, `leather`, `fabric`, `ceramic`
+`crystal` and `frosted` ([glass that bends](#glass)), `wood`, `marble`, `stone`, `concrete`, `brushed`, `leather`, `fabric`, `ceramic`
 ([patterns](#patterns)), `velvet`, `wax`, `skin`, and `pearl` ([more](#skin-cloth-and-films)). These change it:
 
 | Option | Meaning |
@@ -108,7 +108,7 @@ spaces show at that time, `space=2` chooses one.
 | `metal`, `roughness` | 0 to 1. Roughness near 0 is a mirror, 0.4 (the default) satin, 1 chalk |
 | `coat` | 0 to 1, a clear lacquer on top |
 | `emission` | Light of its own: a number, a color, or `{color = 'accent', strength = 2}`. It does not light other things; add a light for that |
-| `opacity` | Below 1 it is clear, and still reflects. |
+| `opacity` | Below 1 it is clear, and still reflects. What is behind it stays where it is; for real glass see [Glass](#glass) |
 | `texture` | An imported picture or video, cut to the shape of the face. A video plays |
 | `screen` | A drawing on the face; see below |
 | `side` | The material of the edges, for a box, cylinder, cone, or text: `side = 'accent2'` or `side = {material = 'gold'}` |
@@ -148,6 +148,23 @@ v:sphere{material = 'gloss', pattern = {'noise', scale = 2, colors = {'#ffcf40',
 | `along` | Where grain and lines run: `'x'`, `'y'`, `'z'`, or `'round'` the upright axis. `'y'` for wood, otherwise `'x'` |
 
 What is finer than a pixel fades, so nothing flickers when it moves away.
+
+### Glass
+
+`ior` makes a thing bend what is behind it: 1.33 is water, 1.5 glass, 2.4 diamond. `material = 'crystal'` is glass with 1.5, and `'frosted'` a rough one.
+
+```lua
+v:sphere{material = 'crystal'}                                               -- a lens, which turns things around
+v:box{material = 'crystal', color = '#7fd4c1', tint = 0.8, bevel = 0.04}  -- the thicker, the more color
+v:plane{w = 2, h = 1.2, radius = 0.1, material = 'frosted', roughness = 0.3}
+```
+
+- `color` is what light takes on inside (none unless given), and `tint` (1) how fast. `roughness` blurs what is behind,
+  `opacity` (0) makes it milky, and `dispersion` (0 to 1) parts the colors at the edges, as a prism does.
+- It needs something to bend: put things, letters, or stripes behind it, in the same space. The scene behind the space shows through
+  straight, without being bent.
+- A `v:plane` is a sheet, which blurs and does not bend. Use a box or a sphere for that.
+- Glass does not show in other glass, and throws no shadow by itself.
 
 ### Skin, cloth, and films
 
@@ -424,9 +441,10 @@ discs. Put things far apart in `z`, or little changes. It makes a frame take two
   mix rough and shiny parts, and give edges a `bevel`, which is what catches light.
 - Plain materials keep the theme's colors under `soft` and `studio`. Full white and very light colors lose their shape, so
   take them slightly darker.
-- Metal and glass reflect the light around, not the things beside them. Glass shows what is behind it without bending it.
+- Metal and glass reflect the light around, not the things beside them.
 - An SVG keeps fills, strokes, and gradients. Clip paths and masks in it are not applied.
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
   roughly 20 to 60 ms, times the samples of `motionBlur`.
-- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice. Fog, films, wax, and velvet cost little.
+- Where they cover much of the frame, patterns take up to about three times as long, a picture as the light twice, and glass with `ior` about six
+  times, more when it is rough, and over twenty times with `dispersion`. Fog, films, wax, and velvet cost little.

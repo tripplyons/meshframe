@@ -1,0 +1,544 @@
+/// Glass that bends what is behind it. The way of the light inside a thing is followed through its own triangles, with all
+/// turns that it takes in there. Where it comes out, the picture of everything but the glass says what it meets.
+namespace mf.space
+
+/// A box around triangles, `count` of them from `first` in the list, or with two more boxes in it: the next one, and the
+/// one at `first` when `count` is 0. With nothing in it, both are 0.
+@derive(Copy)
+priv struct Node { lo: V3, hi: V3, first: u32, count: u32 }
+
+/// The triangles of all things that bend light, in boxes to find them fast, and then those of all that is not clear. Solid i
+/// starts at `roots[i]`.
+/// `sides` has a corner of each triangle in the list and the ways to its two others.
+struct Solids { nodes: Vec<Node>, list: Vec<u32>, roots: Vec<u32>, sides: Vec<(V3, V3, V3)> }
+
+/// What there is without the glass: colors in linear light as the frame has them, multiplied by alpha, with smaller copies
+/// that start at `copies`, and how near solid things are.
+struct Behind {
+    on: bool
+    w: i64
+    h: i64
+    px: Vec<f32>
+    copies: [u64; 14]
+    levels: u64
+    /// Where the same begins for how near things are, times how much of a pixel they cover, and that share.
+    depths: u64
+    near: Vec<f32>
+    view: View
+    /// Around all solid things in it.
+    lo: V3
+    hi: V3
+    /// How strongly a lens blurs, for each unit of nearness away from its focus, which is at `lens_at`.
+    lens: f32
+    lens_at: f32
+}
+
+fn Solids.none() -> Solids { Solids { nodes: [], list: [], roots: [], sides: [] } }
+fn Behind.none(view: View) -> Behind { Behind { on: false, w: 0, h: 0, px: [], copies: [0; 14], levels: 0, depths: 0, near: [], view, lo: v3(0.0, 0.0, 0.0), hi: v3(0.0, 0.0, 0.0), lens: 0.0, lens_at: 0.0 } }
+
+priv const LEAF: u64 = 4
+
+/// What is still to be put in boxes. `node` is the one that points to this part, when it is the second of two.
+@derive(Copy)
+priv struct Part { first: u64, end: u64, node: Option<u64> }
+
+/// Triangles less than `fine` high are left out: they show nothing, and where a line meets them cannot be told.
+fn Solids.new(s: Stage, fine: f32) -> Solids {
+    let out = Solids.none()
+    let mids: Vec<V3> = []
+    for t in 0..s.index.len() / 3 { mids.push(s.corner(t, 0).add(s.corner(t, 1)).add(s.corner(t, 2)).mul(1.0 / 3.0)) }
+    for solid in s.solids {
+        let all: Vec<u32> = []
+        for t in solid.first..solid.first + solid.count { if s.height(t) > fine { all.push(t.to_u32()) } }
+        out.add(s, mids, all)
+    }
+    // The last one is all that can be seen through them.
+    let rest: Vec<u32> = []
+    for b in s.batches { if !s.finishes[b.finish].clear { for t in b.first..b.first + b.count { if s.height(t) > fine { rest.push(t.to_u32()) } } } }
+    out.add(s, mids, rest)
+    for t in out.list {
+        let a = s.corner(t.to_u64(), 0)
+        out.sides.push((a, s.corner(t.to_u64(), 1).sub(a), s.corner(t.to_u64(), 2).sub(a)))
+    }
+    out
+}
+
+/// How far the longest side of a triangle is from the corner across.
+priv fn Stage.height(s: Stage, t: u64) -> f32 {
+    let e = s.corner(t, 1).sub(s.corner(t, 0))
+    let f = s.corner(t, 2).sub(s.corner(t, 0))
+    let g = f.sub(e)
+    e.cross(f).length() / std.f32.max(std.f32.max(e.length(), std.f32.max(f.length(), g.length())), 1e-20)
+}
+
+/// Puts triangles in boxes, half and half until few are left. `mids` has the middle of each.
+priv fn Solids.add(mut out: Solids, s: Stage, mids: Vec<V3>, triangles: Vec<u32>) {
+    out.roots.push(out.nodes.len().to_u32())
+    let base = out.list.len()
+    for t in triangles { out.list.push(t) }
+    let work: Vec<Part> = [Part { first: base, end: out.list.len(), node: .None }]
+    while work.try_pop() is .Some(p) {
+        if p.node is .Some(n) { out.nodes[n].first = out.nodes.len().to_u32() }
+        let all = Box3.none()
+        let mid = Box3.none()
+        for i in p.first..p.end {
+            let t = out.list[i].to_u64()
+            for k in 0..3u64 { all = all.with(s.corner(t, k)) }
+            mid = mid.with(mids[t])
+        }
+        let size = mid.size()
+        if p.end - p.first <= LEAF || !(size.top() > 0.0) {
+            out.nodes.push(Node { lo: all.lo, hi: all.hi, first: if p.end > p.first { p.first.to_u32() } else { 0 }, count: (p.end - p.first).to_u32() })
+            continue
+        }
+        let axis = if size.x >= size.y && size.x >= size.z { v3(1.0, 0.0, 0.0) } else if size.y >= size.z { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+        let cut = mid.middle().dot(axis)
+        let at = p.first
+        for i in p.first..p.end {
+            let t = out.list[i]
+            if mids[t.to_u64()].dot(axis) >= cut { continue }
+            out.list[i] = out.list[at]
+            out.list[at] = t
+            at += 1
+        }
+        let least = (p.end - p.first) / 4
+        if at - p.first < least || p.end - at < least {
+            // Too uneven, so half of them go to each side.
+            let part = out.list[p.first..p.end].to_vec()
+            part.sort_by { a, b =>
+                let x = mids[a.to_u64()].dot(axis)
+                let y = mids[b.to_u64()].dot(axis)
+                if x < y { .Less } else if x > y { .Greater } else { a.cmp(b) }
+            }
+            for i in 0..part.len() { out.list[p.first + i] = part[i] }
+            at = p.first + part.len() / 2
+        }
+        out.nodes.push(Node { lo: all.lo, hi: all.hi, first: 0, count: 0 })
+        // The first half is taken next, so that its box follows this one.
+        work.push(Part { first: at, end: p.end, node: .Some(out.nodes.len() - 1) })
+        work.push(Part { first: p.first, end: at, node: .None })
+    }
+}
+
+@inline
+priv fn Stage.corner(s: Stage, t: u64, k: u64) -> V3 { s.corners[s.index[t * 3 + k].to_u64()].at }
+
+/// Where a line meets a thing: how far away, the way its triangle faces, and the normal there, which is smooth.
+@derive(Copy)
+priv struct Hit { far: f32, face: V3, normal: V3, triangle: u64, u: f32, v: f32 }
+
+@inline(always)
+priv fn off_zero(a: f32) -> f32 { if a.abs() < 1e-12 { 1e-12 } else { a } }
+
+/// The first triangle of a solid on a line from `at`, from `least` to `most` units away.
+priv fn Scene.meet(s: Scene, solid: u64, at: V3, d: V3, least: f32, most: f32) -> Option<Hit> {
+    // The fourth is the part of the line that counts.
+    let from_at = std.simd.f32x4.from_array([at.x, at.y, at.z, 0.0])
+    let by = std.simd.f32x4.from_array([1.0 / off_zero(d.x), 1.0 / off_zero(d.y), 1.0 / off_zero(d.z), 1.0])
+    let nodes: [Node] = s.solids.nodes
+    let stack: [u32; 64] = [0; 64]
+    let left: u64 = 1
+    stack[0] = s.solids.roots[solid]
+    let far = most
+    let found: Option<u64> = .None
+    let u: f32 = 0.0
+    let v: f32 = 0.0
+    while left > 0 {
+        left -= 1
+        let i = stack[left]
+        let n = nodes[i.to_u64()]
+        let one = (std.simd.f32x4.from_array([n.lo.x, n.lo.y, n.lo.z, least]) - from_at) * by
+        let two = (std.simd.f32x4.from_array([n.hi.x, n.hi.y, n.hi.z, far]) - from_at) * by
+        let from = std.simd.f32x4.reduce_max(std.simd.f32x4.min(one, two))
+        let to = std.simd.f32x4.reduce_min(std.simd.f32x4.max(one, two))
+        if from > to * 1.00001 + 1e-6 { continue }
+        if n.count == 0 {
+            if n.first > 0 && left + 2 <= 64 {
+                stack[left] = n.first
+                stack[left + 1] = i + 1
+                left += 2
+            }
+            continue
+        }
+        for k in n.first.to_u64()..(n.first + n.count).to_u64() {
+            // After Moeller and Trumbore.
+            let (a, e, f) = s.solids.sides[k]
+            let p = d.cross(f)
+            let det = e.dot(p)
+            if det.abs() < 1e-14 { continue }
+            let q = at.sub(a)
+            let x = q.dot(p) / det
+            // With a little room, so that nothing slips through between two triangles.
+            if x < -1e-4 || x > 1.0001 { continue }
+            let r = q.cross(e)
+            let y = d.dot(r) / det
+            if y < -1e-4 || x + y > 1.0001 { continue }
+            let z = f.dot(r) / det
+            if z <= least || z >= far { continue }
+            far = z
+            found = .Some(k)
+            u = x
+            v = y
+        }
+    }
+    let .Some(k) = found else { return .None }
+    let t = s.solids.list[k].to_u64()
+    let face = s.solids.sides[k].1.cross(s.solids.sides[k].2).unit()
+    let one = s.stage.corners[s.stage.index[t * 3].to_u64()].normal
+    let two = s.stage.corners[s.stage.index[t * 3 + 1].to_u64()].normal
+    let three = s.stage.corners[s.stage.index[t * 3 + 2].to_u64()].normal
+    .Some(Hit { far, face, normal: one.mul(1.0 - u - v).add(two.mul(u)).add(three.mul(v)).unit(face), triangle: t, u, v })
+}
+
+/// The way of light past a surface with normal `n` on its side, or None when all of it is sent back.
+@inline
+priv fn bent(d: V3, n: V3, k: f32) -> Option<V3> {
+    let c = 0.0 - d.dot(n)
+    let q = 1.0 - k * k * (1.0 - c * c)
+    if q <= 0.0 { return .None }
+    .Some(d.mul(k).add(n.mul(k * c - q.sqrt())).unit(d))
+}
+
+/// Where light that comes from the eye leaves a thing for good: the place, the way it goes on, and how far it went inside.
+priv fn Scene.follow(s: Scene, solid: u64, at: V3, n: V3, d: V3, ior: f32) -> (V3, V3, f32) {
+    let step = s.ball.r * 2e-5
+    let p = at
+    let way = bent(d, n, 1.0 / ior) ?? d
+    let long: f32 = 0.0
+    let inside = true
+    for turn in 0..8u64 {
+        let .Some(h) = s.meet(solid, p, way, step, 1e9) else {
+            // A sheet has no other side, and light goes on as it came.
+            if turn == 0 { return (at, d, 0.0) }
+            break
+        }
+        p = p.add(way.mul(h.far))
+        let out = h.face.dot(way) > 0.0
+        if inside { long += h.far }
+        // Where things of glass overlap, there is nothing between them.
+        if out != inside { continue }
+        let m = if h.normal.dot(way) > 0.0 == out { h.normal } else { h.face }
+        if inside {
+            if bent(way, m.mul(-1.0), ior) is .Some(next) {
+                way = next
+                inside = false
+            } else {
+                way = way.sub(m.mul(2.0 * way.dot(m))).unit()
+                let past = way.dot(h.face)
+                if past > 0.0 { way = way.sub(h.face.mul(past * 1.01)).unit() }
+            }
+        } else {
+            way = bent(way, m, 1.0 / ior) ?? way
+            inside = true
+        }
+    }
+    (p, way, long)
+}
+
+/// A copy of the picture between its pixels.
+@overflow(wrap)
+priv fn Behind.level(b: Behind, base: u64, level: u64, x: f32, y: f32) -> simd<f32, 4> {
+    let w = std.num.max(b.w >> level.to_i64(), 1)
+    let h = std.num.max(b.h >> level.to_i64(), 1)
+    let k = 1.0 / (1i64 << level.to_i64()).to_f32()
+    let fx = clampf(x * k - 0.5, 0.0, (w - 1).to_f32())
+    let fy = clampf(y * k - 0.5, 0.0, (h - 1).to_f32())
+    let ix = fx.to_i64()
+    let iy = fy.to_i64()
+    let jx = std.num.min(ix + 1, w - 1)
+    let jy = std.num.min(iy + 1, h - 1)
+    let kx = std.simd.f32x4.splat(fx - ix.to_f32())
+    let ky = std.simd.f32x4.splat(fy - iy.to_f32())
+    let at = base + b.copies[level]
+    let a = std.simd.f32x4.load_slice(b.px, at + ((iy * w + ix) * 4).to_u64())
+    let c = std.simd.f32x4.load_slice(b.px, at + ((iy * w + jx) * 4).to_u64())
+    let d = std.simd.f32x4.load_slice(b.px, at + ((jy * w + ix) * 4).to_u64())
+    let e = std.simd.f32x4.load_slice(b.px, at + ((jy * w + jx) * 4).to_u64())
+    let up = a + (c - a) * kx
+    let low = d + (e - d) * kx
+    up + (low - up) * ky
+}
+
+/// The picture around a place on it, blurred over `r` pixels, or with `base` at `depths` how near things are there.
+priv fn Behind.read(b: Behind, base: u64, x: f32, y: f32, r: f32) -> [f32; 4] {
+    if r < 0.75 { return std.simd.f32x4.to_array(b.level(base, 0, x, y)) }
+    // Nine places on a disc, each read from a copy whose pixels fill the gaps between them.
+    let level = clampf((r * 0.7).log2(), 0.0, (b.levels - 1).to_f32())
+    let low = level.to_u64()
+    let k = level - low.to_f32()
+    let sum = std.simd.f32x4.splat(0.0)
+    for i in 0..9u64 {
+        let q = (i.to_f32() / 9.0).sqrt() * r * 1.1
+        let a = i.to_f32() * 2.3999632
+        let px = x + q * a.cos()
+        let py = y + q * a.sin()
+        let one = b.level(base, low, px, py)
+        sum = sum + if low + 1 < b.levels { one + (b.level(base, low + 1, px, py) - one) * std.simd.f32x4.splat(k) } else { one }
+    }
+    std.simd.f32x4.to_array(sum * std.simd.f32x4.splat(1.0 / 9.0))
+}
+
+/// How near the solid thing at a place on the picture is, or 0.
+@inline
+priv fn Behind.near_at(b: Behind, p: Place) -> f32 {
+    let x = p.x.floor().to_i64()
+    let y = p.y.floor().to_i64()
+    if x < 0 || y < 0 || x >= b.w || y >= b.h { return 0.0 }
+    b.near[(y * b.w + x).to_u64()]
+}
+
+/// What light that leaves glass at `at` comes from, multiplied by alpha: a thing, a shadow on the floor, or nothing. It
+/// spreads by `spread` units with each unit, and `glass` is how near the glass is.
+priv fn Scene.meets(s: Scene, models: Vec<KeptModel>, at: V3, d: V3, spread: f32, glass: f32) -> [f32; 4] {
+    let b: view Behind = s.behind
+    // Light that spreads wide meets something also when its middle just misses it, so it takes what is around that place.
+    let wide = spread > 0.01
+    let hit: Option<Hit> = if wide { .None } else { s.meet(s.solids.roots.len() - 1, at, d, s.ball.r * 2e-5, 1e9) }
+    let t: f32 = 0.0
+    if hit is .Some(h) { t = h.far } else if wide {
+        let mid = b.lo.add(b.hi).mul(0.5).sub(at).dot(d)
+        if !(mid < 1e8) { return [0.0; 4] }
+        t = std.f32.max(mid, 0.05 * b.hi.sub(b.lo).length())
+        // How far away things are there says how much they are blurred.
+        for _ in 0..2u64 {
+            let q = b.view.place(at.add(d.mul(t)))
+            if q.near <= 0.0 { return [0.0; 4] }
+            let m = b.read(b.depths, q.x.to_f32(), q.y.to_f32(), std.f32.min(spread * t * b.view.k.to_f32() * q.near, b.h.to_f32() * 0.2) + 2.0)
+            if m[1] <= 0.0 { break }
+            let found = std.f32.max((m[1] / m[0] - 1.0 / glass) / std.f32.max(0.0 - d.dot(b.view.back), 0.2), 0.0)
+            // Where only little of it is near, that says less and less.
+            t += (found - t) * clampf(m[1] * 12.0, 0.0, 1.0)
+        }
+    } else {
+        // The floor shows its shadows, which are known at every place.
+        let .Some(y) = s.floor_y else { return [0.0; 4] }
+        if !(d.y < 0.0) || y >= at.y { return [0.0; 4] }
+        let c = s.shade_floor(at.add(d.mul((y - at.y) / d.y)))
+        return [c.color.x * c.alpha, c.color.y * c.alpha, c.color.z * c.alpha, c.alpha]
+    }
+    let q = b.view.place(at.add(d.mul(t)))
+    let there = q.near > 0.0 && q.x >= 0.0 && q.y >= 0.0 && q.x <= b.w.to_f64() && q.y <= b.h.to_f64()
+    if hit is .Some(h) {
+        // The picture does not have what is outside of it, behind something else, or turned away.
+        let near = b.near_at(q)
+        if !there || near <= 0.0 || (q.depth - 1.0 / near).abs() > b.hi.sub(b.lo).length() * 0.01 + q.depth * 0.004 {
+            let c = s.plainly(models, h, at.add(d.mul(t)), d)
+            return [c.x, c.y, c.z, 1.0]
+        }
+    } else if !there { return [0.0; 4] }
+    let r = spread * t * b.view.k.to_f32() * q.near
+    if b.lens > 0.0 {
+        // The lens blurs what is behind the glass more than the glass.
+        let far = b.lens * (q.near - b.lens_at)
+        let own = b.lens * (glass - b.lens_at)
+        r += std.f32.max(far * far - own * own, 0.0).sqrt()
+    }
+    b.read(0, q.x.to_f32(), q.y.to_f32(), std.f32.min(r, b.h.to_f32() * 0.2))
+}
+
+/// What a place that is not in the picture looks like, about.
+priv fn Scene.plainly(s: Scene, models: Vec<KeptModel>, h: Hit, at: V3, d: V3) -> V3 {
+    let low: u64 = 0
+    let high = s.stage.batches.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if s.stage.batches[mid].first <= h.triangle { low = mid } else { high = mid }
+    }
+    let f = s.stage.finishes[s.stage.batches[low].finish]
+    let color = f.color
+    if f.look > 0 { if !(s.stage.looks[f.look - 1].pattern is .None) { color = color.mix(s.stage.looks[f.look - 1].other, 0.35) } }
+    let shown = v3(0.0, 0.0, 0.0)
+    if f.color_map is .Some(m) {
+        let a = s.stage.corners[s.stage.index[h.triangle * 3].to_u64()]
+        let b = s.stage.corners[s.stage.index[h.triangle * 3 + 1].to_u64()]
+        let c = s.stage.corners[s.stage.index[h.triangle * 3 + 2].to_u64()]
+        let spot = Spot { at, normal: h.normal, tangent: [0.0; 4], color: [1.0; 4], uv: [0.0; 2], foot: Footprint { ux: 0.004, vx: 0.0, uy: 0.0, vy: 0.004 }, uv2: [0.0; 2], foot2: Footprint { ux: 0.004, vx: 0.0, uy: 0.0, vy: 0.004 }, back: false }
+        for i in 0..2u64 {
+            spot.uv[i] = a.uv[i] * (1.0 - h.u - h.v) + b.uv[i] * h.u + c.uv[i] * h.v
+            spot.uv2[i] = a.uv2[i] * (1.0 - h.u - h.v) + b.uv2[i] * h.u + c.uv2[i] * h.v
+        }
+        let t = s.read(models, m, spot)
+        let on = v3(s.curves.light(t[0]), s.curves.light(t[1]), s.curves.light(t[2]))
+        if !f.drawn { color = color.times(on) } else if f.glows {
+            shown = on.mul(t[3])
+            color = color.mul(1.0 - t[3])
+        } else { color = color.mix(on, t[3]) }
+    }
+    let n = if h.normal.dot(d) > 0.0 { h.normal.mul(-1.0) } else { h.normal }
+    let light = s.sky.falling(n)
+    for i in 0..s.lights.len() + 1 {
+        if i == s.lights.len() && !s.sky_kept { break }
+        let r = s.arrives(i, at)
+        light = light.add(r.0.mul(std.f32.max(n.dot(r.1), 0.0)))
+    }
+    let c = tone(color.times(light).add(f.emission).mul(s.exposure)).add(shown)
+    if s.fog is .Some(g) { c = c.mix(g.color, g.between(s.eye, at)) }
+    c
+}
+
+/// Where in a pixel the ways through glass begin. More than two are taken only where the first ones see different things.
+priv const WAYS: [(f32, f32); 8] = [(-0.125, -0.375), (0.125, 0.375), (0.375, -0.125), (-0.375, 0.125), (-0.3125, -0.1875), (0.1875, -0.3125), (0.3125, 0.1875), (-0.1875, 0.3125)]
+
+/// What is seen through glass, multiplied by alpha. `n` has the bumps on it, and `flat` has not.
+priv fn Scene.seen_through(s: Scene, models: Vec<KeptModel>, l: Look, color: V3, rough: f32, at: V3, n: V3, flat: V3, size: f32) -> [f32; 4] {
+    let ahead = at.sub(s.eye).unit()
+    let glass = s.behind.view.place(at).near
+    // The rougher it is, the wider light spreads, and the more so the more it is bent.
+    let spread = rough * rough * 1.5 * std.f32.min(l.ior - 0.8, 1.0)
+    let dark = v3(std.f32.max(color.x, 1e-4).ln(), std.f32.max(color.y, 1e-4).ln(), std.f32.max(color.z, 1e-4).ln()).mul(l.density)
+    let sum: [f32; 4] = [0.0; 4]
+    let bands: u64 = if l.dispersion > 0.0 { 3 } else { 1 }
+    let count: u64 = if bands == 1 { 2 } else { 4 }
+    let low: f32 = 9.0
+    let high: f32 = -9.0
+    let i: u64 = 0
+    while i < count {
+        let before = brightness(v3(sum[0], sum[1], sum[2])) - sum[3]
+        let p = at
+        let m = n
+        let d = ahead
+        let off = s.behind.view.right.mul(WAYS[i].0 * size).add(s.behind.view.up.mul(WAYS[i].1 * size))
+        let to = at.add(off).sub(s.eye).unit()
+        let back = size * 6.0
+        let start = at.add(off).sub(to.mul(back))
+        if s.meet(l.solid, start, to, 0.0, back * 2.0) is .Some(h) {
+            if h.face.dot(to) < 0.0 {
+                p = start.add(to.mul(h.far))
+                d = to
+                m = h.normal.add(n.sub(flat)).unit(n)
+                if m.dot(d) > -0.02 { m = n }
+            }
+        }
+        for band in 0..bands {
+            // Each of the four takes another part of its band, so that the colors run into each other.
+            let ior = l.ior
+            if bands == 3 { ior = std.f32.max(1.01, ior + l.dispersion * 0.14 * (ior - 1.0) * (band.to_f32() - 1.0 + ((i * 3 % 4).to_f32() - 1.5 + if i > 3 { 0.5 } else { 0.0 }) * 0.25)) }
+            let w = s.follow(l.solid, p, m, d, ior)
+            let way = w.1
+            let c = s.meets(models, w.0, way, spread, glass)
+            // What goes on ahead ends in the scene behind the space, and all else in the sky around.
+            let rest = 1.0 - c[3]
+            let side = 1.0 - step_up(0.25, 0.7, way.dot(ahead))
+            if side > 0.0 {
+                let sky = tone(s.sky.seen(way, 0.02 + spread).mul(s.sky.shine * s.exposure))
+                c[0] += sky.x * rest * side
+                c[1] += sky.y * rest * side
+                c[2] += sky.z * rest * side
+                c[3] += rest * side
+            }
+            let tint = v3((dark.x * w.2).exp(), (dark.y * w.2).exp(), (dark.z * w.2).exp())
+            // The scene behind shows through, and its color is known to give it the tint.
+            let least = std.f32.min(tint.x, std.f32.min(tint.y, tint.z))
+            let clear = 1.0 - c[3]
+            if s.behind.lens > 0.0 {
+                // With a lens, what is behind cannot be taken away, only covered.
+                let q = s.behind.view.place(p)
+                let far = s.behind.view.place(s.behind.lo.add(s.behind.hi).mul(0.5)).near
+                let r = std.f32.min(s.behind.lens * (far - s.behind.lens_at).abs() * 1.5, s.behind.h.to_f32() * 0.1) + 1.0
+                least *= 1.0 - clampf(s.behind.read(0, q.x.to_f32(), q.y.to_f32(), r)[3] * 4.0, 0.0, 1.0)
+            }
+            let r = c[0] * tint.x + clear * (tint.x - least) * s.ground.x
+            let g = c[1] * tint.y + clear * (tint.y - least) * s.ground.y
+            let u = c[2] * tint.z + clear * (tint.z - least) * s.ground.z
+            if bands == 1 {
+                sum[0] += r
+                sum[1] += g
+                sum[2] += u
+            } else if band == 0 { sum[0] += r } else if band == 1 { sum[1] += g } else { sum[2] += u }
+            sum[3] += (1.0 - clear * least) / bands.to_f32()
+        }
+        let one = brightness(v3(sum[0], sum[1], sum[2])) - sum[3] - before
+        low = std.f32.min(low, one)
+        high = std.f32.max(high, one)
+        i += 1
+        if i == 2 && high - low > 0.02 { count = 4 }
+        if i == 4 && high - low > 0.08 { count = WAYS.len() }
+    }
+    let k = 1.0 / count.to_f32()
+    [sum[0] * k, sum[1] * k, sum[2] * k, sum[3] * k]
+}
+
+/// Glass with what is seen through it and what it reflects. `kept` is the share that it reflects, and `body` the light on
+/// it where it is milky.
+fn Scene.glass(s: Scene, models: Vec<KeptModel>, l: Look, color: V3, milk: f32, rough: f32, p: V3, n: V3, flat: V3, size: f32, body: V3, gloss: V3, kept: f32) -> Shaded {
+    let c: [f32; 4] = if s.behind.on { s.seen_through(models, l, color, rough, p, n, flat, size) } else { [0.0; 4] }
+    let fog: f32 = if s.fog is .Some(g) { g.between(s.eye, p) } else { 0.0 }
+    let lit = tone(gloss.mul(s.exposure)).mul(1.0 - fog)
+    let white = tone(body.mul(s.exposure))
+    let through = (1.0 - milk) * (1.0 - kept)
+    let mist = milk * (1.0 - kept)
+    let out = v3(c[0], c[1], c[2]).mul(through).add(white.mul(mist)).add(lit)
+    let alpha = clampf(std.f32.max(1.0 - (1.0 - c[3]) * through, out.top()), 0.0, 1.0)
+    if alpha < 1e-4 { return Shaded { color: v3(0.0, 0.0, 0.0), alpha: 0.0, instead: true } }
+    Shaded { color: out.mul(1.0 / alpha), alpha, instead: true }
+}
+
+/// Makes the smaller copies of a picture that starts at `base` and is the last there.
+priv fn Behind.shrink(mut b: Behind, base: u64) {
+    for level in 1..b.levels {
+        let lw = (b.w >> level.to_i64()).to_u64()
+        let lh = (b.h >> level.to_i64()).to_u64()
+        let wide = (b.w >> (level.to_i64() - 1)).to_u64()
+        let from = base + b.copies[level - 1]
+        for y in 0..lh {
+            for x in 0..lw {
+                let at = from + (y * 2 * wide + x * 2) * 4
+                for k in 0..4u64 { b.px.push((b.px[at + k] + b.px[at + 4 + k] + b.px[at + wide * 4 + k] + b.px[at + wide * 4 + 4 + k]) * 0.25) }
+            }
+        }
+    }
+}
+
+/// Keeps a picture of everything but glass for what is seen through it. `tiles` has five numbers for each
+/// pixel, tile after tile: its bytes, and how near solid things are.
+fn Behind.new(view: View, tiles: Vec<f32>, across: i64, down: i64, box: Box3, curves: Curves) -> Behind needs { std.tasks.Tasks } {
+    let w = across * TILE
+    let h = down * TILE
+    let b = Behind.none(view)
+    b.on = true
+    b.w = w
+    b.h = h
+    b.lo = box.lo
+    b.hi = box.hi
+    let size: u64 = 0
+    while b.levels < 9 && (w >> b.levels.to_i64()) > 1 && (h >> b.levels.to_i64()) > 1 {
+        b.copies[b.levels] = size
+        size += ((w >> b.levels.to_i64()) * (h >> b.levels.to_i64()) * 4).to_u64()
+        b.levels += 1
+    }
+    b.depths = size
+    let first: Vec<f32> = Vec.filled((w * h * 4).to_u64(), 0.0)
+    std.tasks.par_for_chunks_mut(mut first, (w * TILE * 4).to_u64(), { row, mut part =>
+        for i in 0..part.len() / 4 {
+            let x = i.to_i64() % w
+            let from = ((row.to_i64() * across + x / TILE) * TILE * TILE + i.to_i64() / w * TILE + x % TILE).to_u64() * 5
+            let a = tiles[from + 3] / 255.0
+            if a <= 0.0 { continue }
+            for k in 0..3u64 { part[i * 4 + k] = curves.light(tiles[from + k] / 255.0 / a) * a }
+            part[i * 4 + 3] = a
+        }
+    })
+    b.px = first
+    b.shrink(0)
+    let deep: Vec<f32> = Vec.filled((w * h * 4).to_u64(), 0.0)
+    std.tasks.par_for_chunks_mut(mut deep, (w * TILE * 4).to_u64(), { row, mut part =>
+        for i in 0..part.len() / 4 {
+            let x = i.to_i64() % w
+            let from = ((row.to_i64() * across + x / TILE) * TILE * TILE + i.to_i64() / w * TILE + x % TILE).to_u64() * 5
+            if tiles[from + 4] <= 0.0 { continue }
+            part[i * 4] = tiles[from + 4]
+            part[i * 4 + 1] = 1.0
+        }
+    })
+    for v in deep { b.px.push(v) }
+    b.shrink(b.depths)
+    let all: Vec<f32> = Vec.filled((w * h).to_u64(), 0.0)
+    std.tasks.par_for_chunks_mut(mut all, (w * TILE).to_u64(), { row, mut part =>
+        for i in 0..part.len() {
+            let x = i.to_i64() % w
+            part[i] = tiles[((row.to_i64() * across + x / TILE) * TILE * TILE + i.to_i64() / w * TILE + x % TILE).to_u64() * 5 + 4]
+        }
+    })
+    b.near = all
+    b
+}

@@ -403,6 +403,16 @@ priv fn Tile.finish(mut tile: Tile, scene: Scene, models: Vec<KeptModel>, tris: 
                 let t = tris[p.tri.to_u64()]
                 let q = scene.spot(t, p.mask, x, y)
                 let c = scene.shade(models, scene.stage.finishes[t.finish.to_u64()], q, size * q.at.sub(scene.eye).length(), mut tile.known[square])
+                if c.instead {
+                    for j in 0..SAMPLES {
+                        if p.mask >> j.to_u32() & 1 == 0 { continue }
+                        r[j] = clampf(c.color.x, 0.0, 1.0) * c.alpha
+                        g[j] = clampf(c.color.y, 0.0, 1.0) * c.alpha
+                        b[j] = clampf(c.color.z, 0.0, 1.0) * c.alpha
+                        a[j] = c.alpha
+                    }
+                    continue
+                }
                 if c.alpha <= 0.0 { continue }
                 let w = c.alpha
                 for j in 0..SAMPLES {
@@ -476,12 +486,20 @@ fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.rende
         wide.cy -= up.to_f64() * view.k / space.camera.focus.to_f64()
     }
     let tris = set_up(mut stage, wide, w + pad * 2, h + pad * 2)
-    let scene = Scene { stage, sky: lit.sky, sky_kept: kept, exposure: space.exposure, eye: wide.eye, lights: lit.lights, shadows: lit.shadows, around: lit.around, rows: lit.rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: lit.shade_map, fog: space.fog, floor_y }
+    let scene = Scene { stage, sky: lit.sky, sky_kept: kept, exposure: space.exposure, eye: wide.eye, lights: lit.lights, shadows: lit.shadows, around: lit.around, rows: lit.rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: lit.shade_map, fog: space.fog, floor_y, ground: space.ground, solids: Solids.none(), behind: Behind.none(wide) }
     if !known { if floor_y is .Some(y) { scene.map_floor(y) } }
     let size = (1.0 / view.k).to_f32()
     let across = (w + pad * 2 + TILE - 1) / TILE
     let down = (h + pad * 2 + TILE - 1) / TILE
     let bins = bins_of(tris, across, down)
+    if !scene.stage.solids.is_empty() {
+        scene.solids = Solids.new(scene.stage, ball.r * 1e-5)
+        scene.keep_behind(store.models, tris, bins, across, down, size)
+        if lens is .Some(l) {
+            scene.behind.lens = l.k
+            scene.behind.lens_at = l.at
+        }
+    }
     if lens is .Some(l) {
         scene.through(store.models, l, tris, bins, across, down, mut out)
         scene.haze(mut out)
@@ -524,6 +542,45 @@ fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.rende
     store.lit = scene.unlit(space, floor_y)
     out
 }
+
+/// Draws everything but the glass that bends light, for the glass to look at.
+priv fn Scene.keep_behind(mut s: Scene, models: Vec<KeptModel>, tris: Vec<Tri>, bins: Bins, across: i64, down: i64, size: f32) needs { std.tasks.Tasks } {
+    // Five numbers for each pixel: its four bytes, and how near it is.
+    let all: Vec<f32> = Vec.filled(TILE_PIXELS * 5 * (across * down).to_u64(), 0.0)
+    std.tasks.par_for_chunks_mut(mut all, TILE_PIXELS * 5, { i, mut part =>
+        let tx = (i.to_i64() % across) * TILE
+        let ty = (i.to_i64() / across) * TILE
+        let tile = Tile.new()
+        let any = false
+        for pass in 0..2u64 {
+            for k in bins.start[i]..bins.start[i + 1] {
+                let id = bins.list[k]
+                let f = s.stage.finishes[tris[id.to_u64()].finish.to_u64()]
+                if f.clear != (pass == 1) || s.bends(f) { continue }
+                any = true
+                tile.draw(s, models, tris, id, tx, ty, f.clear)
+            }
+        }
+        if any {
+            let bytes: Vec<u8> = Vec.zeroed_u8(TILE_PIXELS * 4)
+            tile.finish(s, models, tris, tx, ty, size, mut bytes)
+            for p in 0..TILE_PIXELS {
+                for k in 0..4u64 { part[p * 5 + k] = bytes[p * 4 + k].to_f32() }
+                part[p * 5 + 4] = std.simd.f32x8.reduce_max(std.simd.f32x8.load_slice(tile.near, p * SAMPLES))
+            }
+        }
+    })
+    let box = Box3.none()
+    for b in s.stage.batches {
+        let f = s.stage.finishes[b.finish]
+        if f.floor || f.clear { continue }
+        for i in b.first * 3..(b.first + b.count) * 3 { box = box.with(s.stage.places[s.stage.index[i].to_u64()]) }
+    }
+    if box.is_none() { box = Box3 { lo: v3(1e9, 1e9, 1e9), hi: v3(1e9, 1e9, 1e9) } }
+    s.behind = Behind.new(s.behind.view, all, across, down, box, s.curves)
+}
+
+fn Scene.bends(s: Scene, f: Finish) -> bool { f.look > 0 && s.stage.looks[f.look - 1].bends() }
 
 /// Adds the floor: a square around what stands on it.
 priv fn Stage.lay_floor(mut s: Stage, y: f32, ball: Ball) {
