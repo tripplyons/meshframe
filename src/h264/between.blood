@@ -3,7 +3,7 @@ namespace mf.h264
 
 /// Predicts luma and chroma of a part from one frame or from the mean of both.
 @overflow(wrap)
-fn Block.mix(b: Block, f: Frame, q: u64, uses: u8, first: i32, second: i32, w: u64, h: u64) needs { std.Unsafe } {
+fn Block.mix(b: Block, f: Frame, q: u64, uses: u8, first: i32, second: i32, w: u64, h: u64) needs { std.Unsafe, Loops } {
     if uses == 2 {
         b.move_part(f, f.next, TRIAL, COLOR, q, second, w, h)
         return
@@ -13,15 +13,15 @@ fn Block.mix(b: Block, f: Frame, q: u64, uses: u8, first: i32, second: i32, w: u
         b.move_part(f, f.next, SECOND, SECOND_COLOR, q, second, w, h)
         let luma = b.scratch + (q >> 1) * 128 + (q & 1) * 8
         let color = b.scratch + (q >> 1) * 64 + (q & 1) * 4
-        blend(luma + TRIAL, luma + SECOND, w, h)
-        blend(color + COLOR, color + SECOND_COLOR, w / 2, h / 2)
-        blend(color + COLOR + 8, color + SECOND_COLOR + 8, w / 2, h / 2)
+        Loops.mean_part(luma + TRIAL, 16, luma + TRIAL, 16, luma + SECOND, 16, w, h)
+        Loops.mean_part(color + COLOR, 16, color + COLOR, 16, color + SECOND_COLOR, 16, w / 2, h / 2)
+        Loops.mean_part(color + COLOR + 8, 16, color + COLOR + 8, 16, color + SECOND_COLOR + 8, 16, w / 2, h / 2)
     }
 }
 
 /// Predicts the whole macroblock.
 @overflow(wrap)
-fn Block.mix_all(b: Block, f: Frame, m: Motion) needs { std.Unsafe } {
+fn Block.mix_all(b: Block, f: Frame, m: Motion) needs { std.Unsafe, Loops } {
     let same = true
     for q in 1u64..4u64 { if m.uses[q] != m.uses[0] || m.first[q] != m.first[0] || m.second[q] != m.second[0] { same = false } }
     if same { b.mix(f, 0, m.uses[0], m.first[0], m.second[0], 16, 16) } else {
@@ -31,19 +31,19 @@ fn Block.mix_all(b: Block, f: Frame, m: Motion) needs { std.Unsafe } {
 
 /// The cost of the mean of two parts without their vectors.
 @overflow(wrap)
-fn Block.at_both(b: Block, f: Frame, p: Part, first: i32, second: i32) -> i32 needs { std.Unsafe } {
+fn Block.at_both(b: Block, f: Frame, p: Part, first: i32, second: i32) -> i32 needs { std.Unsafe, Loops } {
     let px = b.x.to_i32() * 16 + p.x
     let py = b.y.to_i32() * 16 + p.y
     let one = b.scratch + OTHER
     let two = b.scratch + THIRD
     move_luma(one, 16, f.past, f.stride, px, py, first, p.w, p.h)
     move_luma(two, 16, f.next, f.stride, px, py, second, p.w, p.h)
-    blend(one, two, p.w, p.h)
-    satd(b.source + p.y.to_u64() * f.stride + p.x.to_u64(), f.stride, one, 16, p.w, p.h)
+    Loops.mean_part(one, 16, one, 16, two, 16, p.w, p.h)
+    Loops.satd(b.source + p.y.to_u64() * f.stride + p.x.to_u64(), f.stride, one, 16, p.w, p.h, ALL)
 }
 
 @overflow(wrap)
-fn Block.decide_between(b: Block, f: Frame, index: u64) needs { std.Unsafe } {
+fn Block.decide_between(b: Block, f: Frame, index: u64) needs { std.Unsafe, Loops } {
     let x = b.x
     let y = b.y
     let r = b.record
@@ -66,7 +66,7 @@ fn Block.decide_between(b: Block, f: Frame, index: u64) needs { std.Unsafe } {
         cost = bit
         for q in 0u64..4u64 {
             let at = (q >> 1) * 8 * f.stride + (q & 1) * 8
-            parts[q] = satd8(b.source + at, f.stride, trial + (q >> 1) * 128 + (q & 1) * 8, 16)
+            parts[q] = Loops.satd(b.source + at, f.stride, trial + (q >> 1) * 128 + (q & 1) * 8, 16, 8, 8, ALL)
             cost += parts[q]
         }
     }

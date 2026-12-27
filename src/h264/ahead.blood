@@ -114,7 +114,7 @@ priv fn cost_alone(at: u64, stride: u64) -> i32 needs { std.Unsafe } {
     least(flat, least(above, side))
 }
 
-/// Like `satd8`, against rows that are all `line`, or with `across` against the pixel left of each.
+/// Like `Loops.satd` of 8x8 pixels, against rows that are all `line`, or with `across` against the pixel left of each.
 @inline(always)
 @overflow(wrap)
 priv fn satd8_near(at: u64, stride: u64, line: simd<i16, 8>, across: bool) -> i32 needs { std.Unsafe } {
@@ -138,7 +138,7 @@ priv fn before(at: u64) -> simd<i16, 8> needs { std.Unsafe } { std.simd.i16x8.sp
 /// Finds where 8x8 small pixels at x, y come from in another picture. Vectors are in half pixels.
 /// Returns the vector and its cost.
 @overflow(wrap)
-priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, starts: [i32]) -> (i32, i32) needs { std.Unsafe } {
+priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, starts: [i32]) -> (i32, i32) needs { std.Unsafe, Loops } {
     let low_x = (0 - x - 12).to_i32()
     let low_y = (0 - y - 12).to_i32()
     let high_x = (w - x + 3).to_i32()
@@ -146,12 +146,12 @@ priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, st
     let base = on(from, y * stride.to_i64() + x)
     let bx: i32 = 0
     let by: i32 = 0
-    let best = sad8(at, stride, base, stride)
+    let best = Loops.sad(at, stride, base, stride, 8, 8, ALL)
     for s in starts {
         let dx = within(vx(s) >> 1, low_x, high_x)
         let dy = within(vy(s) >> 1, low_y, high_y)
         if dx == bx && dy == by { continue }
-        let c = sad8(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride) + 4
+        let c = Loops.sad(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride, 8, 8, ALL) + 4
         if c < best {
             best = c
             bx = dx
@@ -167,7 +167,7 @@ priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, st
                     let dx = cx + CROSS_X[k] * step
                     let dy = cy + CROSS_Y[k] * step
                     if dx < low_x || dx > high_x || dy < low_y || dy > high_y { continue }
-                    let c = sad8(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride) + 4
+                    let c = Loops.sad(at, stride, on(base, dy.to_i64() * stride.to_i64() + dx.to_i64()), stride, 8, 8, ALL) + 4
                     if c < best {
                         best = c
                         bx = dx
@@ -179,13 +179,13 @@ priv fn seek(at: u64, from: u64, stride: u64, x: i64, y: i64, w: i64, h: i64, st
         }
     }
     let mv = vector(bx * 2, by * 2)
-    let cost = satd8(at, stride, on(base, by.to_i64() * stride.to_i64() + bx.to_i64()), stride)
+    let cost = Loops.satd(at, stride, on(base, by.to_i64() * stride.to_i64() + bx.to_i64()), stride, 8, 8, ALL)
     if cost > 24 {
         // Half of a small pixel, by the mean of two.
         let one = on(base, by.to_i64() * stride.to_i64() + bx.to_i64())
         for k in 0u64..4u64 {
             let two = on(one, CROSS_Y[k].to_i64() * stride.to_i64() + CROSS_X[k].to_i64())
-            let c = satd8_mean(at, stride, one, two, stride)
+            let c = Loops.satd_mean(at, stride, one, two, stride, 8, 8, ALL)
             if c < cost {
                 cost = c
                 mv = vector(bx * 2 + CROSS_X[k], by * 2 + CROSS_Y[k])
@@ -202,7 +202,7 @@ priv fn stretch(mv: i32, by: i32, of: i32) -> i32 { if by == of { mv } else { ve
 
 /// Looks at one row of macroblocks of a new picture.
 @overflow(wrap)
-priv fn look(s: Seen, y: i64) needs { std.Unsafe } {
+priv fn look(s: Seen, y: i64) needs { std.Unsafe, Loops } {
     let w = s.across * 8
     let h = s.down * 8
     let alone: u32 = 0
@@ -234,7 +234,7 @@ priv fn look(s: Seen, y: i64) needs { std.Unsafe } {
 
 /// Adds up what a picture costs in a trial, for every other row.
 @overflow(wrap)
-priv fn attempt(t: Trial, k: i64) needs { std.Unsafe } {
+priv fn attempt(t: Trial, k: i64) needs { std.Unsafe, Loops } {
     let y = k * 2
     let w = t.across * 8
     let h = t.down * 8
@@ -255,7 +255,7 @@ priv fn attempt(t: Trial, k: i64) needs { std.Unsafe } {
             cost = least(cost, b.1 + 4)
             let one = on(t.past, (y * 8 + (vy(a.0) >> 1).to_i64()) * t.narrow.to_i64() + x * 8 + (vx(a.0) >> 1).to_i64())
             let two = on(t.next, (y * 8 + (vy(b.0) >> 1).to_i64()) * t.narrow.to_i64() + x * 8 + (vx(b.0) >> 1).to_i64())
-            cost = least(cost, satd8_mean(at, t.narrow, one, two, t.narrow) + 8)
+            cost = least(cost, Loops.satd_mean(at, t.narrow, one, two, t.narrow, 8, 8, ALL) + 8)
         }
         sum += cost.to_u32()
     }

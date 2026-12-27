@@ -118,7 +118,7 @@ effect `model=PATH`, or set `$MESHFRAME_RNNOISE_MODEL` for all of them.
 | `src/session` | Sessions, checks, the socket server and its client |
 | `src/session/commands` | The commands and how their arguments are read |
 | `src/native` | Bindings for the C libraries and Metal |
-| `native` | C glue for FFmpeg, FreeType, HarfBuzz, and a few LuaJIT calls, the threads of the H.264 encoder, and tables of Unicode |
+| `native` | C glue for FFmpeg, FreeType, HarfBuzz, and a few LuaJIT calls, the threads and innermost loops of the H.264 encoder, and tables of Unicode |
 | `native/harfbuzz` | The part of HarfBuzz that is compiled in |
 | `scripts` | The build with the libraries inside, what keeps many agents from overloading a machine, and what wrote the files of HarfBuzz and Unicode |
 
@@ -149,6 +149,8 @@ and on any computer, when it is quicker than the hardware or `encoder=software` 
   there is room for: with fewer, the threads wait for each other. Levels have room for 24 rows of each frame.
 - `decide.blood` and `between.blood` choose how to predict each macroblock, `cabac.blood` writes it down, and
   `smooth.blood` is the filter for the seams between blocks.
+- `native/h264.c` has the innermost loops, which compare and move blocks of pixels, through `Loops` in `memory.blood`.
+  Blood checks each address that it reads from for 0, which cost more there than the rest.
 - The threads share the memory of their frames, which Blood's own tasks may not do. `native/cores.c` has the threads, and
   `inside.blood` all that the encoder's safe part has done to that memory.
 

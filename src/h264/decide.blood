@@ -117,33 +117,30 @@ priv struct Part { x: i32, y: i32, w: u64, h: u64, guess: i32 }
 /// Compares a part with the one that a vector in whole pixels points at.
 @inline(always)
 @overflow(wrap)
-fn Block.at_whole(b: Block, f: Frame, from: Planes, p: Part, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+fn Block.at_whole(b: Block, f: Frame, from: Planes, p: Part, x: i32, y: i32) -> i32 needs { std.Unsafe, Loops } {
     let px = b.x.to_i32() * 16 + p.x
     let py = b.y.to_i32() * 16 + p.y
     let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
     let there = on(from.y, (py + y).to_i64() * f.stride.to_i64() + (px + x).to_i64())
-    sad(src, f.stride, there, f.stride, p.w, p.h) + b.cost(f, vector(x * 4, y * 4), p.guess)
+    Loops.sad(src, f.stride, there, f.stride, p.w, p.h, ALL) + b.cost(f, vector(x * 4, y * 4), p.guess)
 }
 
 /// Compares a part with the one that a vector points at, by what the difference takes to code.
 @inline(always)
 @overflow(wrap)
-fn Block.at_quarter(b: Block, f: Frame, from: Planes, p: Part, mv: i32) -> i32 needs { std.Unsafe } {
+fn Block.at_quarter(b: Block, f: Frame, from: Planes, p: Part, mv: i32) -> i32 needs { std.Unsafe, Loops } {
     let px = b.x.to_i32() * 16 + p.x
     let py = b.y.to_i32() * 16 + p.y
     let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
     let at = (py + (vy(mv) >> 2)).to_i64() * f.stride.to_i64() + (px + (vx(mv) >> 2)).to_i64()
     let (one, two) = sources(from, at, f.stride, (vy(mv) & 3) * 4 + (vx(mv) & 3))
-    let d = if two == 0 { satd(src, f.stride, one, f.stride, p.w, p.h) } else {
-        move_luma(b.scratch + OTHER, 16, from, f.stride, px, py, mv, p.w, p.h)
-        satd(src, f.stride, b.scratch + OTHER, 16, p.w, p.h)
-    }
+    let d = if two == 0 { Loops.satd(src, f.stride, one, f.stride, p.w, p.h, ALL) } else { Loops.satd_mean(src, f.stride, one, two, f.stride, p.w, p.h, ALL) }
     d + b.cost(f, mv, p.guess)
 }
 
 /// Finds a good vector for a part, beginning with `starts`. Returns it and its cost.
 @overflow(wrap)
-fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i32, i32) needs { std.Unsafe } {
+fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i32, i32) needs { std.Unsafe, Loops } {
     let bx: i32 = 0
     let by: i32 = 0
     let best = b.at_whole(f, from, p, 0, 0)
@@ -266,7 +263,7 @@ priv fn arrange(to: u64, from: u64, n: u64, first: u64) -> i32 needs { std.Unsaf
 
 /// Codes the difference of luma from a prediction in rows 16 apart, and makes the result.
 @overflow(wrap)
-fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsafe } {
+fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsafe, Loops } {
     let qp = b.qp
     let six = (qp % 6).to_u64()
     let numbers = b.scratch + NUMBERS
@@ -317,7 +314,7 @@ fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsaf
         let to = b.made + oy * f.stride + ox
         let p = from + oy * 16 + ox
         let c = numbers + q * 128
-        if (parts >> q.to_u32()) & 1 == 0 { copy8(to, f.stride, p, 16, 8) } else if whole {
+        if (parts >> q.to_u32()) & 1 == 0 { Loops.copy_part(to, f.stride, p, 16, 8, 8) } else if whole {
             restore64(c, f.tables + SCALE8_AT + six * 256, qp)
             rebuild8(to, f.stride, p, 16, c)
         } else {
@@ -332,7 +329,7 @@ fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsaf
 
 /// Codes the difference of chroma from the prediction at COLOR, U with V 8 to its right.
 @overflow(wrap)
-fn Block.code_chroma(b: Block, f: Frame, intra: bool) needs { std.Unsafe } {
+fn Block.code_chroma(b: Block, f: Frame, intra: bool) needs { std.Unsafe, Loops } {
     let qp = chroma_qp(b.qp)
     let six = (qp % 6).to_u64()
     let k = qp / 6
@@ -379,7 +376,7 @@ fn Block.code_chroma(b: Block, f: Frame, intra: bool) needs { std.Unsafe } {
         let from = b.scratch + COLOR + p * 8
         let mine = (some >> (p * 4).to_u32()) & 15
         if mine == 0 && (means >> (p + 1).to_u32()) & 1 == 0 {
-            copy8(to, half, from, 16, 8)
+            Loops.copy_part(to, half, from, 16, 8, 8)
             continue
         }
         for i in 0u64..4u64 {
@@ -453,7 +450,7 @@ fn Block.code_16(b: Block, f: Frame) needs { std.Unsafe } {
 /// Codes luma in blocks of 4 or 8, each predicted from those around it. Stops when the cost passes
 /// `limit`. Returns the cost.
 @overflow(wrap)
-fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.Unsafe } {
+fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.Unsafe, Loops } {
     let qp = b.qp
     let six = (qp % 6).to_u64()
     let r = b.record
@@ -486,7 +483,7 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
         for m in 0i32..9i32 {
             if !usable(m, has_left, has_above, corner) { continue }
             around(trial, ring, n, m, has_left, has_above)
-            let d = (if n == 8 { satd_whole(src, f.stride, trial, 16) } else { satd4(src, f.stride, trial, 16) }) + ((b.lambda * (if m == guess { 1 } else { 4 })) >> 4)
+            let d = (if n == 8 { (Loops.satd_both(src, f.stride, trial, 16, 8, 8) >> 32).to_i32() } else { satd4(src, f.stride, trial, 16) }) + ((b.lambda * (if m == guess { 1 } else { 4 })) >> 4)
             if d < best {
                 best = d
                 mode = m
@@ -506,7 +503,7 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
                 parts |= 1u32 << (k >> 2).to_u32()
                 restore64(c, f.tables + SCALE8_AT + six * 256, qp)
                 rebuild8(at, f.stride, kept, 16, c)
-            } else { copy8(at, f.stride, kept, 16, 8) }
+            } else { Loops.copy_part(at, f.stride, kept, 16, 8, 8) }
         } else {
             put(r + MODES + i, mode.to_u8())
             difference_one(c, src, f.stride, kept, 16)
@@ -531,7 +528,7 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
 /// Finds the best way to predict a 16x16 macroblock from the pixels around it, and leaves that at TRIAL.
 /// Returns its mode and cost.
 @overflow(wrap)
-fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe } {
+fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe, Loops } {
     let trial = b.scratch + TRIAL
     let other = b.scratch + OTHER
     let best = std.i32.MAX
@@ -544,11 +541,11 @@ fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe } {
             _ => b.left && b.above
         }) { continue }
         around16(other, b.made, f.stride, m, b.left, b.above)
-        let d = satd(b.source, f.stride, other, 16, 16, 16) + ((b.lambda * 4) >> 4)
+        let d = Loops.satd(b.source, f.stride, other, 16, 16, 16, ALL) + ((b.lambda * 4) >> 4)
         if d < best {
             best = d
             mode = m
-            copy16(trial, 16, other, 16, 16)
+            Loops.copy_part(trial, 16, other, 16, 16, 16)
         }
     }
     (mode, best)
@@ -556,7 +553,7 @@ fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe } {
 
 /// Codes a macroblock from the pixels around it. `whole` is the best 16x16 way and its cost.
 @overflow(wrap)
-fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe } {
+fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe, Loops } {
     let best = whole.1
     let kind = INTRA16
     // Flat macroblocks have nothing to win.
@@ -584,7 +581,7 @@ fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe } 
         if m == 1 && !b.left || m == 2 && !b.above || m == 3 && !(b.left && b.above) { continue }
         around_chroma(color, f.made.u + offset, half, m, b.left, b.above)
         around_chroma(color + 8, f.made.v + offset, half, m, b.left, b.above)
-        let d = satd8(f.source.u + offset, half, color, 16) + satd8(f.source.v + offset, half, color + 8, 16) + ((b.lambda * (if m == 0 { 1 } else { 3 })) >> 4)
+        let d = Loops.satd(f.source.u + offset, half, color, 16, 8, 8, ALL) + Loops.satd(f.source.v + offset, half, color + 8, 16, 8, 8, ALL) + ((b.lambda * (if m == 0 { 1 } else { 3 })) >> 4)
         if d < least_ {
             least_ = d
             mode = m
@@ -598,7 +595,7 @@ fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe } 
 
 /// Predicts chroma for a part of `w` by `h` luma pixels, into `at` of the scratch memory.
 @overflow(wrap)
-fn Block.move_color(b: Block, f: Frame, from: Planes, at: u64, x: i32, y: i32, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+fn Block.move_color(b: Block, f: Frame, from: Planes, at: u64, x: i32, y: i32, mv: i32, w: u64, h: u64) needs { std.Unsafe, Loops } {
     let half = f.stride / 2
     let to = b.scratch + at + (y * 8 + (x >> 1)).to_u64()
     let px = b.x.to_i32() * 8 + (x >> 1)
@@ -609,8 +606,8 @@ fn Block.move_color(b: Block, f: Frame, from: Planes, at: u64, x: i32, y: i32, m
 
 /// Whether nothing would be left of the difference from the prediction at TRIAL and COLOR.
 @overflow(wrap)
-fn Block.nothing_left(b: Block, f: Frame) -> bool needs { std.Unsafe } {
-    let d = sad16(b.source, f.stride, b.scratch + TRIAL, 16, 16)
+fn Block.nothing_left(b: Block, f: Frame) -> bool needs { std.Unsafe, Loops } {
+    let d = Loops.sad(b.source, f.stride, b.scratch + TRIAL, 16, 16, 16, ALL)
     // A step of this QP on every pixel would show.
     if d > b.lambda * 28 { return false }
     let c = b.scratch + NUMBERS
@@ -628,7 +625,7 @@ fn Block.nothing_left(b: Block, f: Frame) -> bool needs { std.Unsafe } {
     let limit = (1 << (16 + qp / 6)) - (ROUND_INTER << (qp / 6 + 1))
     for p in 0u64..2u64 {
         let from = (if p == 0 { f.source.u } else { f.source.v }) + offset
-        if sad8(from, half, b.scratch + COLOR + p * 8, 16) == 0 { continue }
+        if Loops.sad(from, half, b.scratch + COLOR + p * 8, 16, 8, 8, ALL) == 0 { continue }
         difference4(c, from, half, b.scratch + COLOR + p * 8, 16)
         let sum: i32 = 0
         for i in 0u64..4u64 {
@@ -654,12 +651,12 @@ fn Block.keep(b: Block, m: Motion) needs { std.Unsafe } {
 
 /// Takes the prediction at TRIAL and COLOR as it is.
 @overflow(wrap)
-fn Block.take(b: Block, f: Frame, m: Motion) needs { std.Unsafe } {
+fn Block.take(b: Block, f: Frame, m: Motion) needs { std.Unsafe, Loops } {
     let half = f.stride / 2
     let offset = b.y.to_u64() * 8 * half + b.x.to_u64() * 8
-    copy16(b.made, f.stride, b.scratch + TRIAL, 16, 16)
-    copy8(f.made.u + offset, half, b.scratch + COLOR, 16, 8)
-    copy8(f.made.v + offset, half, b.scratch + COLOR + 8, 16, 8)
+    Loops.copy_part(b.made, f.stride, b.scratch + TRIAL, 16, 16, 16)
+    Loops.copy_part(f.made.u + offset, half, b.scratch + COLOR, 16, 8, 8)
+    Loops.copy_part(f.made.v + offset, half, b.scratch + COLOR + 8, 16, 8, 8)
     // No levels, of any kind.
     put(b.record, SKIP.to_u32())
     put(b.record + SOME, 0u32)
@@ -670,26 +667,19 @@ fn Block.take(b: Block, f: Frame, m: Motion) needs { std.Unsafe } {
 /// Codes what is left after the prediction at TRIAL and COLOR with the better transform. Returns whether
 /// there is anything.
 @overflow(wrap)
-fn Block.code_rest(b: Block, f: Frame) -> bool needs { std.Unsafe } {
+fn Block.code_rest(b: Block, f: Frame) -> bool needs { std.Unsafe, Loops } {
     let trial = b.scratch + TRIAL
-    let small: i32 = 0
-    let large: i32 = 0
-    for q in 0u64..4u64 {
-        let at = ((q >> 1) * f.stride + (q & 1)) * 8
-        let p = trial + (q >> 1) * 128 + (q & 1) * 8
-        small += satd8(b.source + at, f.stride, p, 16)
-        large += satd_whole(b.source + at, f.stride, p, 16)
-    }
+    let both = Loops.satd_both(b.source, f.stride, trial, 16, 16, 16)
     put(b.record + SOME, 0u32)
     put(b.record + MEANS, 0u8)
-    b.code_luma(f, trial, large <= small)
+    b.code_luma(f, trial, both >> 32 <= both & 0xffffffff)
     b.code_chroma(f, false)
     (get<u8>(b.record + LUMA) | get<u8>(b.record + CHROMA)) != 0
 }
 
 /// Codes the macroblock from the pixels around it if that takes less than `cost`.
 @overflow(wrap)
-fn Block.try_intra(b: Block, f: Frame, cost: i32) -> bool needs { std.Unsafe } {
+fn Block.try_intra(b: Block, f: Frame, cost: i32) -> bool needs { std.Unsafe, Loops } {
     let around = b.best_16(f)
     let intra = around.1 + b.lambda / 2
     if intra >= cost * 2 { return false }
@@ -704,7 +694,7 @@ fn Block.try_intra(b: Block, f: Frame, cost: i32) -> bool needs { std.Unsafe } {
 
 /// Decides on one macroblock and codes it.
 @overflow(wrap)
-priv fn decide(f: Frame, x: i64, y: i64) needs { std.Unsafe } {
+priv fn decide(f: Frame, x: i64, y: i64) needs { std.Unsafe, Loops } {
     let index = (y * f.across + x).to_u64()
     let qp = u8_at(f.wanted + index)
     let place = y.to_u64() * 16 * f.stride + x.to_u64() * 16
@@ -728,7 +718,7 @@ priv fn all_from(mv: i32) -> Motion { Motion { uses: [1u8; 4], first: [mv; 4], s
 
 /// Decides on a macroblock that can be predicted from the frame before.
 @overflow(wrap)
-fn Block.decide_after(b: Block, f: Frame, index: u64) needs { std.Unsafe } {
+fn Block.decide_after(b: Block, f: Frame, index: u64) needs { std.Unsafe, Loops } {
     let x = b.x
     let y = b.y
     let px = x.to_i32() * 16
@@ -820,7 +810,7 @@ fn Block.decide_after(b: Block, f: Frame, index: u64) needs { std.Unsafe } {
 
 /// Predicts luma and chroma of a part that begins at the 8x8 part `q`.
 @overflow(wrap)
-fn Block.move_part(b: Block, f: Frame, from: Planes, luma: u64, color: u64, q: u64, mv: i32, w: u64, h: u64) needs { std.Unsafe } {
+fn Block.move_part(b: Block, f: Frame, from: Planes, luma: u64, color: u64, q: u64, mv: i32, w: u64, h: u64) needs { std.Unsafe, Loops } {
     let ox = (q & 1).to_i32() * 8
     let oy = (q >> 1).to_i32() * 8
     move_luma(b.scratch + luma + (oy * 16 + ox).to_u64(), 16, from, f.stride, b.x.to_i32() * 16 + ox, b.y.to_i32() * 16 + oy, mv, w, h)
