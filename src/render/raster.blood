@@ -158,11 +158,12 @@ priv fn Coverage.segment(mut c: Coverage, a: Vec2, b: Vec2) {
     }
 }
 
-priv fn Coverage.fill(c: Coverage, mut dst: Image, color: mf.core.Color) {
+/// `rows` are those of an image `across` pixels wide, from row `first` on.
+priv fn Coverage.fill(c: Coverage, mut rows: [u8], across: i64, first: i64, color: mf.core.Color) {
     let w = c.w.to_u64()
     let none = std.simd.f32x8.splat(0.0)
     for y in 0..c.h {
-        let at = dst.at(c.x0, c.y0 + y)
+        let at = (((c.y0 + y - first) * across + c.x0) * 4).to_u64()
         let row = (y * (c.w + 2)).to_u64()
         let line = c.acc[row..row + w]
         let acc: f32 = 0.0
@@ -174,7 +175,7 @@ priv fn Coverage.fill(c: Coverage, mut dst: Image, color: mf.core.Color) {
             let end = x + 1
             while end + 8 <= w && !std.simd.boolx8.any(std.simd.f32x8.load_slice(line, end) != none) { end += 8 }
             while end < w && line[end] == 0.0 { end += 1 }
-            if cov > 0.002 { if end == x + 1 { cover_pixel(mut dst.px, at + x * 4, color, cov) } else { cover_run(mut dst.px[at + x * 4..at + end * 4], color, cov) } }
+            if cov > 0.002 { if end == x + 1 { cover_pixel(mut rows, at + x * 4, color, cov) } else { cover_run(mut rows[at + x * 4..at + end * 4], color, cov) } }
             x = end
         }
     }
@@ -203,7 +204,8 @@ pub fn fill_polygon(mut dst: Image, pts: Vec<Vec2>, color: mf.core.Color) {
     if x0 >= x1 || y0 >= y1 { return }
     let cov = Coverage { x0, y0, w: x1 - x0, h: y1 - y0, acc: Vec.filled(((x1 - x0 + 2) * (y1 - y0)).to_u64(), 0.0) }
     for i in 0..pts.len() { cov.line(pts[i], pts[(i + 1) % pts.len()]) }
-    cov.fill(mut dst, color)
+    let across = dst.w
+    cov.fill(mut dst.px, across, 0, color)
 }
 
 /// Values in rows of `w` that threads can share, at least 8 rows each.
@@ -314,10 +316,12 @@ priv fn fill_shapes(mut dst: Image, shapes: Vec<Vec<Vec2>>, color: mf.core.Color
     let .Some(b) = touched(lo.x, lo.y, hi.x + 1.0, hi.y + 1.0, dst.w, dst.h) else { return }
     let cov = Coverage { x0: b.x0, y0: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0, acc: Vec.filled(((b.x1 - b.x0 + 2) * (b.y1 - b.y0)).to_u64(), 0.0) }
     for s in shapes { for i in 0..s.len() { cov.line(s[i], s[(i + 1) % s.len()]) } }
-    cov.fill(mut dst, color)
+    let across = dst.w
+    cov.fill(mut dst.px, across, 0, color)
 }
 
-priv fn stroke_points(mut dst: Image, flat_points: Vec<f32>, width: f32, closed: bool, color: mf.core.Color, s: f32) {
+/// The shapes that make up a line with round corners and ends, all turning the same way.
+priv fn outline_of_stroke(flat_points: Vec<f32>, width: f32, closed: bool, s: f32) -> Vec<Vec<Vec2>> {
     let shapes: Vec<Vec<Vec2>> = []
     let n = flat_points.len() / 2
     let r = std.f32.max(0.5, width / 2.0)
@@ -332,22 +336,29 @@ priv fn stroke_points(mut dst: Image, flat_points: Vec<f32>, width: f32, closed:
         line.reverse()
         if !line.is_empty() { shapes.push(line) }
     }
-    fill_shapes(mut dst, shapes, color)
+    shapes
 }
 
 fn fill_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, c: mf.core.Color) {
-    if dst.is_empty() || !(c.a > 0.0) { return }
+    let across = dst.w
+    fill_rect_rows(mut dst.px, across, 0, x, y, w, h, c)
+}
+
+/// The part of a rectangle in the rows of an image from `first` on.
+priv fn fill_rect_rows(mut rows: [u8], across: i64, first: i64, x: f32, y: f32, w: f32, h: f32, c: mf.core.Color) {
+    if rows.is_empty() || !(c.a > 0.0) { return }
     let left = std.f32.min(x, x + w)
     let right = std.f32.max(x, x + w)
     let top = std.f32.min(y, y + h)
     let bottom = std.f32.max(y, y + h)
     if !left.is_finite() || !right.is_finite() || !top.is_finite() || !bottom.is_finite() || left >= right || top >= bottom { return }
-    let dw = dst.w.to_f32()
-    let dh = dst.h.to_f32()
+    let dw = across.to_f32()
+    let start = first.to_f32()
+    let end = (first + rows.len().to_i64() / (across * 4)).to_f32()
     let x0 = clamp32(left.floor(), 0.0, dw).to_i64()
     let x1 = clamp32(right.ceil(), 0.0, dw).to_i64()
-    let y0 = clamp32(top.floor(), 0.0, dh).to_i64()
-    let y1 = clamp32(bottom.ceil(), 0.0, dh).to_i64()
+    let y0 = clamp32(top.floor(), start, end).to_i64()
+    let y1 = clamp32(bottom.ceil(), start, end).to_i64()
     // Columns between these are covered from side to side.
     let full0 = clamp32(left.ceil(), 0.0, dw).to_i64()
     let full1 = clamp32(right.floor(), 0.0, dw).to_i64()
@@ -362,14 +373,13 @@ fn fill_rect(mut dst: Image, x: f32, y: f32, w: f32, h: f32, c: mf.core.Color) {
             let xcov = clamp32(std.f32.min((px + 1).to_f32(), right) - std.f32.max(px.to_f32(), left), 0.0, 1.0)
             let cov = ycov * xcov
             if cov > 0.002 {
-                let i = dst.at(px, py)
-                cover_pixel(mut dst.px, i, c, cov)
+                cover_pixel(mut rows, (((py - first) * across + px) * 4).to_u64(), c, cov)
             }
             px += 1
         }
         if full0 < full1 && ycov > 0.002 {
-            let from = dst.at(full0, py)
-            cover_run(mut dst.px[from..from + ((full1 - full0) * 4).to_u64()], c, ycov)
+            let from = (((py - first) * across + full0) * 4).to_u64()
+            cover_run(mut rows[from..from + ((full1 - full0) * 4).to_u64()], c, ycov)
         }
     }
 }
@@ -445,9 +455,85 @@ fn line_points(x1: f32, y1: f32, x2: f32, y2: f32, width: f32) -> Vec<Vec2> {
     ]
 }
 
+/// Plain shapes in a row that are worth sharing between threads.
+priv const MANY: u64 = 24
+
+/// Whether a command fills shapes with one color.
+priv fn is_plain(cmd: DrawCmd) -> bool { cmd is .Rect { .. } || cmd is .Circle { .. } || cmd is .Line { .. } || cmd is .Round { .. } || cmd is .Poly { .. } || cmd is .Stroke { .. } }
+
+/// A plain shape ready to fill: a rectangle by its place and size, or outlines, and the rows it touches.
+priv struct Plain { rect: Option<[f32; 4]>, shapes: Vec<Vec<Vec2>>, color: mf.core.Color, at: Bounds }
+
+priv fn plain_of(cmd: DrawCmd, s: f32, w: i64, h: i64) -> Option<Plain> {
+    let none = Bounds { x0: 0, y0: 0, x1: 0, y1: 0 }
+    let out = match cmd {
+        .Rect { x, y, w: rw, h: rh, color } => {
+            let at = touched(std.f32.min(x * s, (x + rw) * s), std.f32.min(y * s, (y + rh) * s), std.f32.max(x * s, (x + rw) * s), std.f32.max(y * s, (y + rh) * s), w, h)?
+            return .Some(Plain { rect: .Some([x * s, y * s, rw * s, rh * s]), shapes: [], color, at })
+        }
+        .Circle { x, y, r, color } => Plain { rect: .None, shapes: [circle_points(x * s, y * s, r * s)], color, at: none }
+        .Line { x1, y1, x2, y2, width, color } => Plain { rect: .None, shapes: [line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s)], color, at: none }
+        .Round { x, y, w: rw, h: rh, r, color } => Plain { rect: .None, shapes: [round_points(x * s, y * s, rw * s, rh * s, r * s)], color, at: none }
+        .Poly { points, color } => {
+            let pts: Vec<Vec2> = []
+            for i in 0..points.len() / 2 { pts.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
+            Plain { rect: .None, shapes: [pts], color, at: none }
+        }
+        .Stroke { points, width, closed, color } => Plain { rect: .None, shapes: outline_of_stroke(points, width * s, closed, s), color, at: none }
+        _ => return .None
+    }
+    let lo = Vec2 { x: std.f32.INFINITY, y: std.f32.INFINITY }
+    let hi = Vec2 { x: -std.f32.INFINITY, y: -std.f32.INFINITY }
+    for shape in out.shapes {
+        for p in shape {
+            if !p.x.is_finite() || !p.y.is_finite() { return .None }
+            lo = Vec2 { x: std.f32.min(lo.x, p.x), y: std.f32.min(lo.y, p.y) }
+            hi = Vec2 { x: std.f32.max(hi.x, p.x), y: std.f32.max(hi.y, p.y) }
+        }
+    }
+    out.at = touched(lo.x, lo.y, hi.x + 1.0, hi.y + 1.0, w, h)?
+    .Some(out)
+}
+
+/// Fills many plain shapes, one over the other. Each thread takes some rows of the image.
+priv fn fill_many(mut dst: Image, cmds: [DrawCmd], s: f32) needs { std.tasks.Tasks } {
+    if dst.is_empty() { return }
+    let w = dst.w
+    let plain: Vec<Plain> = []
+    for cmd in cmds { if plain_of(cmd, s, w, dst.h) is .Some(p) { if p.color.a > 0.0 { plain.push(p) } } }
+    let chunk = row_chunk(w, dst.h)
+    let high = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let first = ci.to_i64() * high
+        let last = first + rows.len().to_i64() / (w * 4)
+        for p in plain {
+            let y0 = std.num.max(p.at.y0, first)
+            let y1 = std.num.min(p.at.y1, last)
+            if y0 >= y1 { continue }
+            if p.rect is .Some(q) {
+                fill_rect_rows(mut rows, w, first, q[0], q[1], q[2], q[3], p.color)
+                continue
+            }
+            let cov = Coverage { x0: p.at.x0, y0, w: p.at.x1 - p.at.x0, h: y1 - y0, acc: Vec.filled(((p.at.x1 - p.at.x0 + 2) * (y1 - y0)).to_u64(), 0.0) }
+            for q in p.shapes { for i in 0..q.len() { cov.line(q[i], q[(i + 1) % q.len()]) } }
+            cov.fill(mut rows, w, first, p.color)
+        }
+    })
+}
+
 /// Draws a generator's commands, scaling project coordinates by `s`.
 pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft, mf.native.Shaders } {
-    for cmd in cmds {
+    let next: u64 = 0
+    while next < cmds.len() {
+        let end = next
+        while end < cmds.len() && is_plain(cmds[end]) { end += 1 }
+        if end - next >= MANY {
+            fill_many(mut dst, cmds[next..end], s)
+            next = end
+            continue
+        }
+        let cmd = cmds[next]
+        next += 1
         match cmd {
             .Clear(c) => fill(mut dst, c)
             .Rect { x, y, w, h, color } => fill_rect(mut dst, x * s, y * s, w * s, h * s, color)
@@ -469,7 +555,7 @@ pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures:
             .Space(v) => if v.at.order < pictures.of.len() { if pictures.of[v.at.order] is .Some(at) { draw_picture(mut dst, pictures.images[at], v.at, s) } }
             .Group { cmds: inner, opacity, clip } => draw_group(mut dst, mut fonts, inner, pictures, opacity, clip, s)
             .Treated(t) => draw_treated(mut dst, mut fonts, t, pictures, s)
-            .Stroke { points, width, closed, color } => stroke_points(mut dst, points, width * s, closed, color, s)
+            .Stroke { points, width, closed, color } => fill_shapes(mut dst, outline_of_stroke(points, width * s, closed, s), color)
             .Round { x, y, w, h, r, color } => fill_polygon(mut dst, round_points(x * s, y * s, w * s, h * s, r * s), color)
             .Shade { x, y, w, h, paint } => paint_rect(mut dst, x * s, y * s, w * s, h * s, paint.scaled(s))
             .Glow { x, y, r, color } => paint_glow(mut dst, x * s, y * s, r * s, color)
