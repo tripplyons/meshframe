@@ -9,10 +9,11 @@
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
+// Not as assembly, since Blood remembers no test results of a package that has some.
 #ifdef __aarch64__
-#define PAUSE() __asm__ volatile("isb")
+#define PAUSE() __builtin_arm_isb(15)
 #else
-#define PAUSE() __asm__ volatile("pause")
+#define PAUSE() __builtin_ia32_pause()
 #endif
 
 // In src/h264/rows.blood: does one piece of the job at an address. Returns 0 when it is done, and else
