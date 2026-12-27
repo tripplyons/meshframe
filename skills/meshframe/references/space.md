@@ -380,6 +380,19 @@ and `y` or is smaller than the frame, shadows fade before its edges: keep it as 
 
 `exposure` (1) makes everything but screens lighter or darker.
 
+### Fog
+
+`fog = 0.1` hides what is far away, that densely: at 0.1, about two thirds are gone after 10 units. Or a table:
+
+```lua
+s:space({fog = {density = 0.08, from = 4}, ...}, fn)                                   -- in front it is clear
+s:space({fog = {density = 0.35, y = 0, fall = 0.4, color = '#8fa9c9', behind = 30}, ...}, fn)   -- mist low over the ground
+```
+
+`color` is that of the theme's background unless given, so things fade into the scene; give the color of the scene when it has another.
+`from` is where it starts, away from the camera. With `fall` it lies on `y` and gets thinner upwards: `fall` units higher, about a third
+is left. The background stays clear, unless `behind` says how far away it is.
+
 ## Camera
 
 `camera = {distance = 5, orbit = {around, up}, target = {0, 0, 0}, fov = 30, roll = 0, aperture = 0}`, with angles in degrees and `up` 10 unless
@@ -416,4 +429,4 @@ discs. Put things far apart in `z`, or little changes. It makes a frame take two
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
   roughly 20 to 60 ms, times the samples of `motionBlur`.
-- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice. Films, wax, and velvet cost little.
+- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice. Fog, films, wax, and velvet cost little.

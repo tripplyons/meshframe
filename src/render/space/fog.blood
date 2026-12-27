@@ -1,0 +1,46 @@
+/// Haze between the viewer and what is seen.
+namespace mf.space
+
+/// How much light the haze between the eye and a place takes away.
+fn Fog.between(f: Fog, eye: V3, at: V3) -> f32 {
+    let way = at.sub(eye)
+    let far = way.length()
+    if far <= f.start || f.density <= 0.0 { return 0.0 }
+    let long = far - f.start
+    if f.fall <= 0.0 { return 1.0 - (0.0 - f.density * long).exp() }
+    let from = eye.y + way.y * (f.start / far)
+    let up = (at.y - from) / f.fall
+    // The mean of how thick it is on the way, which falls evenly in its exponent.
+    let low = (0.0 - clampf((std.f32.min(from, at.y) - f.y) / f.fall, -6.0, 60.0)).exp()
+    let k = up.abs()
+    let mean = if k < 1e-3 { 1.0 } else { (1.0 - (0.0 - k).exp()) / k }
+    1.0 - (0.0 - f.density * long * low * mean).exp()
+}
+
+/// Puts haze behind what is drawn, where the clear background is taken to be far away.
+fn Scene.haze(s: Scene, mut out: mf.render.Image) needs { std.tasks.Tasks } {
+    let .Some(f) = s.fog else { return }
+    if f.behind <= 0.0 || f.density <= 0.0 { return }
+    let v = s.view
+    let w = out.w.to_u64()
+    let r = s.curves.frame(f.color.x)
+    let g = s.curves.frame(f.color.y)
+    let b = s.curves.frame(f.color.z)
+    std.tasks.par_for_chunks_mut(mut out.px, w * 4 * 8, { ci, mut part =>
+        for i in 0..part.len() / 4 {
+            let a = part[i * 4 + 3].to_f32() / 255.0
+            if a >= 1.0 { continue }
+            let x = ((i % w).to_f64() + 0.5 - v.cx) / v.k
+            let y = (v.cy - (ci * 8 + i / w).to_f64() - 0.5) / v.k
+            let d = v.right.mul(x.to_f32()).add(v.up.mul(y.to_f32())).sub(v.back).unit()
+            let far = f.behind
+            // It ends where the floor would be.
+            if s.floor_y is .Some(h) { if d.y < 0.0 && h < s.eye.y { far = std.f32.min(far, (h - s.eye.y) / d.y) } }
+            let k = f.between(s.eye, s.eye.add(d.mul(far))) * (1.0 - a)
+            part[i * 4] = mf.render.to_byte(part[i * 4].to_f32() + r * k * 255.0)
+            part[i * 4 + 1] = mf.render.to_byte(part[i * 4 + 1].to_f32() + g * k * 255.0)
+            part[i * 4 + 2] = mf.render.to_byte(part[i * 4 + 2].to_f32() + b * k * 255.0)
+            part[i * 4 + 3] = mf.render.to_byte((a + k) * 255.0)
+        }
+    })
+}
