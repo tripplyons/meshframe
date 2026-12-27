@@ -1,6 +1,6 @@
 # meshframe
 
-https://github.com/user-attachments/assets/1544cde9-ba0d-46b1-84c7-43dcbbb0bfee
+https://github.com/user-attachments/assets/b609eaa7-29fc-4c95-9e9c-f101bfbe0988
 
 meshframe edits video and vector animation from the command line, built on
 reactive values. Every property is a constant, a keyframe curve, or a Lua
@@ -13,11 +13,11 @@ render, and export videos. It is written in
 
 An agent can also write a whole video as one Lua script, with scenes, transitions,
 textures, and a generated soundtrack. The video above comes from
-[`examples/opus-intro.lua`](examples/opus-intro.lua):
+[`examples/one-ball.lua`](examples/one-ball.lua):
 
 ```sh
-meshframe-cli build examples/opus-intro.lua
-meshframe-cli --project examples/opus-intro.mfproj export intro.mp4 wait=true lufs=-14 motionBlur=16
+meshframe-cli build examples/one-ball.lua
+meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true lufs=-14 motionBlur=8
 ```
 
 ## Set up
