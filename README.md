@@ -1,6 +1,6 @@
 # meshframe
 
-https://github.com/user-attachments/assets/b609eaa7-29fc-4c95-9e9c-f101bfbe0988
+https://github.com/user-attachments/assets/6ca0bb7d-c3b2-4a52-8c1e-03893ec9efd0
 
 meshframe edits video and vector animation from the command line, built on
 reactive values. Every property is a constant, a keyframe curve, or a Lua
