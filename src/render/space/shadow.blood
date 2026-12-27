@@ -44,9 +44,11 @@ struct ShadowSet {
     step: f32
     /// How many pixels a shadow is blurred for each unit of nearness between a place and what shades it.
     spread: f32
+    /// Where the copies of a map start, each half as large as the one before.
+    copies: [u64; 6]
 }
 
-fn ShadowSet.none() -> ShadowSet { ShadowSet { eyes: [], maps: [], toward: [], share: [], step: 0.0, spread: 0.0 } }
+fn ShadowSet.none() -> ShadowSet { ShadowSet { eyes: [], maps: [], toward: [], share: [], step: 0.0, spread: 0.0, copies: [0; 6] } }
 
 /// Numbers in a map with its copies.
 priv fn map_size(side: i64) -> u64 {
@@ -157,6 +159,7 @@ priv fn ShadowSet.draw(mut s: ShadowSet, places: Vec<V3>, index: Vec<u32>) needs
     let side = s.eyes[0].side
     let each = if s.spread > 0.0 { map_size(side) } else { (side * side).to_u64() }
     let blurred = s.spread > 0.0
+    if blurred { for l in 0..6u64 { s.copies[l] = copy_at(side, l.to_i64()) } }
     let maps: Vec<f32> = Vec.filled(each * s.eyes.len(), 0.0)
     let eyes: view Vec<ShadowEye> = s.eyes
     std.tasks.par_for_chunks_mut(mut maps, each, { i, mut map =>
@@ -257,7 +260,7 @@ fn ShadowSet.rows(s: ShadowSet) -> Vec<EyeRows> {
 /// A map between its pixels. Outside, nothing is covered.
 @inline(always)
 @overflow(wrap)
-priv fn read_map(maps: Vec<f32>, first: u64, side: i64, x: f32, y: f32) -> simd<f32, 4> {
+priv fn read_map(maps: [f32], first: u64, side: i64, x: f32, y: f32) -> simd<f32, 4> {
     let fx = x - 0.5
     let fy = y - 0.5
     let end = side.to_f32()
@@ -274,6 +277,16 @@ priv fn read_map(maps: Vec<f32>, first: u64, side: i64, x: f32, y: f32) -> simd<
     let right = cx + 1 < side
     let above = cy >= 0
     let below = cy + 1 < side
+    if left && right && above && below {
+        // Nearly all places are inside, where each row needs one look at its bounds.
+        let one = maps[at.to_u64()..at.to_u64() + 8]
+        let two = maps[(at + side * 4).to_u64()..(at + side * 4).to_u64() + 8]
+        let a = std.simd.f32x4.load_slice(one, 0)
+        let c = std.simd.f32x4.load_slice(two, 0)
+        let up = a + (std.simd.f32x4.load_slice(one, 4) - a) * kx
+        let low = c + (std.simd.f32x4.load_slice(two, 4) - c) * kx
+        return up + (low - up) * ky
+    }
     let a = if left && above { std.simd.f32x4.load_slice(maps, at.to_u64()) } else { none }
     let b = if right && above { std.simd.f32x4.load_slice(maps, (at + 4).to_u64()) } else { none }
     let c = if left && below { std.simd.f32x4.load_slice(maps, (at + side * 4).to_u64()) } else { none }
@@ -307,7 +320,7 @@ priv fn copy_at(side: i64, level: i64) -> u64 {
 
 /// How much of a square of 4 x 4 pixels around (x, y) is not nearer to a sharp light than z.
 @overflow(wrap)
-priv fn sharp_pass(map: Vec<f32>, first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
+priv fn sharp_pass(map: [f32], first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
     let fx = x - 1.5
     let fy = y - 1.5
     let end = side.to_f32() - 4.0
@@ -326,22 +339,25 @@ priv fn sharp_pass(map: Vec<f32>, first: u64, side: i64, x: f32, y: f32, z: f32)
     sum / 9.0
 }
 
+/// 1 / 2^level.
+priv const PART: [f32; 5] = [1.0, 0.5, 0.25, 0.125, 0.0625]
+
 /// How much light from one eye passes to (x, y, z) on its map.
 @overflow(wrap)
-priv fn ShadowSet.pass(s: ShadowSet, first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
-    if s.spread <= 0.0 { return sharp_pass(s.maps, first, side, x, y, z) }
+priv fn ShadowSet.pass(s: ShadowSet, maps: [f32], first: u64, side: i64, x: f32, y: f32, z: f32) -> f32 {
+    if s.spread <= 0.0 { return sharp_pass(maps, first, side, x, y, z) }
     // What shades it at all is asked of a small copy.
     let few: i64 = if side > AROUND_SIDE { 4 } else { 3 }
-    let shrunk = 1.0 / (1i64 << few).to_f32()
-    let rough = std.simd.f32x4.to_array(read_map(s.maps, first + copy_at(side, few), side >> few, x * shrunk, y * shrunk))
+    let shrunk: f32 = if few == 4 { 0.0625 } else { 0.125 }
+    let rough = std.simd.f32x4.to_array(read_map(maps, first + s.copies[few.to_u64()], side >> few, x * shrunk, y * shrunk))
     if rough[0] < 1e-4 { return 1.0 }
     let off = std.f32.max(rough[1] / rough[0] - z, 0.0)
     let wide = clampf(off * s.spread, if side > AROUND_SIDE { 3.0 } else { 1.5 }, 32.0)
     let l: i64 = if wide < 2.0 { 0 } else if wide < 4.0 { 1 } else if wide < 8.0 { 2 } else if wide < 16.0 { 3 } else { 4 }
-    let small = 1.0 / (1i64 << l).to_f32()
+    let small = PART[l.to_u64()]
     let k = wide * small - 1.0
-    let a = read_map(s.maps, first + copy_at(side, l), side >> l, x * small, y * small)
-    let b = read_map(s.maps, first + copy_at(side, l + 1), side >> (l + 1), x * small * 0.5, y * small * 0.5)
+    let a = read_map(maps, first + s.copies[l.to_u64()], side >> l, x * small, y * small)
+    let b = read_map(maps, first + s.copies[l.to_u64() + 1], side >> (l + 1), x * small * 0.5, y * small * 0.5)
     past(a + (b - a) * std.simd.f32x4.splat(k), z)
 }
 
@@ -355,6 +371,7 @@ fn ShadowSet.open(s: ShadowSet, rows: Vec<EyeRows>, at: V3, n: V3) -> f32 {
     let ny = std.simd.f32x8.splat(n.y)
     let nz = std.simd.f32x8.splat(n.z)
     let zero = std.simd.f32x8.splat(0.0)
+    let maps: [f32] = s.maps
     let all: f32 = 0.0
     let got: f32 = 0.0
     for r in 0..rows.len() {
@@ -368,7 +385,7 @@ fn ShadowSet.open(s: ShadowSet, rows: Vec<EyeRows>, at: V3, n: V3) -> f32 {
             let at_eye = r * 8 + i
             if !(k[i] > 0.0) || at_eye >= s.eyes.len() { continue }
             all += k[i]
-            got += k[i] * s.pass(s.eyes[at_eye].first, AROUND_SIDE, x[i], y[i], z[i])
+            got += k[i] * s.pass(maps, s.eyes[at_eye].first, AROUND_SIDE, x[i], y[i], z[i])
         }
     }
     if all > 1e-6 { got / all } else { 1.0 }
@@ -399,11 +416,12 @@ fn shadows_of(l: Light, ball: Ball, many: bool, places: Vec<V3>, index: Vec<u32>
 fn ShadowSet.reach(s: ShadowSet, at: V3, n: V3) -> f32 {
     if s.eyes.is_empty() { return 1.0 }
     let sum: f32 = 0.0
+    let maps: [f32] = s.maps
     for e in s.eyes {
         // A lamp far away has coarser steps.
         let q = e.look(at.add(n.mul(s.step)))
         let z = if e.lamp { q.z * 1.002 } else { q.z }
-        sum += s.pass(e.first, e.side, q.x, q.y, z)
+        sum += s.pass(maps, e.first, e.side, q.x, q.y, z)
     }
     sum / s.eyes.len().to_f32()
 }

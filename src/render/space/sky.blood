@@ -22,6 +22,8 @@ struct Sky {
     boxes: Vec<SoftBox>
     /// The light that falls on a surface from all sides, by its direction, as 9 numbers for each color.
     falls: [V3; 9]
+    /// The same, ready for sums.
+    fall_rows: [[f32; 4]; 9]
     /// The part of the light that comes from one place and throws shadows, and where it is.
     sun: V3
     sun_to: V3
@@ -40,7 +42,7 @@ priv fn soft_box(x: f32, y: f32, z: f32, w: f32, h: f32, color: V3, strength: f3
 fn Sky.new(kind: SkyKind, strength: f32, turn: f32) -> Sky {
     let white = v3(1.0, 1.0, 1.0)
     let none = v3(0.0, 0.0, 0.0)
-    let s = Sky { up: none, side: none, down: none, boxes: [], falls: [none; 9], sun: white, sun_to: v3(0.0, 1.0, 0.0), sun_soft: 0.1, shine: 1.0 }
+    let s = Sky { up: none, side: none, down: none, boxes: [], falls: [none; 9], fall_rows: [[0.0; 4]; 9], sun: white, sun_to: v3(0.0, 1.0, 0.0), sun_soft: 0.1, shine: 1.0 }
     let share: f32 = 0.45
     let level: f32 = 1.0
     match kind {
@@ -137,14 +139,17 @@ fn Sky.seen(s: Sky, d: V3, blur: f32) -> V3 {
     let high = clampf(d.y * 1.2, 0.0, 1.0) * (1.0 - 0.6 * std.f32.min(blur, 1.0))
     let out = s.down.mix(s.side, clampf(k * 1.5, 0.0, 1.0)).mix(s.up, high)
     let edge = 0.035 + blur
+    let wide = std.simd.f32x4.splat(edge * edge)
+    let half = std.simd.f32x4.splat(0.5)
     for b in s.boxes {
         let z = d.dot(b.to)
         if z < 0.05 { continue }
         let x = d.dot(b.u) / z
         let y = d.dot(b.v) / z
-        let across = soft_step(x + b.w, edge) - soft_step(x - b.w, edge)
-        let down = soft_step(y + b.h, edge) - soft_step(y - b.h, edge)
-        out = out.add(b.color.mul(across * down * clampf((z - 0.05) * 4.0, 0.0, 1.0)))
+        // `soft_step` of the four sides at once.
+        let q = std.simd.f32x4.from_array([x + b.w, x - b.w, y + b.h, y - b.h])
+        let side = std.simd.f32x4.to_array(half + half * q / std.simd.f32x4.sqrt(q * q + wide))
+        out = out.add(b.color.mul((side[0] - side[1]) * (side[2] - side[3]) * clampf((z - 0.05) * 4.0, 0.0, 1.0)))
     }
     out
 }
@@ -166,7 +171,10 @@ priv fn Sky.gather(mut s: Sky) {
     }
     // Divided by pi, so that it is what a white surface shows.
     let bands: [f32; 9] = [1.0, 0.6666667, 0.6666667, 0.6666667, 0.25, 0.25, 0.25, 0.25, 0.25]
-    for k in 0..9u64 { s.falls[k] = sum[k].mul(bands[k]) }
+    for k in 0..9u64 {
+        s.falls[k] = sum[k].mul(bands[k])
+        s.fall_rows[k] = [s.falls[k].x, s.falls[k].y, s.falls[k].z, 0.0]
+    }
 }
 
 @inline
@@ -177,7 +185,8 @@ priv fn basis(d: V3) -> [f32; 9] {
 /// What a white surface with this direction shows of the light around it.
 fn Sky.falling(s: Sky, n: V3) -> V3 {
     let y = basis(n)
-    let out = v3(0.0, 0.0, 0.0)
-    for k in 0..9u64 { out = out.add(s.falls[k].mul(y[k])) }
-    v3(std.f32.max(out.x, 0.0), std.f32.max(out.y, 0.0), std.f32.max(out.z, 0.0))
+    let out = std.simd.f32x4.splat(0.0)
+    for k in 0..9u64 { out = out + std.simd.f32x4.from_array(s.fall_rows[k]) * std.simd.f32x4.splat(y[k]) }
+    let c = std.simd.f32x4.to_array(out)
+    v3(std.f32.max(c[0], 0.0), std.f32.max(c[1], 0.0), std.f32.max(c[2], 0.0))
 }
