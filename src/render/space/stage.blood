@@ -50,11 +50,13 @@ struct Finish {
     floor: bool = false
     /// Which of the stage's looks it has, from 1, or 0.
     look: u64 = 0
+    /// A model's surface that lets things show through without being glass.
+    blended: bool = false
 }
 
 /// Triangles with one finish.
 @derive(Copy)
-struct Batch { first: u64, count: u64, finish: u64 }
+struct Batch { first: u64, count: u64, finish: u64, casts: bool = true }
 
 /// The triangles of a thing that bends light.
 @derive(Copy)
@@ -83,6 +85,8 @@ pub struct SpaceStore {
     pub skies: Vec<KeptPanorama>
     /// Counts the shapes that were asked for.
     pub clock: u64
+    /// Counts the times that files were let go, which may come back changed.
+    read: u64 = 0
     lit: Lit
 }
 
@@ -111,6 +115,7 @@ fn SpaceStore.sky_of(s: SpaceStore, space: Space) -> Sky {
 }
 
 pub fn SpaceStore.forget(mut s: SpaceStore, path: str) {
+    s.read += 1
     s.models.retain { m => m.path != path }
     if s.has_sky(path) {
         s.skies.retain { m => m.path != path }
@@ -120,6 +125,7 @@ pub fn SpaceStore.forget(mut s: SpaceStore, path: str) {
 }
 
 pub fn SpaceStore.clear(mut s: SpaceStore) {
+    s.read += 1
     s.models.clear()
     s.skies.clear()
     s.meshes.clear()
@@ -218,6 +224,7 @@ priv fn Finish.change(mut f: Finish, m: Material) {
     if m.given & GIVES_OPACITY != 0 {
         f.opacity = m.opacity
         f.clear = m.opacity < 0.999
+        f.blended = false
     }
     if m.given & GIVES_COAT != 0 { f.coat = m.coat }
     if m.screen > 0 {
@@ -235,7 +242,7 @@ priv fn model_finish(m: ModelMaterial, model: u64) -> Finish {
     Finish {
         color: m.color, opacity: m.opacity, metal: m.metal, roughness: m.roughness, emission: m.emission, coat: m.coat
         color_map: in_model(m.color_map, model), metal_map: in_model(m.metal_map, model), normal_map: in_model(m.normal_map, model), occlusion_map: in_model(m.occlusion_map, model), emission_map: in_model(m.emission_map, model)
-        normal_scale: m.normal_scale, occlusion: m.occlusion, cutoff: m.cutoff, clear: m.blend, two_sided: m.two_sided, unlit: m.unlit
+        normal_scale: m.normal_scale, occlusion: m.occlusion, cutoff: m.cutoff, clear: m.blend, blended: m.blend, two_sided: m.two_sided, unlit: m.unlit
     }
 }
 
@@ -270,7 +277,7 @@ fn Stage.add(mut s: Stage, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3
     let flip = map.size() < 0.0
     for p in m.parts {
         let finish = finishes[std.num.min(p.slot, finishes.len() - 1)]
-        s.batches.push(Batch { first: s.index.len() / 3, count: p.count, finish })
+        s.batches.push(Batch { first: s.index.len() / 3, count: p.count, finish, casts: shadow })
         let casts = shadow && !(s.finishes[finish].clear && s.finishes[finish].opacity < 0.6)
         for t in p.first..p.first + p.count {
             let a = base.to_u32() + m.index[t * 3]

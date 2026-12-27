@@ -1,0 +1,228 @@
+/// Spaces that are traced. These pass without checking anything where the GPU cannot trace.
+namespace mf.space
+
+priv const SIDE: i64 = 96
+
+priv fn scene_of(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
+    Space {
+        at: mf.render.Picture { media: 0, x: 48.0, y: 48.0, w: 96.0, h: 96.0 }
+        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
+        sky: .Studio, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .None, screens: []
+    }
+}
+priv fn put(form: Form, x: f32, y: f32, z: f32, face: u64) -> Item {
+    Item { form: form.clone(), place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face, body: face }
+}
+priv fn cube(size: f32) -> Form { .Box { w: size, h: size, d: size, round: 0.0, corner: 0.0 } }
+priv fn dot_at(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
+    let at = ((y * i.w + x) * 4).to_u64()
+    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
+}
+
+/// What is kept from one picture to the next.
+priv struct Studio { store: SpaceStore, tracer: mf.render.Tracer, fonts: mf.render.Fonts }
+
+priv fn Studio.new() -> Studio needs { mf.render.FontFiles } { Studio { store: SpaceStore.new(), tracer: mf.render.Tracer.new(), fonts: mf.render.Fonts.new() } }
+priv fn Studio.close(mut s: Studio) needs { mf.render.FontFiles, mf.native.Metal } {
+    s.tracer.close()
+    s.fonts.close()
+}
+priv fn Studio.shot(mut s: Studio, space: Space, how: mf.render.Tracing, screens: Vec<Texture> = []) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    s.store.trace(mut s.tracer, space, how, mut s.fonts, screens, SIDE, SIDE)?
+}
+
+test "a traced space is the same each time, whatever was drawn before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        // A machine that traces rays also compiles what does it.
+        assert s.tracer.ready() || s.tracer.problem.is_empty()
+        if !s.tracer.ready() { return }
+        let clear = Material { color: v3(0.9, 0.9, 0.9), opacity: 0.1, roughness: 0.04 }
+        let a = scene_of([put(.Sphere { r: 0.6 }, -0.5, 0.0, 0.5, 1), put(cube(0.8), 0.5, 0.0, -0.4, 0)], [Material { color: v3(0.8, 0.2, 0.1) }, clear])
+        a.floor = .Some(Floor { y: .None, strength: 0.6, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+        let how = mf.render.Tracing { samples: 16 }
+        let first = s.shot(a, how)?
+        assert s.shot(a, how)? == first && s.tracer.builds == 1
+        // The structure stays while only the camera moves, and not when a thing does.
+        let b = a
+        b.camera.eye = v3(1.0, 1.0, 5.0)
+        assert s.shot(b, how)? != first && s.tracer.builds == 1
+        b.items[0].place.at.y = 0.3
+        let _ = s.shot(b, how)?
+        assert s.tracer.builds == 2
+        assert s.shot(a, how)? == first
+        let other = Studio.new()
+        assert other.tracer.ready()
+        assert other.shot(a, how)? == first
+        other.close()
+        s.close()
+    }
+}
+
+test "in light that is the same from everywhere, traced white things shine as brightly as it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let even = Sky.none()
+        let one = v3(1.0, 1.0, 1.0)
+        even.up = one
+        even.side = one
+        even.down = one
+        even.sun = v3(0.0, 0.0, 0.0)
+        // Two square roots of pi for the first of the nine, which is the same in all directions.
+        even.falls[0] = v3(3.544908, 3.544908, 3.544908)
+        for look in [(0.0f32, 1.0f32, 0.0f32), (0.0, 0.3, 0.0), (1.0, 0.05, 0.0), (1.0, 0.4, 0.0), (1.0, 0.8, 0.0), (0.0, 0.5, 1.0)] {
+            // They hang so close that light goes back and forth between them.
+            let m = Material { color: one, metal: look.0, roughness: look.1, coat: look.2 }
+            let a = scene_of([put(.Sphere { r: 0.6 }, -0.62, 0.0, 0.0, 0), put(.Sphere { r: 0.6 }, 0.62, 0.0, 0.0, 0)], [m])
+            a.exposure = 0.5
+            let got = s.store.trace_in(mut s.tracer, a, mf.render.Tracing { samples: 256, bounces: 32 }, even, mut s.fonts, [], SIDE, SIDE)?
+            let want = tone(v3(0.5, 0.5, 0.5)).x
+            for x in [24i64, 34, 44, 52, 72] {
+                let c = dot_at(got, x, 48)
+                assert c[3] == 255
+                let light = linear(c[1].to_f32() / 255.0)
+                // The curves for rough reflections are fitted, so they are off by a little.
+                assert (light - want).abs() < want * 0.06
+            }
+        }
+        s.close()
+    }
+}
+
+test "a plain matte thing looks nearly the same traced and not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        for sky in [SkyKind.Studio, .Soft, .Sunset, .Night] {
+            let a = scene_of([put(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.6, 0.4, 0.3), roughness: 0.95 }])
+            a.sky = sky
+            a.lights = [Light { kind: .Point, at: v3(2.0, 2.0, 3.0), to: v3(0.0, 0.0, 0.0), color: v3(4.0, 4.0, 4.0), soft: 0.2 }]
+            let plain = s.store.draw(a, mut s.fonts, [], SIDE, SIDE)?
+            let traced = s.shot(a, mf.render.Tracing {})?
+            let sum: i64 = 0
+            for i in 0..plain.px.len() {
+                let off = (plain.px[i].to_i64() - traced.px[i].to_i64()).abs()
+                // At the edge, one has 8 places in a pixel and the other 64.
+                let alpha = i / 4 * 4 + 3
+                if plain.px[alpha] == 255 && traced.px[alpha] == 255 { assert off < 16 }
+                sum += off
+            }
+            assert sum.to_f64() / plain.px.len().to_f64() < 2.0
+        }
+        s.close()
+    }
+}
+
+test "what is around traced things is clear, and glass is in part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let clear = Material { color: v3(1.0, 1.0, 1.0), opacity: 0.0, roughness: 0.04 }
+        let red = Material { color: v3(0.8, 0.02, 0.02), roughness: 0.9 }
+        let a = scene_of([put(.Sphere { r: 0.8 }, 0.0, 0.0, 0.0, 0)], [clear, red])
+        let alone = s.shot(a, mf.render.Tracing {})?
+        assert dot_at(alone, 2, 2) == [0, 0, 0, 0]
+        let mid = dot_at(alone, 48, 60)
+        assert mid[3] > 5 && mid[3] < 200
+        for i in 0..alone.px.len() / 4 { for k in 0..3u64 { assert alone.px[i * 4 + k] <= alone.px[i * 4 + 3] } }
+        // A ball of glass shows what is behind it the other way round.
+        a.items.push(put(cube(1.0), 1.3, 0.0, -3.0, 1))
+        let turned = s.shot(a, mf.render.Tracing {})?
+        let left = dot_at(turned, 33, 48)
+        assert left[0] > left[1] + 40
+        // A solid thing hides all.
+        a.materials[0].opacity = 1.0
+        assert dot_at(s.shot(a, mf.render.Tracing {})?, 48, 48)[3] == 255
+        s.close()
+    }
+}
+
+test "traced things light and show each other, and screens keep their colors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let white = Material { color: v3(0.8, 0.8, 0.8), roughness: 1.0 }
+        let shines = Material { color: v3(0.0, 0.0, 0.0), emission: v3(0.0, 4.0, 0.0) }
+        // In the dark, all light on the wall is that of the ball before it.
+        let a = scene_of([put(.Plane { w: 4.0, h: 4.0, corner: 0.0 }, 0.0, 0.0, -0.5, 0), put(.Sphere { r: 0.3 }, 0.0, 0.0, 0.3, 1)], [white, shines])
+        a.sky_strength = 0.0
+        let lit = s.shot(a, mf.render.Tracing {})?
+        let near = dot_at(lit, 48, 30)
+        let far = dot_at(lit, 4, 4)
+        assert near[1] > 100 && near[1] > far[1] + 40 && near[0] < 60
+        // A mirror shows the ball, which is in front of it and out of the picture.
+        let mirror = Material { color: v3(1.0, 1.0, 1.0), metal: 1.0, roughness: 0.0 }
+        let b = scene_of([put(.Plane { w: 3.0, h: 3.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0), put(.Sphere { r: 1.0 }, 0.0, 0.0, 8.0, 1)], [mirror, shines])
+        b.sky_strength = 0.0
+        assert dot_at(s.shot(b, mf.render.Tracing {})?, 48, 48)[1] > 150
+        let px: Vec<u8> = []
+        for _ in 0..64u64 { for v in [255u8, 140, 0, 255] { px.push(v) } }
+        let shows = scene_of([put(.Plane { w: 2.0, h: 2.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.0, 0.0, 0.0), roughness: 1.0, screen: 1, glows: true }])
+        shows.sky_strength = 0.0
+        shows.exposure = 3.0
+        let got = dot_at(s.shot(shows, mf.render.Tracing {}, [Texture.new(px, 8, 8, true)])?, 48, 48)
+        let want: [i64; 4] = [255, 140, 0, 255]
+        for k in 0..4u64 { assert (got[k] - want[k]).abs() <= 2 }
+        s.close()
+    }
+}
+
+test "a traced floor shows only shadows, and a wide lens blurs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let a = scene_of([put(.Sphere { r: 0.5 }, 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.8, 0.8, 0.8) }])
+        a.camera = Camera { eye: v3(0.0, 4.0, 4.0), target: v3(0.0, -0.3, 0.0), roll: 0.0, fov: 0.6 }
+        a.floor = .Some(Floor { y: .None, strength: 1.0, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } })
+        a.sky_strength = 0.0
+        a.lights = [Light { kind: .Sun, at: v3(1.0, 1.0, 0.0), to: v3(0.0, 0.0, 0.0), color: v3(3.0, 3.0, 3.0), soft: 0.0 }]
+        let hard = s.shot(a, mf.render.Tracing {})?
+        assert dot_at(hard, 27, 55)[3] > 200 && dot_at(hard, 27, 55)[0] == 0 && dot_at(hard, 75, 55)[3] < 8
+        a.lights[0].shadow = false
+        assert dot_at(s.shot(a, mf.render.Tracing {})?, 27, 55)[3] < 8
+        // In focus an edge is a pixel wide, and out of it many.
+        let b = scene_of([put(cube(1.0), 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.5, 0.5, 0.5) }])
+        b.camera.aperture = 0.5
+        b.camera.focus = 4.5
+        let sharp = count_steps(s.shot(b, mf.render.Tracing {})?)
+        b.camera.focus = 2.0
+        assert count_steps(s.shot(b, mf.render.Tracing {})?) > sharp + 6
+        s.close()
+    }
+}
+
+/// Pixels of the middle row that are covered in part.
+priv fn count_steps(i: mf.render.Image) -> u64 {
+    let n: u64 = 0
+    for x in 0..i.w {
+        let a = dot_at(i, x, i.h / 2)[3]
+        if a > 4 && a < 251 { n += 1 }
+    }
+    n
+}
+
+test "a traced space is the same when faces of two things lie in one plane, however the GPU sorts them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let how = mf.render.Tracing { samples: 8, denoise: false }
+        for q in 0..6u64 {
+            let items: Vec<Item> = []
+            for i in 0..6u64 {
+                let f = (i + q * 31).to_f32()
+                items.push(put(.Box { w: 1.0, h: 1.0, d: 1.0, round: 0.015, corner: 0.0 }, (f * 1.7).sin() * 1.2, (f * 2.9).sin(), 0.0, i % 2))
+            }
+            let a = scene_of(items, [Material { color: v3(0.8, 0.2, 0.1) }, Material { color: v3(0.1, 0.4, 0.9), metal: 1.0, roughness: 0.2 }])
+            let first = s.shot(a, how)?
+            for i in 0..4u64 {
+                // Something else in between, so that the structure is built again.
+                let b = a
+                b.items[0].place.at.y = 3.0 + i.to_f32()
+                let _ = s.shot(b, mf.render.Tracing { samples: 1, bounces: 0, denoise: false })?
+                assert s.shot(a, how)? == first
+            }
+        }
+        s.close()
+    }
+}

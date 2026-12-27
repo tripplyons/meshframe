@@ -1,0 +1,314 @@
+/// Draws a space by following light: paths go from the camera into the space and bounce from thing to thing, as light
+/// does the other way round. The GPU does that, and this writes down for it what is where.
+namespace mf.space
+
+/// How glass bends light. A material that says so itself has its place in `Finish.traced`.
+priv const GLASS: f32 = 1.5
+
+priv const CLEAR: u32 = 1
+/// Clear without an inside, such as a card or a window of a model: light goes straight through.
+priv const THIN: u32 = 2
+priv const TWO_SIDED: u32 = 4
+priv const UNLIT: u32 = 8
+priv const GLOWS: u32 = 16
+priv const DRAWN: u32 = 32
+priv const SHINES: u32 = 64
+priv const HOLES: u32 = 128
+/// At the top of a triangle's material: it throws shadows.
+priv const CASTS: u32 = 1 << 31
+
+/// The least a lamp is wide, as nothing would meet one that is a point.
+priv const LAMP: f32 = 0.02
+/// Words for each material, and for each corner.
+priv const MATERIAL_WORDS: u64 = 48
+priv const CORNER_WORDS: u64 = 8
+
+@inline
+priv fn word(x: f32) -> u32 { std.f32.to_bits(x) }
+priv fn put4(mut out: Vec<u32>, v: V3, w: f32) { for x in [v.x, v.y, v.z, w] { out.push(word(x)) } }
+
+@inline
+priv fn short(x: f32) -> u32 { ((clampf(x, -1.0, 1.0) * 32767.0).round().to_i64() & 0xffff).to_u32() }
+@inline
+priv fn share(x: f32) -> u32 { (clampf(x, 0.0, 1.0) * 65535.0).round().to_u32() }
+
+/// A direction in one word: its place on an octahedron.
+priv fn packed(n: V3) -> u32 {
+    let k = 1.0 / std.f32.max(n.x.abs() + n.y.abs() + n.z.abs(), 1e-20)
+    let x = n.x * k
+    let y = n.y * k
+    if n.z < 0.0 {
+        let a = (1.0 - y.abs()) * (if x >= 0.0 { 1.0 } else { -1.0 })
+        y = (1.0 - x.abs()) * (if y >= 0.0 { 1.0 } else { -1.0 })
+        x = a
+    }
+    short(x) | short(y) << 16
+}
+
+priv fn Corner.pack(c: Corner, mut out: [u32], at: u64) {
+    out[at] = packed(c.normal)
+    out[at + 1] = word(c.uv[0])
+    out[at + 2] = word(c.uv[1])
+    out[at + 3] = word(c.uv2[0])
+    out[at + 4] = word(c.uv2[1])
+    out[at + 5] = packed(v3(c.tangent[0], c.tangent[1], c.tangent[2])) & 0xfffffffe | (if c.tangent[3] < 0.0 { 1 } else { 0 })
+    out[at + 6] = share(c.color[0]) | share(c.color[1]) << 16
+    out[at + 7] = share(c.color[2]) | share(c.color[3]) << 16
+}
+
+/// The mean color of a texture, multiplied by alpha, in linear light.
+priv fn Texture.mean(t: Texture) -> V3 {
+    let px = t.levels[t.levels.len() - 1].px
+    let k = if t.premultiplied { 1.0 } else { px[3].to_f32() / 255.0 }
+    v3(linear(px[0].to_f32() / 255.0), linear(px[1].to_f32() / 255.0), linear(px[2].to_f32() / 255.0)).mul(k)
+}
+
+/// The textures as the kernels find them: those of models first, then the screens.
+priv struct Shelf { words: Vec<u32>, first: Vec<u64>, own: u64, screens: u64 }
+
+priv fn wrap_bits(w: Wrap) -> u32 {
+    match w {
+        .Repeat => 0
+        .Mirror => 1
+        .Clamp => 2
+    }
+}
+
+priv fn Shelf.map(s: Shelf, r: Option<MapRef>, mut out: Vec<u32>) {
+    let .Some(m) = r else {
+        for i in 0..8u64 { out.push(if i == 0 { 0xffffffff } else { 0 }) }
+        return
+    }
+    let u = m.use
+    let first = if m.model is .Some(k) { s.first[k] } else { s.first[s.first.len() - 1] }
+    out.push((first + u.texture).to_u32())
+    out.push((if u.second { 1u32 } else { 0 }) | wrap_bits(u.wrap_u) << 1 | wrap_bits(u.wrap_v) << 3)
+    for x in [u.a, u.b, u.c, u.d, u.e, u.f] { out.push(word(x)) }
+}
+
+/// Words for a texture, whose pixels start at `at`. Returns how many there are, with those of its smaller copies.
+priv fn Shelf.add(mut s: Shelf, t: Texture, at: u64, screen: bool) -> u64 {
+    let n: u64 = 0
+    for l in t.levels { n += (l.w * l.h).to_u64() }
+    s.words.push(t.width().to_u32())
+    s.words.push(t.height().to_u32())
+    s.words.push(t.levels.len().to_u32())
+    s.words.push((if t.premultiplied { 1u32 } else { 0 }) | (if screen { 2 } else { 0 }))
+    s.words.push(at.to_u32())
+    n
+}
+
+/// Puts textures on the GPU. Those of models stay there while the models are the same.
+priv fn SpaceStore.shelve(store: SpaceStore, mut t: mf.render.Tracer, screens: Vec<Texture>) -> Option<Shelf> needs { mf.native.Metal, mf.native.Mem } {
+    let s = Shelf { words: [], first: [], own: 0, screens: 0 }
+    let key = "${store.read}"
+    for m in store.models {
+        s.first.push(s.words.len() / 5)
+        for x in m.model.textures { s.own += s.add(x, s.own, false) }
+        key.push("|${m.path}")
+    }
+    s.first.push(s.words.len() / 5)
+    for x in screens { s.screens += s.add(x, s.screens, true) }
+    if t.pictures != key {
+        t.pictures = ""
+        if !t.hold(mf.render.TRACE_OWN, s.own * 4) { return .None }
+        let at: u64 = 0
+        for m in store.models { for x in m.model.textures { for l in x.levels {
+            t.put(mf.render.TRACE_OWN, at, l.px)
+            at += l.px.len()
+        } } }
+        t.pictures = key
+    }
+    if !t.hold(mf.render.TRACE_SCREENS, s.screens * 4) { return .None }
+    let at: u64 = 0
+    for x in screens { for l in x.levels {
+        t.put(mf.render.TRACE_SCREENS, at, l.px)
+        at += l.px.len()
+    } }
+    if !t.fill(mf.render.TRACE_PICTURES, s.words) { return .None }
+    .Some(s)
+}
+
+priv fn SpaceStore.mean(store: SpaceStore, r: Option<MapRef>, screens: Vec<Texture>) -> V3 {
+    let .Some(m) = r else { return v3(1.0, 1.0, 1.0) }
+    if m.model is .Some(k) { store.models[k].model.textures[m.use.texture].mean() } else { screens[m.use.texture].mean() }
+}
+
+/// What a finish shines with on its own, taken over all of it. Colors of a screen stay as they are at any exposure.
+priv fn SpaceStore.shining(store: SpaceStore, f: Finish, screens: Vec<Texture>, exposure: f32) -> f32 {
+    let out = f.emission.times(store.mean(f.emission_map, screens))
+    let kept = 1.0 / std.f32.max(exposure, 1e-3)
+    if f.unlit { out = out.add(f.color.times(if f.drawn { v3(1.0, 1.0, 1.0) } else { store.mean(f.color_map, screens) })).mul(kept) }
+    if f.glows && f.color_map.is_some() { out = out.add(store.mean(f.color_map, screens).mul(kept)) }
+    brightness(out)
+}
+
+/// The words of a material. `pick` is how likely light is taken from a place on it.
+priv fn Finish.traced(f: Finish, shelf: Shelf, pick: f32, mut out: Vec<u32>) {
+    let flags: u32 = 0
+    if f.clear { flags |= CLEAR }
+    if f.clear && (f.two_sided || f.blended) { flags |= THIN }
+    if f.two_sided { flags |= TWO_SIDED }
+    if f.unlit { flags |= UNLIT }
+    if f.glows { flags |= GLOWS }
+    if f.drawn { flags |= DRAWN }
+    if pick > 0.0 { flags |= SHINES }
+    if f.cutoff.is_some() { flags |= HOLES }
+    put4(mut out, f.color, f.opacity)
+    put4(mut out, f.emission, f.metal)
+    put4(mut out, v3(f.roughness, f.coat, GLASS), f.normal_scale)
+    for x in [word(f.cutoff ?? 0.0), word(pick), flags, 0] { out.push(x) }
+    shelf.map(f.color_map, mut out)
+    shelf.map(f.metal_map, mut out)
+    shelf.map(f.normal_map, mut out)
+    shelf.map(f.emission_map, mut out)
+}
+
+/// Mixes bits, so that spaces that differ a little have noise of their own.
+@overflow(wrap)
+priv fn stir(h: u32, x: u32) -> u32 {
+    let v = (h ^ x) * 0x9e3779b1
+    v = (v ^ v >> 15) * 0x85ebca77
+    v ^ v >> 13
+}
+
+/// A number for the noise of a picture. It comes from where things, lights and the camera are, so that a frame looks the
+/// same whenever it is drawn, noise moves in a film, and a picture that stands still has noise that does.
+priv fn Space.seed(s: Space) -> u32 {
+    let h: u32 = 1
+    let c = s.camera
+    for v in [c.eye, c.target, v3(c.roll, c.fov, c.focus)] { for x in [v.x, v.y, v.z] { h = stir(h, word(x)) } }
+    for l in s.lights { for v in [l.at, l.to, l.color] { for x in [v.x, v.y, v.z] { h = stir(h, word(x)) } } }
+    h = stir(h, word(s.sky_turn))
+    for i in s.items {
+        for v in [i.place.x, i.place.y, i.place.z, i.place.at] { for x in [v.x, v.y, v.z] { h = stir(h, word(x)) } }
+        if i.form is .Model { time, .. } { h = stir(h, word(time)) }
+    }
+    h
+}
+
+/// All but the triangles, for the kernels' `Frame`, in its order. `glow` is around what shines, with its power.
+priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, ball: Ball, floor: Option<f32>, glow: (Ball, f32), glows: u64, passes: bool, w: i64, h: i64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let c = space.camera
+    let kept = space.sky_strength > 0.0
+    put4(mut out, view.eye, if c.focus > 0.0 { std.f32.max(c.aperture, 0.0) / 2.0 } else { 0.0 })
+    put4(mut out, view.right, view.cx.to_f32())
+    put4(mut out, view.up, view.cy.to_f32())
+    put4(mut out, view.back, view.k.to_f32())
+    put4(mut out, ball.at, ball.r)
+    let f = space.floor ?? Floor { y: .None, strength: 0.0, color: mf.core.Color {} }
+    put4(mut out, v3(floor ?? 0.0, f.strength * f.color.a, FLOOR_REACH), if floor.is_some() { 1.0 } else { 0.0 })
+    put4(mut out, v3(f.color.r, f.color.g, f.color.b), if f.fades { 1.0 } else { 0.0 })
+    put4(mut out, sky.up, sky.shine)
+    put4(mut out, sky.side, if kept { 1.0 } else { 0.0 })
+    put4(mut out, sky.down, 0.0)
+    put4(mut out, sky.sun, brightness(sky.sun))
+    put4(mut out, sky.sun_to, sky.sun_soft.sin())
+    put4(mut out, glow.0.at, glow.1)
+    put4(mut out, v3(c.focus, space.exposure, glow.0.r), 0.0)
+    for v in sky.falls { put4(mut out, v, 0.0) }
+    for x in [w.to_u32(), h.to_u32(), how.samples, how.bounces] { out.push(x) }
+    for x in [sky.boxes.len().to_u32(), space.lights.len().to_u32(), glows.to_u32(), if passes { 1 } else { 0 }] { out.push(x) }
+    for x in [space.seed(), how.part * how.samples, 0, 0] { out.push(x) }
+    for i in 0..6u64 {
+        if i >= sky.boxes.len() {
+            for _ in 0..16u64 { out.push(0) }
+            continue
+        }
+        let b = sky.boxes[i]
+        put4(mut out, b.to, b.w)
+        put4(mut out, b.u, b.h)
+        put4(mut out, b.v, brightness(b.color) * b.w * b.h)
+        put4(mut out, b.color, 0.0)
+    }
+    for i in 0..MAX_LIGHTS {
+        if i >= space.lights.len() {
+            for _ in 0..16u64 { out.push(0) }
+            continue
+        }
+        let l = space.lights[i]
+        let sun = l.kind is .Sun
+        put4(mut out, l.at, if sun { std.f32.max(clampf(l.soft, 0.0, 1.4).sin(), 0.01) } else { std.f32.max(l.soft, LAMP) })
+        put4(mut out, l.at.sub(l.to).unit(v3(0.0, 1.0, 0.0)), if sun { 0.0 } else if l.kind is .Point { 1.0 } else { 2.0 })
+        put4(mut out, l.color, brightness(l.color))
+        put4(mut out, v3(l.angle, l.edge, if l.shadow { 1.0 } else { 0.0 }), 0.0)
+    }
+    out
+}
+
+/// Traces a space `w` x `h` pixels large, with textures as for `draw`.
+pub fn SpaceStore.trace(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    store.trace_in(mut t, space, how, Sky.new(space.sky, space.sky_strength, space.sky_turn), mut fonts, screens, w, h)?
+}
+
+fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    let none = mf.render.Image.new(w, h)
+    if none.is_empty() { return none }
+    if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
+    let stage = store.stage(space, mut fonts)?
+    if stage.index.is_empty() { return none }
+    // As for the rasterizer: what throws shadows says how large everything is.
+    let all = Box3.none()
+    for p in stage.places { all = all.with(p) }
+    let b = Box3.none()
+    for i in stage.casts { b = b.with(stage.places[i.to_u64()]) }
+    if b.is_none() { b = all }
+    if !b.lo.is_finite() || !b.hi.is_finite() || !all.lo.is_finite() || !all.hi.is_finite() { return none }
+    let r: f32 = 0.0
+    for i in stage.casts { r = std.f32.max(r, stage.places[i.to_u64()].sub(b.middle()).length()) }
+    let ball = Ball { at: b.middle(), r: std.f32.max(r * 1.01, 1e-4) }
+    let floor: Option<f32> = .None
+    if space.floor is .Some(f) { floor = .Some(f.y ?? (all.lo.y - ball.r * 0.0005)) }
+    let full = space_error("the GPU has no memory left to trace a space of ${stage.index.len() / 3} triangles at $w x $h")
+
+    let shelf = store.shelve(mut t, screens) ?? fail full
+    let shines: Vec<f32> = []
+    for f in stage.finishes { shines.push(store.shining(f, screens, space.exposure)) }
+    // Triangles that shine, each with the sum of the light up to it.
+    let glows: Vec<(u32, f64)> = []
+    let sum: f64 = 0.0
+    let around = Box3.none()
+    let marks: Vec<u32> = Vec.with_capacity<u32>(stage.index.len() / 3)
+    let passes = false
+    for batch in stage.batches {
+        let f = stage.finishes[batch.finish]
+        if !batch.casts || f.clear || f.cutoff.is_some() { passes = true }
+        for i in batch.first..batch.first + batch.count {
+            marks.push(batch.finish.to_u32() | (if batch.casts { CASTS } else { 0 }))
+            if !(shines[batch.finish] > 0.0) { continue }
+            let a = stage.places[stage.index[i * 3].to_u64()]
+            let c = stage.places[stage.index[i * 3 + 1].to_u64()]
+            let e = stage.places[stage.index[i * 3 + 2].to_u64()]
+            let area = c.sub(a).cross(e.sub(a)).length().to_f64() / 2.0
+            if !(area > 0.0) { continue }
+            sum += area * shines[batch.finish].to_f64()
+            glows.push((i.to_u32(), sum))
+            around = around.with(a).with(c).with(e)
+        }
+    }
+    let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
+    for i in 0..stage.finishes.len() { stage.finishes[i].traced(shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
+    let lights: Vec<u32> = []
+    for g in glows {
+        lights.push(g.0)
+        lights.push(word((g.1 / sum).to_f32()))
+    }
+    let corners: Vec<u32> = Vec.filled(stage.corners.len() * CORNER_WORDS, 0)
+    let places: Vec<u32> = Vec.filled(stage.corners.len() * 3, 0)
+    let from: view Vec<Corner> = stage.corners
+    std.tasks.par_for_chunks_mut(mut corners, 4096 * CORNER_WORDS, { ci, mut part => for j in 0..part.len() / CORNER_WORDS { from[ci * 4096 + j].pack(mut part, j * CORNER_WORDS) } })
+    std.tasks.par_for_chunks_mut(mut places, 4096 * 3, { ci, mut part =>
+        for j in 0..part.len() / 3 {
+            let p = from[ci * 4096 + j].at
+            part[j * 3] = word(p.x)
+            part[j * 3 + 1] = word(p.y)
+            part[j * 3 + 2] = word(p.z)
+        }
+    })
+    let glow = if glows.is_empty() { (Ball { at: ball.at, r: 0.0 }, 0.0f32) } else { (Ball { at: around.middle(), r: around.size().length() / 2.0 }, sum.to_f32()) }
+    let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, glow, glows.len(), passes, w, h)
+    if !t.fill(mf.render.TRACE_CORNERS, corners) || !t.fill(mf.render.TRACE_MARKS, marks) || !t.fill(mf.render.TRACE_MATERIALS, materials) || !t.fill(mf.render.TRACE_GLOWS, lights) { fail full }
+    if !t.lay(places, std.mem.replace(mut stage.index, [])) { fail full }
+    t.draw(frame, how.samples, how.denoise, w, h) ?? fail space_error("the GPU could not finish a traced space of $w x $h pixels with ${how.samples} samples; use fewer")
+}
