@@ -100,7 +100,7 @@ spaces show at that time, `space=2` chooses one.
 
 `material` is where to start: `matte`, `plastic`, `gloss` (lacquer), `metal`, `chrome`, `gold`, `glass`,
 `wood`, `marble`, `stone`, `concrete`, `brushed`, `leather`, `fabric`, `ceramic`
-([patterns](#patterns)). These change it:
+([patterns](#patterns)), `velvet`, `wax`, `skin`, and `pearl` ([more](#skin-cloth-and-films)). These change it:
 
 | Option | Meaning |
 | --- | --- |
@@ -148,6 +148,18 @@ v:sphere{material = 'gloss', pattern = {'noise', scale = 2, colors = {'#ffcf40',
 | `along` | Where grain and lines run: `'x'`, `'y'`, `'z'`, or `'round'` the upright axis. `'y'` for wood, otherwise `'x'` |
 
 What is finer than a pixel fades, so nothing flickers when it moves away.
+
+### Skin, cloth, and films
+
+Each is a strength from 0 to 1, or a table:
+
+| Option | Meaning |
+| --- | --- |
+| `subsurface` | Light goes in and comes out beside, so shadows get soft and thin parts glow: wax, skin, milk, marble. `{strength, color, depth}`: the color inside, and how far light gets in units (0.2). Put a light behind it |
+| `sheen` | The bright edge of velvet and cloth. `{strength, color}` |
+| `anisotropy` | Fine lines stretch reflections, as on brushed steel. `{strength, along}`, with `along` as for a pattern |
+| `film` | The colors of soap, oil, and pearl, which change with the angle. `{strength, thickness}`, in nanometers (400): 200 to 700 give other colors. Best on something shiny |
+| `wet` | Water: darker and shiny. Between 0 and 1 it lies in patches |
 
 ## Models
 
@@ -404,4 +416,4 @@ discs. Put things far apart in `z`, or little changes. It makes a frame take two
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
   roughly 20 to 60 ms, times the samples of `motionBlur`.
-- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice.
+- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice. Films, wax, and velvet cost little.
