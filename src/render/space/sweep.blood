@@ -1,0 +1,440 @@
+/// Lines that are turned around an axis, outlines that are pulled along a way, and skins over several outlines.
+namespace mf.space
+
+/// Joins rings of points into faces. Each ring has as many points as the others, or one where the shape comes to a
+/// tip, and goes counterclockwise seen from the next one. `wraps` closes the rings, and `loops`, when it is there,
+/// joins the last ring to the first, whose points are that many further on.
+/// `at` says where a point is in a texture, from its share of a ring and the number of the ring.
+priv fn skin(mut c: Cage, rings: Vec<Vec<u32>>, wraps: bool, loops: Option<u64>, slots: Vec<u64>, at: |f32, u64| -> [f32; 2]) {
+    let n: u64 = 1
+    for r in rings { n = std.num.max(n, r.len()) }
+    let sides = if wraps { n } else { n - 1 }
+    let rows = if loops.is_some() { rings.len() } else { std.num.max(rings.len(), 1) - 1 }
+    for j in 0..rows {
+        let k = (j + 1) % rings.len()
+        let shift = if j + 1 == rings.len() { loops ?? 0 } else { 0 }
+        for i in 0..sides {
+            let a = rings[j]
+            let b = rings[k]
+            let i1 = (i + 1) % n
+            let from = i.to_f32() / sides.to_f32()
+            let to = (i + 1).to_f32() / sides.to_f32()
+            c.face([
+                a[if a.len() == 1 { 0 } else { i }], a[if a.len() == 1 { 0 } else { i1 }]
+                b[if b.len() == 1 { 0 } else { (i1 + shift) % n }], b[if b.len() == 1 { 0 } else { (i + shift) % n }],
+            ], [at(from, j), at(to, j), at(to, j + 1), at(from, j + 1)], slots[j])
+        }
+    }
+}
+
+/// Closes a ring with one face. It looks to where the ring goes counterclockwise, or `back`.
+priv fn lid(mut c: Cage, ring: Vec<u32>, flat: Vec<V3>, back: bool) {
+    if ring.len() < 3 { return }
+    let b = Box3.none()
+    for p in flat { b = b.with(p) }
+    let size = b.size()
+    let corners: Vec<u32> = []
+    let uv: Vec<[f32; 2]> = []
+    for k in 0..ring.len() {
+        let i = if back { ring.len() - 1 - k } else { k }
+        corners.push(ring[i])
+        uv.push([(flat[i].x - b.lo.x) / std.f32.max(size.x, 1e-9), (b.hi.y - flat[i].y) / std.f32.max(size.y, 1e-9)])
+    }
+    c.face(corners, uv, 1)
+}
+
+/// The share of the whole length at each point of a line.
+priv fn shares(points: Vec<V3>, closed: bool) -> (Vec<f32>, f32) {
+    let out: Vec<f32> = [0.0]
+    let sum: f32 = 0.0
+    for i in 1..points.len() + if closed { 1 } else { 0 } {
+        sum += points[i % points.len()].sub(points[i - 1]).length()
+        out.push(sum)
+    }
+    for i in 0..out.len() { out[i] = if sum > 0.0 { out[i] / sum } else { 0.0 } }
+    (out, sum)
+}
+
+fn lathe(line: Track, from: f32, angle: f32, sides: u64, ends: bool, mut c: Cage) {
+    if line.points.len() < 2 || !(angle > 1e-5) { return }
+    let whole = angle > std.f32.TAU - 1e-5
+    let points = line.line(true)
+    let near = widest(points) * 1e-5
+    for i in 0..points.len() { if points[i].x < near { points[i].x = 0.0 } }
+    // The outside is on the right of a line that goes up.
+    let around = points.clone()
+    if !line.closed {
+        around.push(v3(0.0, points[points.len() - 1].y, 0.0))
+        around.push(v3(0.0, points[0].y, 0.0))
+    }
+    if flat_area(around) < 0.0 { points.reverse() }
+    let share = shares(points, line.closed).0
+    let slots: Vec<u64> = Vec.filled(points.len(), 0)
+    // Flat ends are rows too, from the axis on.
+    if ends && !line.closed {
+        let rows: Vec<V3> = []
+        let at: Vec<f32> = []
+        let lids: Vec<u64> = []
+        for i in 0..points.len() {
+            let axis = v3(0.0, points[i].y, 0.0)
+            let last = i + 1 == points.len()
+            if i == 0 && points[i].x > 0.0 {
+                rows.push(axis)
+                at.push(0.0)
+                lids.push(1)
+            }
+            rows.push(points[i])
+            at.push(share[i])
+            lids.push(if last { 1 } else { 0 })
+            if last && points[i].x > 0.0 {
+                rows.push(axis)
+                at.push(1.0)
+                lids.push(1)
+            }
+        }
+        points = rows
+        share = at
+        slots = lids
+    }
+    let columns = if whole { sides } else { std.num.max(1, (sides.to_f32() * angle / std.f32.TAU).ceil().to_u64()) }
+    let rings: Vec<Vec<u32>> = []
+    for p in points {
+        let ring: Vec<u32> = []
+        for i in 0..if p.x == 0.0 { 1 } else if whole { columns } else { columns + 1 } {
+            let a = from + angle * i.to_f32() / columns.to_f32()
+            ring.push(c.point(v3(p.x * a.sin(), p.y, p.x * a.cos())))
+        }
+        rings.push(ring)
+    }
+    skin(mut c, rings, whole, if line.closed { .Some(0) } else { .None }, slots, { u, row => [u, 1.0 - share[row]] })
+    if ends && !whole {
+        lid(mut c, [r[0] for r in rings], points, false)
+        lid(mut c, [r[r.len() - 1] for r in rings], points, true)
+    }
+}
+
+/// Where an outline is along its way: its middle, the directions of its x and y, and where the way goes. In a bend
+/// it is `wider` along `bend`, so that the tube is as thick there as elsewhere.
+@derive(Copy)
+priv struct Stop { at: V3, x: V3, y: V3, bend: V3, wider: f32, share: f32 }
+
+/// Turned with a direction that goes from `a` to `b`, the shorter way. It is square to `a`.
+priv fn V3.led(v: V3, a: V3, b: V3) -> V3 { v.sub(a.add(b).mul(v.dot(b) / std.f32.max(1.0 + a.dot(b), 1e-6))) }
+
+/// Places along a way, close enough together for bends, and at least `least` of them.
+priv fn stops_of(way: Track, least: u64) -> Vec<Stop> {
+    let points: Vec<V3> = []
+    let line = way.line()
+    let near = widest(line) * 1e-6
+    for p in line { if points.is_empty() || p.sub(points[points.len() - 1]).length() > near { points.push(p) } }
+    let closed = way.closed && points.len() > 2
+    while closed && points.len() > 3 && points[0].sub(points[points.len() - 1]).length() <= near { points.truncate(points.len() - 1) }
+    if points.len() < 2 { return [] }
+    if least > 1 {
+        let step = shares(points, closed).1 / least.to_f32()
+        let fine: Vec<V3> = []
+        for i in 0..points.len() {
+            let a = points[i]
+            fine.push(a)
+            if i + 1 == points.len() && !closed { break }
+            let b = points[(i + 1) % points.len()]
+            let count = std.num.max(1, (b.sub(a).length() / step).ceil().to_u64())
+            for k in 1..count { fine.push(a.mix(b, k.to_f32() / count.to_f32())) }
+        }
+        points = fine
+    }
+    let share = shares(points, closed).0
+    let n = points.len()
+    let count = if closed { n + 1 } else { n }
+    let out: Vec<Stop> = []
+    let x = v3(1.0, 0.0, 0.0)
+    for i in 0..count {
+        let p = points[i % n]
+        let to = points[(i + 1) % n].sub(p)
+        let from = p.sub(points[(i + n - 1) % n])
+        if !closed && i == 0 { from = to }
+        if !closed && i + 1 == n { to = from }
+        from = from.unit()
+        to = to.unit()
+        let t = from.add(to).unit(from)
+        // Turned as little as the way allows, first onto the plane of the bend and then on to where it goes.
+        x = if i == 0 { t.frame().0 } else { x.led(from, t).sub(t.mul(x.led(from, t).dot(t))).unit(t.frame().0) }
+        out.push(Stop { at: p, x, y: t.cross(x), bend: to.sub(from).unit(x), wider: std.f32.min(3.0, 1.0 / std.f32.max(t.dot(to), 0.01)), share: share[i] })
+        x = x.led(t, to)
+    }
+    if closed {
+        // What is left to turn after one time around is spread over all of it.
+        let last = out[n]
+        let left = last.x.dot(out[0].y).atan2(last.x.dot(out[0].x))
+        for i in 0..out.len() { out[i] = out[i].turned(0.0 - left * out[i].share) }
+    }
+    out
+}
+
+priv fn Stop.turned(s: Stop, a: f32) -> Stop {
+    let out = s
+    out.x = s.x.mul(a.cos()).add(s.y.mul(a.sin()))
+    out.y = s.y.mul(a.cos()).sub(s.x.mul(a.sin()))
+    out
+}
+
+/// The stops between two shares of the way, with new ones at its ends.
+priv fn part_of(stops: Vec<Stop>, from: f32, to: f32) -> Vec<Stop> {
+    if stops.is_empty() || !(to - from > 1e-6) { return [] }
+    let out: Vec<Stop> = []
+    for end in [from, to] {
+        if end == to { for s in stops { if s.share > from + 1e-6 && s.share < to - 1e-6 { out.push(s) } } }
+        let i: u64 = 1
+        while i + 1 < stops.len() && stops[i].share < end { i += 1 }
+        let a = stops[i - 1]
+        let b = stops[i]
+        let k = mf.core.clamp(((end - a.share) / std.f32.max(b.share - a.share, 1e-9)).to_f64(), 0.0, 1.0).to_f32()
+        let t = b.at.sub(a.at).unit()
+        let x = a.x.mix(b.x, k)
+        x = x.sub(t.mul(x.dot(t))).unit(t.frame().0)
+        out.push(Stop { at: a.at.mix(b.at, k), x, y: t.cross(x), bend: x, wider: 1.0, share: end })
+    }
+    out
+}
+
+/// Up to `count` + 1 places along a part of a way.
+fn way_places(way: Track, from: f32, to: f32, count: u64) -> Vec<V3> {
+    let stops = part_of(stops_of(way, count), std.f32.max(0.0, from), std.f32.min(1.0, to))
+    let out: Vec<V3> = []
+    if stops.is_empty() { return out }
+    for i in 0..count + 1 { out.push(stops[i * (stops.len() - 1) / count].at) }
+    out
+}
+
+fn tube(way: Track, outline: Track, round: bool, r: Vec<f32>, twist: Vec<f32>, from: f32, to: f32, ends: EndKind, mut c: Cage) fails { SpaceError } {
+    let edge = outline.line()
+    if edge.len() < 3 { return }
+    if flat_area(edge) < 0.0 { edge.reverse() }
+    let extent: f32 = 0.0
+    for p in edge { extent = std.f32.max(extent, p.length()) }
+    let most: f32 = 0.0
+    for i in 1..twist.len() { most = std.f32.max(most, (twist[i] - twist[i - 1]).abs() * (twist.len() - 1).to_f32()) }
+    if !round && most > 0.0 {
+        // Sides that wind are curved across too.
+        let fine: Vec<V3> = []
+        for i in 0..edge.len() {
+            let a = edge[i]
+            let b = edge[(i + 1) % edge.len()]
+            let count = std.num.max(1, std.num.min(8, (b.sub(a).length() / extent * 6.0).ceil().to_u64()))
+            for k in 0..count { fine.push(a.mix(b, k.to_f32() / count.to_f32())) }
+        }
+        edge = fine
+    }
+    let n = edge.len()
+    let least = std.num.max(if r.len() > 1 { (r.len() - 1) * 12 } else { 1 }, std.num.min(20000, (most / 0.14).ceil().to_u64()))
+    if least * n * 2 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this tube has more") }
+    let stops = stops_of(way, least)
+    let loops = way.closed && from <= 0.0 && to >= 1.0 && stops.len() > 3
+    let shift: u64 = 0
+    let far = along(twist, 1.0) - along(twist, 0.0)
+    let step = std.f32.TAU / n.to_f32()
+    if loops {
+        // After one time around, each point has to meet one of the start.
+        if round {
+            let k = (far / step).round()
+            far = k * step
+            shift = ((k.to_i64() % n.to_i64() + n.to_i64()) % n.to_i64()).to_u64()
+        } else {
+            let found = false
+            for k in 0..n {
+                let fits = true
+                for i in 0..n {
+                    let p = edge[i]
+                    let q = edge[(i + k) % n]
+                    if v3(p.x * far.cos() - p.y * far.sin(), p.x * far.sin() + p.y * far.cos(), 0.0).sub(q).length() > extent * 0.002 {
+                        fits = false
+                        break
+                    }
+                }
+                if fits {
+                    found = true
+                    shift = k
+                    break
+                }
+            }
+            if !found { fail space_error("the twist of a closed tube has to bring its outline back onto itself: whole turns of 360 degrees, or 90 for a square") }
+        }
+        if (along(r, 0.0) - along(r, 1.0)).abs() > 1e-4 * std.f32.max(along(r, 0.0).abs(), 1e-6) { fail space_error("r of a closed tube has to end as it starts") }
+        stops.truncate(stops.len() - 1)
+    } else { stops = part_of(stops, std.f32.max(0.0, from), std.f32.min(1.0, to)) }
+    if stops.is_empty() { return }
+    let sizes: Vec<f32> = [std.f32.max(0.0, along(r, s.share)) for s in stops]
+    for i in 0..stops.len() {
+        // A round one meets itself also when its twist is no whole number of sides.
+        let k = if round && loops && twist.len() > 1 { along(twist, 0.0) + far * stops[i].share } else { along(twist, stops[i].share) }
+        stops[i] = stops[i].turned(k)
+    }
+    if ends is .Round && !loops {
+        let steps: u64 = 8
+        let more: Vec<Stop> = []
+        let more_sizes: Vec<f32> = []
+        let last = stops.len() - 1
+        for (i, side) in [(0u64, -1.0f32), (last, 1.0)] {
+            let s = stops[i]
+            let t = s.x.cross(s.y).mul(side * sizes[i] * extent)
+            if i == last { for k in 0..stops.len() {
+                more.push(stops[k])
+                more_sizes.push(sizes[k])
+            } }
+            for k in 0..steps {
+                let a = std.f32.HALF_PI * (if side < 0.0 { steps - k } else { k + 1 }).to_f32() / steps.to_f32()
+                let ball = s
+                ball.at = s.at.add(t.mul(a.sin()))
+                more.push(ball)
+                more_sizes.push(if side < 0.0 && k == 0 || side > 0.0 && k + 1 == steps { 0.0 } else { sizes[i] * a.cos() })
+            }
+        }
+        stops = more
+        sizes = more_sizes
+    }
+    if (stops.len() * n) * 2 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this tube has more") }
+    let rings: Vec<Vec<u32>> = []
+    for i in 0..stops.len() {
+        let s = stops[i]
+        if sizes[i] * extent < 1e-6 {
+            rings.push([c.point(s.at)])
+            continue
+        }
+        let ring: Vec<u32> = []
+        for p in edge {
+            let o = s.x.mul(p.x * sizes[i]).add(s.y.mul(p.y * sizes[i]))
+            ring.push(c.point(s.at.add(o).add(s.bend.mul(o.dot(s.bend) * (s.wider - 1.0)))))
+        }
+        rings.push(ring)
+    }
+    skin(mut c, rings, true, if loops { .Some(shift) } else { .None }, Vec.filled(rings.len(), 0), { u, row => [if row < stops.len() { stops[row].share } else { 1.0 }, u] })
+    if ends is .Flat && !loops {
+        lid(mut c, rings[0], edge, true)
+        lid(mut c, rings[rings.len() - 1], edge, false)
+    }
+}
+
+/// Outlines with as many points each, which belong together one by one. Those given with as many points keep them.
+/// Others are compared by how far around a point is, from the right on.
+priv fn matched(outlines: Vec<Track>) -> Vec<Vec<V3>> {
+    let same = true
+    for o in outlines { same = same && o.points.len() == outlines[0].points.len() }
+    let out: Vec<Vec<V3>> = []
+    if same {
+        // All go the same way around from their first point.
+        let turned: Vec<Track> = []
+        for o in outlines {
+            let t = o.clone()
+            if flat_area(o.points) < 0.0 { for i in 1..o.points.len() {
+                t.points[i] = o.points[o.points.len() - i]
+                t.sharp[i] = o.sharp[o.points.len() - i]
+            } }
+            turned.push(t)
+            out.push([])
+        }
+        for i in 0..outlines[0].points.len() {
+            let steps: u64 = 1
+            let spans: Vec<Bend> = [o.span(i) for o in turned]
+            for s in spans { steps = std.num.max(steps, s.steps()) }
+            for j in 0..spans.len() { for k in 0..steps { out[j].push(if k == 0 { spans[j].a } else { spans[j].at(k.to_f32() / steps.to_f32()) }) } }
+        }
+        return out
+    }
+    let lines: Vec<Vec<V3>> = []
+    let places: Vec<Vec<f32>> = []
+    let all: Vec<f32> = []
+    for o in outlines {
+        let line = o.line()
+        if flat_area(line) < 0.0 { line.reverse() }
+        // Starts where the outline is furthest to the right of its middle.
+        let b = Box3.none()
+        for p in line { b = b.with(p) }
+        let mid = b.middle()
+        let best: u64 = 0
+        let far = -std.f32.INFINITY
+        let start = line[0]
+        for i in 0..line.len() {
+            let p = line[i]
+            let q = line[(i + 1) % line.len()]
+            if (p.y <= mid.y) == (q.y <= mid.y) { continue }
+            let x = p.x + (q.x - p.x) * (mid.y - p.y) / (q.y - p.y)
+            if x > far {
+                far = x
+                best = i
+                start = v3(x, mid.y, 0.0)
+            }
+        }
+        let turned: Vec<V3> = [start]
+        for i in 1..line.len() + 1 {
+            let p = line[(best + i) % line.len()]
+            if p.sub(turned[turned.len() - 1]).length() > b.size().top() * 1e-6 { turned.push(p) }
+        }
+        let share = shares(turned, true).0
+        for i in 0..turned.len() { all.push(share[i]) }
+        lines.push(turned)
+        places.push(share)
+    }
+    all.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let kept: Vec<f32> = []
+    for a in all { if a < 1.0 - 1e-5 && (kept.is_empty() || a - kept[kept.len() - 1] > 1e-5) { kept.push(a) } }
+    for j in 0..lines.len() {
+        let ring: Vec<V3> = []
+        let i: u64 = 0
+        for a in kept {
+            while i + 2 < places[j].len() && places[j][i + 1] <= a { i += 1 }
+            let k = (a - places[j][i]) / std.f32.max(places[j][i + 1] - places[j][i], 1e-9)
+            ring.push(lines[j][i].mix(lines[j][(i + 1) % lines[j].len()], std.f32.min(k, 1.0)))
+        }
+        out.push(ring)
+    }
+    out
+}
+
+fn loft(outlines: Vec<Track>, places: Vec<Map3>, smooth: bool, closed: bool, ends: bool, mut c: Cage) {
+    if outlines.len() < 2 { return }
+    for o in outlines { if o.points.len() < 3 { return } }
+    let flat = matched(outlines)
+    let n = flat[0].len()
+    if n < 3 { return }
+    let count = flat.len()
+    let loops = closed && count > 2
+    let set: Vec<Vec<V3>> = []
+    for j in 0..count { set.push([places[j].map(p) for p in flat[j]]) }
+    let rows: Vec<Vec<V3>> = []
+    for j in 0..if loops { count } else { count - 1 } {
+        rows.push(set[j].clone())
+        if !smooth || count < 3 { continue }
+        let a = set[j]
+        let b = set[(j + 1) % count]
+        let spans: Vec<Bend> = []
+        let steps: u64 = 1
+        for i in 0..n {
+            let s = bend_between(if loops || j > 0 { .Some(set[(j + count - 1) % count][i]) } else { .None }, a[i], b[i], if loops || j + 2 < count { .Some(set[(j + 2) % count][i]) } else { .None })
+            steps = std.num.max(steps, s.steps())
+            spans.push(s)
+        }
+        for k in 1..steps { rows.push([s.at(k.to_f32() / steps.to_f32()) for s in spans]) }
+    }
+    if !loops { rows.push(set[count - 1].clone()) }
+    let middles: Vec<V3> = []
+    let rings: Vec<Vec<u32>> = []
+    for row in rows {
+        let mid = v3(0.0, 0.0, 0.0)
+        for p in row { mid = mid.add(p) }
+        mid = mid.mul(1.0 / n.to_f32())
+        middles.push(mid)
+        let size: f32 = 0.0
+        for p in row { size = std.f32.max(size, p.sub(mid).length()) }
+        rings.push(if size < 1e-6 { [c.point(mid)] } else { [c.point(p) for p in row] })
+    }
+    let share = shares(middles, loops).0
+    skin(mut c, rings, true, if loops { .Some(0) } else { .None }, Vec.filled(rings.len(), 0), { u, row => [u, share[row]] })
+    let kept = c.ends.len()
+    if !loops {
+        lid(mut c, rings[0], flat[0], true)
+        lid(mut c, rings[rings.len() - 1], flat[count - 1], false)
+    }
+    // Which side is out depends on the way from one outline to the next.
+    if c.volume() < 0.0 { c.flip() }
+    if !ends { c.keep(kept) }
+}

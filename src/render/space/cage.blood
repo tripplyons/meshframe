@@ -1,0 +1,364 @@
+/// Surfaces of faces with any number of corners. Modelled shapes are built from them, made rounder if asked, and
+/// then cut into triangles.
+namespace mf.space
+
+/// Faces that share their points, so that no gaps are between them. Each corner has a place of its own in a texture.
+struct Cage {
+    points: Vec<V3> = []
+    /// The points of all faces, one face after another, counterclockwise from outside.
+    corners: Vec<u32> = []
+    uv: Vec<[f32; 2]> = []
+    /// Where the corners of each face end, and its slot.
+    ends: Vec<u64> = []
+    slots: Vec<u64> = []
+}
+
+fn Cage.new() -> Cage { Cage { points: [] } }
+
+fn Cage.point(mut c: Cage, p: V3) -> u32 {
+    c.points.push(p)
+    (c.points.len() - 1).to_u32()
+}
+
+@inline
+fn Cage.start(c: Cage, face: u64) -> u64 { if face == 0 { 0 } else { c.ends[face - 1] } }
+
+/// Adds a face. Corners at the same point become one, and what then has less than three is no face.
+fn Cage.face(mut c: Cage, corners: Vec<u32>, uv: Vec<[f32; 2]>, slot: u64) {
+    let first = c.corners.len()
+    for i in 0..corners.len() {
+        let last = c.corners.len()
+        if last > first && c.corners[last - 1] == corners[i] {
+            c.uv[last - 1] = middle_uv(c.uv[last - 1], uv[i])
+            continue
+        }
+        c.corners.push(corners[i])
+        c.uv.push(uv[i])
+    }
+    let last = c.corners.len()
+    if last > first + 1 && c.corners[last - 1] == c.corners[first] {
+        c.uv[first] = middle_uv(c.uv[last - 1], c.uv[first])
+        c.corners.truncate(last - 1)
+        c.uv.truncate(last - 1)
+    }
+    if c.corners.len() < first + 3 {
+        c.corners.truncate(first)
+        c.uv.truncate(first)
+        return
+    }
+    c.ends.push(c.corners.len())
+    c.slots.push(slot)
+}
+
+priv fn middle_uv(a: [f32; 2], b: [f32; 2]) -> [f32; 2] { [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0] }
+
+/// The direction out of a face, as long as twice its area.
+fn Cage.out_of(c: Cage, face: u64) -> V3 {
+    let from = c.start(face)
+    let o = c.points[c.corners[from].to_u64()]
+    let n = v3(0.0, 0.0, 0.0)
+    for i in from + 1..c.ends[face] - 1 { n = n.add(c.points[c.corners[i].to_u64()].sub(o).cross(c.points[c.corners[i + 1].to_u64()].sub(o))) }
+    n
+}
+
+/// What a closed surface holds, below zero when its faces look inwards.
+fn Cage.volume(c: Cage) -> f32 {
+    if c.points.is_empty() { return 0.0 }
+    // Counted from a point of its own, which keeps the numbers small.
+    let o = c.points[0]
+    let sum: f32 = 0.0
+    for f in 0..c.ends.len() { sum += c.points[c.corners[c.start(f)].to_u64()].sub(o).dot(c.out_of(f)) }
+    sum / 6.0
+}
+
+/// Turns the faces to the other side, and textures with them.
+fn Cage.flip(mut c: Cage) {
+    for f in 0..c.ends.len() {
+        let lo = c.start(f)
+        let hi = c.ends[f] - 1
+        while lo < hi {
+            let p = c.corners[lo]
+            c.corners[lo] = c.corners[hi]
+            c.corners[hi] = p
+            let q = c.uv[lo]
+            c.uv[lo] = c.uv[hi]
+            c.uv[hi] = q
+            lo += 1
+            hi -= 1
+        }
+    }
+    for i in 0..c.uv.len() { c.uv[i] = [1.0 - c.uv[i][0], c.uv[i][1]] }
+}
+
+/// Lets go of the faces after the first `count`.
+fn Cage.keep(mut c: Cage, count: u64) {
+    if count >= c.ends.len() { return }
+    let end = if count == 0 { 0 } else { c.ends[count - 1] }
+    c.corners.truncate(end)
+    c.uv.truncate(end)
+    c.ends.truncate(count)
+    c.slots.truncate(count)
+}
+
+@inline
+priv fn side_key(a: u32, b: u32) -> u64 { if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() } }
+
+/// Whether every side of a face is that of one other face too.
+fn Cage.is_closed(c: Cage) -> bool {
+    let sides: Map<u64, i64> = Map.new()
+    for f in 0..c.ends.len() {
+        let from = c.start(f)
+        for i in from..c.ends[f] {
+            let key = side_key(c.corners[i], c.corners[if i + 1 < c.ends[f] { i + 1 } else { from }])
+            sides.insert(key, (sides.lookup(key) ?? 0) + 1)
+        }
+    }
+    for f in 0..c.ends.len() {
+        let from = c.start(f)
+        for i in from..c.ends[f] { if (sides.lookup(side_key(c.corners[i], c.corners[if i + 1 < c.ends[f] { i + 1 } else { from }])) ?? 0) != 2 { return false } }
+    }
+    true
+}
+
+/// Whether a corner of a face with the normal `n` bends inwards.
+priv fn Cage.dents(c: Cage, face: u64, n: V3) -> bool {
+    let from = c.start(face)
+    let count = c.ends[face] - from
+    for i in 0..count {
+        let a = c.points[c.corners[from + i].to_u64()]
+        let b = c.points[c.corners[from + (i + 1) % count].to_u64()]
+        let d = c.points[c.corners[from + (i + 2) % count].to_u64()]
+        if b.sub(a).cross(d.sub(b)).dot(n) < -1e-6 * n.dot(n) { return true }
+    }
+    false
+}
+
+/// Cuts a face into triangles. Numbers count its corners.
+priv fn Cage.cut(c: Cage, face: u64, mut out: Vec<u32>) {
+    out.clear()
+    let from = c.start(face)
+    let count = c.ends[face] - from
+    if count == 3 {
+        for i in 0..3u32 { out.push(i) }
+        return
+    }
+    let n = c.out_of(face)
+    if count == 4 {
+        let p = [c.points[c.corners[from].to_u64()], c.points[c.corners[from + 1].to_u64()], c.points[c.corners[from + 2].to_u64()], c.points[c.corners[from + 3].to_u64()]]
+        let a = p[2].sub(p[0])
+        let b = p[3].sub(p[1])
+        // The shorter way across, unless that leaves the face.
+        let first = p[1].sub(p[0]).cross(a).dot(n) >= 0.0 && a.cross(p[3].sub(p[0])).dot(n) >= 0.0
+        let second = p[2].sub(p[1]).cross(b).dot(n) >= 0.0 && b.cross(p[0].sub(p[1])).dot(n) >= 0.0
+        let split: [u32; 6] = if first && (!second || a.dot(a) <= b.dot(b) * 1.0001) || !second { [0, 1, 2, 0, 2, 3] } else { [1, 2, 3, 1, 3, 0] }
+        for i in split { out.push(i) }
+        return
+    }
+    let f = n.unit().frame()
+    let flat: Vec<P2> = []
+    let o = c.points[c.corners[from].to_u64()]
+    for i in from..c.ends[face] {
+        let d = c.points[c.corners[i].to_u64()].sub(o)
+        flat.push(P2 { x: d.dot(f.0).to_f64(), y: d.dot(f.1).to_f64() })
+    }
+    fill_outline([flat], mut out)
+}
+
+/// One round of Catmull and Clark's subdivision: four-cornered faces, a quarter as large, on a rounder surface.
+/// Open edges stay edges and get round along their way.
+priv fn Cage.rounder(c: Cage) -> Cage {
+    let points = c.points.len()
+    let faces = c.ends.len()
+    let zero = v3(0.0, 0.0, 0.0)
+    // Each side once: its ends, the middles of its faces, and how many of those there are.
+    let known: Map<u64, u32> = Map.new()
+    let side_of: Vec<u32> = []
+    let ends: Vec<(u32, u32)> = []
+    let sums: Vec<V3> = []
+    let counts: Vec<u32> = []
+    let middles: Vec<V3> = []
+    let middle_uvs: Vec<[f32; 2]> = []
+    // For each point: the faces around it, and the open sides that end there.
+    let face_sum: Vec<V3> = Vec.filled(points, zero)
+    let face_count: Vec<u32> = Vec.filled(points, 0)
+    for f in 0..faces {
+        let from = c.start(f)
+        let end = c.ends[f]
+        let mid = zero
+        let uv: [f32; 2] = [0.0, 0.0]
+        for i in from..end {
+            mid = mid.add(c.points[c.corners[i].to_u64()])
+            uv = [uv[0] + c.uv[i][0], uv[1] + c.uv[i][1]]
+        }
+        let k = 1.0 / (end - from).to_f32()
+        mid = mid.mul(k)
+        middles.push(mid)
+        middle_uvs.push([uv[0] * k, uv[1] * k])
+        for i in from..end {
+            let a = c.corners[i]
+            let b = c.corners[if i + 1 < end { i + 1 } else { from }]
+            face_sum[a.to_u64()] = face_sum[a.to_u64()].add(mid)
+            face_count[a.to_u64()] += 1
+            let key = side_key(a, b)
+            let at = known.lookup(key) ?? std.u32.MAX
+            if at == std.u32.MAX {
+                at = ends.len().to_u32()
+                known.insert(key, at)
+                ends.push((a, b))
+                sums.push(zero)
+                counts.push(0)
+            }
+            side_of.push(at)
+            sums[at.to_u64()] = sums[at.to_u64()].add(mid)
+            counts[at.to_u64()] += 1
+        }
+    }
+    let side_sum: Vec<V3> = Vec.filled(points, zero)
+    let side_count: Vec<u32> = Vec.filled(points, 0)
+    let open_sum: Vec<V3> = Vec.filled(points, zero)
+    let open_count: Vec<u32> = Vec.filled(points, 0)
+    let on_sides: Vec<V3> = []
+    for e in 0..ends.len() {
+        let a = ends[e].0.to_u64()
+        let b = ends[e].1.to_u64()
+        let mid = c.points[a].add(c.points[b]).mul(0.5)
+        for p in [a, b] {
+            side_sum[p] = side_sum[p].add(mid)
+            side_count[p] += 1
+        }
+        if counts[e] == 2 { on_sides.push(mid.mul(0.5).add(sums[e].mul(0.25))) } else {
+            on_sides.push(mid)
+            open_sum[a] = open_sum[a].add(c.points[b])
+            open_sum[b] = open_sum[b].add(c.points[a])
+            open_count[a] += 1
+            open_count[b] += 1
+        }
+    }
+    let out = Cage.new()
+    for p in 0..points {
+        let at = c.points[p]
+        if open_count[p] == 2 { at = at.mul(0.75).add(open_sum[p].mul(0.125)) } else if open_count[p] == 0 && face_count[p] > 0 {
+            let n = face_count[p].to_f32()
+            at = face_sum[p].mul(1.0 / n).add(side_sum[p].mul(2.0 / side_count[p].to_f32())).add(at.mul(n - 3.0)).mul(1.0 / n)
+        }
+        out.points.push(at)
+    }
+    for p in middles { out.points.push(p) }
+    for p in on_sides { out.points.push(p) }
+    let sides_from = (points + faces).to_u32()
+    for f in 0..faces {
+        let from = c.start(f)
+        let end = c.ends[f]
+        for i in from..end {
+            let before = if i > from { i - 1 } else { end - 1 }
+            let after = if i + 1 < end { i + 1 } else { from }
+            out.corners.push(c.corners[i])
+            out.corners.push(sides_from + side_of[i])
+            out.corners.push((points + f).to_u32())
+            out.corners.push(sides_from + side_of[before])
+            out.uv.push(c.uv[i])
+            out.uv.push(middle_uv(c.uv[i], c.uv[after]))
+            out.uv.push(middle_uvs[f])
+            out.uv.push(middle_uv(c.uv[before], c.uv[i]))
+            out.ends.push(out.corners.len())
+            out.slots.push(c.slots[f])
+        }
+    }
+    out
+}
+
+/// Subdivides `rounds` times.
+fn Cage.subdivided(c: Cage, rounds: u64) -> Cage fails { SpaceError } {
+    let count = c.corners.len() * 2
+    for _ in 1..rounds { count *= 4 }
+    if count > MAX_TRIANGLES { fail space_error("$rounds rounds of subdivide make $count triangles, and a space can have $MAX_TRIANGLES") }
+    // The middle of a face with a dent may lie outside of it.
+    let whole = Cage { points: c.points.clone() }
+    let cuts: Vec<u32> = []
+    for f in 0..c.ends.len() {
+        let from = c.start(f)
+        if c.ends[f] - from == 3 || !c.dents(f, c.out_of(f)) {
+            whole.face([c.corners[i] for i in from..c.ends[f]], [c.uv[i] for i in from..c.ends[f]], c.slots[f])
+            continue
+        }
+        c.cut(f, mut cuts)
+        for t in 0..cuts.len() / 3 {
+            let ring = [from + cuts[t * 3].to_u64(), from + cuts[t * 3 + 1].to_u64(), from + cuts[t * 3 + 2].to_u64()]
+            whole.face([c.corners[i] for i in ring], [c.uv[i] for i in ring], c.slots[f])
+        }
+    }
+    for _ in 0..rounds { whole = whole.rounder() }
+    whole
+}
+
+/// Cuts all faces into triangles. Where two meet at more than `crease` degrees there is an edge, and elsewhere
+/// the light goes smoothly from one to the next.
+fn Cage.mesh(c: Cage, crease: f32) -> Mesh {
+    let m = Mesh.new()
+    let faces = c.ends.len()
+    let normals: Vec<V3> = []
+    let face_of: Vec<u32> = []
+    // How wide each corner is, which is how much its face counts there.
+    let wide: Vec<f32> = []
+    let first: Vec<u32> = Vec.filled(c.points.len() + 1, 0)
+    for f in 0..faces {
+        normals.push(c.out_of(f).unit(v3(0.0, 0.0, 0.0)))
+        let from = c.start(f)
+        let end = c.ends[f]
+        for i in from..end {
+            let p = c.points[c.corners[i].to_u64()]
+            let a = c.points[c.corners[if i > from { i - 1 } else { end - 1 }].to_u64()].sub(p)
+            let b = c.points[c.corners[if i + 1 < end { i + 1 } else { from }].to_u64()].sub(p)
+            wide.push(a.cross(b).length().atan2(a.dot(b)))
+            face_of.push(f.to_u32())
+            first[c.corners[i].to_u64() + 1] += 1
+        }
+    }
+    for p in 0..c.points.len() { first[p + 1] += first[p] }
+    let around: Vec<u32> = Vec.filled(c.corners.len(), 0)
+    let next = first.clone()
+    for i in 0..c.corners.len() {
+        let p = c.corners[i].to_u64()
+        around[next[p].to_u64()] = i.to_u32()
+        next[p] += 1
+    }
+    let least = (crease * std.f32.PI / 180.0).cos()
+    let all = crease >= 180.0
+    let made: Vec<u32> = Vec.filled(c.corners.len(), 0)
+    for p in 0..c.points.len() {
+        let from = first[p].to_u64()
+        let end = first[p + 1].to_u64()
+        let whole = v3(0.0, 0.0, 0.0)
+        for j in from..end { whole = whole.add(normals[face_of[around[j].to_u64()].to_u64()].mul(wide[around[j].to_u64()])) }
+        whole = whole.unit()
+        let base = m.places.len()
+        for j in from..end {
+            let i = around[j].to_u64()
+            let own = normals[face_of[i].to_u64()]
+            let n = whole
+            if !all && own.dot(own) > 0.5 {
+                n = v3(0.0, 0.0, 0.0)
+                for k in from..end {
+                    let other = normals[face_of[around[k].to_u64()].to_u64()]
+                    if other.dot(own) >= least { n = n.add(other.mul(wide[around[k].to_u64()])) }
+                }
+                n = n.unit(own)
+            }
+            // Corners that look the same are one point.
+            let at = m.places.len()
+            for q in base..m.places.len() { if m.normals[q].dot(n) > 0.99999 && m.uv[q][0] == c.uv[i][0] && m.uv[q][1] == c.uv[i][1] { at = q } }
+            if at == m.places.len() { let _ = m.point(c.points[p], n, c.uv[i][0], c.uv[i][1]) }
+            made[i] = at.to_u32()
+        }
+    }
+    let cuts: Vec<u32> = []
+    for slot in 0..2u64 {
+        for f in 0..faces {
+            if c.slots[f] != slot { continue }
+            c.cut(f, mut cuts)
+            for i in cuts { m.index.push(made[c.start(f) + i.to_u64()]) }
+        }
+        m.close(slot)
+    }
+    m
+}

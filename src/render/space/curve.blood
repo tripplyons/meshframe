@@ -1,0 +1,135 @@
+/// Lines through given points, straight or smooth, for the shapes that are modelled from them.
+namespace mf.space
+
+/// Points with a line through them. It is smooth where a point is not `sharp`. Flat ones leave z at 0.
+@derive(Eq)
+pub struct Track {
+    pub points: Vec<V3>
+    pub sharp: Vec<bool>
+    pub closed: bool = false
+}
+
+/// The most a smooth line turns from one straight piece to the next, in radians.
+priv const TURN: f32 = 0.11
+priv const MOST_STEPS: u64 = 24
+
+/// The way from one point to the next, with the directions it leaves and arrives in.
+@derive(Copy)
+struct Bend { a: V3, b: V3, from: V3, to: V3 }
+
+/// A smooth way from `a` to `b`, when the line comes from `before` and goes on to `after`. Without one of these it
+/// ends there, and keeps the bend it has. Distances count by their square root, so it does not swing out or cross
+/// itself, and points on a circle give a circle.
+fn bend_between(before: Option<V3>, a: V3, b: V3, after: Option<V3>) -> Bend {
+    let d = b.sub(a)
+    let k = d.length().sqrt()
+    if !(k > 1e-9) { return Bend { a, b, from: d, to: d } }
+    let from: Option<V3> = .None
+    let to: Option<V3> = .None
+    if before is .Some(p) {
+        let l = a.sub(p).length().sqrt()
+        if l > 1e-9 { from = .Some(a.sub(p).mul(1.0 / l).sub(b.sub(p).mul(1.0 / (l + k))).add(d.mul(1.0 / k)).unit(d.unit())) }
+    }
+    if after is .Some(p) {
+        let l = p.sub(b).length().sqrt()
+        if l > 1e-9 { to = .Some(d.mul(1.0 / k).sub(p.sub(a).mul(1.0 / (l + k))).add(p.sub(b).mul(1.0 / l)).unit(d.unit())) }
+    }
+    let way = d.unit()
+    let first = from ?? (if to is .Some(t) { way.mul(2.0 * t.dot(way)).sub(t) } else { way })
+    let last = to ?? way.mul(2.0 * first.dot(way)).sub(first)
+    let long = d.length()
+    Bend { a, b, from: first.mul(long * speed(first.dot(way))), to: last.mul(long * speed(last.dot(way))) }
+}
+
+/// How fast a line has to leave a point, for its distance to the next, so that it is as round as a circle.
+priv fn speed(c: f32) -> f32 { std.f32.min(2.5, 2.0 / std.f32.max(1.0 + c, 1e-3)) }
+
+@inline
+fn Bend.at(s: Bend, t: f32) -> V3 {
+    let q = t * t
+    let c = q * t
+    s.a.mul(2.0 * c - 3.0 * q + 1.0).add(s.from.mul(c - 2.0 * q + t)).add(s.b.mul(3.0 * q - 2.0 * c)).add(s.to.mul(c - q))
+}
+
+/// How many straight pieces it takes to look smooth.
+fn Bend.steps(s: Bend) -> u64 {
+    let turn: f32 = 0.0
+    let at = s.a
+    let way = v3(0.0, 0.0, 0.0)
+    for i in 1..13u64 {
+        let p = s.at(i.to_f32() / 12.0)
+        let d = p.sub(at)
+        if i > 1 { turn += way.cross(d).length().atan2(way.dot(d)) }
+        way = d
+        at = p
+    }
+    std.num.max(1, std.num.min(MOST_STEPS, (turn / TURN).ceil().to_u64()))
+}
+
+/// How many spans a line has.
+fn Track.spans(t: Track) -> u64 { if t.closed { t.points.len() } else { std.num.max(t.points.len(), 1) - 1 } }
+
+@inline
+priv fn across(p: V3) -> V3 { v3(0.0 - p.x, p.y, p.z) }
+
+/// The way from point `i` to the next. An open line that `mirrors` meets its image across x = 0 at its ends.
+fn Track.span(t: Track, i: u64, mirrors: bool = false) -> Bend {
+    let n = t.points.len()
+    let a = t.points[i]
+    let j = (i + 1) % n
+    let b = t.points[j]
+    let before: Option<V3> = if t.sharp[i] { .None } else if t.closed || i > 0 { .Some(t.points[(i + n - 1) % n]) } else if mirrors && a.x <= 0.0 { .Some(across(b)) } else { .None }
+    let after: Option<V3> = if t.sharp[j] { .None } else if t.closed || i + 2 < n { .Some(t.points[(i + 2) % n]) } else if mirrors && b.x <= 0.0 { .Some(across(a)) } else { .None }
+    bend_between(before, a, b, after)
+}
+
+/// The points of straight pieces that follow the line. A closed one does not come back to its first point.
+fn Track.line(t: Track, mirrors: bool = false) -> Vec<V3> {
+    if t.points.len() < 3 && !mirrors { return t.points.clone() }
+    let out: Vec<V3> = []
+    for i in 0..t.spans() {
+        let s = t.span(i, mirrors)
+        let n = s.steps()
+        for k in 0..n { out.push(if k == 0 { s.a } else { s.at(k.to_f32() / n.to_f32()) }) }
+    }
+    if !t.closed { out.push(t.points[t.points.len() - 1]) }
+    out
+}
+
+priv fn slope(before: f32, after: f32) -> f32 { if before * after <= 0.0 { 0.0 } else { 2.0 * before * after / (before + after) } }
+
+/// A number that goes smoothly through a list spread evenly from 0 to 1.
+fn along(list: Vec<f32>, at: f32) -> f32 {
+    let n = list.len()
+    if n == 0 { return 0.0 }
+    if n == 1 { return list[0] }
+    let x = mf.core.clamp(at.to_f64(), 0.0, 1.0).to_f32() * (n - 1).to_f32()
+    let i = std.num.min(x.floor().to_u64(), n - 2)
+    let t = x - i.to_f32()
+    let a = list[i]
+    let b = list[i + 1]
+    // At the highest and lowest numbers it is level, so it never goes past them.
+    let from = if i == 0 { b - a } else { slope(a - list[i - 1], b - a) }
+    let to = if i + 2 == n { b - a } else { slope(b - a, list[i + 2] - b) }
+    let q = t * t
+    let c = q * t
+    a * (2.0 * c - 3.0 * q + 1.0) + from * (c - 2.0 * q + t) + b * (3.0 * q - 2.0 * c) + to * (c - q)
+}
+
+/// The area of a flat ring of points, above zero when it goes counterclockwise.
+fn flat_area(ring: Vec<V3>) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        let q = ring[(i + 1) % ring.len()]
+        sum += p.x * q.y - q.x * p.y
+    }
+    sum / 2.0
+}
+
+/// The largest distance between points, along one of the axes.
+fn widest(points: Vec<V3>) -> f32 {
+    let b = Box3.none()
+    for p in points { b = b.with(p) }
+    if b.is_none() { 0.0 } else { b.size().top() }
+}

@@ -1,0 +1,185 @@
+/// Shapes that a script models, for the scene library: `v:lathe`, `v:tube`, `v:loft` and `v:mesh`.
+/// `made_ops.blood` reads what it writes.
+namespace mf.engine
+
+const MODELLING: str = r##"
+local D = ...
+local K = D.K
+local S = K.space
+local bad, set, check, number, above, vec, add, value, flag = S.bad, S.set, S.check, S.number, S.above, S.vec, S.add, S.value, S.flag
+local V, item, materials, material = K.view, S.item, S.materials, S.material
+local pi, sin, cos, rad, floor, min, max = math.pi, math.sin, math.cos, math.rad, math.floor, math.min, math.max
+
+local KIND = {lathe = 1, tube = 2, loft = 3, mesh = 4}
+local MOST_POINTS = 20000
+
+-- A whole number from lo to hi.
+local function whole(v, d, lo, hi, what)
+  local x = floor(number(v, d, what) + 0.5)
+  if x < lo or x > hi then bad(what .. ' must be ' .. lo .. ' to ' .. hi) end
+  return x
+end
+local function is_list(v) return type(v) == 'table' and v[1] ~= nil end
+
+-- Adds points of two or three numbers. One with sharp = true is a corner of a smooth line.
+local function points(to, list, what, flat, smooth, least)
+  list = value(list)
+  if list == nil and S.is_dry() then add(to, 0); return 0 end
+  if not is_list(list) then bad(what .. ' must be a list of points, such as ' .. (flat and '{{0.5, 0}, {0.3, 1}}' or '{{0, 0, 0}, {0, 1, 0}}')) end
+  local n = #list
+  if n < least then bad(what .. ' needs at least ' .. least .. ' points') end
+  if n > MOST_POINTS then bad(what .. ' can have ' .. MOST_POINTS .. ' points') end
+  add(to, n)
+  for i = 1, n do
+    local p = value(list[i])
+    if p == nil and S.is_dry() then p = {0, 0, 0} end
+    if type(p) ~= 'table' then bad(what .. ' must be a list of points, and number ' .. i .. ' is not one') end
+    add(to, number(p[1] or p.x, 0, what), number(p[2] or p.y, 0, what), flat and 0 or number(p[3] or p.z, 0, what), (not smooth or p.sharp) and 1 or 0)
+  end
+  return n
+end
+
+local OUTLINE = set'r sides w h radius points smooth at turn scale'
+-- Adds an outline: a list of points, {r = 0.5} for a circle, {r = 0.5, sides = 6}, {w = 1, h = 2, radius = 0.1},
+-- or {points = {...}, smooth = true}.
+local function outline(to, o, what, sides)
+  o = value(o)
+  if o == nil and S.is_dry() then o = {r = 1} end
+  if type(o) ~= 'table' then bad(what .. ' must be a list of points, or {r = 0.5}, or {w = 1, h = 1}') end
+  if is_list(o) then return points(to, o, what, true, false, 3) end
+  check(o, what, OUTLINE)
+  local ways = (o.points ~= nil and 1 or 0) + (o.r ~= nil and 1 or 0) + ((o.w ~= nil or o.h ~= nil) and 1 or 0)
+  if ways ~= 1 then bad(what .. ' has points, or r, or w and h') end
+  if o.points ~= nil then return points(to, o.points, what, true, flag(o.smooth, false), 3) end
+  local list = {}
+  if o.r ~= nil then
+    local r = max(0, number(o.r, 0.5, 'r'))
+    -- One with few sides stands on a flat one.
+    local n = whole(o.sides, sides, 3, 512, 'sides')
+    local from = o.sides ~= nil and -pi / 2 + pi / n or 0
+    for i = 0, n - 1 do local a = from + 2 * pi * i / n; list[i + 1] = {r * cos(a), r * sin(a)} end
+  else
+    local w, h = max(0, number(o.w, 1, 'w')) / 2, max(0, number(o.h, 1, 'h')) / 2
+    local k = min(max(0, number(o.radius, 0, 'radius')), w, h)
+    if k > 1e-6 then
+      for c, q in ipairs{{w - k, k - h}, {w - k, h - k}, {k - w, h - k}, {k - w, k - h}} do
+        for i = 0, 8 do local a = pi / 2 * (c - 2 + i / 8); list[#list + 1] = {q[1] + k * cos(a), q[2] + k * sin(a)} end
+      end
+    else list = {{w, -h}, {w, h}, {-w, h}, {-w, -h}} end
+  end
+  return points(to, list, what, true, false, 3)
+end
+-- Adds one number, or a list of them that is spread evenly.
+local function spread(to, v, d, what, k)
+  v = value(v)
+  if type(v) ~= 'table' then add(to, 1, number(v, d, what) * k) return end
+  if #v < 1 or #v > 1000 then bad(what .. ' must be a number or a list of up to 1000') end
+  add(to, #v)
+  for i = 1, #v do add(to, number(v[i], d, what) * k) end
+end
+-- What all have: rounds of subdivision, and from how many degrees on an edge is sharp.
+local function common(to, o)
+  add(to, whole(o.subdivide, 0, 0, 6, 'subdivide'), min(179, max(0, number(o.crease, 40, 'crease'))))
+end
+local function rounds(o) local n = value(o.subdivide); return type(n) == 'number' and n > 0 end
+-- Puts a shape among the things of the space.
+local function put(v, kind, o, face, body, list)
+  item(v, 10, o, face, body, false, KIND[kind], list.n)
+  local to = v.items
+  for i = 1, list.n do to[to.n + i] = list[i] end
+  to.n = to.n + list.n
+end
+local function thing(kind, own, fn)
+  own = S.things(own)
+  if kind == 'mesh' then own.side = nil end
+  V[kind] = function(v, o)
+    if o == nil then o = {} end
+    check(o, kind, own)
+    fn(v, o)
+  end
+end
+
+-- A line of {distance, height} turned around y: v:lathe{points = {{0.5, 0}, {0.2, 1}}, smooth = true}
+thing('lathe', 'points smooth closed angle from sides caps subdivide crease', function(v, o)
+  local face, body = materials(v, o, 'a lathe', 'accent')
+  local list = {n = 0}
+  common(list, o)
+  local line = value(o.points)
+  if is_list(line) then
+    for i, p in ipairs(line) do
+      p = value(p)
+      if type(p) == 'table' and number(p[1] or p.x, 0, 'points') < 0 then bad('points of a lathe are {distance from the axis, height}, and the distance of number ' .. i .. ' is below 0') end
+    end
+  end
+  points(list, line, 'points', true, flag(o.smooth, false), 2)
+  local angle = min(360, max(0, number(o.angle, 360, 'angle')))
+  -- A whole one has its seam at the back, and a part starts in front.
+  add(list, flag(o.closed, false) and 1 or 0, rad(number(o.from, angle >= 360 and -180 or 0, 'from')), rad(angle), whole(o.sides, rounds(o) and 8 or 96, 3, 512, 'sides'), flag(o.caps, true) and 1 or 0)
+  put(v, 'lathe', o, face, body, list)
+end)
+
+-- An outline pulled along a way: v:tube{points = {{0, 0, 0}, {1, 1, 0}, {2, 0, 0}}, smooth = true, r = {0.1, 0.02}}
+thing('tube', 'points smooth closed r outline sides twist start stop caps subdivide crease', function(v, o)
+  local face, body = materials(v, o, 'a tube', 'accent')
+  local list = {n = 0}
+  common(list, o)
+  points(list, o.points, 'points', false, flag(o.smooth, false), 2)
+  add(list, flag(o.closed, false) and 1 or 0)
+  local round = o.outline == nil
+  if not round and o.sides ~= nil then bad("sides are those of a round tube: write outline = {r = 0.1, sides = 6}") end
+  local sides = whole(o.sides, rounds(o) and 8 or 32, 3, 512, 'sides')
+  if round then outline(list, {r = 1}, 'outline', sides) else outline(list, o.outline, 'outline', 32) end
+  add(list, round and 1 or 0)
+  spread(list, o.r, round and 0.1 or 1, 'r', 1)
+  local twist = value(o.twist)
+  spread(list, type(twist) == 'number' and {0, twist} or twist, 0, 'twist', pi / 180)
+  add(list, min(1, max(0, number(o.start, 0, 'start'))), min(1, max(0, number(o.stop, 1, 'stop'))))
+  local caps = value(o.caps)
+  if caps ~= nil and type(caps) ~= 'boolean' and caps ~= 'round' then bad("caps of a tube is true, false or 'round'") end
+  add(list, caps == 'round' and 2 or caps == false and 0 or 1)
+  put(v, 'tube', o, face, body, list)
+end)
+
+-- A skin over outlines: v:loft{outlines = {{r = 0.5}, {w = 1, h = 1, at = {0, 0, 1}}}}
+thing('loft', 'outlines smooth closed caps subdivide crease', function(v, o)
+  local face, body = materials(v, o, 'a loft', 'accent')
+  local list = {n = 0}
+  common(list, o)
+  local all = value(o.outlines)
+  if all == nil and S.is_dry() then all = {{r = 1}, {r = 1}} end
+  if not is_list(all) or #all < 2 then bad('outlines must be a list of at least two: outlines = {{r = 0.5}, {w = 1, h = 1, at = {0, 0, 1}}}') end
+  if #all > 1000 then bad('a loft can have 1000 outlines') end
+  add(list, #all)
+  for i = 1, #all do
+    local one = value(all[i])
+    outline(list, one, 'outline ' .. i, 64)
+    local m = S.placed(is_list(one) and {} or one or {})
+    for k = 1, 12 do add(list, m[k]) end
+  end
+  add(list, flag(o.smooth, false) and 1 or 0, flag(o.closed, false) and 1 or 0, flag(o.caps, true) and 1 or 0)
+  put(v, 'loft', o, face, body, list)
+end)
+
+-- Points and faces between them: v:mesh{points = {{0, 0, 0}, ...}, faces = {{1, 2, 3, 4}, ...}, subdivide = 2}
+thing('mesh', 'points faces subdivide crease', function(v, o)
+  local face = material(v, o, 'a mesh', 'accent')
+  local list = {n = 0}
+  common(list, o)
+  local n = points(list, o.points, 'points', false, false, 3)
+  local faces = value(o.faces)
+  if faces == nil and S.is_dry() then faces = {} end
+  if type(faces) ~= 'table' or not is_list(faces) and not S.is_dry() then bad('faces must be a list of the numbers of their points, counterclockwise from outside: faces = {{1, 2, 3, 4}}') end
+  if #faces > 200000 then bad('a mesh can have 200000 faces') end
+  add(list, #faces)
+  for i, f in ipairs(faces) do
+    f = value(f)
+    if type(f) ~= 'table' or #f < 3 or #f > 1000 then bad('face ' .. i .. ' needs the numbers of at least three points') end
+    add(list, #f)
+    for _, p in ipairs(f) do
+      if type(p) ~= 'number' or p % 1 ~= 0 or p < 1 or p > n and not S.is_dry() then bad('face ' .. i .. ' names point ' .. tostring(p) .. ', and there are ' .. n) end
+      add(list, p - 1)
+    end
+  end
+  put(v, 'mesh', o, face, face, list)
+end)
+"##

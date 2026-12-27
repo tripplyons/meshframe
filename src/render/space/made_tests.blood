@@ -1,0 +1,169 @@
+/// Shapes that are modelled: what they hold, that they have no gaps, and which way they face.
+namespace mf.space
+
+priv fn track(points: Vec<(f32, f32)>, smooth: bool = false, closed: bool = false) -> Track { Track { points: [v3(p.0, p.1, 0.0) for p in points], sharp: Vec.filled(points.len(), !smooth), closed } }
+priv fn way(points: Vec<V3>, smooth: bool = false, closed: bool = false) -> Track { Track { points: points.clone(), sharp: Vec.filled(points.len(), !smooth), closed } }
+priv fn ring(r: f32, count: u64) -> Track {
+    let points: Vec<(f32, f32)> = []
+    for i in 0..count {
+        let a = std.f32.TAU * i.to_f32() / count.to_f32()
+        points.push((r * a.cos(), r * a.sin()))
+    }
+    track(points, false, true)
+}
+priv fn made(shape: MadeShape, subdivide: u64 = 0) -> Mesh needs { std.tasks.Tasks } fails { SpaceError } { made_mesh(Made { id: "", shape: shape.clone(), subdivide })? }
+
+priv fn turned_from(line: Track, angle: f32, ends: bool = true, from: f32 = 0.0) -> MadeShape { .Lathe { line: line.clone(), from, angle, sides: 96, ends } }
+priv fn pulled(way: Track, outline: Track, r: Vec<f32>, twist: Vec<f32> = [0.0], ends: EndKind = .Flat, from: f32 = 0.0, to: f32 = 1.0) -> MadeShape {
+    .Tube { way: way.clone(), outline: outline.clone(), round: outline.points.len() > 4, r: r.clone(), twist: twist.clone(), from, to, ends }
+}
+priv fn over(outlines: Vec<Track>, at: Vec<f32>, smooth: bool = false, ends: bool = true) -> MadeShape { .Loft { outlines: outlines.clone(), places: [at_place(0.0, 0.0, z) for z in at], smooth, closed: false, ends } }
+
+priv fn at_point(p: V3) -> (i64, i64, i64) { ((p.x * 20000.0).round().to_i64(), (p.y * 20000.0).round().to_i64(), (p.z * 20000.0).round().to_i64()) }
+
+/// The volume of a mesh. Each side of a triangle has to have one that goes the other way, and normals have to lean
+/// to where the triangles face.
+priv fn holds_what(m: Mesh) -> f64 {
+    let sides: Map<((i64, i64, i64), (i64, i64, i64)), i64> = Map.new()
+    let sum: f64 = 0.0
+    let wrong: u64 = 0
+    for t in 0..m.triangles() {
+        let i = [m.index[t * 3].to_u64(), m.index[t * 3 + 1].to_u64(), m.index[t * 3 + 2].to_u64()]
+        let p = [m.places[i[0]], m.places[i[1]], m.places[i[2]]]
+        sum += p[0].dot(p[1].cross(p[2])).to_f64() / 6.0
+        for k in 0..3u64 {
+            let a = at_point(p[k])
+            let b = at_point(p[(k + 1) % 3])
+            if a == b { continue }
+            sides.insert((a, b), (sides.lookup((a, b)) ?? 0) + 1)
+            sides.insert((b, a), (sides.lookup((b, a)) ?? 0) - 1)
+        }
+        let n = p[1].sub(p[0]).cross(p[2].sub(p[0]))
+        if n.length() < 1e-7 { continue }
+        for k in i { if n.unit().dot(m.normals[k]) < 0.0 { wrong += 1 } }
+    }
+    let gaps: u64 = 0
+    sides.for_each { _, v => if v != 0 { gaps += 1 } }
+    assert gaps == 0
+    assert wrong * 500 <= m.triangles()
+    sum
+}
+
+test "a line turned around makes a closed shape" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let post = track([(1.0, -1.0), (1.0, 1.0)])
+        let whole = std.f32.TAU
+        let m = made(turned_from(post, whole))?
+        assert near(holds_what(m), 2.0 * pi, 0.01) && m.parts.len() == 2 && !m.open
+        // From above to below it is the same, and three quarters of it have two flat sides.
+        assert near(holds_what(made(turned_from(track([(1.0, 1.0), (1.0, -1.0)]), whole))?), 2.0 * pi, 0.01)
+        let part = made(turned_from(post, whole * 0.75))?
+        assert near(holds_what(part), 1.5 * pi, 0.01)
+        // What is left out is on the left in front.
+        for p in part.places { assert !(p.x < -0.01 && p.z > 0.01) }
+        // A closed line makes a ring, also a part of one.
+        let hoop = track([(1.0, -0.1), (1.2, -0.1), (1.2, 0.1), (1.0, 0.1)], false, true)
+        assert near(holds_what(made(turned_from(hoop, whole))?), 0.44 * 0.2 * pi, 0.001)
+        assert near(holds_what(made(turned_from(hoop, whole / 2.0, true, 1.0))?), 0.22 * 0.2 * pi, 0.001)
+        // A smooth line that starts and ends on the axis is round there.
+        let egg = made(turned_from(track([(0.0, -1.0), (1.0, 0.0), (0.0, 1.0)], true), whole))?
+        assert near(holds_what(egg), 4.0 / 3.0 * pi, 0.03)
+        for i in 0..egg.places.len() { if egg.places[i].x == 0.0 && egg.places[i].z == 0.0 { assert egg.normals[i].y.abs() > 0.99 } }
+        // Without ends it is open.
+        assert made(turned_from(post, whole, false))?.open
+        assert made(turned_from(post, 0.0))?.triangles() == 0
+    }
+}
+
+test "an outline pulled along a way is as thick everywhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let square = track([(-0.1, -0.1), (0.1, -0.1), (0.1, 0.1), (-0.1, 0.1)], false, true)
+        let corner = way([v3(0.0, 0.0, 0.0), v3(2.0, 0.0, 0.0), v3(2.0, 1.0, 0.0), v3(2.0, 1.0, -1.0)])
+        assert near(holds_what(made(pulled(corner, square, [1.0]))?), 0.16, 1e-4)
+        let straight = way([v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 2.0)])
+        assert near(holds_what(made(pulled(straight, ring(1.0, 64), [0.5], [0.0], .Flat, 0.25, 0.75))?), 0.25 * pi, 0.003)
+        assert near(holds_what(made(pulled(straight, ring(1.0, 64), [0.5], [0.0], .Round))?), 0.5 * pi + pi / 6.0, 0.01)
+        // It comes to a tip where it has no width.
+        let tip = holds_what(made(pulled(straight, ring(1.0, 32), [0.5, 0.0]))?)
+        assert near(tip, pi / 6.0, 0.01)
+        // Twisting keeps what it holds.
+        assert near(holds_what(made(pulled(straight, square, [1.0], [0.0, 6.0]))?), 0.08, 0.002)
+        // Around and back, with and without a twist, and in all three directions.
+        let loop_way = way([v3(1.0, 0.0, 0.0), v3(0.0, 0.6, 1.0), v3(-1.0, 0.0, 0.0), v3(0.0, -0.6, -1.0), v3(0.7, 0.4, -0.7)], true, true)
+        let plain = holds_what(made(pulled(loop_way, ring(1.0, 24), [0.1]))?)
+        assert plain > 0.15
+        for turn in [0.25f32, 1.0] {
+            let m = made(pulled(loop_way, square, [1.0], [0.0, turn * std.f32.TAU]))?
+            assert near(holds_what(m), plain * 4.0 / pi, 0.02) && !m.open
+        }
+        assert (try made(pulled(loop_way, square, [1.0], [0.0, 1.0]))) is .Err(e) && e.message.contains("whole turns")
+        assert made(pulled(straight, square, [1.0], [0.0], .Flat, 0.5, 0.5))?.triangles() == 0
+    }
+}
+
+test "a skin goes over outlines with any number of points" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let square = track([(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)], false, true)
+        let back = track([(-0.5, 0.5), (0.5, 0.5), (0.5, -0.5), (-0.5, -0.5)], false, true)
+        assert near(holds_what(made(over([square.clone(), square.clone()], [0.0, 2.0]))?), 2.0, 1e-3)
+        // Whichever way the outlines go and lie.
+        assert near(holds_what(made(over([square.clone(), back.clone()], [2.0, 0.0]))?), 2.0, 1e-3)
+        let mixed = holds_what(made(over([square.clone(), ring(0.5, 64)], [0.0, 2.0]))?)
+        assert mixed > 1.6 && mixed < 2.0
+        let bulge = made(over([ring(0.3, 48), square.clone(), ring(0.3, 48)], [-1.0, 0.0, 1.0], true))?
+        assert holds_what(bulge) > 1.0
+        assert made(over([square.clone(), square.clone()], [0.0, 2.0], false, false))?.open
+        // A dent in the outline keeps its shape in the ends.
+        let ell = track([(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)], false, true)
+        for rounds in 0..3u64 {
+            let v = holds_what(made(over([ell.clone(), ell.clone()], [0.0, 2.0]), rounds)?)
+            assert if rounds == 0 { near(v, 6.0, 1e-3) } else { v > 2.5 && v < 5.5 }
+        }
+    }
+}
+
+priv fn cube(out: bool) -> MadeShape {
+    let points: Vec<V3> = []
+    for i in 0..8u64 { points.push(v3(if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 })) }
+    let faces: Vec<Vec<u32>> = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+    if !out { for i in 0..6u64 { faces[i].reverse() } }
+    .Faces { points, faces }
+}
+
+test "faces get rounder with each round of subdivision" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for out in [true, false] {
+            let plain = made(cube(out))?
+            assert near(holds_what(plain), 8.0, 1e-4) && plain.triangles() == 12 && plain.places.len() == 24 && !plain.open
+        }
+        let last: f64 = 8.0
+        for rounds in 1..5u64 {
+            let m = made(cube(true), rounds)?
+            assert m.triangles() == 12 << (2 * rounds)
+            let v = holds_what(m)
+            assert v < last
+            last = v
+        }
+        // Catmull and Clark's cube holds about a third of what it was made from.
+        assert last > 2.4 && last < 3.0
+        assert (try made(cube(true), 12)) is .Err(e) && e.message.contains("triangles")
+        let MadeShape.Faces { points, faces } = cube(true) else { return }
+        faces.truncate(5)
+        let open = made(.Faces { points, faces }, 2)?
+        assert open.open
+    }
+}
+
+test "modelled shapes weigh in physics about what they show" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let post: MadeShape = .Lathe { line: track([(0.5, -1.0), (0.2, 1.0)]), from: 0.0, angle: std.f32.TAU, sides: 48, ends: true }
+        let rod: MadeShape = .Tube { way: way([v3(0.0, 0.0, 0.0), v3(3.0, 0.0, 0.0)]), outline: ring(1.0, 24), round: true, r: [0.2], twist: [0.0], from: 0.0, to: 1.0, ends: .Flat }
+        for shape in [post, rod, cube(true)] {
+            let show = holds_what(made(shape)?)
+            let weigh = mf.physics.solid(made_hulls(Made { id: "", shape: shape.clone() })?).volume
+            assert near(show, weigh, show * 0.12)
+        }
+    }
+}

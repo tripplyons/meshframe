@@ -1,0 +1,162 @@
+/// Shapes that a script models: lines that are turned, pulled along a way or joined, and faces from points.
+namespace mf.space
+
+@derive(Copy, Eq)
+pub enum EndKind { Open, Flat, Round }
+
+@derive(Eq)
+pub enum MadeShape {
+    /// A line of (distance, height) turned around y, `angle` far from `from`, both in radians.
+    Lathe { line: Track, from: f32, angle: f32, sides: u64, ends: bool }
+    /// An outline pulled along a way. `r` is how large it is and `twist` how far it is turned, in radians, at places
+    /// spread evenly along the way, of which the part between `from` and `to` shows.
+    Tube { way: Track, outline: Track, round: bool, r: Vec<f32>, twist: Vec<f32>, from: f32, to: f32, ends: EndKind }
+    /// A skin over flat outlines, each in its place.
+    Loft { outlines: Vec<Track>, places: Vec<Map3>, smooth: bool, closed: bool, ends: bool }
+    Faces { points: Vec<V3>, faces: Vec<Vec<u32>> }
+}
+
+@derive(Eq)
+pub struct Made {
+    /// What tells it from all others: something made from all its numbers.
+    pub id: str
+    pub shape: MadeShape
+    /// Rounds of subdivision.
+    pub subdivide: u64 = 0
+    /// Faces that meet at more than this have an edge, in degrees.
+    pub crease: f32 = 40.0
+}
+
+fn made_mesh(m: Made) -> Mesh needs { std.tasks.Tasks } fails { SpaceError } {
+    let cage = Cage.new()
+    let open = false
+    match m.shape {
+        .Lathe { line, from, angle, sides, ends } => {
+            lathe(line, from, angle, sides, ends, mut cage)
+            open = !ends && !cage.is_closed()
+        }
+        .Tube { way, outline, round, r, twist, from, to, ends } => {
+            tube(way, outline, round, r, twist, from, to, ends, mut cage)?
+            open = ends is .Open && !(way.closed && to - from >= 1.0)
+        }
+        .Loft { outlines, places, smooth, closed, ends } => {
+            loft(outlines, places, smooth, closed, ends, mut cage)
+            open = !ends && !closed
+        }
+        .Faces { points, faces } => {
+            cage.points = points.clone()
+            for f in faces {
+                let n = f.len()
+                let uv: Vec<[f32; 2]> = []
+                for i in 0..n {
+                    let a = std.f32.TAU * (i.to_f32() + 0.5) / n.to_f32()
+                    uv.push(if n == 4 { [if i == 1 || i == 2 { 1.0 } else { 0.0 }, if i < 2 { 1.0 } else { 0.0 }] } else { [0.5 - 0.5 * a.sin(), 0.5 + 0.5 * a.cos()] })
+                }
+                cage.face(f, uv, 0)
+            }
+            open = !cage.is_closed()
+            if !open && cage.volume() < 0.0 { cage.flip() }
+        }
+    }
+    if cage.corners.len() * 2 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this shape has more") }
+    let out = if m.subdivide > 0 { cage.subdivided(m.subdivide)?.mesh(180.0) } else { cage.mesh(m.crease) }
+    out.open = open
+    out
+}
+
+priv fn deep(v: V3) -> mf.physics.P3 { mf.physics.p3(v.x.to_f64(), v.y.to_f64(), v.z.to_f64()) }
+priv fn share_of(i: u64, count: u64) -> f32 { i.to_f32() / (count - 1).to_f32() }
+
+/// How far a line of (distance, height) is from the axis at a height.
+priv fn reach(points: Vec<V3>, closed: bool, y: f32) -> f32 {
+    let r: f32 = 0.0
+    for i in 0..points.len() {
+        if i + 1 == points.len() && !closed { break }
+        let a = points[i]
+        let b = points[(i + 1) % points.len()]
+        if y < std.f32.min(a.y, b.y) || y > std.f32.max(a.y, b.y) { continue }
+        r = std.f32.max(r, if a.y == b.y { std.f32.max(a.x, b.x) } else { a.x + (b.x - a.x) * (y - a.y) / (b.y - a.y) })
+    }
+    r
+}
+
+/// What a modelled shape is in a simulation: convex parts that are close to it, or a box around it.
+fn made_hulls(m: Made) -> Vec<mf.physics.Hull> needs { std.tasks.Tasks } fails { SpaceError } {
+    let up = mf.physics.M3 { x: mf.physics.p3(1.0, 0.0, 0.0), y: mf.physics.p3(0.0, 1.0, 0.0), z: mf.physics.p3(0.0, 0.0, 1.0) }
+    let over = mf.physics.M3 { x: mf.physics.p3(1.0, 0.0, 0.0), y: mf.physics.p3(0.0, -1.0, 0.0), z: mf.physics.p3(0.0, 0.0, -1.0) }
+    let out: Vec<mf.physics.Hull> = []
+    if m.shape is .Lathe { line, .. } {
+        // Slices as wide as the shape is at their ends. What is hollow counts as full.
+        let points = line.line(true)
+        let lo = std.f32.INFINITY
+        let hi = -std.f32.INFINITY
+        for p in points {
+            lo = std.f32.min(lo, p.y)
+            hi = std.f32.max(hi, p.y)
+        }
+        let slices: u64 = 12
+        let high = (hi - lo) / slices.to_f32()
+        if high > 1e-6 {
+            for i in 0..slices {
+                let y = lo + high * i.to_f32()
+                // Just inside of the slice, where flat ends do not count.
+                let a = reach(points, line.closed, y + high * 0.02).to_f64()
+                let b = reach(points, line.closed, y + high * 0.98).to_f64()
+                if std.f64.max(a, b) < 1e-6 { continue }
+                let h = high.to_f64()
+                let at = mf.physics.p3(0.0, y.to_f64() + h / 2.0, 0.0)
+                out.push(if a >= b { mf.physics.cylinder(a, b, h, 24).moved(up, at) } else { mf.physics.cylinder(b, a, h, 24).moved(over, at) })
+            }
+            if !out.is_empty() { return out }
+        }
+    }
+    if m.shape is .Tube { way, outline, r, from, to, .. } {
+        let extent: f32 = 0.0
+        for p in outline.points { extent = std.f32.max(extent, v3(p.x, p.y, 0.0).length()) }
+        // Straight stretches are one part each.
+        let places = way_places(way, from, to, 24)
+        let kept: Vec<u64> = []
+        for i in 0..places.len() {
+            if i > 0 && i + 1 < places.len() && r.len() < 2 {
+                let a = places[i].sub(places[kept[kept.len() - 1]])
+                let b = places[i + 1].sub(places[i])
+                if a.cross(b).length() < 0.05 * a.length() * b.length() && a.dot(b) > 0.0 { continue }
+            }
+            kept.push(i)
+        }
+        for i in 1..kept.len() {
+            let share = share_of(kept[i - 1], places.len())
+            let a = places[kept[i - 1]]
+            let b = places[kept[i]]
+            let first = extent * along(r, from + (to - from) * share)
+            let last = extent * along(r, from + (to - from) * share_of(kept[i], places.len()))
+            // The wide end goes first.
+            if last > first {
+                let p = a
+                a = b
+                b = p
+                let q = first
+                first = last
+                last = q
+            }
+            let long = b.sub(a).length()
+            if first < 1e-6 || long < 1e-6 { continue }
+            let y = b.sub(a).unit()
+            let f = y.frame()
+            let mid = a.mix(b, 0.5)
+            let m = mf.physics.M3 { x: deep(f.1), y: deep(y), z: deep(f.0) }
+            out.push(mf.physics.cylinder(first.to_f64(), std.f32.max(last, 0.0).to_f64(), long.to_f64(), 12).moved(m, deep(mid)))
+        }
+        if !out.is_empty() { return out }
+    }
+    // Whatever else it is, a box around it.
+    let b = made_mesh(m)?.bounds()
+    if b.is_none() { fail space_error("a body in physics needs something solid") }
+    let s = b.size()
+    let thin = std.f32.max(s.top() * 0.01, 1e-6)
+    let x = std.f32.max(s.x / 2.0, thin).to_f64()
+    let y = std.f32.max(s.y / 2.0, thin).to_f64()
+    let z = std.f32.max(s.z / 2.0, thin).to_f64()
+    let mid = b.middle()
+    [mf.physics.prism([(-x, -y), (x, -y), (x, y), (-x, y)], [], -z, z).moved(up, mf.physics.p3(mid.x.to_f64(), mid.y.to_f64(), mid.z.to_f64()))]
+}
