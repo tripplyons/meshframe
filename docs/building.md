@@ -149,8 +149,9 @@ and on any computer, when it is quicker than the hardware or `encoder=software` 
   there is room for: with fewer, the threads wait for each other. Levels have room for 24 rows of each frame.
 - `decide.blood` and `between.blood` choose how to predict each macroblock, `cabac.blood` writes it down, and
   `smooth.blood` is the filter for the seams between blocks.
-- `native/h264.c` has the innermost loops, which compare and move blocks of pixels, through `Loops` in `memory.blood`.
-  Blood checks each address that it reads from for 0, which cost more there than the rest.
+- `native/h264.c` has the innermost loops, which compare and move blocks of pixels and smooth the seams between them,
+  through `Loops` in `memory.blood`. Blood checks each address that it reads from for 0, which cost more there than the
+  rest.
 - The threads share the memory of their frames, which Blood's own tasks may not do. `native/cores.c` has the threads, and
   `inside.blood` all that the encoder's safe part has done to that memory.
 

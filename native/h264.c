@@ -1,6 +1,7 @@
-// The innermost loops of src/h264: comparing blocks of pixels, and moving them. They are here because Blood checks
-// each address that it reads from for 0, which costs more than all else in loops that take 8 bytes at a time.
-// `Encoder` keeps all addresses inside of its own memory. Written with vectors that Clang has for every processor.
+// The innermost loops of src/h264: comparing blocks of pixels, moving them, and smoothing the seams between them. They
+// are here because Blood checks each address that it reads from for 0, which costs more than all else in loops that take
+// 8 bytes at a time. `Encoder` keeps all addresses inside of its own memory. Written with vectors that Clang has for
+// every processor.
 #include <stdint.h>
 #include <string.h>
 
