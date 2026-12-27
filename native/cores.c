@@ -38,14 +38,45 @@ typedef struct {
     Job jobs[2][JOBS]; // Rings of jobs, the urgent ones first.
     uint64_t first[2], end[2], taken;
     Piece parked[PARKED + THREADS]; // Pieces that wait for others, the oldest first.
-    int waiting, threads, stop;
+    int waiting, asleep, threads, stop;
     pthread_t thread[THREADS];
 } Cores;
 
 static _Thread_local uint64_t park_at;
 static _Thread_local int64_t park_need;
+static _Thread_local Cores *mine;
 
 static int64_t count_at(uint64_t at) { return atomic_load_explicit((_Atomic int64_t *)(uintptr_t)at, memory_order_acquire); }
+
+// Behind each count is the least that a parked piece needs it to be, or 0. Whoever raises the count that far
+// wakes a thread. One side writes the count and then reads this, and the other the reverse, so one of them
+// sees that the piece can go on.
+static _Atomic int64_t *wanted_at(uint64_t at) { return (_Atomic int64_t *)(uintptr_t)(at + 8); }
+
+// Puts a piece that has to wait where its age belongs. The lock must be held.
+static void park(Cores *c, Piece p) {
+    int i = c->waiting++;
+    for (; i > 0 && c->parked[i - 1].age > p.age; --i) c->parked[i] = c->parked[i - 1];
+    c->parked[i] = p;
+    int64_t least = atomic_load(wanted_at(p.at));
+    if (!least || p.need < least) atomic_store(wanted_at(p.at), p.need);
+}
+
+// Wakes a thread for each parked piece that can go on now that the count at `at` is `done`.
+static void unpark(Cores *c, uint64_t at, int64_t done) {
+    int free = 0;
+    int64_t least = 0;
+    pthread_mutex_lock(&c->lock);
+    for (int i = 0; i < c->waiting; ++i) {
+        if (c->parked[i].at != at) continue;
+        int64_t need = c->parked[i].need;
+        if (need <= done) ++free;
+        else if (!least || need < least) least = need;
+    }
+    atomic_store(wanted_at(at), least);
+    for (; free > 0 && c->asleep > 0; --free) pthread_cond_signal(&c->more);
+    pthread_mutex_unlock(&c->lock);
+}
 
 // Finds what to do next: an urgent piece, the oldest one that can go on, or the next new one.
 static int choose(Cores *c, Piece *out) {
@@ -71,34 +102,24 @@ static int choose(Cores *c, Piece *out) {
 
 static void *serve(void *context) {
     Cores *c = context;
-    int idle = 0;
+    mine = c;
     pthread_mutex_lock(&c->lock);
     for (;;) {
         Piece p;
         if (!choose(c, &p)) {
             if (c->stop) break;
-            if (!c->waiting) {
-                pthread_cond_wait(&c->more, &c->lock);
-                continue;
-            }
-            // Others are at work on what the parked pieces need.
-            pthread_mutex_unlock(&c->lock);
-            if (++idle < 64) {
-                for (int i = 0; i < 64; ++i) PAUSE();
-            } else usleep(50);
-            pthread_mutex_lock(&c->lock);
+            ++c->asleep;
+            pthread_cond_wait(&c->more, &c->lock);
+            --c->asleep;
             continue;
         }
-        idle = 0;
         pthread_mutex_unlock(&c->lock);
         uint64_t more = mf_h264_work(p.job->at, p.index);
         pthread_mutex_lock(&c->lock);
         if (more) {
             p.at = park_at;
             p.need = park_need;
-            int i = c->waiting++;
-            for (; i > 0 && c->parked[i - 1].age > p.age; --i) c->parked[i] = c->parked[i - 1];
-            c->parked[i] = p;
+            park(c, p);
         } else if (--p.job->left == 0) {
             for (int k = 0; k < 2; ++k)
                 while (c->first[k] < c->end[k] && !c->jobs[k][c->first[k] % JOBS].left) ++c->first[k];
@@ -170,9 +191,11 @@ void mf_cores_finish(uint64_t cores, uint64_t number) {
     pthread_mutex_unlock(&c->lock);
 }
 
-// Says how far something has come whose count is at `at`.
+// Says how far something has come whose count is at `at`. The 8 bytes after it are for `wanted_at`.
 void mf_cores_reach(uint64_t at, int64_t done) {
-    atomic_store_explicit((_Atomic int64_t *)(uintptr_t)at, done, memory_order_release);
+    atomic_store((_Atomic int64_t *)(uintptr_t)at, done);
+    int64_t need = atomic_load(wanted_at(at));
+    if (need && need <= done) unpark(mine, at, done);
 }
 
 // The count at `at`, after a moment for it to come to `need`.
