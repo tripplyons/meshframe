@@ -165,9 +165,19 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
         }
     }
     j.codec = j.output.codec.clone()
-    let e = Evaluator.new()
-    if j.keeps { std.mem.swap(mut e.levels, mut j.levels) }
-    e.set_project(p)
+    let known = std.sync.Mutex.new(if j.keeps { std.mem.replace(mut j.levels, mf.audio.Levels.new()) } else { mf.audio.Levels.new() })
+    // The GPU takes a while to start, and the script does not need it.
+    let e = scope {
+        let task = fork {
+            let own = Evaluator.new()
+            known.with { mut levels => std.mem.swap(mut own.levels, mut levels) }
+            own.set_project(p)
+            own
+        }
+        if !(j.output.kind is .Wav) { j.renderer.prepare() }
+        task.join_ok()
+    }
+    let _ = std.sync.Mutex.into_inner(move known)
     e.ready_shaders()
     // Script clips count toward the default end.
     j.end_at = if j.options.end < 0.0 { e.project.duration() } else { j.options.end }
