@@ -1,0 +1,306 @@
+/// Keeps simulations in files, so that the next run of the program need not do them again.
+namespace mf.physics
+
+/// Says how simulations are made. Raise it with every change of what comes out of them, or files from before are taken
+/// for it.
+priv const VERSION: u64 = 1
+priv const ENDING: str = ".motion"
+priv const KEPT_BYTES: u64 = 512 << 20
+
+/// A number that tells inputs apart, made of two that are mixed in different ways.
+@derive(Copy, Eq)
+pub struct Key { a: u64, b: u64 }
+
+pub fn Key.new() -> Key { Key { a: 0x243F6A8885A308D3 ^ VERSION, b: 0x13198A2E03707344 } }
+
+@overflow(wrap)
+pub fn Key.add(mut k: Key, v: u64) {
+    k.a = (k.a ^ v) * 0x9FB21C651E98DF25
+    k.a = k.a ^ (k.a >> 32)
+    k.b = (k.b + v) * 0xD6E8FEB86659FD93
+    k.b = k.b ^ (k.b >> 29)
+}
+
+pub fn Key.number(mut k: Key, v: f64) { k.add(std.f64.to_bits(v)) }
+priv fn Key.place(mut k: Key, p: P3) { for v in [p.x, p.y, p.z] { k.number(v) } }
+
+/// The shape of a body, which depends on fonts and files and not only on what the script says.
+pub fn Key.solid(mut k: Key, s: Solid) {
+    k.place(s.middle)
+    k.number(s.volume)
+    for v in [s.inertia.x, s.inertia.y, s.inertia.z] { k.place(v) }
+    k.add(s.parts.len())
+    for h in s.parts {
+        k.number(h.round)
+        k.add(h.points.len())
+        for p in h.points { k.place(p) }
+        k.add(h.sides.len())
+        for side in h.sides {
+            k.add(side.ring.len() * 2 + if side.inner { 1 } else { 0 })
+            for i in side.ring { k.add(i) }
+        }
+        k.add(h.discs.len())
+        for d in h.discs {
+            k.place(d.middle)
+            k.place(d.axis)
+            k.number(d.r)
+        }
+    }
+}
+
+/// The key of one of the soft things in a world.
+pub fn Key.part(k: Key, i: u64) -> Key {
+    let out = k
+    out.add(i + 1)
+    out
+}
+
+/// Where files are.
+pub struct Store {
+    /// Empty for none.
+    pub folder: str
+    /// Bytes kept in all files. Beyond it, those go that were not used for the longest time.
+    pub most: u64 = KEPT_BYTES
+}
+
+pub fn Store.new() -> Store needs { mf.native.Mem } {
+    let home = mf.native.env("HOME") ?? ""
+    let folder = mf.native.env("MESHFRAME_SIMULATION_CACHE") ?? if home.is_empty() { "" } else { "$home/.cache/meshframe/simulations" }
+    Store { folder: if folder == "off" { "" } else { folder } }
+}
+
+priv fn Store.path(s: Store, k: Key) -> str { std.path.join(s.folder, "${k.a}-${k.b}$ENDING") }
+
+/// What a file holds: whole numbers, and the many small ones.
+priv struct Packed { words: Vec<u64>, small: Vec<f32> }
+
+/// The words come first, then the small numbers, and at the end what they all add up to, for files that are damaged.
+priv fn Store.write(s: Store, k: Key, p: Packed) needs { std.sys.Fs } {
+    if s.folder.is_empty() { return }
+    let out = std.bytes.Bytes.with_capacity(32 + p.words.len() * 8 + p.small.len() * 4)
+    let sum = Key.new()
+    for v in [k.a, k.b, p.words.len(), p.small.len()] { out.push_u64_le(v) }
+    for v in p.words {
+        out.push_u64_le(v)
+        sum.add(v)
+    }
+    for v in p.small {
+        let bits = std.f32.to_bits(v)
+        out.push_u32_le(bits)
+        sum.add(bits.to_u64())
+    }
+    out.push_u64_le(sum.a)
+    let _ = try std.sys.Fs.make_dir_all(s.folder)
+    let _ = try std.sys.Fs.write_atomic(s.path(k), out)
+    s.tidy()
+}
+
+priv fn Store.read(s: Store, k: Key) -> Option<Packed> needs { std.sys.Fs } {
+    if s.folder.is_empty() { return .None }
+    let path = s.path(k)
+    let bytes = (try std.sys.Fs.read(path)).ok()?
+    let size = bytes.len()
+    if size < 40 || word_at(bytes, 0) != k.a || word_at(bytes, 8) != k.b { return .None }
+    let words = word_at(bytes, 16)
+    let small = word_at(bytes, 24)
+    if words > size || small > size || size != 40 + words * 8 + small * 4 { return .None }
+    let out = Packed { words: Vec.with_capacity<u64>(words), small: Vec.with_capacity<f32>(small) }
+    let sum = Key.new()
+    for i in 0..words {
+        let v = word_at(bytes, 32 + i * 8)
+        sum.add(v)
+        out.words.push(v)
+    }
+    let from = 32 + words * 8
+    for i in 0..small {
+        let bits = half_at(bytes, from + i * 4)
+        sum.add(bits.to_u64())
+        out.small.push(std.f32.from_bits(bits))
+    }
+    if word_at(bytes, size - 8) != sum.a { return .None }
+    // It was of use, so it stays longer.
+    let _ = try std.sys.Fs.set_times(path, .Now, .Now)
+    .Some(out)
+}
+
+@inline
+priv fn half_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+@inline
+priv fn word_at(b: [u8], at: u64) -> u64 { half_at(b, at).to_u64() | (half_at(b, at + 4).to_u64() << 32) }
+
+priv fn Store.tidy(s: Store) needs { std.sys.Fs } {
+    let files: Vec<(i64, u64, str)> = []
+    let all: u64 = 0
+    for e in (try std.sys.Fs.list(s.folder)).ok() ?? [] {
+        if !e.name.ends_with(ENDING) { continue }
+        let path = std.path.join(s.folder, e.name)
+        if (try std.sys.Fs.stat(path)).ok() is .Some(f) {
+            files.push((f.modified.ns, f.len, path))
+            all += f.len
+        }
+    }
+    if all <= s.most { return }
+    files.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    for f in files {
+        if all <= s.most { break }
+        let _ = try std.sys.Fs.remove(f.2)
+        all -= f.1
+    }
+}
+
+/// Reads whole numbers one after another. Past the end there are zeros, and `short` says so.
+priv struct Words { all: Vec<u64>, at: u64, short: bool }
+priv fn Words.next(mut w: Words) -> u64 {
+    if w.at >= w.all.len() {
+        w.short = true
+        return 0
+    }
+    w.at += 1
+    w.all[w.at - 1]
+}
+priv fn Words.number(mut w: Words) -> f64 { std.f64.from_bits(w.next()) }
+priv fn Words.place(mut w: Words) -> P3 {
+    let x = w.number()
+    let y = w.number()
+    p3(x, y, w.number())
+}
+/// How many things of so many words follow, which cannot be more than there are.
+priv fn Words.count(mut w: Words, each: u64) -> u64 {
+    let n = w.next()
+    if n > w.all.len() || n * each > w.all.len() - w.at {
+        w.short = true
+        return 0
+    }
+    n
+}
+priv fn push_number(mut out: Vec<u64>, v: f64) { out.push(std.f64.to_bits(v)) }
+priv fn push_place(mut out: Vec<u64>, p: P3) { for v in [p.x, p.y, p.z] { push_number(mut out, v) } }
+
+/// Keeps how the bodies of a world move.
+pub fn Store.keep_motion(s: Store, k: Key, m: Motion) needs { std.sys.Fs } {
+    if s.folder.is_empty() { return }
+    let w: Vec<u64> = [m.steps, m.still, m.middles.len()]
+    for i in 0..m.middles.len() {
+        push_place(mut w, m.middles[i])
+        push_number(mut w, m.broke[i])
+        w.push(m.pieces[i].0)
+        w.push(m.pieces[i].1)
+    }
+    w.push(m.hits.len())
+    for h in m.hits {
+        push_number(mut w, h.time)
+        w.push(h.a)
+        w.push(h.b)
+        push_place(mut w, h.at)
+        push_number(mut w, h.speed)
+    }
+    s.write(k, Packed { words: w, small: m.poses.clone() })
+}
+
+pub fn Store.motion(s: Store, k: Key) -> Option<Motion> needs { std.sys.Fs } {
+    let Packed { words, small } = s.read(k)?
+    let w = Words { all: words, at: 0, short: false }
+    let m = Motion { steps: w.next(), still: w.next(), hits: [], middles: [], poses: small, broke: [], pieces: [] }
+    for _ in 0..w.count(6) {
+        m.middles.push(w.place())
+        m.broke.push(w.number())
+        let first = w.next()
+        m.pieces.push((first, w.next()))
+    }
+    for _ in 0..w.count(7) { m.hits.push(Hit { time: w.number(), a: w.next(), b: w.next(), at: w.place(), speed: w.number() }) }
+    if w.short || w.at != w.all.len() || m.poses.len() != (m.steps + 1) * m.middles.len() * 7 { return .None }
+    .Some(m)
+}
+
+/// Keeps how far a soft thing got, unless there is a file that got as far.
+pub fn Store.keep_soft(s: Store, k: Key, world: WorldSpec, m: Soft) needs { std.sys.Fs } {
+    if s.folder.is_empty() { return }
+    if s.read(k) is .Some(old) { if !old.words.is_empty() && old.words[0] >= m.steps(world) { return } }
+    let w: Vec<u64> = [m.steps(world)]
+    let small = match m {
+        .Cloth(r) => {
+            w.push(r.s.x.len())
+            for p in r.s.x { push_place(mut w, p) }
+            for p in r.s.v { push_place(mut w, p) }
+            r.motion.points.clone()
+        }
+        .Swarm(q) => q.points.clone()
+        .Liquid(r) => {
+            w.push(r.poured)
+            w.push(if r.blocked { 1 } else { 0 })
+            w.push(r.motion.counts.len())
+            for n in r.motion.counts { w.push(n) }
+            w.push(r.d.x.len())
+            for p in r.d.x { push_place(mut w, wide(p)) }
+            for p in r.d.v { push_place(mut w, wide(p)) }
+            w.push(r.d.free.len())
+            for f in r.d.free {
+                w.push(f.0)
+                push_number(mut w, f.1)
+                push_place(mut w, f.2)
+            }
+            r.motion.points.clone()
+        }
+    }
+    s.write(k, Packed { words: w, small })
+}
+
+/// A soft thing as far as it got, to go on from there.
+pub fn Store.soft(s: Store, k: Key, world: WorldSpec, spec: SoftSpec) -> Option<Soft> needs { std.sys.Fs } {
+    let Packed { words, small } = s.read(k)?
+    let w = Words { all: words, at: 0, short: false }
+    let step = w.next()
+    let steps = steps_of(world.seconds)
+    if step > steps { return .None }
+    let out: Soft = match spec {
+        .Cloth(c) => {
+            let r = ClothRun.new(c)
+            let n = w.count(6)
+            if n != r.s.x.len() { return .None }
+            for i in 0..n { r.s.x[i] = w.place() }
+            for i in 0..n { r.s.v[i] = w.place() }
+            r.step = step
+            r.motion.kept = kept_after(step, steps, KEEP)
+            if small.len() != r.motion.kept * n * 3 { return .None }
+            r.motion.points = small
+            .Cloth(r)
+        }
+        .Swarm(c) => {
+            let (lives, sum) = c.births(world.seconds)
+            if small.len() != sum * 4 { return .None }
+            let most = most_alive(lives)
+            .Swarm(SwarmMotion { lives, points: small, most })
+        }
+        .Liquid(c) => {
+            let r = LiquidRun.empty(world, c)
+            r.step = step
+            r.poured = w.next()
+            r.blocked = w.next() == 1
+            let first: u64 = 0
+            for _ in 0..w.count(1) {
+                let n = w.next()
+                r.motion.counts.push(n)
+                r.motion.first.push(first)
+                first += n * 3
+            }
+            if first != small.len() || r.motion.counts.len() != kept_after(step, steps, KEEP_DROPS) { return .None }
+            r.motion.points = small
+            let n = w.count(6)
+            for _ in 0..n { r.d.x.push(f4(w.place())) }
+            for _ in 0..n { r.d.v.push(f4(w.place())) }
+            r.d.was = r.d.x.clone()
+            for _ in 0..w.count(5) {
+                let i = w.next()
+                if i >= n { return .None }
+                let left = w.number()
+                r.d.free.push((i, left, w.place()))
+            }
+            .Liquid(r)
+        }
+    }
+    if w.short || w.at != w.all.len() { return .None }
+    .Some(out)
+}
+
+/// How many steps are kept once `step` are done.
+priv fn kept_after(step: u64, steps: u64, keep: u64) -> u64 { 1 + step / keep + if step == steps && step % keep != 0 { 1 } else { 0 } }

@@ -176,6 +176,53 @@ test "what breaks, hangs, flies and flows is drawn the same in any order of fram
     }
 }
 
+test "a simulation is only done as far as somebody looks, and the next run of the program goes on from its file" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let folder = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-simulations"
+        let p = mf.model.Project.make_default()
+        p.settings.width = 160
+        p.settings.height = 90
+        p.script = "$MADE"
+        let seen: Vec<mf.render.Image> = []
+        // First without files, then writing them, then with them, and at last with files that are damaged.
+        for round in 0..5u64 {
+            let e = Evaluator.new()
+            e.simulation_store.folder = if round == 0 { "" } else { folder.clone() }
+            let cache = mf.media.MediaCache.new(1 << 24)
+            // Lines above it do not make another world.
+            if round == 2 { p.script = "-- one more line\n${p.script}" }
+            e.set_project(p)
+            assert e.script.error.is_none() && e.simulations.len() == 1
+            for s in e.simulations[0].soft { assert s.made.is_none() }
+            let r = FrameRenderer.new()
+            let time: f64 = if round == 1 { 0.8 } else { 2.51 }
+            let frame = r.render(mut e, mut cache, time, 160, 90)
+            let least = e.simulations[0].motion.steps
+            for s in e.simulations[0].soft { if s.made is .Some(m) { least = std.num.min(least, m.steps(e.simulations[0].world)) } }
+            if round == 1 { assert least == 98 }
+            if round == 0 || round == 1 { seen.push(frame) } else { assert frame == seen[0] }
+            // However quick it was.
+            e.simulation_store.keep_motion(e.simulations[0].key, e.simulations[0].motion)
+            for i in 0..e.simulations[0].soft.len() { e.simulations[0].soft[i].owed = WORTH_A_FILE }
+            if round == 2 || round == 3 { assert e.simulated == 0 }
+            let parts = e.simulations[0].soft.len()
+            cache.clear()
+            e.close()
+            let files = (try std.sys.Fs.list(folder)).ok() ?? []
+            assert files.len() == if round == 0 { 0 } else { 1 + parts }
+            if round == 3 {
+                for f in files {
+                    let path = std.path.join(folder, f.name)
+                    let bytes = (try std.sys.Fs.read(path)).ok() ?? []
+                    bytes[bytes.len() / 2] = bytes[bytes.len() / 2] ^ 4
+                    assert (try std.sys.Fs.write(path, bytes)).is_ok()
+                }
+            }
+        }
+        let _ = try std.sys.Fs.remove_tree(folder)
+    }
+}
+
 test "scripts read when things break, and see each soft thing" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
         for (world, more) in [

@@ -3,13 +3,16 @@ namespace mf.physics
 
 /// Places sorted into the cells of a grid, which wraps around in a table.
 pub struct Cells {
-    size: f64
+    size: f32
     mask: u64
-    /// The places in cell i are those from `start[i]` to `start[i + 1]` in `list`, and in `at`, which has where they are.
+    /// The places in cell i are those from `start[i]` to `start[i + 1]` in `list`, and `x`, `y` and `z` have where they are.
     /// The first two cells follow again after the last, so that three in a row are always one piece.
     start: Vec<u32>
     list: Vec<u32>
-    at: Vec<P3>
+    /// One list for each direction, each with a few numbers more at the end, as four are read at a time.
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
 }
 
 /// Cells beside each other along x are so in the table too. The numbers are chosen so that the 27 cells around a place
@@ -19,20 +22,21 @@ pub struct Cells {
 priv fn slot_of(x: i64, y: i64, z: i64, mask: u64) -> u64 { (x + y * 42109 + z * 86487).to_u64() & mask }
 
 @inline
-priv fn cell_of(v: f64, size: f64) -> i64 { (v / size).floor().to_i64() }
+priv fn cell_of(v: f32, size: f32) -> i64 { (v / size).floor().to_i64() }
 
 /// Cells as large as `size`: what is closer than that is in the same or a neighboring cell.
-fn Cells.new(places: Vec<P3>, size: f64) -> Cells {
+fn Cells.new(places: Vec<simd<f32, 4>>, size: f32) -> Cells {
     let table: u64 = 128
     while table < places.len() * 2 { table *= 2 }
     let count: Vec<u32> = Vec.filled(table, 0u32)
     let slots: Vec<u32> = Vec.with_capacity<u32>(places.len())
     for p in places {
-        let s = slot_of(cell_of(p.x, size), cell_of(p.y, size), cell_of(p.z, size), table - 1)
+        let v = std.simd.f32x4.to_array(p)
+        let s = slot_of(cell_of(v[0], size), cell_of(v[1], size), cell_of(v[2], size), table - 1)
         slots.push(s.to_u32())
         count[s] += 1
     }
-    let g = Cells { size, mask: table - 1, start: Vec.with_capacity<u32>(table + 3), list: [], at: [] }
+    let g = Cells { size, mask: table - 1, start: Vec.with_capacity<u32>(table + 3), list: [], x: [], y: [], z: [] }
     let sum: u32 = 0
     for i in 0..table + 2 {
         g.start.push(sum)
@@ -40,29 +44,57 @@ fn Cells.new(places: Vec<P3>, size: f64) -> Cells {
     }
     g.start.push(sum)
     g.list = Vec.filled(sum.to_u64(), 0u32)
-    g.at = Vec.filled(sum.to_u64(), ZERO)
+    g.x = Vec.filled(sum.to_u64() + 4, 0.0f32)
+    g.y = Vec.filled(sum.to_u64() + 4, 0.0f32)
+    g.z = Vec.filled(sum.to_u64() + 4, 0.0f32)
     let next = g.start.clone()
     for i in 0..places.len() {
         let s = slots[i].to_u64()
+        let v = std.simd.f32x4.to_array(places[i])
         for t in [s, s + table] {
             if t >= table + 2 { continue }
-            g.list[next[t].to_u64()] = i.to_u32()
-            g.at[next[t].to_u64()] = places[i]
+            let at = next[t].to_u64()
+            g.list[at] = i.to_u32()
+            g.x[at] = v[0]
+            g.y[at] = v[1]
+            g.z[at] = v[2]
             next[t] += 1
         }
     }
     g
 }
 
-/// From where to where in the list those are that may be close to a place: nine pieces of three cells each.
-fn Cells.around(g: Cells, p: P3) -> [(u64, u64); 9] {
-    let x = cell_of(p.x, g.size) - 1
-    let y = cell_of(p.y, g.size) - 1
-    let z = cell_of(p.z, g.size) - 1
-    let out: [(u64, u64); 9] = [(0, 0); 9]
-    for i in 0..9i64 {
-        let s = slot_of(x, y + i % 3, z + i / 3, g.mask)
-        out[i.to_u64()] = (g.start[s].to_u64(), g.start[s + 3].to_u64())
+/// Writes the numbers of the places closer than `size` to one, which is number `i` itself, from `out[from]` on, until
+/// `most` are found. Returns how many. It may write up to four more, which count for nothing.
+fn Cells.close(g: Cells, p: simd<f32, 4>, i: u32, mut out: [u32], from: u64, most: u64) -> u64 {
+    let v = std.simd.f32x4.to_array(p)
+    let (px, py, pz) = (std.simd.f32x4.splat(v[0]), std.simd.f32x4.splat(v[1]), std.simd.f32x4.splat(v[2]))
+    let far = std.simd.f32x4.splat(g.size * g.size)
+    let x = cell_of(v[0], g.size) - 1
+    let y = cell_of(v[1], g.size) - 1
+    let z = cell_of(v[2], g.size) - 1
+    let n: u64 = 0
+    for c in 0..9i64 {
+        // Three cells in a row are one piece of the lists.
+        let s = slot_of(x, y + c % 3, z + c / 3, g.mask)
+        let q = g.start[s].to_u64()
+        let end = g.start[s + 3].to_u64()
+        while q < end {
+            let dx = std.simd.f32x4.load_slice(g.x, q) - px
+            let dy = std.simd.f32x4.load_slice(g.y, q) - py
+            let dz = std.simd.f32x4.load_slice(g.z, q) - pz
+            let hits = (dx * dx + dy * dy + dz * dz < far).bitmask()
+            // Without a branch for each, as nobody can guess which are close.
+            if hits != 0 {
+                for k in 0..std.num.min(4, end - q) {
+                    let o = g.list[q + k]
+                    out[from + n] = o
+                    n += ((hits >> k.to_u32()) & 1).to_u64() & (if o == i { 0u64 } else { 1 })
+                }
+                if n >= most { return most }
+            }
+            q += 4
+        }
     }
-    out
+    n
 }

@@ -54,4 +54,6 @@ if [[ -n $brew && " $* " != *" --update "* ]]; then
   cmp -s "$copy/package.new" "$copy/package.blood" || cp "$copy/package.new" "$copy/package.blood"
   cd "$copy"
 fi
+# Tests must not find what an older solver kept.
+export MESHFRAME_SIMULATION_CACHE=off
 exec "$root/scripts/heavy.py" blood test ${args[@]+"${args[@]}"}

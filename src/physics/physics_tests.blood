@@ -545,3 +545,44 @@ test "poured liquid comes out for as long as it should, and honey flows slower t
         assert wide[1] < wide[0] * 0.8
     }
 }
+
+test "what is soft goes on from a file as if it had never stopped, and old files make room for new ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Mem } {
+        let store = Store.new()
+        store.folder = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-soft"
+        let w = world([], 1.005)
+        let still = simulate(w)
+        let jet = LiquidSpec { step: 0.05, size: p3(0.2, 0.2, 0.2), at: p3(0.0, 1.0, 0.0), velocity: p3(0.0, -2.0, 0.0), pour: 0.6, start: 0.1, thick: 0.0, tank: .None }
+        let c = sheet(1.0, 14, 2.0)
+        for i in 0..15u64 { c.pins.push(i) }
+        c.release = 0.4
+        let keys: Vec<Key> = []
+        for spec in [SoftSpec.Liquid(jet.clone()), SoftSpec.Cloth(c.clone())] {
+            let key = Key.new().part(keys.len())
+            keys.push(key)
+            let whole = reached(.None, w, still, Wind.none(), spec, 9.0)
+            assert store.soft(key, w, spec).is_none()
+            let last: Option<Soft> = .None
+            for time in [0.05f64, 0.3, 0.31, 0.9, 5.0] {
+                let now = reached(last, w, still, Wind.none(), spec, time)
+                store.keep_soft(key, w, now)
+                last = store.soft(key, w, spec)
+                assert last.is_some()
+            }
+            // One that got less far does not take its place.
+            store.keep_soft(key, w, reached(.None, w, still, Wind.none(), spec, 0.1))
+            let .Some(end) = store.soft(key, w, spec) else { return }
+            assert end.steps(w) == 121 && whole.steps(w) == 121
+            match (end, whole) {
+                (.Liquid(a), .Liquid(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.counts == b.motion.counts }
+                (.Cloth(a), .Cloth(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.kept == b.motion.kept }
+                _ => { assert false }
+            }
+        }
+        // Without room for any, all go.
+        store.most = 1
+        store.keep_motion(Key.new(), still)
+        assert store.soft(keys[1], w, SoftSpec.Cloth(c)).is_none() && store.soft(keys[0], w, SoftSpec.Liquid(jet)).is_none()
+        let _ = try std.sys.Fs.remove_tree(store.folder)
+    }
+}
