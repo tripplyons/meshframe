@@ -343,6 +343,14 @@ and they do not feel each other. A world can have 20 of them; a sheet 100 square
 `sunset` (low and warm), `night` (dark, with colored lamps), or `false` for none. `light = {'studio', strength = 0.7, turn = 40}` dims it
 and turns it around.
 
+### A picture as the light
+
+`light = mf.import('sky.hdr')`, or `light = {mf.import('sky.hdr'), strength = 0.8, turn = 90}`, takes the light of a real place: a
+panorama twice as wide as high, in Radiance's `.hdr`. It is made as bright as the other kinds, and what is as small and strong as
+the sun throws shadows too. It does not show behind the things.
+
+### Lamps
+
 `lights` is a list, up to 8. `v:light{}` adds one inside the function, where it can move with a group:
 
 | Light | Options |
@@ -396,4 +404,4 @@ discs. Put things far apart in `z`, or little changes. It makes a frame take two
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
   roughly 20 to 60 ms, times the samples of `motionBlur`.
-- Where they cover much of the frame, patterns take up to about three times as long.
+- Where they cover much of the frame, patterns take up to about three times as long and a picture as the light twice.

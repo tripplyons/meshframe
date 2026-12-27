@@ -30,6 +30,10 @@ struct Sky {
     sun_soft: f32
     /// Reflections are this much brighter, as the light of the sun is not in the gradient.
     shine: f32
+    /// Instead of all this, when it has pixels. It is turned back by `spin` and made `power` times brighter.
+    picture: Panorama
+    spin: Map3
+    power: f32
 }
 
 priv fn soft_box(x: f32, y: f32, z: f32, w: f32, h: f32, color: V3, strength: f32) -> SoftBox {
@@ -40,7 +44,7 @@ priv fn soft_box(x: f32, y: f32, z: f32, w: f32, h: f32, color: V3, strength: f3
 
 fn Sky.none() -> Sky {
     let none = v3(0.0, 0.0, 0.0)
-    Sky { up: none, side: none, down: none, boxes: [], falls: [none; 9], fall_rows: [[0.0; 4]; 9], sun: v3(1.0, 1.0, 1.0), sun_to: v3(0.0, 1.0, 0.0), sun_soft: 0.1, shine: 1.0 }
+    Sky { up: none, side: none, down: none, boxes: [], falls: [none; 9], fall_rows: [[0.0; 4]; 9], sun: v3(1.0, 1.0, 1.0), sun_to: v3(0.0, 1.0, 0.0), sun_soft: 0.1, shine: 1.0, picture: Panorama.none(), spin: SAME, power: 1.0 }
 }
 
 /// Built so that a white surface that faces the viewer is white.
@@ -138,6 +142,7 @@ priv fn soft_step(x: f32, soft: f32) -> f32 { 0.5 + 0.5 * x / (x * x + soft * so
 
 /// What is seen in a direction by a surface that blurs by `blur`.
 fn Sky.seen(s: Sky, d: V3, blur: f32) -> V3 {
+    if s.picture.levels > 0 { return s.picture.seen(s.spin.turned(d), blur).mul(s.power) }
     // The gradient is soft by itself.
     let soft = 0.35 + blur
     let k = soft_step(d.y, soft)
@@ -174,12 +179,44 @@ priv fn Sky.gather(mut s: Sky) {
             for k in 0..9u64 { sum[k] = sum[k].add(c.mul(y[k])) }
         }
     }
+    s.keep(sum)
+}
+
+/// Keeps the light from all sides as what falls on a surface.
+priv fn Sky.keep(mut s: Sky, sum: [V3; 9]) {
     // Divided by pi, so that it is what a white surface shows.
     let bands: [f32; 9] = [1.0, 0.6666667, 0.6666667, 0.6666667, 0.25, 0.25, 0.25, 0.25, 0.25]
     for k in 0..9u64 {
         s.falls[k] = sum[k].mul(bands[k])
         s.fall_rows[k] = [s.falls[k].x, s.falls[k].y, s.falls[k].z, 0.0]
     }
+}
+
+/// The light of a picture, turned around and `strength` times as bright.
+fn Sky.of_picture(p: Panorama, strength: f32, turn: f32) -> Sky {
+    let s = Sky.none()
+    let none = v3(0.0, 0.0, 0.0)
+    let c = turn.cos()
+    let n = turn.sin()
+    let spin = Map3 { x: v3(c, 0.0, 0.0 - n), y: v3(0.0, 1.0, 0.0), z: v3(n, 0.0, c), at: none }
+    s.spin = Map3 { x: v3(c, 0.0, n), y: v3(0.0, 1.0, 0.0), z: v3(0.0 - n, 0.0, c), at: none }
+    s.picture = p.clone()
+    s.power = strength
+    s.sun = p.sun.mul(strength)
+    s.sun_to = spin.turned(p.sun_to)
+    s.sun_soft = 0.05
+    let sum: [V3; 9] = [none; 9]
+    for y in 0..CALM {
+        let v = (y.to_f32() + 0.5) / CALM.to_f32()
+        for x in 0..CALM * 2 {
+            let area = (v * std.f32.PI).sin() * (std.f32.PI / CALM.to_f32()) * (std.f32.PI / CALM.to_f32())
+            let c = p.calm[y * CALM * 2 + x].mul(area * strength)
+            let q = basis(spin.turned(way_of((x.to_f32() + 0.5) / (CALM * 2).to_f32(), v)))
+            for k in 0..9u64 { sum[k] = sum[k].add(c.mul(q[k])) }
+        }
+    }
+    s.keep(sum)
+    s
 }
 
 @inline(always)

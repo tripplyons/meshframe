@@ -22,9 +22,10 @@ priv fn at_pixel(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
     let at = ((y * i.w + x) * 4).to_u64()
     [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
 }
-priv fn picture(space: Space) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+priv fn picture(space: Space, sky: Option<Panorama> = .None) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
     let fonts = mf.render.Fonts.new()
     let store = SpaceStore.new()
+    if sky is .Some(p) { store.skies.push(KeptPanorama { path: space.sky_path.clone(), light: p.clone() }) }
     let out = store.draw(space, mut fonts, [], 64, 64)?
     fonts.close()
     out
@@ -78,5 +79,48 @@ test "a pattern goes with its thing, and its bumps change the light" {
         let more: i64 = 0
         for i in 0..a.px.len() { more += (b.px[i].to_i64() - c.px[i].to_i64()).abs() }
         assert more > off * 4 + 2000
+    }
+}
+
+/// An .hdr file of 64 x 32 pixels, `bright` on the right side, with rows as they are or in runs.
+priv fn hdr(runs: bool, bright: u8) -> Vec<u8> {
+    let out = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n")
+    for _ in 0..32u64 {
+        if !runs {
+            for x in 0..64u64 { for v in if x >= 32 { [128u8, 128, 128, bright] } else { [128u8, 128, 128, 120] } { out.push(v) } }
+            continue
+        }
+        for v in [2u8, 2, 0, 64] { out.push(v) }
+        for c in 0..4u64 {
+            for v in [128u8 + 32, if c < 3 { 128u8 } else { 120 }] { out.push(v) }
+            // Different ones, though they are the same.
+            out.push(32)
+            for _ in 0..32u64 { out.push(if c < 3 { 128u8 } else { bright }) }
+        }
+    }
+    out
+}
+
+test "a picture gives light from where it is bright" {
+    let flat = hdr(false, 129)
+    let runs = hdr(true, 129)
+    let a = read_panorama(flat[0..flat.len()], "a.hdr")?
+    let b = read_panorama(runs[0..runs.len()], "b.hdr")?
+    assert a.px == b.px && a.w == 64 && a.h == 32
+    for bad in ["", "#?RADIANCE\n\n", "#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 32 +X 64\n", "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+Y 32 +X 64\n", "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\nshort"] {
+        let bytes = std.bytes.of_str(bad)
+        assert (try read_panorama(bytes[0..bytes.len()], "bad.hdr")).is_err()
+    }
+    // Cut anywhere, it is refused and breaks nothing.
+    for i in 0..40u64 { assert (try read_panorama(runs[0..runs.len() * i / 40], "cut.hdr")).is_err() }
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let s = front([put(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 0)], [colored(0.6, 0.6, 0.6)])
+        s.sky = .Picture
+        s.sky_path = "a.hdr"
+        let right = picture(s, .Some(a.clone()))?
+        assert at_pixel(right, 44, 32)[0] > at_pixel(right, 20, 32)[0] + 40
+        s.sky_turn = std.f32.PI
+        let left = picture(s, .Some(a.clone()))?
+        assert at_pixel(left, 20, 32)[0] > at_pixel(left, 44, 32)[0] + 40
     }
 }

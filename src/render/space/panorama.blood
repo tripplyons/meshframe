@@ -1,0 +1,255 @@
+/// Light all around from a picture: a Radiance .hdr file that shows everything from one place, as wide as the way around and
+/// half as high.
+namespace mf.space
+
+/// Colors in linear light, four numbers for each pixel, with smaller copies that start at `copies`. The picture is made so
+/// bright that a white thing in it is about white.
+pub struct Panorama {
+    w: i64
+    h: i64
+    px: Vec<f32>
+    copies: [u64; 12]
+    levels: u64
+    /// The light without that of the sun, `CALM` pixels high.
+    calm: Vec<V3>
+    /// The brightest place, when it is bright enough to throw shadows.
+    sun: V3
+    sun_to: V3
+}
+
+pub struct KeptPanorama { pub path: str, pub light: Panorama }
+
+fn Panorama.none() -> Panorama { Panorama { w: 0, h: 0, px: [], copies: [0; 12], levels: 0, calm: [], sun: v3(0.0, 0.0, 0.0), sun_to: v3(0.0, 1.0, 0.0) } }
+
+/// Larger pictures are made smaller: nothing reflects more of them than this.
+priv const WIDEST: i64 = 1024
+const CALM: u64 = 32
+/// The brightest that a pixel is, where a white thing is at 1.
+priv const BRIGHTEST: f32 = 120.0
+
+pub fn load_panorama(path: str) -> Panorama needs { std.sys.Fs } fails { SpaceError } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail space_error("cannot read $path") }
+    read_panorama(bytes[0..bytes.len()], path)?
+}
+
+/// Reads the file's bytes: lines of text, an empty one, the size, and rows of pixels, each as three numbers and what to
+/// multiply them by.
+fn read_panorama(b: [u8], name: str) -> Panorama fails { SpaceError } {
+    let at: u64 = 0
+    let size = ""
+    let known = false
+    for line in 0..64u64 {
+        let text = ""
+        while at < b.len() && b[at] != 10 && text.len() < 256 {
+            text.push_byte(b[at])
+            at += 1
+        }
+        at += 1
+        if line == 0 && !text.starts_with("#?") { fail space_error("$name is not a Radiance .hdr file") }
+        if text.starts_with("FORMAT=") { known = text.contains("32-bit_rle_rgbe") }
+        if text.starts_with("-Y ") {
+            size = text
+            break
+        }
+    }
+    let words: Vec<str> = []
+    for w in size.split(" ") { words.push(w.clone()) }
+    if !known || words.len() != 4 || words[2] != "+X" { fail space_error("$name is an .hdr file of a kind that is not read; save it as RGBE, from the top left") }
+    let h = (try words[1].parse_i64()).ok() ?? 0
+    let w = (try words[3].trim().parse_i64()).ok() ?? 0
+    if w < 8 || h < 4 || w > 16384 || h > 8192 { fail space_error("$name is $w x $h pixels; a picture for light can be 8 x 4 to 16384 x 8192") }
+    // Some pixels together make one.
+    let step = (w + WIDEST - 1) / WIDEST
+    let out = Panorama.none()
+    out.w = w / step
+    out.h = std.num.max(h / step, 1)
+    out.px = Vec.filled((out.w * out.h * 4).to_u64(), 0.0)
+    let row: Vec<u8> = Vec.zeroed_u8((w * 4).to_u64())
+    let part = 1.0 / (step * step).to_f32()
+    for y in 0..h {
+        at = read_row(b, at, w.to_u64(), mut row) ?? fail space_error("$name ends too early")
+        if y / step >= out.h { continue }
+        for x in 0..out.w * step {
+            let i = (x * 4).to_u64()
+            if row[i + 3] == 0 { continue }
+            let k = (row[i + 3].to_f32() - 136.0).exp2() * part
+            let to = ((y / step * out.w + x / step) * 4).to_u64()
+            for c in 0..3u64 { out.px[to + c] += row[i + c].to_f32() * k }
+        }
+    }
+    out.settle()
+    out
+}
+
+/// One row as red, green, blue and exponent for each pixel, and where the next one starts.
+priv fn read_row(b: [u8], from: u64, w: u64, mut row: Vec<u8>) -> Option<u64> {
+    let at = from
+    if at + 4 > b.len() { return .None }
+    if b[at] != 2 || b[at + 1] != 2 || b[at + 2].to_u64() * 256 + b[at + 3].to_u64() != w {
+        if at + w * 4 > b.len() { return .None }
+        for i in 0..w * 4 { row[i] = b[at + i] }
+        return .Some(at + w * 4)
+    }
+    at += 4
+    // All of one channel after another, as runs of one value or of different ones.
+    for c in 0..4u64 {
+        let x: u64 = 0
+        while x < w {
+            if at + 1 >= b.len() { return .None }
+            let n = b[at].to_u64()
+            at += 1
+            let same = n > 128
+            if same { n -= 128 }
+            if n == 0 || x + n > w || (!same && at + n > b.len()) { return .None }
+            for i in 0..n { row[(x + i) * 4 + c] = b[if same { at } else { at + i }] }
+            at += if same { 1 } else { n }
+            x += n
+        }
+    }
+    .Some(at)
+}
+
+/// The direction of a place in the picture, whose middle is ahead of the viewer.
+@inline
+fn way_of(u: f32, v: f32) -> V3 {
+    let a = (u - 0.5) * std.f32.TAU
+    let b = v * std.f32.PI
+    v3(b.sin() * a.sin(), b.cos(), 0.0 - b.sin() * a.cos())
+}
+
+/// Makes it as bright as it should be, finds the sun, and makes the smaller copies.
+priv fn Panorama.settle(mut p: Panorama) {
+    let w = p.w.to_u64()
+    let h = p.h.to_u64()
+    let sum = v3(0.0, 0.0, 0.0)
+    let top: f32 = 0.0
+    let where_top = v3(0.0, 1.0, 0.0)
+    for y in 0..h {
+        let area = ((y.to_f32() + 0.5) / h.to_f32() * std.f32.PI).sin()
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let c = v3(p.px[i], p.px[i + 1], p.px[i + 2])
+            sum = sum.add(c.mul(area))
+            if brightness(c) > top {
+                top = brightness(c)
+                where_top = way_of((x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())
+            }
+        }
+    }
+    // The mean over all directions.
+    let whole = std.f32.PI / (2.0 * h.to_f32() * w.to_f32())
+    let mean = brightness(sum) * whole
+    if !(mean > 0.0) || !mean.is_finite() { mean = 1.0 }
+    let k = 0.85 / mean
+    // What is much brighter than the rest, and close to the brightest place, is the sun or a lamp.
+    let bound: f32 = 6.0
+    let sun = v3(0.0, 0.0, 0.0)
+    let to = v3(0.0, 0.0, 0.0)
+    let calm: Vec<V3> = Vec.filled(CALM * CALM * 2, v3(0.0, 0.0, 0.0))
+    let parts: Vec<f32> = Vec.filled(CALM * CALM * 2, 0.0)
+    for y in 0..h {
+        let area = ((y.to_f32() + 0.5) / h.to_f32() * std.f32.PI).sin()
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            let c = v3(p.px[i], p.px[i + 1], p.px[i + 2]).mul(k)
+            let b = brightness(c)
+            let d = way_of((x.to_f32() + 0.5) / w.to_f32(), (y.to_f32() + 0.5) / h.to_f32())
+            if b > bound && d.dot(where_top) > 0.94 {
+                let rest = c.mul(bound / b)
+                sun = sun.add(c.sub(rest).mul(area))
+                to = to.add(d.mul((b - bound) * area))
+                c = rest
+            }
+            let q = y * CALM / h * CALM * 2 + x * CALM * 2 / w
+            calm[q] = calm[q].add(c.mul(area))
+            parts[q] += area
+            // A sun as bright as it is would flicker in fine bumps.
+            let most = std.f32.min(BRIGHTEST / std.f32.max(b, 1e-6), 1.0) * k
+            for j in 0..3u64 { p.px[i + j] *= most }
+        }
+    }
+    for q in 0..calm.len() { if parts[q] > 0.0 { calm[q] = calm[q].mul(1.0 / parts[q]) } }
+    p.calm = calm
+    // As the light that it throws on what faces it, divided by pi.
+    p.sun = sun.mul(whole * 4.0)
+    p.sun_to = to.unit(where_top)
+    if brightness(p.sun) < 0.02 { p.sun = v3(0.0, 0.0, 0.0) }
+    let lw = w
+    let lh = h
+    p.levels = 1
+    while p.levels < 9 && lw > 7 && lh > 3 {
+        let from = p.copies[p.levels - 1]
+        p.copies[p.levels] = p.px.len()
+        p.levels += 1
+        for y in 0..lh / 2 {
+            for x in 0..lw / 2 {
+                let i = from + (y * 2 * lw + x * 2) * 4
+                for j in 0..4u64 { p.px.push((p.px[i + j] + p.px[i + 4 + j] + p.px[i + lw * 4 + j] + p.px[i + lw * 4 + 4 + j]) * 0.25) }
+            }
+        }
+        lw /= 2
+        lh /= 2
+    }
+}
+
+/// A copy of the picture between its pixels. It goes on around, and stops above and below.
+@overflow(wrap)
+priv fn Panorama.level(p: Panorama, level: u64, u: f32, v: f32) -> simd<f32, 4> {
+    let w = p.w >> level.to_i64()
+    let h = p.h >> level.to_i64()
+    let x = u * w.to_f32() - 0.5
+    let y = clampf(v * h.to_f32() - 0.5, 0.0, (h - 1).to_f32())
+    let fx = x.floor()
+    let ix = fx.to_i64()
+    if ix < 0 { ix += w }
+    ix = std.num.max(0, std.num.min(ix, w - 1))
+    let iy = y.to_i64()
+    let jx = if ix + 1 < w { ix + 1 } else { 0 }
+    let jy = std.num.min(iy + 1, h - 1)
+    let kx = std.simd.f32x4.splat(x - fx)
+    let ky = std.simd.f32x4.splat(y - iy.to_f32())
+    let at = p.copies[level]
+    let a = std.simd.f32x4.load_slice(p.px, at + ((iy * w + ix) * 4).to_u64())
+    let b = std.simd.f32x4.load_slice(p.px, at + ((iy * w + jx) * 4).to_u64())
+    let c = std.simd.f32x4.load_slice(p.px, at + ((jy * w + ix) * 4).to_u64())
+    let d = std.simd.f32x4.load_slice(p.px, at + ((jy * w + jx) * 4).to_u64())
+    let up = a + (b - a) * kx
+    let low = c + (d - c) * kx
+    up + (low - up) * ky
+}
+
+@inline
+priv fn Panorama.toward(p: Panorama, d: V3, level: u64, k: f32) -> simd<f32, 4> {
+    let u = d.x.atan2(0.0 - d.z) / std.f32.TAU + 0.5
+    let v = clampf(d.y, -1.0, 1.0).acos() / std.f32.PI
+    let a = p.level(level, u, v)
+    if level + 1 < p.levels { a + (p.level(level + 1, u, v) - a) * std.simd.f32x4.splat(k) } else { a }
+}
+
+/// Places on a disc, and how much each counts beside its middle, which counts 1.
+priv const PLACES: [(f32, f32, f32); 13] = [
+    (-0.276088, 0.252919, 0.857091), (0.046293, -0.527486, 0.734604), (0.394584, 0.514665, 0.629623), (-0.737398, -0.130435, 0.539644),
+    (0.706421, -0.449367, 0.462524), (-0.238094, 0.885700, 0.396425), (-0.456588, -0.879132, 0.339772), (0.994767, 0.363287, 0.291215),
+    (-1.038288, 0.428590, 0.249598), (0.501845, -1.072415, 0.213928), (0.371657, 1.184899, 0.183356), (-1.122212, -0.650344, 0.157153),
+    (1.318512, -0.289872, 0.134694)
+]
+
+/// What is seen in a direction by a surface that blurs by `blur`.
+fn Panorama.seen(p: Panorama, d: V3, blur: f32) -> V3 {
+    let wide = std.f32.PI / p.h.to_f32()
+    let level = clampf((std.f32.max(blur, 1e-4) * 0.6 / wide).log2(), 0.0, (p.levels - 1).to_f32())
+    let low = level.to_u64()
+    let k = level - low.to_f32()
+    let sum = p.toward(d, low, k)
+    if blur > wide {
+        // More places around it, or the pixels of small copies would show.
+        let f = d.frame()
+        for (a, b, much) in PLACES {
+            let q = d.add(f.0.mul(a * blur)).add(f.1.mul(b * blur)).unit(d)
+            sum = sum + p.toward(q, low, k) * std.simd.f32x4.splat(much)
+        }
+        sum = sum * std.simd.f32x4.splat(0.161561)
+    }
+    let c = std.simd.f32x4.to_array(sum)
+    v3(c[0], c[1], c[2])
+}
