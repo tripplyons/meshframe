@@ -90,6 +90,12 @@ group that is made on its own first.
 - A tube that bends more tightly than it is wide goes through itself. In a closed one, the `twist` has to bring the outline back onto itself.
 - In [physics](#physics), a lathe is full, without its hollow, a tube is made of straight pieces, and the others are the box around them.
 
+### As a file
+
+`meshframe-cli glb out.glb 3.2` writes the things of a space as they are at 3.2 seconds to a `.glb` file, for Blender, a website, or
+`mf.import`. Each thing is a node, with its materials, screens, and textures. Lights, the camera, the floor, and animations are not in it. When several
+spaces show at that time, `space=2` chooses one.
+
 ## Materials
 
 `material` is where to start: `matte`, `plastic`, `gloss` (lacquer), `metal`, `chrome`, `gold`, `glass`. These change it:

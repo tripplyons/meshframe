@@ -6,9 +6,8 @@ priv const SCREEN_LEAST: f64 = 512.0
 priv const SCREEN_MOST: f64 = 2048.0
 priv const SCREEN_STEP: f64 = 256.0
 
-/// The image of a space, `zoom` pixels for each project pixel. None when it cannot be drawn, which is reported.
-fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Option<mf.render.Image> needs { mf.native.Machine } {
-    if !(v.at.w > 0.0) || !(v.at.h > 0.0) || !(v.at.opacity > 0.0) { return .None }
+/// Reads the models of a space, and tells of those that cannot be read.
+priv fn read_models(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space) needs { mf.native.Machine } {
     for path in space_files(v) {
         if !mf.gltf.is_model(path) { continue }
         cache.model(path)
@@ -19,6 +18,10 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
             break
         }
     }
+}
+
+/// The drawings on the screens of a space.
+priv fn draw_screens(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Vec<mf.space.Texture> needs { mf.native.Machine } {
     let screens: Vec<mf.space.Texture> = []
     let widest = std.f64.max(v.at.w.to_f64(), v.at.h.to_f64()) * zoom
     for face in v.screens {
@@ -32,6 +35,14 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
         mf.render.draw_list(mut image, mut e.fonts, face.cmds, pictures, k.to_f32())
         screens.push(mf.space.Texture.new(image.px, image.w, image.h, true))
     }
+    screens
+}
+
+/// The image of a space, `zoom` pixels for each project pixel. None when it cannot be drawn, which is reported.
+fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Option<mf.render.Image> needs { mf.native.Machine } {
+    if !(v.at.w > 0.0) || !(v.at.h > 0.0) || !(v.at.opacity > 0.0) { return .None }
+    read_models(mut e, mut cache, v)
+    let screens = draw_screens(mut e, mut cache, v, zoom)
     let w = std.num.max(1, (v.at.w.to_f64() * zoom).round().to_i64())
     let h = std.num.max(1, (v.at.h.to_f64() * zoom).round().to_i64())
     let drawn = try cache.space.draw(v, mut e.fonts, screens, w, h)
@@ -43,4 +54,39 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
             .None
         }
     }
+}
+
+priv fn find_spaces(cmds: Vec<mf.render.DrawCmd>, mut out: Vec<mf.space.Space>) {
+    for cmd in cmds {
+        if cmd is .Group { cmds: inner, .. } { find_spaces(inner, mut out) }
+        if cmd is .Treated(t) { find_spaces(t.cmds, mut out) }
+        if cmd is .Space(v) { out.push(v.clone()) }
+    }
+}
+
+/// The spaces that show at a time, each with the name of its clip, from the lowest on.
+pub fn spaces_at(mut e: Evaluator, t: f64) -> Vec<(str, mf.space.Space)> needs { mf.native.Machine } {
+    e.set_time(t)
+    let out: Vec<(str, mf.space.Space)> = []
+    for k in 0..e.project.tracks.len() {
+        if !(e.project.tracks[k].kind is .Video) || e.project.tracks[k].hidden { continue }
+        for id in visible_clips(e, e.project.tracks[k].id, t) {
+            let .Some(i) = e.project.clip_index(id) else { continue }
+            if !(e.project.clips[i].kind is .Generator) { continue }
+            let name = e.project.clips[i].name.clone()
+            let drawn = try e.draw_generator(id)
+            let .Ok(cmds) = move drawn else { continue }
+            let found: Vec<mf.space.Space> = []
+            find_spaces(cmds, mut found)
+            for v in move found { out.push((name.clone(), v)) }
+        }
+    }
+    out
+}
+
+/// A space as the bytes of a .glb file.
+pub fn space_glb(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space) -> (Vec<u8>, mf.space.GlbSize) needs { mf.native.Machine } fails { mf.space.SpaceError } {
+    read_models(mut e, mut cache, v)
+    let screens = draw_screens(mut e, mut cache, v, 1.0)
+    cache.space.glb(v, mut e.fonts, screens)?
 }

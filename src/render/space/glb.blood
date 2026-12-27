@@ -1,0 +1,373 @@
+/// Writes the things of a space as a .glb file (glTF 2.0): a node for each thing, with its triangles and
+/// materials as they are at that moment. Lights, the camera and the floor stay behind.
+namespace mf.space
+
+priv struct GlbFile {
+    data: std.bytes.Bytes
+    views: Vec<mf.core.Json>
+    accessors: Vec<mf.core.Json>
+    images: Vec<mf.core.Json>
+    /// What each image was made from.
+    known: Vec<str>
+    textures: Vec<mf.core.Json>
+    texture_keys: Vec<str>
+    materials: Vec<mf.core.Json>
+    material_keys: Vec<str>
+    used: Vec<str>
+}
+
+priv fn num(v: f32) -> mf.core.Json { .Num(if v.is_finite() { v.to_f64() } else { 0.0 }) }
+priv fn nums(v: Vec<f32>) -> mf.core.Json { .List([num(x) for x in v]) }
+priv fn triple(v: V3) -> mf.core.Json { nums([v.x, v.y, v.z]) }
+priv fn index_of(i: u64) -> mf.core.Json { mf.core.Json.count(i) }
+
+/// Puts what was added since `from` in a view of its own. `target` says what it is for: 34962 for points, 34963
+/// for the triangles between them, and 0 for an image.
+priv fn GlbFile.view(mut g: GlbFile, from: u64, target: i64) -> u64 {
+    let long = g.data.len() - from
+    while g.data.len() % 4 != 0 { g.data.push_byte(0) }
+    let j = mf.core.Json.object()
+    j.put_int("buffer", 0)
+    j.set("byteOffset", index_of(from))
+    j.set("byteLength", index_of(long))
+    if target != 0 { j.put_int("target", target) }
+    g.views.push(j)
+    g.views.len() - 1
+}
+
+/// Adds a list of numbers, `width` for each point.
+priv fn GlbFile.floats(mut g: GlbFile, values: Vec<f32>, width: u64) -> u64 {
+    let from = g.data.len()
+    for v in values { g.data.push_u32_le(std.f32.to_bits(v)) }
+    let j = mf.core.Json.object()
+    j.set("bufferView", index_of(g.view(from, 34962)))
+    j.put_int("componentType", 5126)
+    j.set("count", index_of(values.len() / width))
+    j.put_text("type", if width == 2 { "VEC2" } else if width == 3 { "VEC3" } else { "VEC4" })
+    g.accessors.push(j)
+    g.accessors.len() - 1
+}
+
+priv fn GlbFile.uses(mut g: GlbFile, name: str) { if !g.used.contains(name) { g.used.push(name.clone()) } }
+
+/// Adds an image, or finds it added.
+priv fn GlbFile.image(mut g: GlbFile, key: str, w: i64, h: i64, px: Vec<u8>) -> u64 fails { SpaceError } {
+    for i in 0..g.known.len() { if g.known[i] == key { return i } }
+    let bytes = try { image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: px.clone() })? } catch { _ => fail space_error("a texture cannot be written as PNG") }
+    let from = g.data.len()
+    g.data.push_bytes(bytes)
+    let j = mf.core.Json.object()
+    j.set("bufferView", index_of(g.view(from, 0)))
+    j.put_text("mimeType", "image/png")
+    g.images.push(j)
+    g.known.push(key.clone())
+    g.images.len() - 1
+}
+
+priv fn wrap_code(w: Wrap) -> i64 { match w { .Clamp => 33071, .Mirror => 33648, .Repeat => 10497 } }
+
+/// What a material writes to use an image.
+priv fn GlbFile.texture(mut g: GlbFile, image: u64, use: MapUse, mut samplers: Vec<(i64, i64)>) -> mf.core.Json {
+    let wraps = (wrap_code(use.wrap_u), wrap_code(use.wrap_v))
+    let sampler = samplers.len()
+    for i in 0..samplers.len() { if samplers[i] == wraps { sampler = i } }
+    if sampler == samplers.len() { samplers.push(wraps) }
+    let key = "$image $sampler"
+    let at = g.textures.len()
+    for i in 0..g.texture_keys.len() { if g.texture_keys[i] == key { at = i } }
+    if at == g.textures.len() {
+        let t = mf.core.Json.object()
+        t.set("source", index_of(image))
+        t.set("sampler", index_of(sampler))
+        g.textures.push(t)
+        g.texture_keys.push(key)
+    }
+    let j = mf.core.Json.object()
+    j.set("index", index_of(at))
+    if use.second { j.put_int("texCoord", 1) }
+    if use.a != 1.0 || use.b != 0.0 || use.c != 0.0 || use.d != 1.0 || use.e != 0.0 || use.f != 0.0 {
+        // Turned after it is stretched, as the file format wants it.
+        let turn = (0.0 - use.c).atan2(use.a)
+        let k = mf.core.Json.object()
+        k.set("offset", nums([use.e, use.f]))
+        k.set("rotation", num(turn))
+        k.set("scale", nums([long2_of(use.a, use.c), long2_of(use.b, use.d) * if use.a * use.d < use.b * use.c { -1.0 } else { 1.0 }]))
+        let e = mf.core.Json.object()
+        e.set("KHR_texture_transform", k)
+        j.set("extensions", e)
+        g.uses("KHR_texture_transform")
+    }
+    j
+}
+
+priv fn long2_of(a: f32, b: f32) -> f32 { (a * a + b * b).sqrt() }
+
+/// A linear value as a byte of a picture.
+priv fn as_byte(x: f32) -> u8 {
+    let v = mf.core.clamp(x.to_f64(), 0.0, 1.0)
+    let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.pow(1.0 / 2.4) - 0.055 }
+    (s * 255.0).round().to_u8()
+}
+
+/// The pixels of a drawing over a color, both as light. With `glow` it is the drawing alone, and `under` what the
+/// drawing leaves of the color.
+priv fn over_color(t: Texture, color: V3, glow: bool, under: bool) -> Vec<u8> {
+    let px = t.levels[0].px
+    let out: Vec<u8> = []
+    let lights: Vec<f32> = [linear(i.to_f32() / 255.0) for i in 0..256u64]
+    for i in 0..px.len() / 4 {
+        let a = px[i * 4 + 3].to_u64()
+        let k = a.to_f32() / 255.0
+        for c in 0..3u64 {
+            let own = if a == 0 { 0.0 } else { lights[if t.premultiplied { std.num.min(255, px[i * 4 + c].to_u64() * 255 / a) } else { px[i * 4 + c].to_u64() }] }
+            let back = if c == 0 { color.x } else if c == 1 { color.y } else { color.z }
+            out.push(as_byte(if under { back * (1.0 - k) } else if glow { own * k } else { back + (own - back) * k }))
+        }
+        out.push(255)
+    }
+    out
+}
+
+/// The number of a material in the file.
+priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, screens: Vec<Texture>, mut samplers: Vec<(i64, i64)>) -> u64 fails { SpaceError } {
+    let j = mf.core.Json.object()
+    let p = mf.core.Json.object()
+    let more = mf.core.Json.object()
+    let color = f.color
+    let emission = f.emission
+    if f.color_map is .Some(m) {
+        if m.model is .Some(i) {
+            let t = models[i].model.textures[m.use.texture]
+            let at = g.image("model ${models[i].path} ${m.use.texture}", t.width(), t.height(), t.levels[0].px)?
+            p.set("baseColorTexture", g.texture(at, m.use, mut samplers))
+        } else {
+            let t = screens[m.use.texture]
+            let key = "screen ${m.use.texture} ${f.color.x} ${f.color.y} ${f.color.z}"
+            if f.glows {
+                let at = g.image("glow $key", t.width(), t.height(), over_color(t, color, true, false))?
+                j.set("emissiveTexture", g.texture(at, m.use, mut samplers))
+                emission = v3(1.0, 1.0, 1.0)
+                let under = g.image("under $key", t.width(), t.height(), over_color(t, color, false, true))?
+                p.set("baseColorTexture", g.texture(under, m.use, mut samplers))
+            } else {
+                let at = g.image(key, t.width(), t.height(), over_color(t, color, false, false))?
+                p.set("baseColorTexture", g.texture(at, m.use, mut samplers))
+            }
+            color = v3(1.0, 1.0, 1.0)
+        }
+    }
+    p.set("baseColorFactor", nums([std.f32.min(1.0, color.x), std.f32.min(1.0, color.y), std.f32.min(1.0, color.z), f.opacity]))
+    p.set("metallicFactor", num(f.metal))
+    p.set("roughnessFactor", num(f.roughness))
+    for (map, name, inside) in [(f.metal_map, "metallicRoughnessTexture", true), (f.normal_map, "normalTexture", false), (f.occlusion_map, "occlusionTexture", false), (f.emission_map, "emissiveTexture", false)] {
+        let .Some(m) = map else { continue }
+        let .Some(i) = m.model else { continue }
+        let t = models[i].model.textures[m.use.texture]
+        let at = g.image("model ${models[i].path} ${m.use.texture}", t.width(), t.height(), t.levels[0].px)?
+        let use = g.texture(at, m.use, mut samplers)
+        if name == "normalTexture" && f.normal_scale != 1.0 { use.set("scale", num(f.normal_scale)) }
+        if name == "occlusionTexture" && f.occlusion != 1.0 { use.set("strength", num(f.occlusion)) }
+        if inside { p.set(name, use) } else { j.set(name, use) }
+    }
+    j.set("pbrMetallicRoughness", p)
+    let strong = emission.top()
+    if strong > 0.0 {
+        j.set("emissiveFactor", triple(emission.mul(1.0 / std.f32.max(strong, 1.0))))
+        if strong > 1.0 {
+            let e = mf.core.Json.object()
+            e.set("emissiveStrength", num(strong))
+            more.set("KHR_materials_emissive_strength", e)
+            g.uses("KHR_materials_emissive_strength")
+        }
+    }
+    if f.coat > 0.0 {
+        let e = mf.core.Json.object()
+        e.set("clearcoatFactor", num(f.coat))
+        more.set("KHR_materials_clearcoat", e)
+        g.uses("KHR_materials_clearcoat")
+    }
+    if f.unlit {
+        more.set("KHR_materials_unlit", mf.core.Json.object())
+        g.uses("KHR_materials_unlit")
+    }
+    if more.len() > 0 { j.set("extensions", more) }
+    if f.cutoff is .Some(c) {
+        j.put_text("alphaMode", "MASK")
+        j.set("alphaCutoff", num(c))
+    } else if f.clear { j.put_text("alphaMode", "BLEND") }
+    if f.two_sided { j.put_bool("doubleSided", true) }
+    // Things that look the same share one.
+    let key = j.dump()
+    for i in 0..g.material_keys.len() { if g.material_keys[i] == key { return i } }
+    g.materials.push(j)
+    g.material_keys.push(key)
+    g.materials.len() - 1
+}
+
+priv fn file_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn name_of(form: Form) -> str {
+    match form {
+        .Box { .. } => "box"
+        .Sphere { .. } => "sphere"
+        .Cylinder { .. } => "cylinder"
+        .Torus { .. } => "torus"
+        .Plane { .. } => "plane"
+        .Capsule { .. } => "capsule"
+        .Text { text, .. } => text.clone()
+        .Drawing { path, .. } | .Model { path, .. } => file_name(path)
+        .Made(m) => match m.shape {
+            .Lathe { .. } => "lathe"
+            .Tube { .. } => "tube"
+            .Loft { .. } => "loft"
+            .Faces { .. } => "mesh"
+            .Solid { .. } => "solid"
+        }
+    }
+}
+
+/// What a file holds: things, triangles and materials.
+@derive(Copy)
+pub struct GlbSize { pub things: u64, pub triangles: u64, pub materials: u64 }
+
+/// The bytes of a file with everything in a space. `screens` are its drawings, as for `draw`.
+pub fn SpaceStore.glb(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, screens: Vec<Texture>) -> (Vec<u8>, GlbSize) needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let s = store.stage(space, mut fonts)?
+    let g = GlbFile { data: std.bytes.Bytes.new(), views: [], accessors: [], images: [], known: [], textures: [], texture_keys: [], materials: [], material_keys: [], used: [] }
+    let samplers: Vec<(i64, i64)> = []
+    let nodes = mf.core.Json.list()
+    let roots = mf.core.Json.list()
+    let meshes = mf.core.Json.list()
+    let triangles: u64 = 0
+    for i in 0..space.items.len() {
+        let first = s.items[i]
+        let last = if i + 1 < s.items.len() { s.items[i + 1] } else { s.batches.len() }
+        let lo: u32 = std.u32.MAX
+        let hi: u32 = 0
+        for b in first..last {
+            for k in s.batches[b].first * 3..(s.batches[b].first + s.batches[b].count) * 3 {
+                lo = std.num.min(lo, s.index[k])
+                hi = std.num.max(hi, s.index[k])
+            }
+        }
+        if lo > hi { continue }
+        // Around the place of the thing, so that it can be turned where it stands.
+        let mid = space.items[i].place.at
+        let at: Vec<f32> = []
+        let normals: Vec<f32> = []
+        let uv: Vec<f32> = []
+        let uv2: Vec<f32> = []
+        let tangents: Vec<f32> = []
+        let colors: Vec<f32> = []
+        let colored = false
+        let second = false
+        let bumpy = false
+        for b in first..last {
+            let f = s.finishes[s.batches[b].finish]
+            bumpy = bumpy || f.normal_map.is_some()
+            for m in [f.color_map, f.metal_map, f.normal_map, f.occlusion_map, f.emission_map] { if m is .Some(x) { second = second || x.use.second } }
+        }
+        let b = Box3.none()
+        for k in lo.to_u64()..hi.to_u64() + 1 {
+            let c = s.corners[k]
+            let p = c.at.sub(mid)
+            if !p.is_finite() { fail space_error("a thing has a place that is not a number, so it cannot be written") }
+            b = b.with(p)
+            for v in [p.x, p.y, p.z] { at.push(v) }
+            for v in [c.normal.x, c.normal.y, c.normal.z] { normals.push(v) }
+            for v in c.uv { uv.push(v) }
+            if second { for v in c.uv2 { uv2.push(v) } }
+            if bumpy { for v in c.tangent { tangents.push(v) } }
+            for v in c.color {
+                colors.push(v)
+                colored = colored || v != 1.0
+            }
+        }
+        let has = mf.core.Json.object()
+        let places = g.floats(at, 3)
+        g.accessors[places].set("min", triple(b.lo))
+        g.accessors[places].set("max", triple(b.hi))
+        has.set("POSITION", index_of(places))
+        has.set("NORMAL", index_of(g.floats(normals, 3)))
+        has.set("TEXCOORD_0", index_of(g.floats(uv, 2)))
+        if second { has.set("TEXCOORD_1", index_of(g.floats(uv2, 2))) }
+        if bumpy { has.set("TANGENT", index_of(g.floats(tangents, 4))) }
+        if colored { has.set("COLOR_0", index_of(g.floats(colors, 4))) }
+        let parts = mf.core.Json.list()
+        for q in first..last {
+            let batch = s.batches[q]
+            let from = g.data.len()
+            for k in batch.first * 3..(batch.first + batch.count) * 3 { g.data.push_u32_le(s.index[k] - lo) }
+            let list = mf.core.Json.object()
+            list.set("bufferView", index_of(g.view(from, 34963)))
+            list.put_int("componentType", 5125)
+            list.set("count", index_of(batch.count * 3))
+            list.put_text("type", "SCALAR")
+            g.accessors.push(list)
+            let part = mf.core.Json.object()
+            part.set("attributes", has.clone())
+            part.set("indices", index_of(g.accessors.len() - 1))
+            part.set("material", index_of(g.material(s.finishes[batch.finish], store.models, screens, mut samplers)?))
+            parts.push(part)
+            triangles += batch.count
+        }
+        let name = name_of(space.items[i].form)
+        let mesh = mf.core.Json.object()
+        mesh.put_text("name", name)
+        mesh.set("primitives", parts)
+        let node = mf.core.Json.object()
+        node.put_text("name", "$name ${i + 1}")
+        node.set("mesh", index_of(meshes.len()))
+        node.set("translation", triple(mid))
+        meshes.push(mesh)
+        roots.push(index_of(nodes.len()))
+        nodes.push(node)
+    }
+    let things = nodes.len()
+    if things == 0 { fail space_error("the space shows nothing at that time") }
+    let j = mf.core.Json.object()
+    let asset = mf.core.Json.object()
+    asset.put_text("version", "2.0")
+    asset.put_text("generator", "meshframe")
+    j.set("asset", asset)
+    if !g.used.is_empty() { j.set("extensionsUsed", .List([.Text(u.clone()) for u in g.used])) }
+    let scene = mf.core.Json.object()
+    scene.set("nodes", roots)
+    j.put_int("scene", 0)
+    j.set("scenes", .List([scene]))
+    j.set("nodes", nodes)
+    j.set("meshes", meshes)
+    let size = GlbSize { things, triangles, materials: g.materials.len() }
+    j.set("materials", .List(std.mem.take(mut g.materials)))
+    if !g.images.is_empty() {
+        j.set("images", .List(std.mem.take(mut g.images)))
+        j.set("textures", .List(std.mem.take(mut g.textures)))
+        let list = mf.core.Json.list()
+        for w in samplers {
+            let one = mf.core.Json.object()
+            one.put_int("wrapS", w.0)
+            one.put_int("wrapT", w.1)
+            list.push(one)
+        }
+        j.set("samplers", list)
+    }
+    j.set("accessors", .List(std.mem.take(mut g.accessors)))
+    j.set("bufferViews", .List(std.mem.take(mut g.views)))
+    let buffer = mf.core.Json.object()
+    buffer.set("byteLength", index_of(g.data.len()))
+    j.set("buffers", .List([buffer]))
+    let head = j.dump()
+    while std.bytes.of_str(head).len() % 4 != 0 { head.push(" ") }
+    let long = std.bytes.of_str(head).len()
+    if g.data.len() + long > 4000000000 { fail space_error("the file would be larger than 4 GB") }
+    let out = std.bytes.Bytes.with_capacity(28 + long + g.data.len())
+    for v in [0x46546C67u32, 2, (28 + long + g.data.len()).to_u32(), long.to_u32(), 0x4E4F534A] { out.push_u32_le(v) }
+    out.push_str(head)
+    out.push_u32_le(g.data.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(g.data.view_of())
+    (std.bytes.Bytes.into_vec(out), size)
+}
