@@ -9,6 +9,12 @@ priv const FORWARD_REACH: f64 = 2.0
 /// The most frames that are read at once for a video that plays backwards.
 priv const BACK_FRAMES: i64 = 16
 
+/// Frames that were dropped, whose names are kept to notice when one is asked for again.
+priv const GONE: u64 = 256
+
+/// A frame that was dropped for lack of room.
+priv struct Gone { path: str, index: i64, w: i64, h: i64, look: Vec<f64>, moment: f64 }
+
 /// How the frames that were asked for last follow each other.
 priv struct Run {
     path: str
@@ -43,6 +49,10 @@ priv struct Animation {
     picture: mf.render.LottiePicture
 }
 
+/// How many frames of an export a decoder is kept without use. Its threads hold a hundred megabytes or more, and most
+/// clips of a file are over when others begin.
+priv const DECODER_FRAMES: u64 = 60
+
 /// The most SVGs, and the most Lotties, that are kept.
 priv const DRAWINGS: u64 = 16
 
@@ -50,6 +60,8 @@ priv struct DecoderSlot {
     path: str
     decoder: VideoDecoder
     used: u64
+    /// The frame of an export that it was last used for.
+    turn: u64 = 0
 }
 
 priv struct AudioEntry {
@@ -58,10 +70,17 @@ priv struct AudioEntry {
 }
 
 pub struct MediaCache {
+    /// The most bytes of frames that are kept.
     budget: u64
+    /// How many are kept now. Most videos only go on, and no frame of theirs is asked for twice, so this begins as a quarter
+    /// of the budget and grows when a frame is asked for that was dropped.
+    room: u64
+    gone: Vec<Gone>
     run: Run
     bytes: u64
     clock: u64
+    /// How many frames of an export have begun.
+    turn: u64
     frames: Vec<CachedFrame>
     decoders: Vec<DecoderSlot>
     audio: Vec<AudioEntry>
@@ -75,7 +94,7 @@ pub struct MediaCache {
 }
 
 pub fn MediaCache.new(budget: u64) -> MediaCache {
-    MediaCache { budget, run: Run { path: "", index: 0, step: 0, count: 0 }, bytes: 0, clock: 0, frames: [], decoders: [], audio: [], drawings: [], animations: [], fonts: mf.render.Fonts.new(), space: mf.space.SpaceStore.new(), errors: std.Map.new() }
+    MediaCache { budget, room: budget / 4, gone: [], run: Run { path: "", index: 0, step: 0, count: 0 }, bytes: 0, clock: 0, turn: 0, frames: [], decoders: [], audio: [], drawings: [], animations: [], fonts: mf.render.Fonts.new(), space: mf.space.SpaceStore.new(), errors: std.Map.new() }
 }
 
 /// Decodes the frame shown at source time t, scaled to fit max_w x max_h. The answer is for
@@ -99,8 +118,10 @@ pub fn MediaCache.frame(mut c: MediaCache, m: mf.model.MediaSource, time: f64, m
         }
     }
     if c.errors.contains_str(m.path) { return .None }
+    c.miss(m.path, index, size, [], 0.0)
     let .Some(slot) = c.decoder_for(m.path, size.0, size.1, max_w, max_h, t, m.fps) else { return .None }
     c.decoders[slot].used = c.clock
+    c.decoders[slot].turn = c.turn
     // Each step back reads again from the keyframe before it. So for a video that goes back steadily, this reads the
     // frames that will be asked for next on the way.
     if !still && c.run.count >= 2 {
@@ -138,14 +159,30 @@ priv fn Run.follow(mut r: Run, path: str, index: i64) {
     r.index = index
 }
 
+/// Makes more room when a frame that is not there was dropped before.
+priv fn MediaCache.miss(mut c: MediaCache, path: str, index: i64, size: (i64, i64), look: Vec<f64>, moment: f64) {
+    if c.room >= c.budget { return }
+    for g in c.gone {
+        if g.index == index && g.w == size.0 && g.h == size.1 && g.path == path && g.look == look && g.moment == moment {
+            c.room = std.num.min(c.room * 2, c.budget)
+            c.gone.clear()
+            return
+        }
+    }
+}
+
 /// Keeps a frame, in place of the oldest ones when there is no room, and returns where.
 priv fn MediaCache.keep(mut c: MediaCache, move f: CachedFrame) -> u64 {
     c.bytes += f.image.px.len()
-    while c.bytes > c.budget && !c.frames.is_empty() {
+    while c.bytes > c.room && !c.frames.is_empty() {
         let oldest: u64 = 0
         for i in 1..c.frames.len() { if c.frames[i].used < c.frames[oldest].used { oldest = i } }
         c.bytes -= c.frames[oldest].image.px.len()
-        let _ = try c.frames.swap_remove(oldest)
+        let .Ok(old) = try c.frames.swap_remove(oldest) else { break }
+        if c.room < c.budget {
+            if c.gone.len() == GONE { let _ = try c.gone.remove(0) }
+            c.gone.push(Gone { path: old.path, index: old.index, w: old.image.w, h: old.image.h, look: old.look, moment: old.moment })
+        }
     }
     c.frames.push(f)
     c.frames.len() - 1
@@ -168,6 +205,7 @@ pub fn MediaCache.drawing(mut c: MediaCache, m: mf.model.MediaSource, look: Vec<
         }
     }
     if c.errors.contains_str(m.path) { return .None }
+    c.miss(path, 0, size, look, 0.0)
     let made = try c.draw(m, look, size.0, size.1, into, media)
     match move made {
         .Ok(image) => .Some(c.keep(CachedFrame { path, index: 0, image, used: c.clock, look: look.clone() }))
@@ -250,6 +288,7 @@ priv fn MediaCache.draw_animation(mut c: MediaCache, k: u64, look: Vec<f64>, tim
             return i
         }
     }
+    c.miss(path, 0, (w, h), look, moment)
     let image = mf.render.draw_lottie(c.animations[k].picture, look, moment, w, h)?
     c.keep(CachedFrame { path, index: 0, image, used: c.clock, look: look.clone(), moment })
 }
@@ -276,6 +315,14 @@ pub fn MediaCache.model(mut c: MediaCache, path: str) needs { std.sys.Fs, std.ta
         .Ok(model) => c.space.models.push(mf.space.KeptModel { path: path.clone(), model })
         .Err(why) => c.errors.insert(path.clone(), why.message.clone())
     }
+}
+
+/// Says that an export begins its next frame, and closes the decoders that it has not used for a while.
+pub fn MediaCache.next_turn(mut c: MediaCache) needs { mf.native.Av } {
+    c.turn += 1
+    let oldest = std.num.max(c.turn, DECODER_FRAMES) - DECODER_FRAMES
+    for i in 0..c.decoders.len() { if c.decoders[i].turn < oldest { c.decoders[i].decoder.close() } }
+    c.decoders.retain { s => s.turn >= oldest }
 }
 
 /// A frame `frame` found.
