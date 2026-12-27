@@ -46,9 +46,22 @@ pub struct ClothMotion {
     kept: u64
 }
 
-/// Two points that keep a distance, and how much they give.
+/// What the threads work on: points in single precision, one list for each direction, row by row. Some more rows
+/// follow that never move, so that four can always be taken at a time.
+priv struct Threads {
+    x: Vec<f32>
+    y: Vec<f32>
+    z: Vec<f32>
+    /// 1 for points that may move, or 0.
+    free: Vec<f32>
+}
+
+/// How far two tied points should be apart, and how much they give.
 @derive(Copy)
-priv struct Tie { a: u64, b: u64, long: f64, soft: f64 }
+priv struct Tie { long: f32, soft: f32 }
+
+/// The ties of a point to the next in its row, the next below, those across, and the second in its row and below.
+priv struct Ties { across: Tie, down: Tie, slant: Tie, across2: Tie, down2: Tie }
 
 /// How many numbers a sheet keeps.
 pub fn ClothSpec.keeps(c: ClothSpec, seconds: f64) -> u64 { (c.cols + 1) * (c.rows + 1) * 3 * ((seconds * RATE).ceil().to_u64() / KEEP + 2) }
@@ -67,7 +80,6 @@ priv struct Cloth {
     v: Vec<P3>
     was: Vec<P3>
     free: Vec<bool>
-    ties: Vec<Tie>
 }
 
 /// Where the points are at the start, when the sheet lies at 0 and faces z.
@@ -101,32 +113,29 @@ fn ClothRun.new(c: ClothSpec) -> ClothRun {
     let line = c.cols + 1
     let count = line * (c.rows + 1)
     let flat = c.laid()
-    let s = Cloth { x: [c.turn.map(p).add(c.at) for p in flat], v: Vec.filled(count, ZERO), was: [], free: Vec.filled(count, true), ties: [] }
+    let s = Cloth { x: [c.turn.map(p).add(c.at) for p in flat], v: Vec.filled(count, ZERO), was: [], free: Vec.filled(count, true) }
     for i in c.pins { s.free[i] = false }
     s.was = s.x.clone()
-    let dx = c.w / c.cols.to_f64()
-    let dy = c.h / c.rows.to_f64()
-    let cell = std.f64.min(dx, dy)
-    // Folds give more than threads, by the fourth power of how much softer it is.
-    let loose = 1.0 - mf.core.clamp(c.stiff, 0.0, 1.0)
-    let bend = 1e-5 + 0.03 * loose * loose * loose * loose + 0.004 * loose
-    for j in 0..c.rows + 1 {
-        for i in 0..line {
-            let a = j * line + i
-            if i < c.cols { s.ties.push(Tie { a, b: a + 1, long: dx, soft: 0.0 }) }
-            if j < c.rows { s.ties.push(Tie { a, b: a + line, long: dy, soft: 0.0 }) }
-            if i < c.cols && j < c.rows {
-                let long = (dx * dx + dy * dy).sqrt()
-                s.ties.push(Tie { a, b: a + line + 1, long, soft: 2e-5 + bend * 0.02 })
-                s.ties.push(Tie { a: a + 1, b: a + line, long, soft: 2e-5 + bend * 0.02 })
-            }
-            if i + 2 <= c.cols { s.ties.push(Tie { a, b: a + 2, long: 2.0 * dx, soft: bend }) }
-            if j + 2 <= c.rows { s.ties.push(Tie { a, b: a + 2 * line, long: 2.0 * dy, soft: bend }) }
-        }
-    }
     let out = ClothMotion { w: c.w, h: c.h, cols: c.cols, rows: c.rows, points: [], kept: 0 }
     s.keep(mut out)
     ClothRun { motion: out, step: 0, s, flat }
+}
+
+/// How its threads hold together in parts of a step `h` long.
+priv fn ClothSpec.ties(c: ClothSpec, h: f64) -> Ties {
+    let dx = c.w / c.cols.to_f64()
+    let dy = c.h / c.rows.to_f64()
+    // Folds give more than threads, by the fourth power of how much softer it is.
+    let loose = 1.0 - mf.core.clamp(c.stiff, 0.0, 1.0)
+    let bend = 1e-5 + 0.03 * loose * loose * loose * loose + 0.004 * loose
+    let give = 1.0 / (h * h * 1e3)
+    Ties {
+        across: Tie { long: dx.to_f32(), soft: 0.0 }
+        down: Tie { long: dy.to_f32(), soft: 0.0 }
+        slant: Tie { long: (dx * dx + dy * dy).sqrt().to_f32(), soft: ((2e-5 + bend * 0.02) * give).to_f32() }
+        across2: Tie { long: (2.0 * dx).to_f32(), soft: (bend * give).to_f32() }
+        down2: Tie { long: (2.0 * dy).to_f32(), soft: (bend * give).to_f32() }
+    }
 }
 
 /// Goes on until so many steps are done.
@@ -139,12 +148,15 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
     let whirl = Whirl.new(c.seed + wind.seed * 7919, std.f64.max(c.w, c.h) * 1.2)
     let thick = cell * 0.35
     let h = 1.0 / RATE / SMALL.to_f64()
+    let ties = c.ties(h)
+    let spare = count + 4 * line + 8
+    let threads = Threads { x: Vec.filled(spare, 0.0f32), y: Vec.filled(spare, 0.0f32), z: Vec.filled(spare, 0.0f32), free: Vec.filled(spare, 0.0f32) }
     let push: Vec<P3> = Vec.filled(count, ZERO)
     let normals: Vec<P3> = Vec.filled(count, ZERO)
     let touches: Vec<(u64, Surface, P3)> = []
     let found: Vec<Surface> = []
     let pairs: Vec<(u64, u64)> = []
-    let s = std.mem.replace(mut r.s, Cloth { x: [], v: [], was: [], free: [], ties: [] })
+    let s = std.mem.replace(mut r.s, Cloth { x: [], v: [], was: [], free: [] })
     for k in r.step..until {
         let now = k.to_f64() / RATE
         if now + 1e-9 >= c.release { for i in c.pins { s.free[i] = true } }
@@ -205,9 +217,7 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
                 let at = a.at.plus(b.at.sub(a.at), share)
                 for i in c.pins { if !s.free[i] { s.x[i] = turn.map(r.flat[i]).add(at) } }
             }
-            // There and back: one way alone would add energy.
-            s.hold(h, false)
-            s.hold(h, true)
+            s.hold(mut threads, ties, line)
             for (a, b) in pairs { s.part(a, b, cell * 0.8) }
             for (i, t, at) in touches {
                 let passed = share / RATE
@@ -234,37 +244,125 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
 }
 
 /// Pulls and pushes tied points to their distance.
-priv fn Cloth.hold(mut s: Cloth, h: f64, back: bool) {
-    let n = s.ties.len()
-    for k in 0..n {
-        let t = s.ties[if back { n - 1 - k } else { k }]
-        let wa: f64 = if s.free[t.a] { 1.0 } else { 0.0 }
-        let wb: f64 = if s.free[t.b] { 1.0 } else { 0.0 }
-        if wa + wb == 0.0 { continue }
-        let d = s.x[t.b].sub(s.x[t.a])
-        let long = d.length()
-        if long < 1e-12 { continue }
-        let j = (long - t.long) / (long * (wa + wb + t.soft / (h * h * 1e3)))
-        s.x[t.a] = s.x[t.a].plus(d, j * wa)
-        s.x[t.b] = s.x[t.b].plus(d, -j * wb)
+priv fn Cloth.hold(mut s: Cloth, mut t: Threads, ties: Ties, line: u64) {
+    let n = s.x.len()
+    for i in 0..n {
+        t.x[i] = s.x[i].x.to_f32()
+        t.y[i] = s.x[i].y.to_f32()
+        t.z[i] = s.x[i].z.to_f32()
+        t.free[i] = if s.free[i] { 1.0 } else { 0.0 }
+    }
+    let rows = n / line
+    // There and back: one way alone would add energy.
+    t.along(rows, line, 1, ties.across, false)
+    t.along(rows, line, 2, ties.across2, false)
+    for j in 0..rows { t.below(j, rows, line, ties, false) }
+    for j in 0..rows { t.below(rows - 1 - j, rows, line, ties, true) }
+    t.along(rows, line, 2, ties.across2, true)
+    t.along(rows, line, 1, ties.across, true)
+    for i in 0..n { if s.free[i] { s.x[i] = p3(t.x[i].to_f64(), t.y[i].to_f64(), t.z[i].to_f64()) } }
+}
+
+/// How far to go from each of four points to those they are tied to, for one that moves alone.
+@inline
+priv fn Tie.pull(t: Tie, x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4>, free: simd<f32, 4>) -> simd<f32, 4> {
+    let least = std.simd.f32x4.splat(1e-9)
+    let long = std.simd.f32x4.max(std.simd.f32x4.sqrt(x * x + y * y + z * z), least)
+    (long - std.simd.f32x4.splat(t.long)) / (long * std.simd.f32x4.max(free + std.simd.f32x4.splat(t.soft), least))
+}
+
+/// The ties from a row to those below it. Points of a row do not touch each other there, so four go at a time.
+priv fn Threads.below(mut t: Threads, j: u64, rows: u64, line: u64, ties: Ties, back: bool) {
+    let a = j * line
+    if back && j + 2 < rows { t.across_from(a, a + 2 * line, line, ties.down2) }
+    if j + 1 < rows {
+        if back {
+            t.across_from(a + 1, a + line, line - 1, ties.slant)
+            t.across_from(a, a + line + 1, line - 1, ties.slant)
+            t.across_from(a, a + line, line, ties.down)
+        } else {
+            t.across_from(a, a + line, line, ties.down)
+            t.across_from(a, a + line + 1, line - 1, ties.slant)
+            t.across_from(a + 1, a + line, line - 1, ties.slant)
+        }
+    }
+    if !back && j + 2 < rows { t.across_from(a, a + 2 * line, line, ties.down2) }
+}
+
+/// Ties `n` points from `a` on to as many from `b` on.
+priv fn Threads.across_from(mut t: Threads, a: u64, b: u64, n: u64, tie: Tie) {
+    let i: u64 = 0
+    while i < n {
+        let (p, q) = (a + i, b + i)
+        let left = n - i
+        let (ax, ay, az) = (std.simd.f32x4.load_slice(t.x, p), std.simd.f32x4.load_slice(t.y, p), std.simd.f32x4.load_slice(t.z, p))
+        let (bx, by, bz) = (std.simd.f32x4.load_slice(t.x, q), std.simd.f32x4.load_slice(t.y, q), std.simd.f32x4.load_slice(t.z, q))
+        let (fa, fb) = (std.simd.f32x4.load_slice(t.free, p), std.simd.f32x4.load_slice(t.free, q))
+        if left < 4 {
+            // What comes after the last belongs to another row.
+            let own = std.simd.f32x4.from_array([1.0, if left > 1 { 1.0 } else { 0.0 }, if left > 2 { 1.0 } else { 0.0 }, 0.0])
+            fa = fa * own
+            fb = fb * own
+        }
+        let (x, y, z) = (bx - ax, by - ay, bz - az)
+        let pull = tie.pull(x, y, z, fa + fb)
+        let (ka, kb) = (pull * fa, pull * fb)
+        std.simd.f32x4.store_slice(ax + x * ka, mut t.x, p)
+        std.simd.f32x4.store_slice(ay + y * ka, mut t.y, p)
+        std.simd.f32x4.store_slice(az + z * ka, mut t.z, p)
+        std.simd.f32x4.store_slice(bx - x * kb, mut t.x, q)
+        std.simd.f32x4.store_slice(by - y * kb, mut t.y, q)
+        std.simd.f32x4.store_slice(bz - z * kb, mut t.z, q)
+        i += 4
+    }
+}
+
+@inline
+priv fn four(v: Vec<f32>, at: u64, line: u64) -> simd<f32, 4> { std.simd.f32x4.from_array([v[at], v[at + line], v[at + 2 * line], v[at + 3 * line]]) }
+@inline
+priv fn set_four(mut v: Vec<f32>, at: u64, line: u64, to: simd<f32, 4>) {
+    let a = std.simd.f32x4.to_array(to)
+    for k in 0..4u64 { v[at + k * line] = a[k] }
+}
+
+/// Ties each point to the one `step` further in its row, one after another, in four rows at a time.
+priv fn Threads.along(mut t: Threads, rows: u64, line: u64, step: u64, tie: Tie, back: bool) {
+    let n = line - step
+    let j: u64 = 0
+    while j < rows {
+        for k in 0..n {
+            let p = j * line + if back { n - 1 - k } else { k }
+            let q = p + step
+            let (ax, ay, az) = (four(t.x, p, line), four(t.y, p, line), four(t.z, p, line))
+            let (bx, by, bz) = (four(t.x, q, line), four(t.y, q, line), four(t.z, q, line))
+            let (fa, fb) = (four(t.free, p, line), four(t.free, q, line))
+            let (x, y, z) = (bx - ax, by - ay, bz - az)
+            let pull = tie.pull(x, y, z, fa + fb)
+            let (ka, kb) = (pull * fa, pull * fb)
+            set_four(mut t.x, p, line, ax + x * ka)
+            set_four(mut t.y, p, line, ay + y * ka)
+            set_four(mut t.z, p, line, az + z * ka)
+            set_four(mut t.x, q, line, bx - x * kb)
+            set_four(mut t.y, q, line, by - y * kb)
+            set_four(mut t.z, q, line, bz - z * kb)
+        }
+        j += 4
     }
 }
 
 /// Finds points that are close to each other and not neighbors in the sheet.
 priv fn Cloth.near_itself(s: Cloth, reach: f64, line: u64, mut out: Vec<(u64, u64)>) {
     out.clear()
-    let grid = Cells.new(s.x, reach)
+    let grid = Cells.new([f4(p) for p in s.x], reach.to_f32())
+    let near: Vec<u32> = Vec.filled(s.x.len() + 4, 0u32)
     for i in 0..s.x.len() {
-        for (from, to) in grid.around(s.x[i]) {
-            for q in from..to {
-                let j = grid.list[q].to_u64()
-                if j <= i { continue }
-                let d = s.x[i].sub(grid.at[q])
-                if d.dot(d) >= reach * reach { continue }
-                let across = std.num.max(i % line, j % line) - std.num.min(i % line, j % line)
-                if across <= 2 && j / line - i / line <= 2 { continue }
-                out.push((i, j))
-            }
+        let n = grid.close(f4(s.x[i]), i.to_u32(), mut near, 0, s.x.len())
+        for q in 0..n {
+            let j = near[q].to_u64()
+            if j <= i { continue }
+            let across = std.num.max(i % line, j % line) - std.num.min(i % line, j % line)
+            if across <= 2 && j / line - i / line <= 2 { continue }
+            out.push((i, j))
         }
     }
 }
