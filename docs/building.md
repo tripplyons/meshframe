@@ -161,8 +161,9 @@ most 8% of the encoder's time, and exports of large pictures already wait for th
 
 `src/render/shape.blood` makes a line of text into placed glyphs: it splits the text into letters as Unicode does
 (`characters.blood`), orders both directions (`bidi.blood`), finds a font for each letter, and shapes each stretch with
-HarfBuzz. All that measures, wraps, splits or draws text uses that line, so they agree. Text is rasterized on the CPU,
-also for exports.
+HarfBuzz. All that measures, wraps, splits or draws text uses that line, so they agree. FreeType makes the pixels of
+each letter on the CPU, once for each size. For the text of generators in an export, the GPU keeps those pixels and
+puts the letters in place; the CPU draws text clips.
 
 - `scripts/vendor-harfbuzz.sh` fetches a pinned release of HarfBuzz and keeps only the files that are compiled.
 - `scripts/unicode-tables.py` writes `native/unicode_tables.c` from Unicode's files.
@@ -182,10 +183,10 @@ usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion
 blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`
-effects still run on the CPU. Of what generators draw, the CPU draws only text and
-polygons with a texture, and hands those over as a layer.
+effects still run on the CPU. Of what generators draw, the CPU draws only polygons
+with a texture, and hands those over as a layer.
 
-`src/render/gpu/batch.blood` collects shapes, strokes and soft lights that follow each other, up to about 4096
+`src/render/gpu/batch.blood` collects shapes, strokes, soft lights and letters that follow each other, up to about 4096
 parts, and the GPU draws them in one pass, in their order. The CPU lists what touches each square of 128 pixels, and
 each tile of 16 pixels finds in its square's list what touches it. Large polygons are cut into cells of 32 pixels
 first, so that a pixel looks only at the edges near it. In measurements this took fewer instructions of the CPU than

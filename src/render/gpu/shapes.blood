@@ -16,7 +16,7 @@ fn touched(left: f32, top: f32, right: f32, bottom: f32, w: i64, h: i64) -> Opti
 /// A command ready to draw on the GPU, with the pixels it touches.
 pub enum GpuShape {
     Clear([u8; 4])
-    /// Plain shapes, and soft lights, one over the other.
+    /// Plain shapes, soft lights and letters, one over the other.
     Batch(Batch)
     Shade { at: Bounds, paint: Paint }
     Figure { at: Bounds, figure: Figure }
@@ -42,7 +42,7 @@ pub fn Gpu.takes(mut g: Gpu, shapes: Vec<GpuShape>) -> bool needs { mf.native.Me
     true
 }
 
-/// A generator's commands for the GPU. The CPU draws only text and textured polygons, each run of them on a layer.
+/// A generator's commands for the GPU. The CPU draws only textured polygons, each run of them on a layer.
 ///
 /// The GPU takes lists of any length: what it costs to hand over a shape is less than what it costs the CPU
 /// to fill even a small one, and the finished layer need not be copied.
@@ -51,13 +51,13 @@ pub fn gpu_shapes(mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f
     let run: Vec<DrawCmd> = []
     let batch = Batch.new()
     for cmd in cmds {
-        if cmd is .Textured { .. } || cmd is .Text(_) {
+        if cmd is .Textured { .. } {
             batch.end(mut out)
             run.push(cmd.clone())
             continue
         }
         draw_run(mut fonts, mut run, pictures, s, w, h, mut out)
-        if batch.add(cmd, s, w, h) {
+        if batch.add(mut fonts, cmd, s, w, h) {
             if batch.count >= MAX_ITEMS { batch.end(mut out) }
             continue
         }
@@ -143,15 +143,15 @@ priv fn picture_words(p: Picture, img: Surface, at: Bounds, w: i64, h: i64, s: f
 }
 
 /// Draws a generator's shapes on a clear surface.
-pub fn Gpu.rasterize(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+pub fn Gpu.rasterize(mut g: Gpu, mut fonts: Fonts, shapes: Vec<GpuShape>, images: Vec<Image>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Ft, mf.native.Metal, mf.native.Mem } {
     let known: Vec<Option<Surface>> = Vec.filled(images.len(), .None)
-    let out = g.draw_shapes(shapes, images, mut known, w, h)
+    let out = g.draw_shapes(mut fonts, shapes, images, mut known, w, h)
     for k in known { if k is .Some(s) { g.retire(s) } }
     out
 }
 
 /// `known` holds the images that are on the GPU.
-priv fn Gpu.draw_shapes(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, mut known: Vec<Option<Surface>>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+priv fn Gpu.draw_shapes(mut g: Gpu, mut fonts: Fonts, shapes: Vec<GpuShape>, images: Vec<Image>, mut known: Vec<Option<Surface>>, w: i64, h: i64) -> Option<Surface> needs { mf.native.Ft, mf.native.Metal, mf.native.Mem } {
     let dst = g.scratch(w, h)?
     // The last clear hides everything before it.
     let first: u64 = 0
@@ -179,7 +179,7 @@ priv fn Gpu.draw_shapes(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, m
         g.draw_figures(dst, mut run, mut around)
         match shape {
             .Clear(_) => ()
-            .Batch(b) => g.draw_batch(dst, b)
+            .Batch(b) => g.draw_batch(mut fonts, dst, b)
             .Shade { at, paint: p } => {
                 let kind: u32 = match p.kind {
                     .Flat => 0
@@ -199,7 +199,7 @@ priv fn Gpu.draw_shapes(mut g: Gpu, shapes: Vec<GpuShape>, images: Vec<Image>, m
                 g.run(PICTURE, [src, dst], [picture_words(picture, src, at, w, h, s)], (at.x1 - at.x0, at.y1 - at.y0), .None)
             }
             .Group { shapes: inner, steps, x, y, w: gw, h: gh, clip, opacity, blend } => {
-                let .Some(drawn) = g.draw_shapes(inner, images, mut known, gw, gh) else { continue }
+                let .Some(drawn) = g.draw_shapes(mut fonts, inner, images, mut known, gw, gh) else { continue }
                 let below: Vec<Surface> = if reads_below(steps) { [g.cut_out(dst, Bounds { x0: x, y0: y, x1: x + gw, y1: y + gh })] } else { [] }
                 let made = g.apply_effects(drawn, steps, below)
                 for b in below { g.retire(b) }

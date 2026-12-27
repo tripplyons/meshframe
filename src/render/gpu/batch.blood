@@ -1,4 +1,4 @@
-/// Shapes that the GPU draws in one pass, one over the other.
+/// Shapes and letters that the GPU draws in one pass, one over the other.
 ///
 /// Each becomes one or more items of 16 words: the pixels it may touch, its kind, its shape's number and color, and
 /// eight words that differ by kind:
@@ -10,6 +10,9 @@
 /// edges in the cell, two for each, and how many edges there are.
 /// 3, a line: its ends, and half its width.
 /// 4, a soft light: its middle, one over its radius squared, and its radius.
+/// 5 and 6, a letter and an emoji: where its pixels start among the letters, its width, and where its corner goes.
+/// 7 and 8, the same with a turn: where its pixels start, its size, the point it turns around, the cosine and sine of
+/// the turn over the scale, and where its corner is from that point.
 ///
 /// What the items of one shape cover adds up, as the CPU adds up the parts of a stroke.
 namespace mf.render
@@ -23,6 +26,10 @@ priv const POLYGON_CELL: i64 = 32
 /// Points up to which each pixel looks at all edges of a polygon.
 priv const SMALL_POLYGON: u64 = 16
 
+/// A letter that an item shows.
+@derive(Copy)
+priv struct UsedGlyph { item: u64, face: u64, index: u32, size: i64 }
+
 pub struct Batch {
     count: u64
     items: Vec<u32>
@@ -31,11 +38,12 @@ pub struct Batch {
     circles: Vec<(i64, u32)>
     /// The same for the four corners of a rounded rectangle, by the steps of each.
     corners: Vec<(i64, u32)>
+    glyphs: Vec<UsedGlyph>
     around: Reach
     shape: u32
 }
 
-fn Batch.new() -> Batch { Batch { count: 0, items: [], points: [], circles: [], corners: [], around: Reach.new(), shape: 0 } }
+fn Batch.new() -> Batch { Batch { count: 0, items: [], points: [], circles: [], corners: [], glyphs: [], around: Reach.new(), shape: 0 } }
 
 /// Adds what there is to a list of shapes, and starts anew.
 fn Batch.end(mut b: Batch, mut out: Vec<GpuShape>) { if b.count > 0 { out.push(.Batch(std.mem.replace(mut b, Batch.new()))) } }
@@ -55,7 +63,7 @@ priv fn Batch.item(mut b: Batch, at: Bounds, kind: u32, c: mf.core.Color, words:
 }
 
 /// Adds a command. Returns false when it is not one for a batch.
-fn Batch.add(mut b: Batch, cmd: DrawCmd, s: f32, w: i64, h: i64) -> bool {
+fn Batch.add(mut b: Batch, mut fonts: Fonts, cmd: DrawCmd, s: f32, w: i64, h: i64) -> bool needs { mf.native.Ft } {
     b.shape += 1
     match cmd {
         .Rect { x, y, w: rw, h: rh, color } => b.rect(x * s, y * s, rw * s, rh * s, color, w, h)
@@ -73,6 +81,7 @@ fn Batch.add(mut b: Batch, cmd: DrawCmd, s: f32, w: i64, h: i64) -> bool {
             let k = r * s
             if touched(x * s - k, y * s - k, x * s + k, y * s + k, w, h) is .Some(at) { b.item(at, 4, color, [bits(x * s), bits(y * s), bits(1.0 / (k * k)), 0, bits(k), 0, 0, 0]) }
         }
+        .Text(r) => b.text(mut fonts, r, s, w, h)
         _ => return false
     }
     true
@@ -318,8 +327,126 @@ priv fn Batch.cells(mut b: Batch, pts: Vec<Vec2>, at: Bounds, c: mf.core.Color) 
 @inline
 priv fn cross_at(u0: f32, v0: f32, u1: f32, v1: f32, u: f32) -> f32 { clamp32(v0 + (v1 - v0) * ((u - u0) / (u1 - u0)), std.f32.min(v0, v1), std.f32.max(v0, v1)) }
 
+/// Puts letters where `draw_text` and `draw_turned_text` do.
+priv fn Batch.text(mut b: Batch, mut f: Fonts, r: TextRun, s: f32, w: i64, h: i64) needs { mf.native.Ft } {
+    let .Some(id) = (if r.face is .Some(_) { r.face } else { f.sans() }) else { return }
+    let c = r.color
+    let px = r.size * s
+    if !(c.a > 0.0) { return }
+    let x = r.x * s
+    let y = r.y * s
+    f.make_room()
+    let .Some(a) = r.turn else {
+        let size = size_key(px)
+        let line = f.line(id, r.text, size, r.tracking * s)
+        let from = if r.align > 0.0 { x - f.measure(id, r.text, px, r.tracking * s) * r.align } else { x }
+        let ascent = f.metrics(id, px).ascent
+        let base = mf.core.lround((y + f.line_top(id, px, ascent, r.anchor) + ascent).to_f64())
+        for i in 0..f.lines[line].glyphs.len() {
+            let p = f.lines[line].glyphs[i]
+            let key = f.glyph_key(p.face, p.index, size)
+            let .Some(g) = f.faces[p.face].glyphs.get_view(key) else { continue }
+            let gx = mf.core.lround((from + p.x).to_f64()) + g.left
+            let gy = base - g.top - mf.core.lround(p.y.to_f64())
+            let at = Bounds { x0: std.num.max(gx, 0), y0: std.num.max(gy, 0), x1: std.num.min(gx + g.w, w), y1: std.num.min(gy + g.h, h) }
+            if at.is_empty() { continue }
+            b.glyphs.push(UsedGlyph { item: b.count, face: p.face, index: p.index, size })
+            b.item(at, if g.rgba.is_empty() { 5 } else { 6 }, c, [0, word(g.w), word(gx), word(gy), 0, 0, 0, 0])
+        }
+        return
+    }
+    if !(px > 0.0) { return }
+    let size = std.num.max(1, size_key(px))
+    let exact = size.to_f32() / 4.0
+    let k = px / exact
+    let ascent = f.metrics(id, exact).ascent
+    let base = ascent + f.line_top(id, exact, ascent, r.anchor)
+    let co = a.cos()
+    let si = a.sin()
+    let line = f.line(id, r.text, size, r.tracking * s / k)
+    let start = if r.align > 0.0 { 0.0 - f.lines[line].width * r.align } else { 0.0 }
+    for i in 0..f.lines[line].glyphs.len() {
+        let p = f.lines[line].glyphs[i]
+        let key = f.glyph_key(p.face, p.index, size)
+        let .Some(g) = f.faces[p.face].glyphs.get_view(key) else { continue }
+        if g.w == 0 || g.h == 0 { continue }
+        let gx = start + p.x + g.left.to_f32()
+        let gy = base - p.y - g.top.to_f32()
+        let hw = g.w.to_f32() * k / 2.0
+        let hh = g.h.to_f32() * k / 2.0
+        let mx = (gx * k + hw) * co - (gy * k + hh) * si + x
+        let my = (gx * k + hw) * si + (gy * k + hh) * co + y
+        let rx = co.abs() * hw + si.abs() * hh + 1.0
+        let ry = si.abs() * hw + co.abs() * hh + 1.0
+        let .Some(at) = touched(mx - rx, my - ry, mx + rx, my + ry, w, h) else { continue }
+        b.glyphs.push(UsedGlyph { item: b.count, face: p.face, index: p.index, size })
+        // Each letter goes over the ones before it.
+        b.shape += 1
+        b.item(at, if g.rgba.is_empty() { 7 } else { 8 }, c, [0, word(g.w) | word(g.h) << 16, bits(x), bits(y), bits(co / k), bits(si / k), bits(gx + 0.5), bits(gy + 0.5)])
+    }
+}
+
+/// The pixels of letters in GPU memory. They stay there from frame to frame, and new ones go behind them, where no
+/// frame under way reads. When there is no more room, a new buffer takes over with the letters then in use.
+struct Letters {
+    buffer: Option<Surface>
+    used: u64
+    /// By the face's handle, and the size and place in the font.
+    at: Map<(u64, u64), u64>
+}
+
+fn Letters.new() -> Letters { Letters { buffer: .None, used: 0, at: Map.new() } }
+
+priv const LETTER_BYTES: u64 = 1 << 20
+priv const MOST_LETTER_BYTES: u64 = 16 << 20
+
+/// Where the pixels of a batch's letters start. None when there is no memory for them.
+priv fn Gpu.letters_of(mut g: Gpu, mut fonts: Fonts, used: Vec<UsedGlyph>) -> Option<Vec<u32>> needs { mf.native.Ft, mf.native.Metal, mf.native.Mem } {
+    let cap: u64 = if g.letters.buffer is .Some(s) { s.cap } else { 0 }
+    // The second time starts with a buffer that has room for all of them.
+    for _ in 0..2u64 {
+        let out: Vec<u32> = []
+        let fresh: Vec<(u64, u64, u64)> = []
+        for u in used {
+            let key = fonts.glyph_key(u.face, u.index, u.size)
+            let name = (fonts.faces[u.face].handle, key)
+            if g.letters.at.get_view(name) is .Some(at) {
+                out.push(at.to_u32())
+                continue
+            }
+            let at = g.letters.used
+            out.push(at.to_u32())
+            g.letters.at.insert(name, at)
+            fresh.push((u.face, key, at))
+            if fonts.faces[u.face].glyphs.get_view(key) is .Some(one) { g.letters.used += (one.alpha.len() + one.rgba.len() + 3) / 4 * 4 }
+        }
+        if g.letters.used <= cap {
+            if g.letters.buffer is .Some(s) {
+                let to = mf.native.Metal.contents(s.buffer)
+                for v in fresh {
+                    if fonts.faces[v.0].glyphs.get_view(v.1) is .Some(one) {
+                        let pixels = if one.rgba.is_empty() { one.alpha } else { one.rgba }
+                        if !pixels.is_empty() { let _ = mf.native.Mem.copy_in(to + v.2, pixels, pixels.len()) }
+                    }
+                }
+            }
+            return .Some(out)
+        }
+        // Twice as large as the one before, up to a point, or what this batch needs.
+        let need = std.num.max(g.letters.used - std.num.min(cap, g.letters.used), std.num.min(MOST_LETTER_BYTES, std.num.max(LETTER_BYTES, cap * 2)))
+        for u in used { if fonts.faces[u.face].glyphs.get_view(u.size.to_u64() << 32 | u.index.to_u64()) is .Some(one) { need += one.alpha.len() + one.rgba.len() + 4 } }
+        if g.letters.buffer is .Some(s) { g.retire(s) }
+        g.letters = Letters.new()
+        g.letters.buffer = g.allocate(((need + 3) / 4).to_i64(), 1)
+        let .Some(s) = g.letters.buffer else { return .None }
+        cap = s.cap
+    }
+    .None
+}
+
 /// Draws a batch.
-fn Gpu.draw_batch(mut g: Gpu, dst: Surface, b: Batch) needs { mf.native.Metal, mf.native.Mem } {
+fn Gpu.draw_batch(mut g: Gpu, mut fonts: Fonts, dst: Surface, b: Batch) needs { mf.native.Ft, mf.native.Metal, mf.native.Mem } {
+    let .Some(places) = g.letters_of(mut fonts, b.glyphs) else { return }
     let across = (dst.w + LIST_CELL - 1) / LIST_CELL
     let cells = (across * ((dst.h + LIST_CELL - 1) / LIST_CELL)).to_u64()
     // How many items each cell has, then where its list ends, and then where it starts.
@@ -352,13 +479,14 @@ fn Gpu.draw_batch(mut g: Gpu, dst: Surface, b: Batch) needs { mf.native.Metal, m
     let .Some(list) = g.allocate((points + b.points.len()).to_i64(), 1) else { return }
     let to = mf.native.Metal.contents(list.buffer)
     let _ = mf.native.Mem.copy_words(to, b.items, b.items.len() * 4)
+    for k in 0..b.glyphs.len() { let _ = mf.native.Mem.copy_words(to + (b.glyphs[k].item * ITEM_WORDS + 8) * 4, places[k..k + 1], 4) }
     let _ = mf.native.Mem.copy_words(to + b.items.len() * 4, starts, starts.len() * 4)
     if !lists.is_empty() { let _ = mf.native.Mem.copy_words(to + base.to_u64() * 4, lists, lists.len() * 4) }
     if !b.points.is_empty() { let _ = mf.native.Mem.copy_words(to + points * 4, b.points, b.points.len() * 4) }
     let x0 = b.around.x0.to_i64() / 16
     let y0 = b.around.y0.to_i64() / 16
     let p: Vec<u32> = [word(dst.w), word(dst.h), word(x0), word(y0), b.items.len().to_u32(), points.to_u32(), word(across), 0]
-    g.run(BATCH, [dst, list], [p], ((b.around.x1.to_i64() + 15) / 16 - x0, (b.around.y1.to_i64() + 15) / 16 - y0), .Some((16, 16)))
+    g.run(BATCH, [dst, list, g.letters.buffer ?? list], [p], ((b.around.x1.to_i64() + 15) / 16 - x0, (b.around.y1.to_i64() + 15) / 16 - y0), .Some((16, 16)))
     g.retire(list)
 }
 

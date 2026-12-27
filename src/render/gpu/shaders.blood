@@ -595,7 +595,7 @@ bool reaches(device const BatchItem& t, uint2 tile) {
     }
     return true;
 }
-float coverage(device const BatchItem& t, device const float2* points, uint2 pos) {
+float coverage(device const BatchItem& t, device const float2* points, device const uchar* letters, uint2 pos) {
     float2 origin = float2(pos);
     switch (t.kind) {
         case 0: {
@@ -631,8 +631,29 @@ float coverage(device const BatchItem& t, device const float2* points, uint2 pos
             float2 n = float2(-d.y, d.x) / length(d) * as_type<float>(t.b.x);
             return min(1.0f, abs(edgeArea(from + n, to + n) + edgeArea(to + n, to - n) + edgeArea(to - n, from - n) + edgeArea(from - n, from + n)));
         }
+        case 5: {
+            uint2 at = uint2(int2(pos) - int2(t.a.zw));
+            return float(letters[t.a.x + at.y * t.a.y + at.x]) / 255.0f;
+        }
         default: return 0;
     }
+}
+// A turned letter at a pixel, blending the four nearest of its own: how much it covers, or an emoji's color.
+float4 turnedLetter(device const BatchItem& t, device const uchar* letters, uint2 pos, bool picture) {
+    float2 d = float2(pos) + 0.5f - as_type<float2>(t.a.zw), turn = as_type<float2>(t.b.xy);
+    float2 at = float2(d.x * turn.x + d.y * turn.y, d.y * turn.x - d.x * turn.y) - as_type<float2>(t.b.zw);
+    float2 whole = floor(at), f = at - whole;
+    int2 first = int2(whole), size = int2(corner(t.a.y));
+    float4 sum = 0;
+    for (int k = 0; k < 4; ++k) {
+        int2 q = first + int2(k & 1, k >> 1);
+        if (any(q < 0) || any(q >= size)) continue;
+        float share = ((k & 1) != 0 ? f.x : 1 - f.x) * ((k >> 1) != 0 ? f.y : 1 - f.y);
+        uint i = uint(q.y * size.x + q.x);
+        if (picture) sum += float4(*(device const uchar4*)(letters + t.a.x + i * 4)) * share;
+        else sum.a += float(letters[t.a.x + i]) * share;
+    }
+    return sum;
 }
 uchar4 layOver(uchar4 under, float4 color, float cov) {
     if (cov <= 0.002f) return under;
@@ -641,8 +662,8 @@ uchar4 layOver(uchar4 under, float4 color, float cov) {
 }
 // Draws the items of a batch in their order. `words` has the items, for each cell of 128 x 128 pixels where its
 // list starts, the lists, and the points. Each tile of 16 x 16 pixels first finds those of its cell that touch it.
-kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* words [[buffer(1)]],
-                         constant uint4* p [[buffer(2)]], uint2 tid [[thread_position_in_threadgroup]], uint i [[thread_index_in_threadgroup]],
+kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* words [[buffer(1)]], device const uchar* letters [[buffer(2)]],
+                         constant uint4* p [[buffer(3)]], uint2 tid [[thread_position_in_threadgroup]], uint i [[thread_index_in_threadgroup]],
                          uint2 group [[threadgroup_position_in_grid]]) {
     threadgroup atomic_uint near[8];
     device const BatchItem* items = (device const BatchItem*)words;
@@ -680,7 +701,16 @@ kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* wo
                     if (q <= 0) continue;
                     float4 v = color * (q * q * q);
                     c = uchar4(clamp(v * 255.0f + float4(c) * (1.0f - v.a) + dither(pos) + 0.5f, 0.0f, 255.0f));
-                } else cov += coverage(t, points, pos);
+                } else if (t.kind == 6 || t.kind == 8) {
+                    float4 v;
+                    if (t.kind == 8) v = turnedLetter(t, letters, pos, true);
+                    else {
+                        uint2 at = uint2(int2(pos) - int2(t.a.zw));
+                        v = float4(*(device const uchar4*)(letters + t.a.x + (at.y * t.a.y + at.x) * 4));
+                    }
+                    if (v.a > 0.5f) c = uchar4(clamp(v * color.a + float4(c) * (1.0f - v.a * color.a / 255.0f) + 0.5f, 0.0f, 255.0f));
+                } else if (t.kind == 7) cov += turnedLetter(t, letters, pos, false).a / 255.0f;
+                else cov += coverage(t, points, letters, pos);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
