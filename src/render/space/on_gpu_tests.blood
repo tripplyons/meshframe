@@ -94,6 +94,67 @@ test "what the GPU keeps of spaces is what they have" {
     }
 }
 
+/// The mean of eight moments in which a thing goes from `from` to `to`. They share the work when `run` is not 0.
+priv fn Both.blurred(mut b: Both, from: f32, to: f32, panes: u64, run: u64) -> Vec<f64> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem, mf.native.Shaders } fails { SpaceError } {
+    let sum: Vec<f64> = Vec.filled(160 * 100 * 4, 0.0)
+    for i in 0..8u32 {
+        let s = at_home([lay(.Sphere { r: 0.6 }, from + (to - from) * i.to_f32() / 8.0, 0.1, 0.0), lay(.Box { w: 0.8, h: 0.8, d: 0.8, round: 0.0, corner: 0.0 }, 0.9, 0.0, -0.4)], [red(), Material { color: v3(0.2, 0.5, 0.9), opacity: 0.1 }])
+        s.lights = [Light { kind: .Sun, at: v3(1.0, 2.0, 2.0), to: v3(0.0, 0.0, 0.0), color: v3(1.0, 1.0, 1.0), soft: 0.1 }]
+        // Clear things one behind the other, of which there may be more than a pixel has room for.
+        for k in 0..panes {
+            let p = lay(.Box { w: 0.5, h: 0.5, d: 0.02, round: 0.0, corner: 0.0 }, -0.2, -0.2, 1.0 + k.to_f32() * 0.1)
+            p.face = 1
+            s.items.push(p)
+        }
+        if run != 0 {
+            s.part = i
+            s.parts = 8
+            s.run = run
+        }
+        if !b.gpu.begin() || !b.gpu.has_spaces() { return sum }
+        let drawn = draw_on_gpu(mut b.gpu, mut b.there, s, mut b.fonts, [], 160, 100)?
+        let out = mf.render.Image.new(160, 100)
+        let .Some(f) = b.gpu.submit(drawn) else {
+            b.off.push("moment $i not drawn; ")
+            return sum
+        }
+        if !b.gpu.finish(f, mut out.px) { b.off.push("moment $i not done; ") }
+        for k in 0..out.px.len() { sum[k] += out.px[k].to_f64() / 8.0 }
+    }
+    sum
+}
+
+test "moments that share their work have the mean of whole pictures" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let b = Both.new()
+        let run: u64 = 1 << 32
+        for panes in [0u64, 2, 12] {
+            for to in [-0.6f32, -0.3] {
+                let want = b.blurred(-0.6, to, panes, 0)?
+                if b.gpu.device.is_none() { return }
+                let got = b.blurred(-0.6, to, panes, run)?
+                let sum = 0.0
+                let much: u64 = 0
+                for i in 0..want.len() {
+                    let d = (want[i] - got[i]).abs()
+                    sum += d
+                    if d > 24.0 { much += 1 }
+                }
+                // Edges have 32 samples in all instead of the same 8 every time, and that is all.
+                let mean = sum / want.len().to_f64()
+                if mean > 0.6 || much > 80 { b.off.push("$panes panes to $to: $mean, $much much; ") }
+                // Nothing is left of it, and it is the same again after another frame.
+                assert b.gpu.spaces.before.is_empty()
+                let _ = b.blurred(0.2, 0.5, 1, run * 2)?
+                assert b.blurred(-0.6, to, panes, run)? == got
+                run += 1u64 << 34
+            }
+        }
+        assert b.off == ""
+        b.fonts.close()
+    }
+}
+
 /// A plate of 8 x 8 squares with a texture that has holes, which a morph target bends within a second, and which has colors.
 priv fn plate() -> Model needs { std.tasks.Tasks } {
     let mesh = Mesh.new()

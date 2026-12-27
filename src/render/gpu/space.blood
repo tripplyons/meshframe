@@ -25,9 +25,14 @@ pub const SPACE_LAY: u64 = 18
 pub const SPACE_DEVELOP: u64 = 19
 pub const SPACE_SIDES: u64 = 20
 pub const SPACE_BEHIND_HALF: u64 = 21
-const SPACE_KERNELS: [str; 22] = ["space_set_up", "space_zero", "space_scan", "space_fill", "space_moments", "space_shrink", "space_sharp", "space_floor", "space_half", "space_copy", "space_draw", "space_shadow", "space_shadow_large",
+pub const SPACE_SEE: u64 = 22
+pub const SPACE_COUNT: u64 = 23
+pub const SPACE_SHADE: u64 = 24
+pub const SPACE_JOIN: u64 = 25
+pub const SPACE_AGAIN: u64 = 26
+const SPACE_KERNELS: [str; 27] = ["space_set_up", "space_zero", "space_scan", "space_fill", "space_moments", "space_shrink", "space_sharp", "space_floor", "space_half", "space_copy", "space_draw", "space_shadow", "space_shadow_large",
     "space_front", "space_whole", "space_front_half", "space_slice_half", "space_spread", "space_lay", "space_develop",
-    "space_sides", "space_behind_half"]
+    "space_sides", "space_behind_half", "space_see", "space_count", "space_shade", "space_join", "space_again"]
 
 /// What a picture has, which its kernel is made for.
 pub const HAS_LOOKS: u64 = 1
@@ -37,9 +42,11 @@ pub const HAS_CLEAR: u64 = 8
 pub const HAS_LENS: u64 = 16
 pub const HAS_GLASS: u64 = 32
 pub const HAS_BEHIND: u64 = 64
-priv const HAS_COUNT: u64 = 7
+pub const HAS_REST: u64 = 128
+pub const HAS_BEFORE: u64 = 256
+priv const HAS_COUNT: u64 = 9
 /// Kernels that are made for it.
-priv const MADE_FOR: [u64; 4] = [SPACE_DRAW, SPACE_FRONT, SPACE_SPREAD, SPACE_LAY]
+priv const MADE_FOR: [u64; 6] = [SPACE_DRAW, SPACE_SEE, SPACE_SHADE, SPACE_FRONT, SPACE_SPREAD, SPACE_LAY]
 
 // The number of Metal for what a constant is.
 priv const KIND_BOOL: u64 = 53
@@ -60,7 +67,8 @@ priv fn errors_in(text: str) -> str {
 }
 
 /// How a kernel is spread: over single threads, or in groups of so many threads with so many bytes in each of two places.
-pub enum Shares { Threads, Groups(u64, u64, [u64; 2]) }
+/// `Told` is like `Groups`, but the GPU itself has written how many groups there are to a surface, from this number on.
+pub enum Shares { Threads, Groups(u64, u64, [u64; 2]), Told(u64, u64, [u64; 2], Surface, u64) }
 
 /// Whether this machine draws spaces.
 pub fn Gpu.has_spaces(mut g: Gpu) -> bool needs { mf.native.Metal, mf.native.Mem } {
@@ -85,7 +93,7 @@ priv fn Gpu.open_spaces(mut g: Gpu) needs { mf.native.Metal, mf.native.Mem } {
 
 fn Gpu.space_kernel(mut g: Gpu, kernel: u64, has: u64) -> Option<Pipeline> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
-    let key = kernel << 8 | has
+    let key = kernel << 16 | has
     for k in g.space.kernels { if k.0 == key { return .Some(k.1) } }
     let d = g.device?
     let library = g.space.library?
@@ -119,7 +127,11 @@ fn Gpu.space_kernel(mut g: Gpu, kernel: u64, has: u64) -> Option<Pipeline> needs
 pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers: [Surface], blocks: [Vec<u32>], grid: (i64, i64, i64), spread: Shares, tree: Option<mf.native.Obj> = .None) needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return }
     let got = g.space_kernel(kernel, has)
-    let fits = if got is .Some(p) { if spread is .Groups(w, h, _) { p.threads >= w * h } else { true } } else { false }
+    let fits = if got is .Some(p) { match spread {
+        .Groups(w, h, _) => p.threads >= w * h
+        .Told(w, h, _, _, _) => p.threads >= w * h
+        .Threads => true
+    } } else { false }
     if !fits {
         // The next frames do without it, and so does what is drawn instead of this one.
         g.space.library = .None
@@ -152,6 +164,10 @@ pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers
             for i in 0..2u64 { if bytes[i] > 0 { mf.native.Metal.set_group_memory(e, bytes[i], i) } }
             // One line of lanes, when the kernel asks for no size.
             mf.native.Metal.dispatch_groups(e, size, mf.native.Size3 { w: if w == 0 { p.lanes } else { w }, h, d: 1 })
+        }
+        .Told(w, h, bytes, from, at) => {
+            for i in 0..2u64 { if bytes[i] > 0 { mf.native.Metal.set_group_memory(e, bytes[i], i) } }
+            mf.native.Metal.dispatch_told(e, from.buffer, at * 4, mf.native.Size3 { w, h, d: 1 })
         }
     }
 }

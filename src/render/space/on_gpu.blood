@@ -21,6 +21,22 @@ pub struct OnGpu {
     lights: Vec<HeldLight>
     grown: Option<Tree>
     sky: Option<(SkyLook, Sky)>
+    /// Moments from which the ones after them take colors.
+    before: Vec<Before>
+}
+
+/// What is kept of a moment for the one after it.
+priv struct Before {
+    run: u64
+    part: u32
+    size: (i64, i64)
+    /// What was there, which must be the same.
+    things: Vec<u32>
+    view: Vec<u32>
+    /// Where the picture had each place of each thing: three rows of a matrix.
+    rows: Vec<u32>
+    /// Triangles, pixels, tasks and colors.
+    kept: [mf.render.Surface; 4]
 }
 
 /// What something on the shelf is: its kind, and its numbers in the store.
@@ -55,6 +71,10 @@ priv struct HeldLight {
     ground: u32
     sets: Vec<u32>
     eyes: Vec<u32>
+    /// Into how many turns the moments of a frame divide its maps, which of them are drawn, and what draws them.
+    turns: u32
+    drawn: u32
+    work: Vec<MapWork>
     used: u64
 }
 
@@ -72,16 +92,20 @@ priv struct Tree {
 priv const LIGHTS: u64 = 2
 /// The sets of a space: of each light, of the sun of the sky, and of the light around.
 priv const SETS: u64 = 10
+/// Numbers of what is known of the floor's shadows.
+priv const FLOOR_WORDS: u64 = (NEAR_SIDE * NEAR_SIDE + FAR_SIDE * FAR_SIDE).to_u64()
 /// How many pictures something stays on the shelf unused when there is no more room.
 priv const PATIENCE: u64 = 64
 priv const SHELF_WORDS: u64 = 1 << 18
 
-pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], grown: .None, sky: .None } }
+pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], grown: .None, sky: .None, before: [] } }
 
 /// Forgets the lights and the tree, which may never have been drawn, and gives back what held them.
 pub fn OnGpu.unlight(mut o: OnGpu) -> Vec<mf.render.Surface> {
     let out: Vec<mf.render.Surface> = [l.maps for l in o.lights]
     o.lights = []
+    for b in o.before { for s in b.kept { out.push(s) } }
+    o.before = []
     // The tree itself serves again.
     if o.grown is .Some(t) {
         if t.sides is .Some(s) { out.push(s) }
@@ -454,11 +478,14 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     let sky = found.1.clone()
     let kept = space.sky_strength > 0.0
     let key = store.light_key(stage, space.floor)
+    // Every so many moments have looked at all places that light comes from.
+    let turns: u32 = if space.parts % 4 == 0 && space.parts >= 8 { 4 } else if space.parts % 2 == 0 && space.parts >= 4 { 2 } else { 1 }
+    // Of two moments, the first is shaded and the second takes most from it, so the first ones alone go through all turns, too.
+    let turn = (space.part / 2 + space.part % 2 * (turns / 2)) % turns
     let lit: Option<u64> = .None
-    for i in 0..g.spaces.lights.len() { if g.spaces.lights[i].look == look && g.spaces.lights[i].given == space.lights && g.spaces.lights[i].key == key { lit = .Some(i) } }
-    let work: Vec<MapWork> = []
-    let fresh = lit.is_none()
-    if fresh {
+    for i in 0..g.spaces.lights.len() { if g.spaces.lights[i].turns == turns && g.spaces.lights[i].look == look && g.spaces.lights[i].given == space.lights && g.spaces.lights[i].key == key { lit = .Some(i) } }
+    if lit.is_none() {
+        let work: Vec<MapWork> = []
         let .Some(around) = store.around(stage) else { return g.clear(w, h) }
         let ball = around.0
         let floor_y: Option<f32> = if space.floor is .Some(f) { .Some(f.y ?? (around.1 - ball.r * 0.0005)) } else { .None }
@@ -471,7 +498,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
             if (try g.spaces.lights.remove(old)).ok() is .Some(l) { g.retire(l.maps) }
         }
         let size: u64 = 0
-        let l = HeldLight { key: key.clone(), given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], used: 0 }
+        let l = HeldLight { key: key.clone(), given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], turns, drawn: 0, work: [], used: 0 }
         let many = space.lights.len() + 1 > 2
         for v in space.lights { l.add(if casts && v.shadow { eyes_of(v, ball, many) } else { ShadowSet.none() }, mut size, mut work) }
         let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
@@ -479,7 +506,8 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         while l.sets.len() < (SETS - 1) * 8 { l.add(ShadowSet.none(), mut size, mut work) }
         l.add(if casts && kept { eyes_around(sky, ball, floor_y.is_some()) } else { ShadowSet.none() }, mut size, mut work)
         l.ground = size.to_u32()
-        if floor_y.is_some() { size += (NEAR_SIDE * NEAR_SIDE + FAR_SIDE * FAR_SIDE).to_u64() }
+        if floor_y.is_some() { size += FLOOR_WORDS * turns.to_u64() }
+        l.work = work
         g.retire(l.maps)
         l.maps = g.scratch(std.num.max(size, 4).to_i64(), 1)?
         g.spaces.lights.push(l)
@@ -509,13 +537,13 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     // The shapes of this picture alone.
     let made = g.room(std.num.max(extra, 4))?
     let used: u64 = 0
-    let light: view HeldLight = g.spaces.lights[lamp]
-    let ball = light.ball
-    let floor_y = light.floor_y
-    let ground = light.ground
-    let maps = light.maps
-    let sets = light.sets.clone()
-    let eyes = light.eyes.clone()
+    let ball = g.spaces.lights[lamp].ball
+    let floor_y = g.spaces.lights[lamp].floor_y
+    // What each turn sees of the floor stays, too.
+    let ground = g.spaces.lights[lamp].ground + turn * FLOOR_WORDS.to_u32()
+    let maps = g.spaces.lights[lamp].maps
+    let sets = g.spaces.lights[lamp].sets.clone()
+    let eyes = g.spaces.lights[lamp].eyes.clone()
     let where_: Vec<Streams> = []
     // How near things are, at least and at most.
     let least = std.f32.INFINITY
@@ -660,9 +688,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     for v in sets { f.push(v) }
     whole(mut f, sky.boxes.len(), space.lights.len(), count, triangles)
     whole(mut f, w.to_u64(), h.to_u64(), pad.to_u64(), levels)
-    // Every so many moments have looked at all places that light comes from.
-    let turns: u32 = if space.parts % 4 == 0 && space.parts >= 8 { 4 } else if space.parts % 2 == 0 && space.parts >= 4 { 2 } else { 1 }
-    whole(mut f, wide.to_u64(), high.to_u64(), ground.to_u64(), (turns << 8 | space.part % turns).to_u64())
+    whole(mut f, wide.to_u64(), high.to_u64(), ground.to_u64(), (space.part % 256 << 16 | turns << 8 | turn).to_u64())
     whole(mut f, t.at[0], t.at[1], t.at[2], t.at[3])
     whole(mut f, t.at[4], t.at[5], t.at[6], 0)
     whole(mut f, sky.picture.w.to_u64(), sky.picture.h.to_u64(), sky.picture.levels, 0)
@@ -713,8 +739,16 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     } else { for _ in 0..24u64 { f.push(0) } }
 
     // From here on, the GPU works.
-    if fresh {
-        for m in work { if !draw_maps(mut g, m, maps, f, [tables, shelf, made], ball, stage.triangles) { return .None } }
+    let drawn = g.spaces.lights[lamp].drawn
+    if drawn >> turn & 1 == 0 {
+        g.spaces.lights[lamp].drawn = drawn | 1u32 << turn
+        let work: Vec<MapWork> = g.spaces.lights[lamp].work.clone()
+        for m in work {
+            // Of a light with few places, each moment reads all maps.
+            let n: u64 = if m.count % turns.to_u64() == 0 { turns.to_u64() } else { 1 }
+            if n == 1 && drawn != 0 { continue }
+            if !draw_maps(mut g, m, if n == 1 { 0 } else { turn.to_u64() }, n, maps, f, [tables, shelf, made], ball, stage.triangles) { return .None }
+        }
         if floor_y.is_some() {
             g.run_space(mf.render.SPACE_FLOOR, 0, f, [tables, maps], [[0, 0, 0, 0]], (NEAR_SIDE, NEAR_SIDE, 1), .Threads)
             g.run_space(mf.render.SPACE_FLOOR, 0, f, [tables, maps], [[0, 1, 0, 0]], (FAR_SIDE, FAR_SIDE, 1), .Threads)
@@ -741,7 +775,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     let out = g.scratch(w, h)?
     g.run_space(mf.render.SPACE_ZERO, 0, [], [begin], [], (cells + 1, 1, 1), .Threads)
     g.run_space(mf.render.SPACE_SET_UP, 0, f, [tables, shelf, made, tris, begin, cell], [], (n, 1, 1), .Threads)
-    g.run_space(mf.render.SPACE_SCAN, 0, [], [begin], [[(cells + 1).to_u32()]], (1, 1, 1), .Groups(0, 1, [0, 0]))
+    g.run_space(mf.render.SPACE_SCAN, 0, [], [begin], [[(cells + 1).to_u32()]], (1, 1, 1), .Groups(256, 1, [1024, 0]))
     g.run_space(mf.render.SPACE_FILL, 0, [], [begin, cell, list], [], (n, 1, 1), .Threads)
     // Everything that the kernel reads, and in the last two places the triangles and the picture behind glass.
     let scene: Vec<mf.render.Surface> = [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out, tables, tables, tables, tables]
@@ -759,9 +793,23 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     if lens is .Some(l) {
         let slices = if floor_y.is_some() { (0u64, l.limits.len()) } else { (l.slice(least * 0.9999), l.slice(most * 1.0001)) }
         if !draw_through(mut g, l, slices, scene, tree, f, has, (w, h), (wide, high)) { return .None }
+    } else if space.parts > 1 && !bends { 
+        let things: Vec<u32> = []
+        let rows: Vec<u32> = []
+        for p in stage.placed {
+            // A shape may change, too, as places are compared.
+            for b in p.batches { things.push(stage.batches[b.batch].finish.to_u32()) }
+            things.push(NOT_THERE)
+            view.rows(p.map, mut rows)
+        }
+        let seen: Vec<u32> = [word(view.cx.to_f32()), word(view.cy.to_f32()), word((1.0 / view.k).to_f32()), 0, w.to_u32(), h.to_u32(), 0, 0]
+        if !draw_moment(mut g, scene, f, has, Before { run: space.run, part: space.part, size: (w, h), things, view: seen, rows, kept: [tris, tris, tris, tris] }) { return .None }
     } else { g.run_space(mf.render.SPACE_DRAW, has, f, scene, [], ((w + 7) / 8, (h + 7) / 8, 1), SQUARES, tree) }
     if bends { g.retire(scene[14]) }
-    for s in [made, tables, faces, tris, cell, list, begin] { g.retire(s) }
+    for s in [made, tables, faces, cell, list, begin] { g.retire(s) }
+    let held = false
+    for b in g.spaces.before { held = held || b.kept[0].buffer == tris.buffer }
+    if !held { g.retire(tris) }
     .Some(out)
 }
 
@@ -781,7 +829,68 @@ priv fn SpaceStore.solid_box(s: SpaceStore, stage: Stage) -> Box3 {
 }
 
 /// Squares of 8 x 8 pixels, with room for the triangles in each.
-priv const SQUARES: mf.render.Shares = .Groups(8, 8, [12288, 16])
+priv const SQUARES: mf.render.Shares = .Groups(8, 8, [4096, 16])
+
+/// Draws a picture that is one of the moments of a frame, and keeps what the next one takes from it. `now` says what is there.
+/// Returns false when there is no memory.
+priv fn draw_moment(mut g: mf.render.Gpu, s: Vec<mf.render.Surface>, frame: Vec<u32>, has: u64, move now: Before) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let w = now.size.0
+    let h = now.size.1
+    let squares = ((w + 7) / 8, (h + 7) / 8, 1i64)
+    let room = w * h * 3 / 2 + 4096
+    // Each second moment looks for the one before it. What is left of other frames goes.
+    let old: Option<Before> = .None
+    let i: u64 = 0
+    while i < g.spaces.before.len() {
+        let own = g.spaces.before[i].run == now.run
+        if !own && g.spaces.before[i].run >> 32 == now.run >> 32 {
+            i += 1
+            continue
+        }
+        let .Ok(b) = try g.spaces.before.remove(i) else { break }
+        if own && now.part % 2 == 1 && b.part + 1 == now.part && b.size == now.size && b.things == now.things { old = .Some(b) } else { for x in b.kept { g.retire(x) } }
+    }
+    let .Some(pixels) = g.scratch(w, h) else { return false }
+    let .Some(tasks) = g.scratch(room * 2, 1) else { return false }
+    let .Some(colors) = g.scratch(room * 2, 1) else { return false }
+    let .Some(counts) = g.scratch(12, 1) else { return false }
+    let .Some(rest) = g.scratch(squares.0 * squares.1, 1) else { return false }
+    g.run_space(mf.render.SPACE_ZERO, 0, [], [counts], [], (12, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_SEE, has & (mf.render.HAS_MAPS | mf.render.HAS_CLEAR), frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[7], s[8], pixels, tasks, counts, rest], [[room.to_u32(), 0, 0, 0]], squares, SQUARES)
+    g.run_space(mf.render.SPACE_COUNT, 0, [], [counts], [[room.to_u32(), 0, 0, 0]], (1, 1, 1), .Threads)
+    let shade: Vec<mf.render.Surface> = [s[0], s[1], s[2], s[3], s[6], s[7], s[8], s[9], tasks, counts, colors]
+    if old is .Some(b) {
+        let .Some(fresh) = g.scratch(room, 1) else { return false }
+        let .Some(rows) = g.room(b.rows.len()) else { return false }
+        let _ = mf.native.Mem.copy_words(rows.contents(), b.rows, b.rows.len() * 4)
+        g.run_space(mf.render.SPACE_AGAIN, 0, frame, [s[0], s[1], s[2], s[3], tasks, colors, counts, fresh, rows, b.kept[0], b.kept[1], b.kept[2], b.kept[3]], [b.view.clone()], (1, 1, 1), .Told(64, 1, [0, 0], counts, 9))
+        g.run_space(mf.render.SPACE_COUNT, 0, [], [counts], [[room.to_u32(), 1, 0, 0]], (1, 1, 1), .Threads)
+        shade.push(fresh)
+        g.run_space(mf.render.SPACE_SHADE, has | mf.render.HAS_BEFORE, frame, shade, [], (1, 1, 1), .Told(64, 1, [0, 0], counts, 3))
+        g.retire(fresh)
+        g.retire(rows)
+        for x in b.kept { g.retire(x) }
+    } else { g.run_space(mf.render.SPACE_SHADE, has, frame, shade, [], (1, 1, 1), .Told(64, 1, [0, 0], counts, 3)) }
+    g.run_space(mf.render.SPACE_JOIN, 0, frame, [pixels, colors, s[10]], [], (w, h, 1), .Threads)
+    let left = s.clone()
+    left[11] = rest
+    g.run_space(mf.render.SPACE_DRAW, has | mf.render.HAS_REST, frame, left, [], (1, 1, 1), .Told(8, 8, [4096, 16], counts, 6))
+    g.retire(counts)
+    g.retire(rest)
+    if now.run != 0 && now.part % 2 == 0 {
+        now.kept = [s[3], pixels, tasks, colors]
+        g.spaces.before.push(now)
+    } else { for b in [pixels, tasks, colors] { g.retire(b) } }
+    true
+}
+
+/// Three rows that tell where the picture has a place that `map` puts in the space: across, down, and how far away, the first
+/// two times the last.
+priv fn View.rows(v: View, map: Map3, mut out: Vec<u32>) {
+    let ahead = v.back.mul(-1.0)
+    let from = map.at.sub(v.eye)
+    for r in [v.right.mul(v.k.to_f32()).add(ahead.mul(v.cx.to_f32())), v.up.mul(0.0 - v.k.to_f32()).add(ahead.mul(v.cy.to_f32())), ahead] { put4(mut out, v3(r.dot(map.x), r.dot(map.y), r.dot(map.z)), r.dot(from)) }
+}
 
 /// Draws the slices of a lens from the nearest on, each onto those before. `slices` has the first and the last that can have
 /// something. Returns false when there is no memory.
@@ -929,10 +1038,13 @@ priv fn Look.write(l: Look, solids: Vec<Solid>, mut out: Vec<u32>) {
 /// Squares of large triangles that wait for a run of their own, as the kernels know them.
 priv const JOBS: i64 = 1 << 17
 
-/// Draws the shadow maps of one light, and what is made from them. Returns false when there is no memory.
-priv fn draw_maps(mut g: mf.render.Gpu, m: MapWork, maps: mf.render.Surface, frame: Vec<u32>, from: [mf.render.Surface; 3], ball: Ball, triangles: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
-    let n = m.count.to_i64()
-    let how: Vec<u32> = [m.first_eye.to_u32(), m.side.to_u32(), word(ball.r), if m.lamp { 1 } else { 0 }]
+/// Draws the shadow maps of one light, every `step`th from the one at `begin` on, and what is made from them.
+/// Returns false when there is no memory.
+priv fn draw_maps(mut g: mf.render.Gpu, m: MapWork, begin: u64, step: u64, maps: mf.render.Surface, frame: Vec<u32>, from: [mf.render.Surface; 3], ball: Ball, triangles: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let n = (m.count / step).to_i64()
+    let how: Vec<u32> = [(m.first_eye + begin).to_u32(), m.side.to_u32(), word(ball.r), if m.lamp { 1 } else { 0 }, step.to_u32()]
+    let first_map = (m.first + begin * m.words).to_u32()
+    let apart = (step * m.words).to_u32()
     let .Some(near) = g.scratch(m.side * m.side * n, 1) else { return false }
     let .Some(count) = g.scratch(1, 1) else { return false }
     let .Some(jobs) = g.scratch(JOBS * 2, 1) else { return false }
@@ -940,11 +1052,11 @@ priv fn draw_maps(mut g: mf.render.Gpu, m: MapWork, maps: mf.render.Surface, fra
     g.run_space(mf.render.SPACE_ZERO, 0, [], [count], [], (1, 1, 1), .Threads)
     g.run_space(mf.render.SPACE_SHADOW, 0, frame, [from[0], from[1], from[2], near, count, jobs], [how.clone()], (triangles.to_i64(), n, 1), .Threads)
     g.run_space(mf.render.SPACE_SHADOW_LARGE, 0, frame, [from[0], from[1], from[2], near, count, jobs], [how.clone()], (JOBS, 1, 1), .Threads)
-    let to: Vec<u32> = [m.first.to_u32(), m.words.to_u32(), m.side.to_u32(), 0]
+    let to: Vec<u32> = [first_map, apart, m.side.to_u32(), 0]
     let first: i64 = if m.side > 128 { 1 } else { 0 }
     if m.soft { g.run_space(mf.render.SPACE_MOMENTS, 0, [], [near, maps], [how, to], (m.side >> first, m.side >> first, n), .Threads) } else { g.run_space(mf.render.SPACE_SHARP, 0, [], [near, maps], [how, to], (m.side, m.side, 1), .Threads) }
     for s in [near, count, jobs] { g.retire(s) }
     if !m.soft { return true }
-    for l in first + 1..6 { g.run_space(mf.render.SPACE_SHRINK, 0, [], [maps], [[m.first.to_u32(), m.words.to_u32(), m.side.to_u32(), l.to_u32()]], (m.side >> l, m.side >> l, n), .Threads) }
+    for l in first + 1..6 { g.run_space(mf.render.SPACE_SHRINK, 0, [], [maps], [[first_map, apart, m.side.to_u32(), l.to_u32()]], (m.side >> l, m.side >> l, n), .Threads) }
     true
 }

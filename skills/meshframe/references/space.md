@@ -479,6 +479,7 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 - An SVG keeps fills, strokes, and gradients. Clip paths and masks in it are not applied.
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
-  roughly 20 to 60 ms, times the samples of `motionBlur`.
+  roughly 20 to 60 ms, times the samples of `motionBlur`. On an M3 Max, it takes about 15 to 30 ms with 8 of them, as these share
+  their work, but not with an `aperture` or glass with `ior`.
 - Where they cover much of the frame, patterns take up to about three times as long, a picture as the light twice, and glass with `ior` about six
   times, more when it is rough, and over twenty times with `dispersion`. Fog, films, wax, and velvet cost little.

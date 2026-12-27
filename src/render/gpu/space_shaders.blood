@@ -15,6 +15,8 @@ constant bool HAS_CLEAR [[function_constant(3)]];
 constant bool HAS_LENS [[function_constant(4)]];
 constant bool HAS_GLASS [[function_constant(5)]];     // glass that bends light, for which there is a picture of all else
 constant bool HAS_BEHIND [[function_constant(6)]];    // it is that picture which is drawn
+constant bool HAS_REST [[function_constant(7)]];      // only squares in a list are drawn
+constant bool HAS_BEFORE [[function_constant(8)]];    // most colors come from the moment before, and a list has the others
 constant bool HAS_PIXELS = !HAS_LENS && !HAS_BEHIND;
 
 struct Lamp { float4 at, toward, color, more; };      // kind, softness; then angle and edge
@@ -34,7 +36,7 @@ struct Frame {
     ShadowSet sets[10];                               // of the lamps, the sun of the sky, and then of the light around
     uint4 count;                                      // boxes, lamps, batches, triangles
     uint4 size;                                       // width, height, pixels around, levels of cells
-    uint4 whole;                                      // width and height with those around, where the floor's maps start, and which eyes this moment looks from
+    uint4 whole;                                      // width and height with those around, where the floor's maps start, and which eyes this moment looks from, with its number
     uint4 at, at2;                                    // where tables start: pieces, batches, finishes, looks; maps, pictures, eyes
     uint4 sky_size;                                   // of the picture, and its levels
     uint4 sky_copies[3];
@@ -206,15 +208,15 @@ static float3 eye_look(const device Eye &e, bool lamp, float3 p) {
     return float3(q.xy, 1) / q.z;
 }
 // The moments of a frame take turns with the eyes of a light, where it has many: the first, and how far on the next is.
-static uint2 turn_of(constant Frame &f, uint eyes) { uint n = f.whole.w >> 8; return n > 1 && eyes % n == 0 ? uint2(f.whole.w & 255, n) : uint2(0, 1); }
-static float shadow_reach(thread const World &w, uint set, float3 at, float3 n, bool all = false) {
+static uint2 turn_of(constant Frame &f, uint eyes) { uint n = f.whole.w >> 8 & 255; return n > 1 && eyes % n == 0 ? uint2(f.whole.w & 255, n) : uint2(0, 1); }
+static float shadow_reach(thread const World &w, uint set, float3 at, float3 n) {
     constant ShadowSet &s = w.f.sets[set];
     if (s.eyes.y == 0) return 1;
     bool lamp = s.how.z > 0;
     int side = s.eyes.z;
     float3 p = at + n * s.how.x;
     float sum = 0;
-    uint2 turn = all ? uint2(0, 1) : turn_of(w.f, s.eyes.y);
+    uint2 turn = turn_of(w.f, s.eyes.y);
     for (uint i = turn.x; i < s.eyes.y; i += turn.y) {
         float3 q = eye_look(eye_at(w, s.eyes.x + i), lamp, p);
         float z = lamp ? q.z * 1.002 : q.z;
@@ -223,11 +225,11 @@ static float shadow_reach(thread const World &w, uint set, float3 at, float3 n, 
     }
     return sum * turn.y / s.eyes.y;
 }
-static float shadow_open(thread const World &w, float3 at, float3 n, bool every = false) {
+static float shadow_open(thread const World &w, float3 at, float3 n) {
     constant ShadowSet &s = w.f.sets[9];
     float3 p = at + n * s.how.x;
     float all = 0, got = 0;
-    uint2 turn = every ? uint2(0, 1) : turn_of(w.f, s.eyes.y);
+    uint2 turn = turn_of(w.f, s.eyes.y);
     for (uint i = turn.x; i < s.eyes.y; i += turn.y) {
         const device Eye &e = eye_at(w, s.eyes.x + i);
         float k = dot(e.toward.xyz, n) * e.toward.w;
@@ -243,7 +245,8 @@ static float shadow_thick(thread const World &w, uint set, float3 at) {
     bool lamp = s.how.z > 0;
     int side = s.eyes.z;
     float sum = 0, count = 0;
-    for (uint i = 0; i < s.eyes.y; i++) {
+    uint2 turn = turn_of(w.f, s.eyes.y);
+    for (uint i = turn.x; i < s.eyes.y; i += turn.y) {
         float3 q = eye_look(eye_at(w, s.eyes.x + i), lamp, at);
         const device uint *map = w.light + s.eyes.w + i * uint(s.how.w);
         float near;
@@ -853,15 +856,20 @@ kernel void space_set_up(uint id [[thread_position_in_grid]], constant Frame &f 
     atomic_fetch_add_explicit(&starts[at], 1, memory_order_relaxed);
 }
 kernel void space_zero(uint id [[thread_position_in_grid]], device uint *to [[buffer(0)]]) { to[id] = 0; }
-// How many triangles there are up to each cell.
-kernel void space_scan(uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],
-    device uint *starts [[buffer(0)]], constant uint &count [[buffer(1)]]) {
-    if (group > 0) return;
+// How many triangles there are up to each cell. Each line of lanes adds up a part of them, and then goes on from those before.
+kernel void space_scan(uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]], uint part [[simdgroup_index_in_threadgroup]], uint parts [[simdgroups_per_threadgroup]],
+    device uint *starts [[buffer(0)]], constant uint &count [[buffer(1)]], threadgroup uint *sums [[threadgroup(0)]]) {
+    uint each = (count + parts * lanes - 1) / (parts * lanes) * lanes, from = part * each, to = min(from + each, count), sum = 0;
+    for (uint i = from + lane; i < to; i += lanes) sum += starts[i];
+    sum = simd_sum(sum);
+    if (lane == 0) sums[part] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     uint before = 0;
-    for (uint i = 0; i < count; i += lanes) {
-        uint mine = i + lane < count ? starts[i + lane] : 0, sum = before + simd_prefix_inclusive_sum(mine);
-        if (i + lane < count) starts[i + lane] = sum;
-        before = simd_max(sum);
+    for (uint i = 0; i < part; i++) before += sums[i];
+    for (uint i = from; i < to; i += lanes) {
+        uint mine = i + lane < to ? starts[i + lane] : 0, up = before + simd_prefix_inclusive_sum(mine);
+        if (i + lane < to) starts[i + lane] = up;
+        before = simd_max(up);
     }
 }
 // Fills the lists from their ends, after which each number says where its cell's starts.
@@ -904,7 +912,7 @@ kernel void space_behind_half(uint2 g [[thread_position_in_grid]], constant Fram
 // takes a triangle on one of the maps. Those that are large there are cut into squares for a second run, so that no thread
 // has much more to do than others. (The GPU's own way to draw triangles needs hundreds of MB for itself.)
 
-struct ShadowPass { uint first, side; float ball; uint lamp; }; // the first of its eyes
+struct ShadowPass { uint first, side; float ball; uint lamp, step; }; // the first of its eyes, and how far on the next is
 constant uint JOBS = 1 << 17;
 static uint square_of(uint side) { return side > 512 ? 64 : 32; }
 // The corners on the map and how near they are, and the pixels around them. False when there are none.
@@ -912,7 +920,7 @@ static bool on_map(thread const World &w, constant ShadowPass &how, uint id, uin
     const device Batch &b = batch_at(w, batch_of(w, id));
     if (!b.casts) return false;
     const device Piece &p = piece_at(w, b.piece);
-    const device Eye &e = eye_at(w, how.first + eye);
+    const device Eye &e = eye_at(w, how.first + eye * how.step);
     uint3 k = corners_of(w, p, b.from + id - b.first);
     for (uint i = 0; i < 3; i++) {
         float3 at = place_of(w, p, k[i]);
@@ -1022,7 +1030,7 @@ kernel void space_floor(uint2 g [[thread_position_in_grid]], constant Frame &f [
     if (f.sky_down.w > 0) {
         float k = power(sky_falling(f, n));
         all += k;
-        got += k * shadow_open(w, at - n * (f.sets[9].how.x * 0.8), n, true);
+        got += k * shadow_open(w, at - n * (f.sets[9].how.x * 0.8), n);
     }
     for (uint i = 0; i < f.count.y + (f.sky_down.w > 0 ? 1 : 0); i++) {
         float3 to = f.sun_to.xyz, c = f.sun.xyz;
@@ -1037,7 +1045,7 @@ kernel void space_floor(uint2 g [[thread_position_in_grid]], constant Frame &f [
         }
         if (!(k > 0)) continue;
         all += k;
-        got += k * shadow_reach(w, i, at - n * (f.sets[i].how.x * 0.8), n, true);
+        got += k * shadow_reach(w, i, at - n * (f.sets[i].how.x * 0.8), n);
     }
     ((device float *)(light + f.whole.z))[(part.y ? NEAR_SIDE * NEAR_SIDE : 0) + g.y * side + g.x] = 1 - got / all;
 }
@@ -1055,17 +1063,19 @@ kernel void space_copy(uint id [[thread_position_in_grid]], const device uint *f
 
 constant float SAMPLE_X[8] = {0.0625, -0.0625, 0.3125, -0.1875, -0.3125, -0.4375, 0.1875, 0.4375};
 constant float SAMPLE_Y[8] = {-0.1875, 0.1875, 0.0625, -0.3125, 0.3125, -0.0625, 0.4375, -0.4375};
-constant uint LISTED = 3072;                          // triangles that a square of 8 x 8 pixels lists
+constant uint LISTED = 1024;                          // triangles that a square of 8 x 8 pixels lists
 
 static float3 way_at(constant Frame &f, float2 p) { return float3((p.x - f.up.w) * f.view.z, (f.back.w - p.y) * f.view.z, 1); }
 static float3 rows_at(const device Tri &t, float3 d) { return float3(dot(float3(t.a), d), dot(float3(t.b), d), dot(float3(t.c), d)); }
 
-static Spot spot(thread const World &w, const device Tri &t, uint triangle, uint mask, float2 at) {
-    if (mask != 255) {
-        float2 sum = 0;
-        for (uint i = 0; i < 8; i++) if (mask >> i & 1) sum += float2(SAMPLE_X[i], SAMPLE_Y[i]);
-        at += sum / popcount(mask);
-    }
+// The middle of some of the samples of a pixel whose middle is at `at`.
+static float2 middle_of(uint mask, float2 at) {
+    if (mask == 255) return at;
+    float2 sum = 0;
+    for (uint i = 0; i < 8; i++) if (mask >> i & 1) sum += float2(SAMPLE_X[i], SAMPLE_Y[i]);
+    return at + sum / popcount(mask);
+}
+static Spot spot(thread const World &w, const device Tri &t, uint triangle, float2 at) {
     const device Batch &b = batch_at(w, t.batch & BATCH_BITS);
     const device Piece &p = piece_at(w, b.piece);
     const device Finish &f = finish_at(w, b.finish);
@@ -1105,9 +1115,9 @@ static Spot spot(thread const World &w, const device Tri &t, uint triangle, uint
     }
     return s;
 }
-static bool solid(thread const World &w, const device Tri &t, uint id, uint mask, float2 at) {
+static bool solid(thread const World &w, const device Tri &t, uint id, float2 at) {
     const device Finish &f = finish_at(w, batch_at(w, t.batch & BATCH_BITS).finish);
-    Spot s = spot(w, t, id, mask, at);
+    Spot s = spot(w, t, id, at);
     float a = f.color.w * s.color.w;
     if (HAS_MAPS && f.maps[0]) a *= read(w, f.maps[0], s).w;
     return a >= f.cutoff;
@@ -1257,10 +1267,11 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
     const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uint *light [[buffer(7)]], const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]],
     const device float4 *sky [[buffer(10)]], device uchar4 *out [[buffer(11), function_constant(HAS_PIXELS)]], device Sliced *slices [[buffer(11), function_constant(HAS_LENS)]],
     const device float *front [[buffer(12), function_constant(HAS_LENS)]], const device uint2 *masks [[buffer(13), function_constant(HAS_LENS)]], const device Side *sides [[buffer(14), function_constant(HAS_GLASS)]],
-    const device uint *beyond [[buffer(15), function_constant(HAS_GLASS)]], device uint *drawn [[buffer(15), function_constant(HAS_BEHIND)]], constant uint4 &part [[buffer(16), function_constant(HAS_LENS)]],
+    const device uint *beyond [[buffer(15), function_constant(HAS_GLASS)]], device uint *drawn [[buffer(15), function_constant(HAS_BEHIND)]], const device uint *rest [[buffer(12), function_constant(HAS_REST)]], constant uint4 &part [[buffer(16), function_constant(HAS_LENS)]],
     primitive_acceleration_structure things [[buffer(17), function_constant(HAS_GLASS)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
     World w = {f, tables, kept, made, light, own, screens, sky, 0, 0, {}};
     if (HAS_GLASS) { w.sides = sides; w.behind = beyond; w.things = things; }
+    if (HAS_REST) group = uint2(rest[group.x] & 0xffff, rest[group.x] >> 16);
     uint2 corner = group * 8;
     uint slice = HAS_LENS ? part.x : 0;
     if (HAS_LENS && !((masks[group.y * ((f.whole.x + 7) / 8) + group.x].x | masks[group.y * ((f.whole.x + 7) / 8) + group.x].y) >> slice & 1)) return;
@@ -1293,7 +1304,7 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
             if (!any(h0) && !any(h1)) continue;
             if (HAS_MAPS && (t.batch & HOLED)) {
                 uint mask = mask_of(h0) | mask_of(h1) << 4;
-                if (!solid(w, t, id, mask, at)) continue;
+                if (!solid(w, t, id, middle_of(mask, at))) continue;
             }
             z0 = select(z0, n0, h0); z1 = select(z1, n1, h1);
             show0 = select(show0, uint4(id), h0); show1 = select(show1, uint4(id), h1);
@@ -1353,7 +1364,7 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
                 pane = true;
             }
             const device Tri &t = tris[id];
-            Spot s = spot(w, t, id, mask, at);
+            Spot s = spot(w, t, id, middle_of(mask, at));
             if (HAS_LENS) {
                 float there = pane ? panes[done - 1].near : 1 / max(-dot(s.at - f.eye.xyz, f.back.xyz), 1e-9f);
                 if (!shows(f, front, t, int2(g), there)) continue;
@@ -1410,6 +1421,199 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
     out[g.y * f.size.x + g.x] = uchar4(clamp(hazy(f, sum, d) * 255 + 0.5, 0.0f, 255.0f));
 }
 
+// ---- A picture that is one of the moments of a frame. Their mean is what shows, so each takes four samples to a pixel, at
+// other places than the moments before. `space_see` finds what all pixels show and lists it, `space_shade` shades the list, and
+// `space_join` puts the pictures together. So the threads that shade all have the same to do, and need no memory that they share,
+// which would let the GPU work on just a few squares at a time. The few squares with very much in them are left to `space_draw`.
+
+constant uint LAYERS = 6;                             // clear things that a pixel can have here
+struct Counts { atomic_uint tasks, rest, fresh; uint shade[3], draw[3], again[3]; }; // then the groups that these take
+// Eight moments have 32 places, of which no two are in the same row or column of eight in their quarter of the pixel.
+static float2 sample_at(uint moment, uint i) {
+    const float2 four[4] = {float2(-0.125, -0.375), float2(0.375, -0.125), float2(0.125, 0.375), float2(-0.375, 0.125)};
+    const uchar2 turn[8] = {uchar2(0, 3), uchar2(4, 5), uchar2(2, 6), uchar2(6, 0), uchar2(1, 1), uchar2(5, 7), uchar2(3, 4), uchar2(7, 2)};
+    return four[i] + (float2(turn[moment % 8]) - 3.5) / 32;
+}
+static float2 middle_of(uint mask, float2 at, uint moment) {
+    if (mask == 15) return at;
+    float2 sum = 0;
+    for (uint i = 0; i < 4; i++) if (mask >> i & 1) sum += sample_at(moment, i);
+    return at + sum / popcount(mask);
+}
+static uint moment_of(constant Frame &f) { return f.whole.w >> 16; }
+
+// A task is a triangle with the four samples that show it, and a pixel.
+kernel void space_see(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]],
+    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
+    const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uchar4 *own [[buffer(7)]], const device uchar4 *screens [[buffer(8)]],
+    device uint *pixels [[buffer(9)]], device uint2 *tasks [[buffer(10)]], device Counts &counts [[buffer(11)]], device uint *rest [[buffer(12)]], constant uint4 &room [[buffer(13)]],
+    threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
+    World w = {f, tables, kept, made, 0, own, screens, 0, 0, 0, {}};
+    uint2 corner = group * 8, g = corner + lid;
+    uint count = list_near(f, tris, starts, list, near, listed, corner, li);
+    bool inside = all(g < f.size.xy);
+    device uint &pixel = pixels[g.y * f.size.x + g.x];
+    if (count == 0) { if (inside) pixel = 0; return; }
+    float2 at = float2(g) + 0.5;
+    float3 d = way_at(f, at);
+    uint moment = moment_of(f);
+    float4 sx, sy;
+    for (uint i = 0; i < 4; i++) { float2 q = sample_at(moment, i) * f.view.z; sx[i] = q.x; sy[i] = -q.y; }
+    float4 z = 0;
+    uint4 show = NONE;
+    Pane panes[LAYERS];
+    uint some = 0, id;
+    bool more = false;
+    if (inside) {
+        Walk k = walk(starts, list, near, g >> 4, count);
+        while (next(k, f, id)) {
+            const device Tri &t = tris[id];
+            if (any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
+            float turned = t.batch & BACK ? -1 : 1, n = dot(float3(t.near), d);
+            float3 e = rows_at(t, d);
+            float4 e0 = e.x + t.a[0] * sx + t.a[1] * sy, e1 = e.y + t.b[0] * sx + t.b[1] * sy, e2 = e.z + t.c[0] * sx + t.c[1] * sy, n0 = n + t.near[0] * sx + t.near[1] * sy;
+            bool4 h = min(e0 * turned, min(e1 * turned, e2 * turned)) >= 0 && n0 < f.eye.w;
+            if (HAS_CLEAR && (t.batch & SEEN_CLEAR)) {
+                // The furthest first. What hides them is known only later.
+                if (!any(h)) continue;
+                if (some == LAYERS) { more = true; continue; }
+                n = max(n, 0.0f);
+                uint i = some++;
+                while (i > 0 && further(n, id, panes[i - 1].near, panes[i - 1].id)) { panes[i] = panes[i - 1]; i--; }
+                panes[i] = {n, id, mask_of(h)};
+                continue;
+            }
+            // Where two are as near, the first shows, whatever the order here.
+            h = h && (n0 > z || (n0 == z && uint4(id) < show));
+            if (!any(h)) continue;
+            if (HAS_MAPS && (t.batch & HOLED) && !solid(w, t, id, middle_of(mask_of(h), at, moment))) continue;
+            z = select(z, n0, h);
+            show = select(show, uint4(id), h);
+        }
+    }
+    uint found[4 + LAYERS], parts = 0, left = mask_of(show != NONE);
+    while (left) {
+        uint i = ctz(left), mask = 0, last = show[i];
+        id = last;
+        bool on = true;
+        for (uint j = i; j < 4; j++) {
+            if (!(left >> j & 1)) continue;
+            if (show[j] != last) { last = show[j]; on = last == id || goes_on(tris[id], tris[last], d); }
+            if (on) mask |= 1u << j;
+        }
+        left &= ~mask;
+        found[parts++] = id << 4 | mask;
+    }
+    if (HAS_CLEAR) for (uint i = 0; i < some; i++) {
+        const device Tri &t = tris[panes[i].id];
+        uint mask = panes[i].mask & mask_of(dot(float3(t.near), d) + t.near[0] * sx + t.near[1] * sy > z);
+        if (mask) found[parts++] = panes[i].id << 4 | mask;
+    }
+    uint all = simd_sum(parts), first = 0;
+    if (all > 0) {
+        if (simd_is_first()) first = atomic_fetch_add_explicit(&counts.tasks, all, memory_order_relaxed);
+        first = simd_broadcast_first(first) + simd_prefix_exclusive_sum(parts);
+    }
+    if (li == 0) atomic_store_explicit(&listed, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (more || first + parts > room.x) atomic_store_explicit(&listed, 1, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool much = atomic_load_explicit(&listed, memory_order_relaxed);
+    if (much && li == 0) rest[atomic_fetch_add_explicit(&counts.rest, 1, memory_order_relaxed)] = group.x | group.y << 16;
+    for (uint i = 0; i < parts && first + i < room.x; i++) tasks[first + i] = uint2(much ? NONE : found[i], g.x | g.y << 16);
+    if (inside) pixel = much ? NONE : first << 4 | parts;
+}
+kernel void space_count(uint id [[thread_position_in_grid]], device Counts &counts [[buffer(0)]], constant uint4 &room [[buffer(1)]]) {
+    uint tasks = min(atomic_load_explicit(&counts.tasks, memory_order_relaxed), room.x), fresh = room.y ? atomic_load_explicit(&counts.fresh, memory_order_relaxed) : tasks;
+    atomic_store_explicit(&counts.tasks, tasks, memory_order_relaxed);
+    counts.again[0] = (tasks + 63) / 64; counts.shade[0] = (fresh + 63) / 64; counts.draw[0] = atomic_load_explicit(&counts.rest, memory_order_relaxed);
+    for (uint i = 1; i < 3; i++) counts.again[i] = counts.shade[i] = counts.draw[i] = 1;
+}
+// What a surface looks like hardly changes from one moment to the next, so each second moment takes it from where the same place
+// was in the picture before. Only what did not show there is shaded, and the
+// floor and drawings, on which things move by themselves.
+struct Before { float4 view; uint4 size; };           // middle of the picture, one over pixels to a unit; width and height
+kernel void space_again(uint id [[thread_position_in_grid]],
+    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
+    const device uint2 *tasks [[buffer(5)]], device ushort4 *colors [[buffer(6)]], device Counts &counts [[buffer(7)]], device uint *fresh [[buffer(8)]],
+    const device float4 *rows [[buffer(9)]], const device Tri *old_tris [[buffer(10)]], const device uint *old_pixels [[buffer(11)]], const device uint2 *old_tasks [[buffer(12)]], const device ushort4 *old_colors [[buffer(13)]], constant Before &before [[buffer(14)]]) {
+    bool there = id < atomic_load_explicit(&counts.tasks, memory_order_relaxed), found = false;
+    uint2 q = there ? tasks[id] : uint2(NONE);
+    there = q.x != NONE;
+    if (there) {
+        World w = {f, tables, kept, made, 0, 0, 0, 0, 0, 0, {}};
+        const device Tri &t = tris[q.x >> 4];
+        const device Batch &b = batch_at(w, t.batch & BATCH_BITS);
+        if (!(finish_at(w, b.finish).flags & (FLOOR | DRAWN))) {
+            const device Piece &p = piece_at(w, b.piece);
+            uint3 k = corners_of(w, p, b.from + (q.x >> 4) - b.first);
+            float3 share = rows_at(t, way_at(f, middle_of(q.x & 15, float2(q.y & 0xffff, q.y >> 16) + 0.5, moment_of(f))));
+            share /= share.x + share.y + share.z;
+            const device packed_float3 *places = (const device packed_float3 *)numbers(w, p.places);
+            float4 at = float4(float3(places[k.x]) * share.x + float3(places[k.y]) * share.y + float3(places[k.z]) * share.z, 1);
+            float3 to = float3(dot(rows[b.piece * 3], at), dot(rows[b.piece * 3 + 1], at), dot(rows[b.piece * 3 + 2], at));
+            float2 g = to.xy / to.z;
+            if (to.z > 0 && all(g >= 0) && all(g < float2(before.size.xy))) {
+                uint pixel = old_pixels[uint(g.y) * before.size.x + uint(g.x)];
+                float3 d = float3((g.x - before.view.x) * before.view.z, (before.view.y - g.y) * before.view.z, 1), n = normalize(float3(t.near));
+                float best = 0.003;
+                if (pixel != NONE) for (uint i = pixel >> 4, end = i + (pixel & 15); i < end; i++) {
+                    const device Tri &o = old_tris[old_tasks[i].x >> 4];
+                    float off = abs(dot(float3(o.near), d) * to.z - 1);
+                    if (((o.batch ^ t.batch) & (BATCH_BITS | BACK)) || off >= best || dot(normalize(float3(o.near)), n) < 0.96) continue;
+                    ushort4 c = old_colors[i];
+                    c.w = (c.w & ~15) | (q.x & 15);
+                    colors[id] = c;
+                    best = off;
+                    found = true;
+                }
+            }
+        }
+    }
+    uint mine = there && !found, all = simd_sum(mine), first = 0;
+    if (all == 0) return;
+    if (simd_is_first()) first = atomic_fetch_add_explicit(&counts.fresh, all, memory_order_relaxed);
+    first = simd_broadcast_first(first) + simd_prefix_exclusive_sum(mine);
+    if (mine) fresh[first] = id;
+}
+kernel void space_shade(uint id [[thread_position_in_grid]],
+    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
+    const device uint *light [[buffer(5)]], const device uchar4 *own [[buffer(6)]], const device uchar4 *screens [[buffer(7)]], const device float4 *sky [[buffer(8)]], const device uint2 *tasks [[buffer(9)]], const device uint *counts [[buffer(10)]],
+    device ushort4 *colors [[buffer(11)]], const device uint *fresh [[buffer(12), function_constant(HAS_BEFORE)]]) {
+    if (id >= counts[HAS_BEFORE ? 2 : 0]) return;
+    if (HAS_BEFORE) id = fresh[id];
+    uint2 q = tasks[id];
+    if (q.x == NONE) return;
+    World w = {f, tables, kept, made, light, own, screens, sky, 0, 0, {}};
+    const device Tri &t = tris[q.x >> 4];
+    Spot s = spot(w, t, q.x >> 4, middle_of(q.x & 15, float2(q.y & 0xffff, q.y >> 16) + 0.5, moment_of(f)));
+    Shaded c = shade(w, finish_at(w, batch_at(w, t.batch & BATCH_BITS).finish), s, f.view.z * length(s.at - f.eye.xyz));
+    // Which samples show it stays in the lowest bits of how much it covers.
+    ushort4 bits = as_type<ushort4>(half4(float4(saturate(c.color), HAS_CLEAR && (t.batch & SEEN_CLEAR) ? saturate(c.alpha) : 1)));
+    bits.w = (bits.w & ~15) | (q.x & 15);
+    colors[id] = bits;
+}
+kernel void space_join(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *pixels [[buffer(1)]], const device ushort4 *colors [[buffer(2)]], device uchar4 *out [[buffer(3)]]) {
+    uint pixel = pixels[g.y * f.size.x + g.x];
+    if (pixel == NONE) return;
+    float4 c[4] = {0, 0, 0, 0}, sum = 0;
+    for (uint i = pixel >> 4, end = i + (pixel & 15); i < end; i++) {
+        ushort4 bits = colors[i];
+        uint mask = bits.w & 15;
+        bits.w &= ~15;
+        float4 o = float4(as_type<half4>(bits));
+        for (uint j = 0; j < 4; j++) if (mask >> j & 1) c[j] = float4(o.xyz, 1) * o.w + c[j] * (1 - o.w);
+    }
+    float3 was = -1, same = 0;
+    for (uint j = 0; j < 4; j++) {
+        if (c[j].w <= 0) continue;
+        float3 l = c[j].xyz / c[j].w;
+        if (any(l != was)) { was = l; same = to_frame(l); }
+        sum += float4(same, 1) * c[j].w;
+    }
+    out[g.y * f.size.x + g.x] = uchar4(clamp(hazy(f, sum / 4, way_at(f, float2(g) + 0.5)) * 255 + 0.5, 0.0f, 255.0f));
+}
+
 // ---- The picture through a lens, whose slices `space/lens.blood` explains. `space_front` finds how near things are and which
 // squares of 8 x 8 pixels have something of which slice. Then each slice is drawn, spread and laid on those before it, from the
 // nearest on, so that no more than one is in memory. What spreads far is spread in a smaller copy.
@@ -1446,7 +1650,7 @@ kernel void space_front(uint2 group [[threadgroup_position_in_grid]], uint2 lid 
         h0 = h0 && (n0 > z0 || (n0 == z0 && uint4(id) < show0));
         h1 = h1 && (n1 > z1 || (n1 == z1 && uint4(id) < show1));
         if (!any(h0) && !any(h1)) continue;
-        if (HAS_MAPS && (t.batch & HOLED) && !solid(w, t, id, mask_of(h0) | mask_of(h1) << 4, at)) continue;
+        if (HAS_MAPS && (t.batch & HOLED) && !solid(w, t, id, middle_of(mask_of(h0) | mask_of(h1) << 4, at))) continue;
         z0 = select(z0, n0, h0); z1 = select(z1, n1, h1);
         show0 = select(show0, uint4(id), h0); show1 = select(show1, uint4(id), h1);
     }

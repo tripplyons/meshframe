@@ -225,8 +225,20 @@ Light is only followed as far as it shows:
   and from the third surface on, the sky that is hidden is stood in for by the color of the surface.
 - The first glass splits a path into what goes through, always, and what it mirrors, now and then.
 
-Without `traced`, the moments of a frame take turns with the places that a soft light or the sky looks from, and a smooth
-surface is shaded once for each pixel, however many of its triangles meet there.
+Without `traced`, a smooth surface is shaded once for each pixel, however many of its triangles meet there. The moments of a
+frame, whose mean is all that shows, also share their work:
+
+- They take turns with the places that a soft light or the sky looks from. Each draws only the shadow maps that it reads, and
+  its own map of the floor's shadows.
+- Each takes four samples to a pixel, at other places than the others, so that edges have 32 with eight moments.
+- `space_see` lists what all pixels show, `space_shade` shades that list, and `space_join` puts the picture together.
+- Each second moment takes its colors from where the same places were in the moment before (`space_again`), and shades only
+  what did not show there, the floor, and what has a drawing on it.
+
+Pictures without blur, with a lens or with glass that bends light are drawn whole by `space_draw`, and so are the few squares
+with too much in them for the list. Memory that the threads of a square share limits how many squares the GPU draws at a
+time, far more than arithmetic does: 1024 places for triangles there instead of 3072, and shading in a kernel without any,
+brought more than fewer samples did.
 
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
