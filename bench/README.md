@@ -33,4 +33,7 @@ seconds on an M3 Max it cut the time by 1.2 to 2 times and the CPU time by 2 to 
 
 The software encoder runs on all cores of the CPU. On an M3 Max it handles about 320 to
 400 1080p frames per second, and about 70 in 4K, where an export mostly waits for the GPU
-to draw. A whole export takes about 750 MB of memory at 1080p and 1.3 GB in 4K.
+to draw. A whole export takes about 500 MB of memory at 1080p and 1 GB
+in 4K. Motion blur, 3D and footage add to that: an edit of two H.264 clips takes about 700 to 850 MB at 1080p and 1.1 GB
+in 4K, and 3D with depth of field 900 MB. On an M3 Max, 170 MB of each is what macOS sets aside once a program
+uses the GPU.

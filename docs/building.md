@@ -145,6 +145,8 @@ and on any computer, when it is quicker than the hardware or `encoder=software` 
 - `rows.blood` is what the threads do. Rows of macroblocks follow each other two macroblocks apart, and a frame begins as
   soon as the rows that it needs of the ones before are done, so that several are on the way at once. A row that has to
   wait is put aside, and its thread does something else. The same pictures always give the same bytes.
+- Most of the memory is for frames on the way and pictures ahead, about 200 MB at 1080p. `places_for` says how many frames
+  there is room for: with fewer, the threads wait for each other. Levels have room for 24 rows of each frame.
 - `decide.blood` and `between.blood` choose how to predict each macroblock, `cabac.blood` writes it down, and
   `smooth.blood` is the filter for the seams between blocks.
 - The threads share the memory of their frames, which Blood's own tasks may not do. `native/cores.c` has the threads, and
@@ -194,6 +196,10 @@ filling the shapes there, from one label to 20000 dots, so there is no limit abo
 
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
+
+What an export keeps in memory follows what it uses. Buffers of the GPU serve again as soon as it is done with them; with
+motion blur it gets a frame in parts for that. Decoded frames have a quarter of their 256 MB until one is asked for that was
+dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
 
 ## Limits of scripts
 
