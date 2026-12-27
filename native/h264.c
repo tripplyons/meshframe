@@ -26,6 +26,8 @@ INLINE Half load8(const uint8_t *p) {
     return v;
 }
 
+INLINE void save8(uint8_t *p, Half v) { memcpy(p, &v, 8); }
+INLINE void save4(uint8_t *p, Half v) { memcpy(p, &v, 4); }
 INLINE Shorts wide(Half v) { return __builtin_convertvector(v, Shorts); }
 INLINE Half low(Bytes v) { return __builtin_shufflevector(v, v, 0, 1, 2, 3, 4, 5, 6, 7); }
 INLINE Half high(Bytes v) { return __builtin_shufflevector(v, v, 8, 9, 10, 11, 12, 13, 14, 15); }
@@ -41,7 +43,7 @@ INLINE Sums apart(Half p, Half q) {
 
 // The sum of absolute differences of a part 8 or 16 wide. Stops once it is no less than `limit`, and then returns
 // some number that is no less either.
-int32_t mf_h264_sad(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h, int32_t limit) {
+INLINE int32_t sad(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h, int32_t limit) {
     int32_t sum = 0;
     if (w == 16) {
         do {
@@ -63,6 +65,10 @@ int32_t mf_h264_sad(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb
         h -= 8;
     } while (h && sum < limit);
     return sum;
+}
+
+int32_t mf_h264_sad(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h, int32_t limit) {
+    return sad(a, sa, b, sb, w, h, limit);
 }
 
 typedef struct {
@@ -121,7 +127,7 @@ INLINE int32_t satd(const uint8_t *a, uint64_t sa, const uint8_t *b, const uint8
 }
 
 // Half the sum of the absolute values of a part's difference after 4x4 Hadamard transforms, which tells better than
-// the plain sum how many bits it takes. Stops like `mf_h264_sad`.
+// the plain sum how many bits it takes. Stops like `sad`.
 int32_t mf_h264_satd(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h, int32_t limit) {
     return satd(a, sa, b, 0, sb, w, h, limit, 0);
 }
@@ -129,6 +135,118 @@ int32_t mf_h264_satd(const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t s
 // The same against the mean of two parts, whose rows are both `sb` apart.
 int32_t mf_h264_satd_mean(const uint8_t *a, uint64_t sa, const uint8_t *b, const uint8_t *c, uint64_t sb, uint64_t w, uint64_t h, int32_t limit) {
     return satd(a, sa, b, c, sb, w, h, limit, 1);
+}
+
+// Copies a part 8 or 16 wide.
+void mf_h264_copy(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, uint64_t w, uint64_t h) {
+    if (w == 16) {
+        for (; h; --h, to += st, a += s) memcpy(to, a, 16);
+    } else {
+        for (; h; --h, to += st, a += s) memcpy(to, a, 8);
+    }
+}
+
+// Makes the mean of two parts 4, 8 or 16 wide.
+void mf_h264_mean(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h) {
+    if (w == 16) {
+        for (; h; --h, to += st, a += sa, b += sb) {
+            Bytes v = mean16(load16(a), load16(b));
+            memcpy(to, &v, 16);
+        }
+        return;
+    }
+    if (w == 8) {
+        for (; h; --h, to += st, a += sa, b += sb) save8(to, mean8(load8(a), load8(b)));
+    } else {
+        for (; h; --h, to += st, a += sa, b += sb) save4(to, mean8(load8(a), load8(b)));
+    }
+}
+
+// As in src/h264/predict.blood: the addresses of the pixel at 0, 0 of a frame, and of what lies half a pixel to the
+// right of its pixels, below them, and both.
+typedef struct {
+    const uint8_t *plane[4], *u, *v;
+} Planes;
+
+// The two planes whose mean is what the quarter pixels of a vector point at, the lower two bits across and the upper
+// two down, and how far right and below: many are the plane itself.
+static const struct {
+    uint8_t one, two, right_one, right_two, below_two;
+} BETWEEN[16] = {
+    {0, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {1, 1, 0, 0, 0}, {1, 0, 0, 1, 0}, {0, 2, 0, 0, 0}, {1, 2, 0, 0, 0}, {1, 3, 0, 0, 0}, {1, 2, 0, 1, 0},
+    {2, 2, 0, 0, 0}, {2, 3, 0, 0, 0}, {3, 3, 0, 0, 0}, {3, 2, 0, 1, 0}, {2, 0, 0, 0, 1}, {2, 1, 0, 0, 1}, {3, 1, 0, 0, 1}, {2, 1, 1, 0, 1},
+};
+
+INLINE int find(const Planes *p, int64_t at, uint64_t stride, int32_t x, int32_t y, const uint8_t **one, const uint8_t **two) {
+    int k = (y & 3) * 4 + (x & 3);
+    at += (y >> 2) * (int64_t)stride + (x >> 2);
+    *one = p->plane[BETWEEN[k].one] + at + BETWEEN[k].right_one;
+    *two = p->plane[BETWEEN[k].two] + at + BETWEEN[k].right_two + (BETWEEN[k].below_two ? stride : 0);
+    // Only at whole and half pixels both ways.
+    return k & 5;
+}
+
+// Predicts a part 8 or 16 wide: what `x` and `y` quarters of a pixel from `at` point at.
+void mf_h264_move(uint8_t *to, uint64_t st, const Planes *p, int64_t at, uint64_t stride, int32_t x, int32_t y, uint64_t w, uint64_t h) {
+    const uint8_t *a, *b;
+    if (find(p, at, stride, x, y, &a, &b)) mf_h264_mean(to, st, a, stride, b, stride, w, h);
+    else mf_h264_copy(to, st, a, stride, w, h);
+}
+
+// Also in src/h264/decide.blood, which says what these are.
+typedef struct {
+    Planes from;
+    const uint8_t *source;
+    int64_t at;
+    uint64_t stride, w, h;
+    const uint8_t *bits;
+    int32_t lambda, guess_x, guess_y, low_x, low_y, high_x, high_y;
+} Hunt;
+
+typedef struct {
+    int32_t cost, x, y, step;
+} Found;
+
+INLINE int32_t cost_of(const Hunt *h, int32_t x, int32_t y) {
+    int32_t dx = x - h->guess_x, dy = y - h->guess_y;
+    dx = dx < 0 ? -dx : dx;
+    dy = dy < 0 ? -dy : dy;
+    return h->lambda * (h->bits[dx < 8191 ? dx : 8191] + h->bits[dy < 8191 ? dy : 8191]) >> 4;
+}
+
+INLINE int inside(const Hunt *h, int32_t x, int32_t y, int32_t unit) {
+    return x >= h->low_x * unit && x <= h->high_x * unit && y >= h->low_y * unit && y <= h->high_y * unit;
+}
+
+// Tries vectors in whole pixels, each a step from the best so far, by the plain sum of differences. `skip` has a bit
+// for each step to leave out. Returns the best, with the step that led there, or -1.
+Found mf_h264_try_whole(const Hunt *h, const int32_t (*steps)[2], uint64_t count, uint64_t skip, const Found *best) {
+    Found f = {best->cost, best->x, best->y, -1};
+    for (uint64_t k = 0; k < count; ++k) {
+        int32_t x = best->x + steps[k][0], y = best->y + steps[k][1];
+        if (skip >> k & 1 || !inside(h, x, y, 1)) continue;
+        int32_t c = cost_of(h, x * 4, y * 4);
+        if (c >= f.cost) continue;
+        c += sad(h->source, h->stride, h->from.plane[0] + h->at + y * (int64_t)h->stride + x, h->stride, h->w, h->h, f.cost - c);
+        if (c < f.cost) f = (Found){c, x, y, (int32_t)k};
+    }
+    return f;
+}
+
+// The same in quarter pixels, by what the difference takes to code. Steps are `unit` times as long.
+Found mf_h264_try_quarter(const Hunt *h, const int32_t (*steps)[2], uint64_t count, uint64_t skip, int32_t unit, const Found *best) {
+    Found f = {best->cost, best->x, best->y, -1};
+    for (uint64_t k = 0; k < count; ++k) {
+        int32_t x = best->x + steps[k][0] * unit, y = best->y + steps[k][1] * unit;
+        if (skip >> k & 1 || !inside(h, x, y, 4)) continue;
+        int32_t c = cost_of(h, x, y);
+        if (c >= f.cost) continue;
+        const uint8_t *a, *b;
+        if (find(&h->from, h->at, h->stride, x, y, &a, &b)) c += mf_h264_satd_mean(h->source, h->stride, a, b, h->stride, h->w, h->h, f.cost - c);
+        else c += mf_h264_satd(h->source, h->stride, a, h->stride, h->w, h->h, f.cost - c);
+        if (c < f.cost) f = (Found){c, x, y, (int32_t)k};
+    }
+    return f;
 }
 
 typedef struct {
@@ -169,38 +287,7 @@ uint64_t mf_h264_satd_both(const uint8_t *a, uint64_t sa, const uint8_t *b, uint
     return small | large << 32;
 }
 
-// Copies a part 8 or 16 wide.
-void mf_h264_copy(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, uint64_t w, uint64_t h) {
-    if (w == 16) {
-        for (; h; --h, to += st, a += s) memcpy(to, a, 16);
-    } else {
-        for (; h; --h, to += st, a += s) memcpy(to, a, 8);
-    }
-}
-
-// Makes the mean of two parts 4, 8 or 16 wide.
-void mf_h264_mean(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t sa, const uint8_t *b, uint64_t sb, uint64_t w, uint64_t h) {
-    if (w == 16) {
-        for (; h; --h, to += st, a += sa, b += sb) {
-            Bytes v = mean16(load16(a), load16(b));
-            memcpy(to, &v, 16);
-        }
-        return;
-    }
-    for (; h; --h, to += st, a += sa, b += sb) {
-        Half v = mean8(load8(a), load8(b));
-        if (w == 8) memcpy(to, &v, 8);
-        else memcpy(to, &v, 4);
-    }
-}
-
-// Predicts a part of a plane of chroma, 4 or 8 wide, `dx` and `dy` eighths of a pixel right of and below `a`.
-void mf_h264_move_color(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, uint64_t dx, uint64_t dy, uint64_t w, uint64_t h) {
-    if (!(dx | dy)) {
-        if (w == 8) for (; h; --h, to += st, a += s) memcpy(to, a, 8);
-        else for (; h; --h, to += st, a += s) memcpy(to, a, 4);
-        return;
-    }
+INLINE void move_color(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, uint64_t dx, uint64_t dy, uint64_t h, int four) {
     Sums ka = (Sums){0} + (uint16_t)((8 - dx) * (8 - dy)), kb = (Sums){0} + (uint16_t)(dx * (8 - dy));
     Sums kc = (Sums){0} + (uint16_t)((8 - dx) * dy), kd = (Sums){0} + (uint16_t)(dx * dy);
     Sums i = (Sums)wide(load8(a)), j = (Sums)wide(load8(a + 1));
@@ -208,11 +295,19 @@ void mf_h264_move_color(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, 
         a += s;
         Sums k = (Sums)wide(load8(a)), l = (Sums)wide(load8(a + 1));
         Half v = __builtin_convertvector((ka * i + kb * j + kc * k + kd * l + 32) >> 6, Half);
-        if (w == 8) memcpy(to, &v, 8);
-        else memcpy(to, &v, 4);
+        if (four) save4(to, v);
+        else save8(to, v);
         i = k;
         j = l;
     }
+}
+
+// Predicts a part of a plane of chroma, 4 or 8 wide, `dx` and `dy` eighths of a pixel right of and below `a`.
+void mf_h264_move_color(uint8_t *to, uint64_t st, const uint8_t *a, uint64_t s, uint64_t dx, uint64_t dy, uint64_t w, uint64_t h) {
+    if (w == 8) {
+        if (dx | dy) move_color(to, st, a, s, dx, dy, h, 0);
+        else for (; h; --h, to += st, a += s) save8(to, load8(a));
+    } else move_color(to, st, a, s, dx, dy, h, 1);
 }
 
 // Rounds a sum of six pixels weighed 1, -5, 20, 20, -5 and 1, which is 32 times too large.
@@ -234,8 +329,8 @@ INLINE Half round10(Shorts a, Shorts b, Shorts c) {
 }
 
 INLINE void save(uint8_t *to, Half a, Half b) {
-    memcpy(to, &a, 8);
-    memcpy(to + 8, &b, 8);
+    save8(to, a);
+    save8(to + 8, b);
 }
 
 // Fills in what lies between `w` pixels of a row, a multiple of 16: half a pixel to the right, below, and both.
