@@ -6,6 +6,8 @@ namespace mf.physics
 
 /// Steps in a second, and the parts in which contacts are solved.
 pub const RATE: f64 = 120.0
+/// The most bodies in a world, pieces of others included.
+pub const MAX_BODIES: u64 = 300
 priv const PARTS: u64 = 4
 /// How stiff contacts are, in swings per second, and how well they are damped.
 priv const STIFF: f64 = 60.0
@@ -44,6 +46,20 @@ pub struct BodySpec {
     pub hold: f64 = 0.0
     /// For one that moves by itself, where it is at each step.
     pub path: Vec<Pose> = []
+    pub breaks: Option<Breaks> = .None
+}
+
+/// When a body breaks, and into which others: `count` bodies from `first` on, which are not there until then.
+@derive(Copy, Eq)
+pub struct Breaks {
+    /// At this time, or when something hits it this fast. Infinite for never.
+    pub time: f64
+    pub speed: f64
+    /// How fast pieces fly away from `around`, a place among those that its parts were given with.
+    pub push: f64
+    pub around: P3
+    pub first: u64
+    pub count: u64
 }
 
 @derive(Copy, Eq)
@@ -73,6 +89,10 @@ pub struct Motion {
     poses: Vec<f32>
     /// Steps after which nothing moved any more.
     pub still: u64
+    /// When each body broke, or infinity.
+    pub broke: Vec<f64>
+    /// Which bodies are the pieces of each, as the first and how many.
+    pieces: Vec<(u64, u64)>
 }
 
 priv struct Body {
@@ -98,10 +118,12 @@ priv struct Body {
     moved: bool
     /// Slow and lying on something, so that it is slowed down some more until it rests.
     settles: bool
+    /// Not there: it broke, or is a piece of what did not break yet.
+    away: bool = false
 }
 
 @inline
-priv fn Body.awake(b: Body) -> bool { b.kind is .Free && !b.asleep && !b.held }
+priv fn Body.awake(b: Body) -> bool { b.kind is .Free && !b.asleep && !b.held && !b.away }
 
 /// One place where two bodies touch.
 @derive(Copy)
@@ -151,12 +173,15 @@ priv struct World {
     fine: f64
     hits: Vec<Hit>
     last: Map<u64, u64>
+    broke: Vec<f64>
+    /// The body that each is a piece of, or itself.
+    whole: Vec<u64>
 }
 
 /// Runs a world from its start to its end.
 pub fn simulate(spec: WorldSpec) -> Motion {
     let steps = std.f64.max(1.0, (spec.seconds * RATE).ceil()).to_u64()
-    let w = World { bodies: [], contacts: [], points: [], posed: [], fine: 1.0, hits: [], last: Map.new() }
+    let w = World { bodies: [], contacts: [], points: [], posed: [], fine: 1.0, hits: [], last: Map.new(), broke: Vec.filled(spec.bodies.len(), std.f64.INFINITY), whole: Vec.from_fn(spec.bodies.len(), |i| i) }
     let count = spec.bodies.len()
     let sizes: Vec<f64> = []
     for b in spec.bodies {
@@ -171,9 +196,16 @@ pub fn simulate(spec: WorldSpec) -> Motion {
         })
         w.posed.push([Posed.new(p) for p in b.solid.parts])
     }
+    for i in 0..spec.bodies.len() {
+        let .Some(b) = spec.bodies[i].breaks else { continue }
+        for k in b.first..b.first + b.count {
+            w.bodies[k].away = true
+            w.whole[k] = i
+        }
+    }
     sizes.sort_by { a, b => order_of(a, b) }
     w.fine = if sizes.is_empty() { 1.0 } else { std.f64.max(1e-6, sizes[sizes.len() / 2]) }
-    let out = Motion { steps, hits: [], middles: [b.solid.middle for b in spec.bodies], poses: Vec.filled((steps + 1) * count * 7, 0.0f32), still: 0 }
+    let out = Motion { steps, hits: [], middles: [b.solid.middle for b in spec.bodies], poses: Vec.filled((steps + 1) * count * 7, 0.0f32), still: 0, broke: [], pieces: [if b.breaks is .Some(s) { (s.first, s.count) } else { (0, 0) } for b in spec.bodies] }
     for i in 0..count {
         let b = w.bodies[i]
         w.bodies[i].easy = b.turn.after(b.own).after(b.turn.flipped())
@@ -182,19 +214,20 @@ pub fn simulate(spec: WorldSpec) -> Motion {
             w.bodies[i].w = spec.bodies[i].spin
         }
     }
-    w.note(mut out, 0)
+    w.note(spec, mut out, 0)
     for k in 0..steps {
         if !w.wants_step(spec, k) {
             // All lie still. The rest is like now.
-            w.note(mut out, k + 1)
+            w.note(spec, mut out, k + 1)
             continue
         }
         w.step(spec, k)
-        w.note(mut out, k + 1)
+        w.note(spec, mut out, k + 1)
         out.still = k + 1
     }
     w.hits.sort_by { a, b => order_of(a.time, b.time).then(a.a.cmp(b.a)).then(a.b.cmp(b.b)) }
     out.hits = w.hits
+    out.broke = w.broke
     out
 }
 
@@ -203,6 +236,17 @@ pub fn Motion.pose(m: Motion, body: u64, time: f64) -> (P3, M3) {
     let middle = m.middle(body, time)
     let turn = m.turn(body, time).map()
     (middle.sub(turn.map(m.middles[body])), turn)
+}
+
+/// When a body broke, and which bodies are its pieces.
+@derive(Copy)
+pub struct Broken { pub time: f64, pub first: u64, pub count: u64 }
+
+/// For each body, the time at which it broke, or -1.
+pub fn Motion.broken(m: Motion) -> Vec<Broken> {
+    let out: Vec<Broken> = []
+    for i in 0..m.broke.len() { out.push(Broken { time: if m.broke[i].is_finite() { m.broke[i] } else { -1.0 }, first: m.pieces[i].0, count: m.pieces[i].1 }) }
+    out
 }
 
 /// Where a body's center of mass is.
@@ -223,28 +267,97 @@ priv fn Motion.around(m: Motion, time: f64) -> (u64, u64, f64) {
     (k, std.num.min(k + 1, m.steps), t - k.to_f64())
 }
 
-priv fn Motion.kept(m: Motion, body: u64, step: u64) -> Pose {
+fn Motion.kept(m: Motion, body: u64, step: u64) -> Pose {
     let i = (step * m.middles.len() + body) * 7
     let v: view [f32] = m.poses.view_of()[i..i + 7]
     Pose { at: p3(v[0].to_f64(), v[1].to_f64(), v[2].to_f64()), turn: Turn { x: v[3].to_f64(), y: v[4].to_f64(), z: v[5].to_f64(), w: v[6].to_f64() } }
 }
 
-priv fn World.note(w: World, mut out: Motion, step: u64) {
+priv fn World.note(w: World, spec: WorldSpec, mut out: Motion, step: u64) {
     let i = step * w.bodies.len() * 7
-    for b in w.bodies {
-        for v in [b.x.x, b.x.y, b.x.z, b.q.x, b.q.y, b.q.z, b.q.w] {
+    for k in 0..w.bodies.len() {
+        let b: view Body = w.bodies[k]
+        let x = b.x
+        let q = b.q
+        if b.away {
+            if w.whole[k] != k {
+                // A piece that waits goes with the whole.
+                let whole: view Body = w.bodies[w.whole[k]]
+                x = w.piece_at(spec, w.whole[k], k)
+                q = whole.q
+            } else if spec.bodies[k].breaks is .Some(s) {
+                // What broke is where its pieces are.
+                x = ZERO
+                let mass: f64 = 0.0
+                for p in s.first..s.first + s.count {
+                    x = x.plus(w.bodies[p].x, spec.bodies[p].mass)
+                    mass += spec.bodies[p].mass
+                }
+                x = x.mul(1.0 / mass)
+            }
+        }
+        for v in [x.x, x.y, x.z, q.x, q.y, q.z, q.w] {
             out.poses[i] = v.to_f32()
             i += 1
         }
     }
 }
 
+/// Where the middle of a piece is while the body still holds together.
+priv fn World.piece_at(w: World, spec: WorldSpec, body: u64, piece: u64) -> P3 {
+    w.bodies[body].q.map().map(spec.bodies[piece].solid.middle.sub(spec.bodies[body].solid.middle)).add(w.bodies[body].x)
+}
+
+/// Puts the pieces of a body in its place, as fast as it was there.
+priv fn World.crack(mut w: World, spec: WorldSpec, i: u64, now: f64) {
+    let .Some(s) = spec.bodies[i].breaks else { return }
+    let b: Body = w.bodies[i]
+    let turn = b.q.map()
+    let from = turn.map(s.around.sub(spec.bodies[i].solid.middle)).add(b.x)
+    for k in s.first..s.first + s.count {
+        let x = w.piece_at(spec, i, k)
+        w.bodies[k].x = x
+        w.bodies[k].q = b.q
+        w.bodies[k].turn = turn
+        w.bodies[k].now = turn
+        w.bodies[k].easy = turn.after(w.bodies[k].own).after(turn.flipped())
+        w.bodies[k].v = b.v.add(b.w.cross(x.sub(b.x))).plus(x.sub(from).unit(ZERO), s.push)
+        w.bodies[k].w = b.w
+        w.bodies[k].away = false
+        w.bodies[k].moved = true
+    }
+    w.bodies[i].away = true
+    w.broke[i] = now
+    // What leaned on it may fall now.
+    for k in 0..w.bodies.len() {
+        w.bodies[k].asleep = false
+        w.bodies[k].calm = 0.0
+    }
+}
+
+/// The bodies that something is about to hit hard enough to break them.
+priv fn World.cracks(w: World, spec: WorldSpec, h: f64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in w.contacts {
+        if !c.active { continue }
+        let hit: f64 = 0.0
+        for k in c.first..c.first + c.count { if w.points[k].gap + w.points[k].speed * h < 0.0 { hit = std.f64.max(hit, -w.points[k].speed) } }
+        if hit <= 0.0 { continue }
+        for i in [c.a, c.b] {
+            if i == FLOOR { continue }
+            if spec.bodies[i].breaks is .Some(s) { if hit >= s.speed && !out.contains(i) { out.push(i) } }
+        }
+    }
+    out
+}
+
 /// Whether something moves in a step, or starts to.
 priv fn World.wants_step(w: World, spec: WorldSpec, k: u64) -> bool {
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
-        if b.awake() || (b.held && spec.bodies[i].hold <= k.to_f64() / RATE + 1e-9) { return true }
-        if b.kind is .Moving { if spec.bodies[i].path[k + 1] != spec.bodies[i].path[k] || b.v != ZERO || b.w != ZERO { return true } }
+        if spec.bodies[i].breaks is .Some(s) { if !b.away && s.time <= k.to_f64() / RATE + 1e-9 { return true } }
+        if b.awake() || (b.held && !b.away && spec.bodies[i].hold <= k.to_f64() / RATE + 1e-9) { return true }
+        if b.kind is .Moving && !b.away { if spec.bodies[i].path[k + 1] != spec.bodies[i].path[k] || b.v != ZERO || b.w != ZERO { return true } }
     }
     false
 }
@@ -254,21 +367,29 @@ priv fn World.step(mut w: World, spec: WorldSpec, k: u64) {
     let now = k.to_f64() / RATE
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
-        if b.held && spec.bodies[i].hold <= now + 1e-9 {
+        if b.held && !b.away && spec.bodies[i].hold <= now + 1e-9 {
             w.bodies[i].held = false
             w.bodies[i].v = spec.bodies[i].velocity
             w.bodies[i].w = spec.bodies[i].spin
         }
-        if b.kind is .Moving {
+        if b.kind is .Moving && !b.away {
             let from = spec.bodies[i].path[k]
             let to = spec.bodies[i].path[k + 1]
             w.bodies[i].v = to.at.sub(from.at).mul(RATE)
             w.bodies[i].w = from.turn.way(to.turn).mul(RATE)
         }
     }
+    for i in 0..w.bodies.len() { if spec.bodies[i].breaks is .Some(s) { if !w.bodies[i].away && s.time <= now + 1e-9 { w.crack(spec, i, now) } } }
     w.find(spec, h)
     w.wake(h)
     w.prepare()
+    let hit = w.cracks(spec, h)
+    if !hit.is_empty() {
+        for i in hit { w.crack(spec, i, now) }
+        w.find(spec, h)
+        w.wake(h)
+        w.prepare()
+    }
     let s = h / PARTS.to_f64()
     for _ in 0..PARTS {
         for i in 0..w.bodies.len() {
@@ -287,7 +408,7 @@ priv fn World.step(mut w: World, spec: WorldSpec, k: u64) {
         w.solve(s, true)
         for i in 0..w.bodies.len() {
             let b = w.bodies[i]
-            if !b.awake() && !(b.kind is .Moving) { continue }
+            if !b.awake() && (b.away || !(b.kind is .Moving)) { continue }
             w.bodies[i].x = b.x.plus(b.v, s)
             if b.w == ZERO { continue }
             w.bodies[i].q = b.q.spun(b.w.mul(s))
@@ -299,7 +420,7 @@ priv fn World.step(mut w: World, spec: WorldSpec, k: u64) {
     w.tell(now, h)
     for i in 0..w.bodies.len() {
         let b = w.bodies[i]
-        if b.kind is .Moving {
+        if b.kind is .Moving && !b.away {
             let to = spec.bodies[i].path[k + 1]
             w.bodies[i].moved = to.at != spec.bodies[i].path[k].at || to.turn != spec.bodies[i].path[k].turn
             w.bodies[i].x = to.at
@@ -352,10 +473,12 @@ priv fn World.find(mut w: World, spec: WorldSpec, h: f64) {
     let pairs: Vec<(u64, u64)> = []
     for i in 0..n {
         let a = w.bodies[order[i]]
+        if a.away { continue }
         for j in i + 1..n {
             let b = w.bodies[order[j]]
             let m = a.margin + b.margin
             if b.lo.x - m > a.hi.x { break }
+            if b.away { continue }
             if !a.awake() && !b.awake() { continue }
             if a.lo.y - m > b.hi.y || b.lo.y - m > a.hi.y || a.lo.z - m > b.hi.z || b.lo.z - m > a.hi.z { continue }
             pairs.push((std.num.min(order[i], order[j]), std.num.max(order[i], order[j])))
@@ -367,6 +490,7 @@ priv fn World.find(mut w: World, spec: WorldSpec, h: f64) {
     let known: Map<u64, u64> = Map.new()
     for i in 0..old.len() {
         let c = old[i]
+        if w.bodies[c.a].away || (c.b != FLOOR && w.bodies[c.b].away) { continue }
         let awake = w.bodies[c.a].awake() || (c.b != FLOOR && w.bodies[c.b].awake())
         if awake { if !known.contains((c.a << 32) | c.b) { known.insert((c.a << 32) | c.b, i) } } else {
             // Both lie still, so nothing changed.
@@ -674,7 +798,7 @@ priv fn World.tell(mut w: World, now: f64, h: f64) {
             let speed = -p.speed
             if p.most <= 0.0 || speed < TOLD { continue }
             let at = if c.b == FLOOR { p.lb } else { w.bodies[c.b].turn.map(p.lb).add(w.bodies[c.b].x) }
-            let hit = Hit { time: now + mf.core.clamp(p.gap / speed, 0.0, h), a: c.a, b: c.b, at, speed }
+            let hit = Hit { time: now + mf.core.clamp(p.gap / speed, 0.0, h), a: w.whole[c.a], b: if c.b == FLOOR { FLOOR } else { w.whole[c.b] }, at, speed }
             let key = (c.a << 32) | c.b
             if w.last.get_view(key) is .Some(l) {
                 let j = l.to_owned()
@@ -737,10 +861,10 @@ priv fn World.rest(mut w: World, spec: WorldSpec, h: f64) {
     }
 }
 
-priv fn top_of(above: Vec<u64>, i: u64) -> u64 {
+fn top_of(above: Vec<u64>, i: u64) -> u64 {
     let k = i
     while above[k] != k { k = above[k] }
     k
 }
 
-priv fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+fn order_of(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

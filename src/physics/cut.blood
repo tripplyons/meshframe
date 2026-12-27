@@ -1,0 +1,280 @@
+/// What a body breaks into: the cells around random places in it (a Voronoi diagram), cut out of its parts by planes.
+namespace mf.physics
+
+/// Numbers that are as good as random, and the same each time.
+pub struct Dice { state: u64 }
+
+pub fn Dice.new(seed: u64) -> Dice { Dice { state: seed } }
+
+/// From 0 up to 1.
+@overflow(wrap)
+pub fn Dice.roll(mut d: Dice) -> f64 {
+    d.state += 0x9E3779B97F4A7C15
+    let z = d.state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    (z >> 11).to_f64() / 9007199254740992.0
+}
+
+pub fn Dice.between(mut d: Dice, lo: f64, hi: f64) -> f64 { lo + (hi - lo) * d.roll() }
+
+/// A place in a ball with a radius of 1.
+pub fn Dice.in_ball(mut d: Dice) -> P3 {
+    for _ in 0..64u64 {
+        let x = d.between(-1.0, 1.0)
+        let y = d.between(-1.0, 1.0)
+        let p = p3(x, y, d.between(-1.0, 1.0))
+        if p.dot(p) <= 1.0 { return p }
+    }
+    ZERO
+}
+
+/// All places `p` with `n.dot(p) <= out` are behind it.
+@derive(Copy)
+pub struct Plane { pub n: P3, pub out: f64 }
+
+/// What of a convex part lies behind a plane, or None. Places closer to the plane than `fine` are on it.
+pub fn Hull.behind(h: Hull, plane: Plane, fine: f64) -> Option<Hull> {
+    let far: Vec<f64> = []
+    let least = std.f64.INFINITY
+    let most = -std.f64.INFINITY
+    for p in h.points {
+        let d = plane.n.dot(p) - plane.out
+        if d.abs() <= fine { d = 0.0 }
+        least = std.f64.min(least, d)
+        most = std.f64.max(most, d)
+        far.push(d)
+    }
+    if most <= 0.0 { return .Some(h.clone()) }
+    if least >= 0.0 { return .None }
+    let points: Vec<P3> = []
+    let kept: Vec<u64> = []
+    let lid: Vec<u64> = []
+    for i in 0..h.points.len() {
+        kept.push(points.len())
+        if far[i] > 0.0 { continue }
+        if far[i] == 0.0 { lid.push(points.len()) }
+        points.push(h.points[i])
+    }
+    let made: Map<u64, u64> = Map.new()
+    let sides: Vec<Side> = []
+    for s in h.sides {
+        let ring: Vec<u64> = []
+        for i in 0..s.ring.len() {
+            let a = s.ring[i]
+            let b = s.ring[(i + 1) % s.ring.len()]
+            if far[a] <= 0.0 { ring.push(kept[a]) }
+            if (far[a] < 0.0 && far[b] > 0.0) || (far[a] > 0.0 && far[b] < 0.0) {
+                // The same place for both sides that meet at this edge.
+                let lo = std.num.min(a, b)
+                let hi = std.num.max(a, b)
+                let key = (lo << 32) | hi
+                if made.get_view(key) is .Some(k) { ring.push(k.to_owned()) } else {
+                    made.insert(key, points.len())
+                    ring.push(points.len())
+                    lid.push(points.len())
+                    points.push(h.points[lo].plus(h.points[hi].sub(h.points[lo]), far[lo] / (far[lo] - far[hi])))
+                }
+            }
+        }
+        if ring.len() >= 3 { sides.push(Side { ring, inner: s.inner }) }
+    }
+    if lid.len() < 3 { return .None }
+    // The new side, its corners in order around its middle.
+    let mid = ZERO
+    for i in lid { mid = mid.add(points[i]) }
+    mid = mid.mul(1.0 / lid.len().to_f64())
+    let u = plane.n.beside()
+    let v = plane.n.cross(u)
+    let order: Vec<(f64, u64)> = [(points[i].sub(mid).dot(v).atan2(points[i].sub(mid).dot(u)), i) for i in lid]
+    order.sort_by { a, b => order_of(a.0, b.0) }
+    sides.push(Side { ring: [o.1 for o in order], inner: false })
+    .Some(hull(points, sides))
+}
+
+/// Whether a place is in a part with sides.
+fn Hull.has(h: Hull, p: P3) -> bool {
+    for s in h.sides { if side_normal(h.points, s.ring).dot(p.sub(h.points[s.ring[0]])) > 0.0 { return false } }
+    true
+}
+
+/// How a body breaks.
+@derive(Copy, Eq)
+pub struct Cut {
+    pub count: u64
+    pub seed: u64
+    /// Around this place pieces are smaller.
+    pub around: Option<P3>
+}
+
+/// The middles of the cells, all in the body. They keep some distance from each other.
+pub fn cell_places(parts: Vec<Hull>, cut: Cut) -> Vec<P3> {
+    let far = std.f64.INFINITY
+    let lo = p3(far, far, far)
+    let hi = p3(-far, -far, -far)
+    for h in parts {
+        for p in h.points {
+            lo = least(lo, p)
+            hi = greatest(hi, p)
+        }
+    }
+    let size = hi.sub(lo).length()
+    let dice = Dice.new(cut.seed)
+    let out: Vec<P3> = []
+    for _ in 0..cut.count {
+        let best: Option<P3> = .None
+        let room = -1.0f64
+        let found: u64 = 0
+        for _ in 0..200u64 {
+            if found == 4 { break }
+            let x = dice.between(lo.x, hi.x)
+            let y = dice.between(lo.y, hi.y)
+            let p = p3(x, y, dice.between(lo.z, hi.z))
+            let dense: f64 = 1.0
+            if cut.around is .Some(c) {
+                p = c.plus(p.sub(c), dice.roll().sqrt())
+                dense = p.sub(c).length() / size + 0.05
+            }
+            let inside = false
+            for h in parts { if h.has(p) { inside = true; break } }
+            if !inside { continue }
+            found += 1
+            let near = far
+            for q in out { near = std.f64.min(near, q.sub(p).length()) }
+            if near.is_finite() { near /= dense }
+            if near > room {
+                room = near
+                best = .Some(p)
+            }
+        }
+        if best is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+/// The planes around cell `i`, the closest first, each with how far it is from the cell's middle.
+pub fn cell_planes(places: Vec<P3>, i: u64) -> Vec<(f64, Plane)> {
+    let out: Vec<(f64, Plane)> = []
+    for j in 0..places.len() {
+        let d = places[j].sub(places[i])
+        let long = d.length()
+        if j == i || long <= 0.0 { continue }
+        let n = d.mul(1.0 / long)
+        out.push((long / 2.0, Plane { n, out: n.dot(places[i]) + long / 2.0 }))
+    }
+    out.sort_by { a, b => order_of(a.0, b.0) }
+    out
+}
+
+/// Puts parts that hold together at a shared side into groups.
+pub fn joined(parts: Vec<Hull>, fine: f64) -> Vec<Vec<u64>> {
+    let above: Vec<u64> = Vec.from_fn(parts.len(), |i| i)
+    let seen: Vec<(u64, P3)> = []
+    for k in 0..parts.len() {
+        for s in parts[k].sides {
+            if !s.inner { continue }
+            let mid = ZERO
+            for i in s.ring { mid = mid.add(parts[k].points[i]) }
+            mid = mid.mul(1.0 / s.ring.len().to_f64())
+            for o in seen {
+                if o.0 == k || o.1.sub(mid).length() > fine { continue }
+                let a = top_of(above, o.0)
+                let b = top_of(above, k)
+                above[std.num.max(a, b)] = std.num.min(a, b)
+            }
+            seen.push((k, mid))
+        }
+    }
+    let out: Vec<Vec<u64>> = []
+    let at: Vec<u64> = Vec.filled(parts.len(), 0)
+    for k in 0..parts.len() {
+        let top = top_of(above, k)
+        if top == k {
+            at[k] = out.len()
+            out.push([k])
+        } else { out[at[top]].push(k) }
+    }
+    out
+}
+
+/// How far a place is outside a part, about. Below 0 it is inside.
+pub fn Hull.outside(h: Hull, p: P3) -> f64 {
+    let out = -std.f64.INFINITY
+    for s in h.sides { out = std.f64.max(out, side_normal(h.points, s.ring).dot(p.sub(h.points[s.ring[0]]))) }
+    out
+}
+
+/// A ball with flat sides, about as large as the round one.
+pub fn faceted_ball(r: f64, around: u64) -> Hull {
+    let rows = around / 2
+    let k = r * 1.015
+    let points: Vec<P3> = [p3(0.0, k, 0.0)]
+    for j in 1..rows {
+        let a = std.f64.PI * j.to_f64() / rows.to_f64()
+        for i in 0..around {
+            let b = std.f64.TAU * i.to_f64() / around.to_f64()
+            points.push(p3(k * a.sin() * b.cos(), k * a.cos(), -k * a.sin() * b.sin()))
+        }
+    }
+    let last = points.len()
+    points.push(p3(0.0, -k, 0.0))
+    let sides: Vec<Side> = []
+    for i in 0..around {
+        let n = (i + 1) % around
+        sides.push(Side { ring: [0, 1 + i, 1 + n], inner: false })
+        for j in 0..rows - 2 {
+            let a = 1 + j * around
+            sides.push(Side { ring: [a + i, a + around + i, a + around + n, a + n], inner: false })
+        }
+        sides.push(Side { ring: [last - around + i, last, last - around + n], inner: false })
+    }
+    hull(points, sides)
+}
+
+/// A rod or capsule along y with flat sides.
+pub fn faceted_rod(r: f64, half: f64, around: u64) -> Hull {
+    let ball = faceted_ball(r, around)
+    let points: Vec<P3> = []
+    let sides: Vec<Side> = []
+    // Without a row in the middle the upper half moves up and the lower half down, and the sides between get longer.
+    for p in ball.points { points.push(p3(p.x, p.y + if p.y > r * 1e-6 { half } else if p.y < -r * 1e-6 { -half } else { 0.0 }, p.z)) }
+    for s in ball.sides { sides.push(Side { ring: s.ring.clone(), inner: false }) }
+    hull(points, sides)
+}
+
+/// The parts of a ring with flat sides, which cover each other's ends.
+pub fn faceted_ring(r: f64, thick: f64, count: u64, around: u64) -> Vec<Hull> {
+    let out: Vec<Hull> = []
+    for k in 0..count {
+        let points: Vec<P3> = []
+        for e in 0..2u64 {
+            let a = std.f64.TAU * (k + e).to_f64() / count.to_f64()
+            for i in 0..around {
+                let b = std.f64.TAU * (i.to_f64() + 0.5) / around.to_f64()
+                let far = r + thick * 1.03 * b.cos()
+                points.push(p3(far * a.cos(), thick * 1.03 * b.sin(), far * a.sin()))
+            }
+        }
+        let first: Vec<u64> = []
+        let last: Vec<u64> = []
+        let sides: Vec<Side> = []
+        for i in 0..around {
+            first.push(i)
+            last.push(2 * around - 1 - i)
+        }
+        sides.push(Side { ring: first, inner: true })
+        sides.push(Side { ring: last, inner: true })
+        for i in 0..around {
+            let n = (i + 1) % around
+            sides.push(Side { ring: [i, around + i, around + n, n], inner: false })
+        }
+        // Whichever way round the ends came out, all sides look outwards.
+        let mid = ZERO
+        for p in points { mid = mid.add(p) }
+        mid = mid.mul(1.0 / points.len().to_f64())
+        for s in 0..sides.len() { if side_normal(points, sides[s].ring).dot(points[sides[s].ring[0]].sub(mid)) < 0.0 { sides[s].ring.reverse() } }
+        out.push(hull(points, sides))
+    }
+    out
+}

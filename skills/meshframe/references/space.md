@@ -190,7 +190,8 @@ What comes back:
 | `p.contacts` | Every hit, in order: `time`, `a` and `b` (names; `floor` is always `b`), `at` (`{x, y, z}`), `speed`, and `strength` from 0 to 1, where 1 is a fall from 3 units |
 | `p:hits(strength, apart)` | Those that are at least so strong (0.15), and of several within `apart` seconds (0.08) only the strongest |
 | `p:place('ball', time)` | Where the middle of a body is: `focus = function(u) return p:place('ball', u) end` lets the camera follow it |
-| `p.rest` | When everything came to rest |
+| `p.rest` | When every body came to rest |
+| `p.breaks` | What [broke](#things-that-break), in order: `time`, `name`, and `at` |
 
 A ring that spreads from each hit on the floor:
 
@@ -206,8 +207,31 @@ end
 ```
 
 Letters collide with their own shapes, holes too, and an SVG with its outline. A cylinder and a cone have 24 sides, a model is a box around it, and a bevel
-does not count. Things that overlap at the start are pushed apart. There can be 300 bodies, letters included. Thirty letters
+does not count. Things that overlap at the start are pushed apart. There can be 300 bodies, letters and pieces included. Thirty letters
 for 10 seconds take about 0.2 seconds to simulate, 300 boxes and balls a second or two, and 250 letters in one pile six, once for each change of the world.
+
+### Things that break
+
+`breaks` lets a body break into closed pieces that fall, collide, and pile up as bodies of their own:
+
+```lua
+w:text('Tide', {at = {0, 2, 0}, depth = 0.3, breaks = {pieces = 12, inside = 'accent2'}})    -- each letter, when it lands
+w:box{fixed = true, w = 3, h = 2, d = 0.06, at = {0, 1, 0}, material = 'glass', breaks = {pieces = 60, around = {0.4, 0.2, 0}}}
+w:sphere{at = {0, 3, 0}, hold = 9, breaks = {pieces = 40, time = 1.5, push = 2}}             -- bursts in the air
+```
+
+| Option | Meaning |
+| --- | --- |
+| `pieces` | About how many, 2 to 150 (16). `breaks = 12` is short for this |
+| `speed` | Breaks at a hit of at least so many units per second (2) |
+| `time` | Breaks then, whatever happens. Hits break it earlier only when `speed` is given too |
+| `around` | A place in the thing, from its middle, around which the pieces are smaller, such as where it is hit |
+| `push` | How fast the pieces fly apart (0.2, or 0.6 with `time`) |
+| `inside` | The color or `{material =, color =}` of the new sides; otherwise that of the thing |
+
+Boxes, balls, rods, cones, rings, letters, and SVG files can break, also when they are `fixed` or move by a function. Groups, models,
+phones, laptops, and planes cannot. A piece does not break again. `p.breaks` has the times, for a sound: `s:sfx('impact', p.breaks[1].time)`.
+
 
 ## Light
 

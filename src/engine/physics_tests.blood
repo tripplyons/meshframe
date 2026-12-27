@@ -125,11 +125,77 @@ test "physics tells what is wrong with a world" {
             if !said.contains(told) { assert said == told }
         }
         for (script, told) in [
-            ("mf.physics({seconds = 61}, function(w) w:box{} end)", "at most 60 seconds"), ("mf.physics({seconds = 0}, function(w) w:box{} end)", "seconds must be above 0"), ("mf.physics({floor = {z = 1}}, function(w) w:box{} end)", "use bounce, friction, y"), ("mf.physics({wind = 1}, function(w) end)", "no option 'wind'")
+            ("mf.physics({seconds = 61}, function(w) w:box{} end)", "at most 60 seconds"), ("mf.physics({seconds = 0}, function(w) w:box{} end)", "seconds must be above 0"), ("mf.physics({floor = {z = 1}}, function(w) w:box{} end)", "use bounce, friction, y"), ("mf.physics({winds = 1}, function(w) end)", "no option 'winds'; use bounce, floor, friction, gravity, seconds, seed")
             ("mf.physics{}", "write mf.physics"), ("mf.physics(function(w) w:box{} end):place('ball', 1)", "no body named 'ball'; there are 'box 1'"), ("mf.scene({duration = 1}, function(s) s:space(function(v) v:physics{} end) end)", "what mf.physics made")
             ("mf.scene({duration = 1}, function(s) s:space(function(v) mf.physics(function(w) w:box{} end) end) end)", "script")
         ] {
             let said = wrong_with(script, 0.5)
+            if !said.contains(told) { assert said == told }
+        }
+    }
+}
+
+/// A world of things that break.
+priv const MADE: str = r##"
+local p = mf.physics({seconds = 3, seed = 2}, function(w)
+  w:text('Ab', {name = 'word', at = {0, 0.6, 0}, breaks = {pieces = 6, inside = 'accent2'}})
+  w:sphere{name = 'ball', r = 0.3, at = {0, 3, 0}, breaks = {pieces = 5, time = 1.5}}
+end)
+mf.scene({duration = 3, color = '#f3efe6'}, function(s) s:space({camera = {distance = 8, target = {0, 1, 0}}, floor = {y = 0}}, function(v) v:physics(p) end) end)
+"##
+
+test "what breaks is drawn the same in any order of frames, and by a fresh start" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let times: Vec<f64> = [2.51, 0.3, 1.21, 0.8, 0.3]
+        let seen: Vec<mf.render.Image> = []
+        for fps in [30.0f64, 24.0] {
+            let p = mf.model.Project.make_default()
+            p.settings.width = 160
+            p.settings.height = 90
+            p.settings.fps = fps
+            p.script = "$MADE"
+            let e = Evaluator.new()
+            let cache = mf.media.MediaCache.new(1 << 24)
+            e.set_project(p)
+            assert e.script.error.is_none()
+            let r = FrameRenderer.new()
+            for i in 0..times.len() {
+                let k = if fps == 30.0 { i } else { times.len() - 1 - i }
+                let frame = r.render(mut e, mut cache, times[k], 160, 90)
+                if fps == 30.0 { seen.push(frame) } else { assert frame == seen[k] }
+            }
+            assert seen[1] == seen[4] && seen[0] != seen[1] && seen[1] != seen[2] && e.simulated == 1
+            assert e.runtime_messages.is_empty()
+            cache.clear()
+            e.close()
+        }
+    }
+}
+
+test "scripts read when things break" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        for (world, more) in [
+            ("w:sphere{name = 'egg', r = 0.5, at = {0, 5.4, 0}, breaks = 12} w:box{name = 'brick', at = {4, 0.5, 0}, breaks = {time = 2}} w:box{at = {-40, 0.5, 0}, breaks = true}", r#"
+                assert(#p.breaks == 2 and p.breaks[1].name == 'egg' and math.abs(p.breaks[1].time - 1) < 0.02 and math.abs(p.breaks[1].at[2] - 0.5) < 0.1)
+                -- What nothing hits stays whole.
+                assert(p.breaks[2].name == 'brick' and p.breaks[2].time == 2)
+                assert(p.contacts[1].a == 'egg' and p.contacts[1].b == 'floor')"#)
+            // A body that is fixed breaks too, and so does one that moves by a function.
+            ("w:box{name = 'a', at = {0, 3, 0}, fixed = true, breaks = {time = 1, pieces = 4}} w:box{name = 'b', at = {3, function(u) return 3 + u end, 0}, breaks = {time = 1, pieces = 4}}", "assert(#p.breaks == 2 and p:place('a', 0.9)[2] == 3 and math.abs(p.breaks[2].at[2] - 3.5) < 0.6)")
+        ] {
+            let said = wrong_with(showing(world, more), 1.6)
+            assert said == ""
+        }
+    }
+}
+
+test "physics tells what is wrong with breaking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        for (world, told) in [
+            ("w:box{breaks = 1}", "from 2 to 150"), ("w:box{breaks = 'x'}", "write breaks = 12"), ("w:phone{breaks = 9}", "a phone cannot break"), ("w:box{breaks = {parts = 3}}", "use around, inside, pieces, push, speed, time"), ("w:box{breaks = {inside = {screen = 'a'}}}", "inside is a plain material")
+            ("w:text('abc', {breaks = 120})", "300 bodies"), ("w:box{fixed = true, spin = 3, breaks = 3}", "is fixed")
+        ] {
+            let said = wrong_with(showing(world), 0.5)
             if !said.contains(told) { assert said == told }
         }
     }

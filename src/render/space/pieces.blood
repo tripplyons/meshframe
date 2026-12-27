@@ -1,0 +1,365 @@
+/// Breaks a thing into closed pieces, for the eye and for the simulation, which use the same cells.
+namespace mf.space
+
+/// One piece of a thing that breaks, or with number 0 the whole of it.
+@derive(Copy, Eq)
+pub struct Shard {
+    pub cut: mf.physics.Cut
+    pub number: u64
+    /// Which material the sides have where it broke.
+    pub inside: u64
+}
+
+struct Piece {
+    mesh: Mesh
+    parts: Vec<mf.physics.Hull>
+}
+
+/// The slot of the sides where a thing broke: the last of its materials, however many it has.
+priv const INSIDE: u64 = 1 << 32
+
+/// Triangles that share places, as they are cut. Places that lie on each other have one number in `weld`.
+struct Shell {
+    places: Vec<V3>
+    normals: Vec<V3>
+    uv: Vec<[f32; 2]>
+    weld: Vec<u32>
+    /// The places by those numbers.
+    points: Vec<mf.physics.P3>
+    index: Vec<u32>
+    slots: Vec<u64>
+}
+
+/// Gives places closer together than `fine` one number.
+fn Shell.new(m: Mesh, fine: f64) -> Shell {
+    let s = Shell { places: m.places.clone(), normals: m.normals.clone(), uv: m.uv.clone(), weld: [], points: [], index: m.index.clone(), slots: Vec.filled(m.triangles(), 0) }
+    for p in m.parts { for t in p.first..p.first + p.count { s.slots[t] = p.slot } }
+    let known: Map<(i64, i64, i64), Vec<u32>> = Map.new()
+    let step = fine * 8.0
+    for q in m.places {
+        let p = wide(q)
+        let found: Option<u32> = .None
+        for corner in 0..8u64 {
+            let near = mf.physics.p3(p.x + if corner & 1 == 0 { fine } else { -fine }, p.y + if corner & 2 == 0 { fine } else { -fine }, p.z + if corner & 4 == 0 { fine } else { -fine })
+            if known.get_view(cell(near, step)) is .Some(list) {
+                for i in list { if s.points[i.to_u64()].sub(p).length() <= fine { found = .Some(i); break } }
+            }
+            if found.is_some() { break }
+        }
+        let id = found ?? {
+            let new = s.points.len().to_u32()
+            s.points.push(p)
+            let key = cell(p, step)
+            let list = known.remove(key) ?? []
+            list.push(new)
+            known.insert(key, list)
+            new
+        }
+        s.weld.push(id)
+    }
+    s
+}
+
+priv fn cell(p: mf.physics.P3, step: f64) -> (i64, i64, i64) { ((p.x / step).floor().to_i64(), (p.y / step).floor().to_i64(), (p.z / step).floor().to_i64()) }
+
+/// What of a closed shell lies behind a plane, closed again.
+priv fn Shell.behind(s: Shell, plane: mf.physics.Plane, fine: f64) -> Shell {
+    let far: Vec<f64> = Vec.with_capacity<f64>(s.points.len())
+    for p in s.points {
+        let d = plane.n.dot(p) - plane.out
+        far.push(if d.abs() <= fine { 0.0 } else { d })
+    }
+    let out = Shell { places: [], normals: [], uv: [], weld: [], points: [], index: [], slots: [] }
+    let kept: Vec<u32> = Vec.filled(s.places.len(), 4294967295)
+    let points: Vec<u32> = Vec.filled(s.points.len(), 4294967295)
+    let on: Vec<bool> = []
+    let made: Map<u64, u32> = Map.new()
+    let rim: Map<u64, i64> = Map.new()
+    for t in 0..s.slots.len() {
+        let k: [u64; 3] = [s.index[t * 3].to_u64(), s.index[t * 3 + 1].to_u64(), s.index[t * 3 + 2].to_u64()]
+        let w: [u64; 3] = [s.weld[k[0]].to_u64(), s.weld[k[1]].to_u64(), s.weld[k[2]].to_u64()]
+        // A triangle without an area holds nothing together that others do not.
+        if w[0] == w[1] || w[1] == w[2] || w[2] == w[0] { continue }
+        let d: [f64; 3] = [far[w[0]], far[w[1]], far[w[2]]]
+        if d[0] >= 0.0 && d[1] >= 0.0 && d[2] >= 0.0 && (d[0] > 0.0 || d[1] > 0.0 || d[2] > 0.0) { continue }
+        let ring: [u32; 4] = [0; 4]
+        let n: u64 = 0
+        for i in 0..3u64 {
+            let j = (i + 1) % 3
+            if d[i] <= 0.0 {
+                if kept[k[i]] == 4294967295 {
+                    if points[w[i]] == 4294967295 {
+                        points[w[i]] = out.points.len().to_u32()
+                        out.points.push(s.points[w[i]])
+                        on.push(d[i] == 0.0)
+                    }
+                    kept[k[i]] = out.add(s.places[k[i]], s.normals[k[i]], s.uv[k[i]], points[w[i]])
+                }
+                ring[n] = kept[k[i]]
+                n += 1
+            }
+            if (d[i] < 0.0 && d[j] > 0.0) || (d[i] > 0.0 && d[j] < 0.0) {
+                let lo = std.num.min(w[i], w[j])
+                let hi = std.num.max(w[i], w[j])
+                let key = (lo << 32) | hi
+                let id = if made.get_view(key) is .Some(x) { x.to_owned() } else {
+                    let new = out.points.len().to_u32()
+                    out.points.push(s.points[lo].add(s.points[hi].sub(s.points[lo]).mul(far[lo] / (far[lo] - far[hi]))))
+                    on.push(true)
+                    made.insert(key, new)
+                    new
+                }
+                let share = (d[i] / (d[i] - d[j])).to_f32()
+                let a = s.uv[k[i]]
+                let b = s.uv[k[j]]
+                ring[n] = out.add(narrow(out.points[id.to_u64()]), s.normals[k[i]].mix(s.normals[k[j]], share), [a[0] + (b[0] - a[0]) * share, a[1] + (b[1] - a[1]) * share], id)
+                n += 1
+            }
+        }
+        for i in 2..n {
+            for q in [ring[0], ring[i - 1], ring[i]] { out.index.push(q) }
+            out.slots.push(s.slots[t])
+        }
+        // Edges on the plane that only one triangle has are where the shell is open.
+        for i in 0..n {
+            let a = out.weld[ring[i].to_u64()].to_u64()
+            let b = out.weld[ring[(i + 1) % n].to_u64()].to_u64()
+            if a == b || !on[a] || !on[b] { continue }
+            let back = (a << 32) | b
+            let there = rim.get_view(back)
+            if there is .Some(c) {
+                let left = c.to_owned() - 1
+                if left == 0 { let _ = rim.shift_remove(back) } else { rim.insert(back, left) }
+            } else {
+                let key = (b << 32) | a
+                let more = if rim.get_view(key) is .Some(c) { c.to_owned() } else { 0 }
+                rim.insert(key, more + 1)
+            }
+        }
+    }
+    out.close(rim, plane)
+    out
+}
+
+priv fn Shell.add(mut s: Shell, at: V3, normal: V3, uv: [f32; 2], weld: u32) -> u32 {
+    s.places.push(at)
+    s.normals.push(normal)
+    s.uv.push(uv)
+    s.weld.push(weld)
+    (s.places.len() - 1).to_u32()
+}
+
+/// Closes a shell with the side that a plane made. `rim` has the edges around that side.
+priv fn Shell.close(mut s: Shell, rim: Map<u64, i64>, plane: mf.physics.Plane) {
+    let next: Map<u64, Vec<u64>> = Map.new()
+    let starts: Vec<u64> = []
+    for key in rim.keys_view() {
+        let a = key >> 32
+        let list = next.remove(a) ?? []
+        list.push(key & 4294967295)
+        next.insert(a, list)
+        starts.push(a)
+    }
+    let u = plane.n.beside()
+    let v = plane.n.cross(u)
+    let loops: Vec<Vec<P2>> = []
+    let ids: Vec<u64> = []
+    for start in starts {
+        let ring: Vec<u64> = []
+        let at = start
+        while true {
+            let list = next.remove(at) ?? []
+            if list.is_empty() { break }
+            let to = list[list.len() - 1]
+            list.truncate(list.len() - 1)
+            if !list.is_empty() { next.insert(at, list) }
+            ring.push(at)
+            at = to
+            if at == start { break }
+        }
+        if ring.len() < 3 || at != start { continue }
+        loops.push([P2 { x: s.points[i].dot(u), y: s.points[i].dot(v) } for i in ring])
+        for i in ring { ids.push(i) }
+    }
+    let index: Vec<u32> = []
+    fill_outline(loops, mut index)
+    let base = s.places.len().to_u32()
+    let n = narrow(plane.n)
+    for i in ids {
+        let p = s.points[i]
+        let _ = s.add(narrow(p), n, [p.dot(u).to_f32(), p.dot(v).to_f32()], i.to_u32())
+    }
+    for t in 0..index.len() / 3 {
+        for k in 0..3u64 { s.index.push(base + index[t * 3 + k]) }
+        s.slots.push(INSIDE)
+    }
+}
+
+/// The parts of a shell that do not hang together, as the numbers of their triangles.
+priv fn Shell.apart(s: Shell) -> Vec<Vec<u64>> {
+    let above: Vec<u64> = Vec.from_fn(s.points.len(), |i| i)
+    for t in 0..s.slots.len() {
+        let a = mf.physics.top_of(above, s.weld[s.index[t * 3].to_u64()].to_u64())
+        for k in 1..3u64 {
+            let b = mf.physics.top_of(above, s.weld[s.index[t * 3 + k].to_u64()].to_u64())
+            if a == b { continue }
+            above[std.num.max(a, b)] = std.num.min(a, b)
+            a = std.num.min(a, b)
+        }
+        // Shorter ways for the next ones.
+        for k in 0..3u64 { above[s.weld[s.index[t * 3 + k].to_u64()].to_u64()] = a }
+    }
+    let at: Map<u64, u64> = Map.new()
+    let out: Vec<Vec<u64>> = []
+    for t in 0..s.slots.len() {
+        let top = mf.physics.top_of(above, s.weld[s.index[t * 3].to_u64()].to_u64())
+        if at.get_view(top) is .Some(i) { out[i.to_owned()].push(t) } else {
+            at.insert(top, out.len())
+            out.push([t])
+        }
+    }
+    out
+}
+
+/// Some of the triangles as a mesh, those with the same slot together.
+priv fn Shell.mesh(s: Shell, triangles: Vec<u64>) -> Mesh {
+    let m = Mesh.new()
+    let kept: Map<u32, u32> = Map.new()
+    let slots: Vec<u64> = []
+    for t in triangles { if !slots.contains(s.slots[t]) { slots.push(s.slots[t]) } }
+    slots.sort()
+    for slot in slots {
+        for t in triangles {
+            if s.slots[t] != slot { continue }
+            for k in 0..3u64 {
+                let i = s.index[t * 3 + k]
+                if kept.get_view(i) is .Some(x) { m.index.push(x.to_owned()) } else {
+                    let new = m.point(s.places[i.to_u64()], s.normals[i.to_u64()], s.uv[i.to_u64()][0], s.uv[i.to_u64()][1])
+                    kept.insert(i, new)
+                    m.index.push(new)
+                }
+            }
+        }
+        m.close(slot)
+    }
+    m
+}
+
+@inline
+fn narrow(p: mf.physics.P3) -> V3 { v3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()) }
+
+/// The convex parts of a thing with flat sides, which planes can cut.
+priv fn flat_parts(form: Form, mut fonts: mf.render.Fonts) -> Vec<mf.physics.Hull> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    match form {
+        .Sphere { r } => [mf.physics.faceted_ball(r.to_f64(), 18)]
+        .Capsule { r, h } => [mf.physics.faceted_rod(r.to_f64(), std.f64.max(0.0, h.to_f64() / 2.0 - r.to_f64()), 18)]
+        .Torus { r, thick } => mf.physics.faceted_ring(r.to_f64(), thick.to_f64(), 20, 8)
+        .Plane { .. } => fail space_error("a card without a thickness cannot break: use a thin box")
+        .Model { .. } => fail space_error("a model cannot break")
+        _ => parts_of(form, mut fonts)?
+    }
+}
+
+/// Breaks a thing with this mesh.
+fn broken(form: Form, mesh: Mesh, cut: mf.physics.Cut, mut fonts: mf.render.Fonts) -> Vec<Piece> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let parts = flat_parts(form, mut fonts)?
+    let b = mesh.bounds()
+    let size = b.size().length().to_f64()
+    let fine = size * 1e-6
+    let whole = Shell.new(mesh, fine * 2.0)
+    let places = mf.physics.cell_places(parts, cut)
+    if places.is_empty() { fail space_error("this thing is too thin to break") }
+    let numbers: Vec<u64> = Vec.from_fn(places.len(), |i| i)
+    let cells = std.tasks.par_map(numbers, { i => cell_of(whole, parts, places, i, fine) })
+    let out: Vec<Piece> = []
+    for list in move cells { for p in move list { out.push(p) } }
+    if out.is_empty() { fail space_error("this thing is too thin to break") }
+    out
+}
+
+/// What one cell has of a thing: a piece, or several that do not hang together.
+priv fn cell_of(whole: Shell, parts: Vec<mf.physics.Hull>, places: Vec<mf.physics.P3>, i: u64, fine: f64) -> Vec<Piece> {
+    let shell = Shell { places: whole.places.clone(), normals: whole.normals.clone(), uv: whole.uv.clone(), weld: whole.weld.clone(), points: whole.points.clone(), index: whole.index.clone(), slots: whole.slots.clone() }
+    let hulls = [p.clone() for p in parts]
+    for (away, plane) in mf.physics.cell_planes(places, i) {
+        // Those further away than all that is left cut nothing more.
+        let reach: f64 = 0.0
+        for p in shell.points { reach = std.f64.max(reach, p.sub(places[i]).length()) }
+        if away > reach { break }
+        shell = shell.behind(plane, fine)
+        let left: Vec<mf.physics.Hull> = []
+        for h in hulls { if h.behind(plane, fine) is .Some(x) { left.push(x) } }
+        hulls = left
+    }
+    let groups = mf.physics.joined(hulls, fine * 100.0)
+    let out: Vec<Piece> = []
+    if groups.is_empty() { return out }
+    let lists: Vec<Vec<u64>> = Vec.filled(groups.len(), [])
+    for list in shell.apart() {
+        let best: u64 = 0
+        if groups.len() > 1 {
+            let least = std.f64.INFINITY
+            for g in 0..groups.len() {
+                let sum: f64 = 0.0
+                for k in 0..std.num.min(list.len(), 24) {
+                    let p = shell.points[shell.weld[shell.index[list[k * list.len() / std.num.min(list.len(), 24)] * 3].to_u64()].to_u64()]
+                    let near = std.f64.INFINITY
+                    for h in groups[g] { near = std.f64.min(near, hulls[h].outside(p)) }
+                    sum += std.f64.max(near, 0.0)
+                }
+                if sum < least {
+                    least = sum
+                    best = g
+                }
+            }
+        }
+        for t in list { lists[best].push(t) }
+    }
+    for g in 0..groups.len() {
+        if lists[g].is_empty() { continue }
+        out.push(Piece { mesh: shell.mesh(lists[g]), parts: [hulls[h].clone() for h in groups[g]] })
+    }
+    out
+}
+
+/// The pieces of a thing as bodies, in the order of their numbers.
+pub fn shards_of(item: Item, mut fonts: mf.render.Fonts) -> Vec<mf.physics.Solid> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let out: Vec<mf.physics.Solid> = []
+    let .Some(shard) = item.shard else { return out }
+    let store = SpaceStore.new()
+    let .Some(k) = store.shape(item.form, item.painted, mut fonts)? else { fail space_error("a model cannot break") }
+    let m = item.place
+    let turn = mf.physics.M3 { x: wide(m.x), y: wide(m.y), z: wide(m.z) }
+    for p in broken(item.form, store.meshes[k].mesh, shard.cut, mut fonts)? {
+        let s = mf.physics.solid([h.moved(turn, wide(m.at)) for h in p.parts])
+        if !(s.volume > 0.0) || !(s.inertia.size() > 0.0) { fail space_error("a piece is too thin or small: use fewer pieces") }
+        out.push(s)
+    }
+    out
+}
+
+/// Finds a piece of a shape that is kept, or breaks it. Its pieces are kept too.
+fn SpaceStore.piece(mut s: SpaceStore, shape: u64, form: Form, shard: Shard, mut fonts: mf.render.Fonts) -> Option<u64> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let c = shard.cut
+    let around = if c.around is .Some(p) { "${p.x} ${p.y} ${p.z}" } else { "" }
+    let rest = "of ${c.count} ${c.seed} $around, ${s.meshes[shape].key}"
+    let key = "piece ${shard.number} $rest"
+    s.clock += 1
+    for i in 0..s.meshes.len() {
+        if s.meshes[i].key == key {
+            s.meshes[i].used = s.clock
+            return .Some(i)
+        }
+    }
+    let found: Option<u64> = .None
+    let number: u64 = 0
+    for p in move broken(form, s.meshes[shape].mesh, c, mut fonts)? {
+        number += 1
+        let name = "piece $number $rest"
+        let old: Option<u64> = .None
+        for i in 0..s.meshes.len() { if s.meshes[i].key == name { old = .Some(i) } }
+        if old.is_none() { s.meshes.push(KeptMesh { key: name, mesh: p.mesh, colors: [], used: s.clock }) }
+        if number == shard.number { found = .Some(old ?? s.meshes.len() - 1) }
+    }
+    found
+}

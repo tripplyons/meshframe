@@ -288,3 +288,80 @@ test "the same world comes out the same, and time may be asked in any order" {
     // Before the start and after the end it stands still.
     assert a.middle(3, -1.0) == a.middle(3, 0.0) && a.middle(3, 99.0) == a.middle(3, 4.0)
 }
+
+/// A block that breaks into bodies of its own when it hits something at 2 units per second.
+priv fn brittle(w: f64, h: f64, d: f64, count: u64, y: f64) -> WorldSpec {
+    let whole = body(block(w, h, d), 0.0, y, 0.0)
+    whole.bounce = 0.0
+    let parts = whole.solid.parts
+    let places = cell_places(parts, Cut { count, seed: 5, around: .None })
+    let bodies: Vec<BodySpec> = []
+    for i in 0..places.len() {
+        let h = parts[0].clone()
+        for (_, plane) in cell_planes(places, i) { h = h.behind(plane, 1e-7) ?? h }
+        let p = body(solid([h]), 0.0, y, 0.0)
+        p.bounce = 0.0
+        bodies.push(p)
+    }
+    whole.breaks = .Some(Breaks { time: std.f64.INFINITY, speed: 2.0, push: 0.0, around: ZERO, first: 1, count: bodies.len() })
+    let all: Vec<BodySpec> = [whole]
+    all.append_move(move bodies)
+    world(all, 4.0)
+}
+
+test "a body breaks into pieces that weigh as much, and nothing speeds up" {
+    let spec = brittle(1.0, 1.4, 0.8, 25, 3.0)
+    let volume: f64 = 0.0
+    for i in 1..26u64 {
+        volume += spec.bodies[i].solid.volume
+        for part in spec.bodies[i].solid.parts {
+            // Each edge has a side on both hands.
+            for e in part.edges { assert e.left != e.right }
+            for p in part.points { assert part.outside(p) < 1e-6 }
+        }
+    }
+    assert spec.bodies.len() == 26 && (volume - 1.12).abs() < 1e-6
+    let m = simulate(spec)
+    let again = simulate(spec)
+    assert m.poses == again.poses && m.broke == again.broke
+    // It falls 2.3 units.
+    let when = (4.6f64 / 9.8).sqrt()
+    assert (m.broke[0] - when).abs() < 0.02 && m.broke[1].is_infinite() && m.hits[0].a == 0
+    let mass: f64 = 0.0
+    // Energy of the pieces alone, once they are free.
+    let pieces = WorldSpec { gravity: spec.gravity, seconds: spec.seconds, floor: spec.floor, bodies: spec.bodies.slice(1, 26) }
+    let most = 1.12 * 9.8 * 3.0
+    let k = (m.broke[0] * RATE).to_u64() + 1
+    while k < 470 {
+        let sum: f64 = 0.0
+        for i in 0..25u64 {
+            let t = k.to_f64() / RATE
+            let v = m.middle(i + 1, t + 1.0 / RATE).sub(m.middle(i + 1, t)).mul(RATE)
+            sum += pieces.bodies[i].mass * (v.dot(v) / 2.0 + 9.8 * m.middle(i + 1, t).y)
+        }
+        assert sum < most * 1.02
+        most = sum
+        k += 1
+    }
+    for i in 1..26u64 {
+        mass += spec.bodies[i].mass
+        assert lowest_of(spec, m, i, 4.0) > -0.02
+        // Until it breaks, a piece goes with the whole.
+        let p = m.pose(i, 0.3).0.sub(m.pose(0, 0.3).0)
+        assert p.length() < 1e-5
+    }
+    assert (mass - 1.12).abs() < 1e-6
+}
+
+test "a body breaks at its time, also when it is fixed, and lets go of what stood on it" {
+    let spec = brittle(1.0, 1.0, 1.0, 8, 2.0)
+    spec.bodies[0].kind = .Fixed
+    if spec.bodies[0].breaks is .Some(old) {
+        let b = old
+        b.time = 1.0
+        spec.bodies[0].breaks = .Some(b)
+    }
+    spec.bodies.push(body(block(0.4, 0.4, 0.4), 0.0, 2.7, 0.0))
+    let m = simulate(spec)
+    assert m.broke[0] == 1.0 && (m.middle(9, 0.99).y - 2.7).abs() < 0.01 && m.middle(9, 3.0).y < 1.3 && m.middle(0, 0.9).y == 2.0 && m.middle(0, 3.0).y < 1.0
+}

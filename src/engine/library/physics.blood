@@ -13,7 +13,7 @@ local rad, min, max = math.rad, math.min, math.max
 
 local RATE = 120
 local MOST_SECONDS, MOST_BODIES = 60, 300
-local BODY = set'velocity spin bounce friction density mass hold fixed hidden name'
+local BODY = set'velocity spin bounce friction density mass hold fixed hidden name breaks'
 local FREE = {'velocity', 'spin', 'density', 'mass', 'hold'}
 
 local function moves(v)
@@ -31,6 +31,40 @@ local function from_zero(o, k, d)
   return x
 end
 
+---------------------------------------------------------------- what breaks
+
+local BREAKS = set'pieces time speed around push inside'
+local WHOLE = {group = 'a group', phone = 'a phone', laptop = 'a laptop', model = 'a model', plane = 'a card without a thickness'}
+-- How a body breaks: breaks = 12, or breaks = {pieces = 12, speed = 3, around = {0, 0.5, 0}, inside = 'accent'}.
+local function breaking(w, kind, o)
+  local b = single(o, 'breaks')
+  if b == nil or b == false then return nil end
+  if WHOLE[kind] then bad(WHOLE[kind] .. ' cannot break; boxes, balls, rods, cones, rings, letters and SVG files can') end
+  if b == true then b = {} elseif type(b) == 'number' then b = {pieces = b} end
+  if type(b) ~= 'table' then bad('write breaks = 12, or breaks = {pieces = 12, speed = 3}') end
+  check(b, 'breaks', BREAKS)
+  local pieces = number(single(b, 'pieces'), 16, 'pieces')
+  if pieces < 2 or pieces > 150 or pieces % 1 ~= 0 then bad('pieces is a whole number from 2 to 150') end
+  local time = b.time ~= nil and from_zero(b, 'time', 0) or -1
+  -- With a time, hits only break it when a speed is given too.
+  local speed = b.speed ~= nil and above(single(b, 'speed'), 2, 'speed') or b.time ~= nil and -1 or 2
+  local x, y, z = vec(single(b, 'around'), 0, 0, 0, 'around')
+  local inside = b.inside
+  if type(inside) == 'string' or type(inside) == 'function' then inside = {color = inside} end
+  if inside ~= nil then
+    check(inside, 'inside', S.LOOK)
+    if inside.screen or inside.texture or inside.side then bad("inside is a plain material: inside = 'accent' or inside = {material = 'matte', color = 'accent'}") end
+  end
+  return {time = time, speed = speed, push = number(single(b, 'push'), b.time ~= nil and 0.6 or 0.2, 'push'), around = {x, y, z}, inside = inside,
+    cut = {pieces, w.seed * 1000 + #w.bodies, b.around ~= nil and 1 or 0, x, y, z}}
+end
+-- Draws a thing in pieces, each in its pose, or for the simulation the whole of it.
+local function shattered(b, draw, v, poses, more)
+  v.broken = {cut = b.cut, poses = poses or {false}, whole = not poses, inside = b.inside and S.material(v, b.inside, 'inside', 'accent')}
+  draw(v, more)
+  v.broken = false
+end
+
 ---------------------------------------------------------------- the world
 
 -- What the function of mf.physics gets.
@@ -42,15 +76,16 @@ local WORLD = {__index = function(_, k) return W[k] or bad("a world of physics h
 local function body(w, kind, o, pose, moving, draw)
   if #w.bodies >= MOST_BODIES then bad('physics can have ' .. MOST_BODIES .. ' bodies, and each letter of a text is one') end
   local fixed = S.flag(single(o, 'fixed'), false)
+  local breaks = breaking(w, kind, o)
   if fixed and moving then bad('a fixed body does not move: leave out fixed, or give at and turn without functions') end
   if fixed or moving then
-    for _, k in ipairs(FREE) do if o[k] ~= nil then bad(k .. ' is for bodies that fall, and this one ' .. (fixed and 'is fixed' or 'moves by its at and turn')) end end
+    for _, k in ipairs(FREE) do if o[k] ~= nil and not (breaks and (k == 'density' or k == 'mass')) then bad(k .. ' is for bodies that fall, and this one ' .. (fixed and 'is fixed' or 'moves by its at and turn')) end end
   end
   if o.mass ~= nil and o.density ~= nil then bad('a body has a mass or a density, not both') end
   if o.name ~= nil and (type(o.name) ~= 'string' or o.name == 'floor') then bad("name must be a text, and 'floor' is the floor") end
   w.kinds[kind] = (w.kinds[kind] or 0) + 1
-  local b = {name = o.name or kind .. ' ' .. w.kinds[kind], pose = pose, free = not fixed and not moving, draw = draw, hidden = S.flag(single(o, 'hidden'), false)}
-  local items, count, waits = S.shapes(w.texts, BODY, draw)
+  local b = {name = o.name or kind .. ' ' .. w.kinds[kind], pose = pose, free = not fixed and not moving, draw = draw, breaks = breaks, hidden = S.flag(single(o, 'hidden'), false)}
+  local items, count, waits = S.shapes(w.texts, BODY, breaks and function(v, more) shattered(breaks, draw, v, nil, more) end or draw)
   -- A file that is only being imported has no shape yet; the script runs again when it is there.
   if waits then w.pending = true elseif count == 0 then bad('a body needs something solid') end
   local list = w.list
@@ -64,6 +99,7 @@ local function body(w, kind, o, pose, moving, draw)
   if bounce > 1 then bad('bounce is from 0 to 1') end
   add(list, bounce, from_zero(o, 'friction', w.friction), o.density ~= nil and above(single(o, 'density'), 1, 'density') or 1,
     o.mass ~= nil and above(single(o, 'mass'), 1, 'mass') or 0, from_zero(o, 'hold', 0))
+  if breaks then add(list, 1, breaks.time, breaks.speed, breaks.push, breaks.around[1], breaks.around[2], breaks.around[3]) else add(list, 0) end
   local file, line = D.call_site(2)
   w.texts[#w.texts + 1] = line > 0 and file .. ':' .. line or 'physics'
   add(list, #w.texts, count)
@@ -170,12 +206,15 @@ local function where_all(p, time)
   end
   return p.poses
 end
-local function pose_of(p, i, time)
-  local b = p.bodies[i]
-  if not b.free then return S.at(max(0, min(time, p.seconds)), b.pose) end
+local function pose_at(p, i, time)
   local all, m = where_all(p, time), {}
   for k = 1, 12 do m[k] = all[(i - 1) * 12 + k] end
   return m
+end
+local function pose_of(p, i, time)
+  local b = p.bodies[i]
+  if not b.free and not (b.broke and time >= b.broke) then return S.at(max(0, min(time, p.seconds)), b.pose) end
+  return pose_at(p, i, time)
 end
 -- Where the middle of a body is: p:place('ball', 1.5)
 function P.place(p, name, time)
@@ -216,7 +255,7 @@ function mf.physics(o, fn)
   local seconds = above(single(o, 'seconds'), 10, 'seconds')
   if seconds > MOST_SECONDS then bad('physics runs for at most ' .. MOST_SECONDS .. ' seconds') end
   local seed = number(single(o, 'seed'), 1, 'seed')
-  local w = setmetatable({bodies = {}, kinds = {}, texts = {}, list = {n = 0}, seconds = seconds, dice = math.floor(math.abs(seed) * 7919 + 12345) % 2147483646 + 1,
+  local w = setmetatable({bodies = {}, seed = math.floor(math.abs(seed)) % 1000000, kinds = {}, texts = {}, list = {n = 0}, seconds = seconds, dice = math.floor(math.abs(seed) * 7919 + 12345) % 2147483646 + 1,
     bounce = from_zero(o, 'bounce', 0.2), friction = from_zero(o, 'friction', 0.6), pending = false}, WORLD)
   if w.bounce > 1 then bad('bounce is from 0 to 1') end
   local gx, gy, gz = vec(single(o, 'gravity'), 0, -9.8, 0, 'gravity', function(v) return 0, -v, 0 end)
@@ -232,11 +271,19 @@ function mf.physics(o, fn)
   add(head, number(single(floor, 'y'), 0, 'y'), min(1, from_zero(floor, 'bounce', 0)), from_zero(floor, 'friction', w.friction), #w.bodies)
   for i = 1, w.list.n do head[head.n + i] = w.list[i] end
   head.n = head.n + w.list.n
-  local p = setmetatable({bodies = w.bodies, seconds = seconds, contacts = {}, rest = 0}, RESULT)
+  local p = setmetatable({bodies = w.bodies, seconds = seconds, contacts = {}, breaks = {}, rest = 0}, RESULT)
   if w.pending then return p end
-  local id, hits, middles, rest = D.ask(9, head, w.texts, head.n, #w.texts)
+  local id, hits, middles, rest, broken = D.ask(9, head, w.texts, head.n, #w.texts)
   if not id then error(hits, 0) end
   p.id, p.middles, p.rest = id, middles, rest
+  for i, b in ipairs(p.bodies) do
+    local c = broken[i]
+    if c[3] > 0 and c[1] >= 0 then
+      b.broke, b.first, b.count = c[1], c[2], c[3]
+      p.breaks[#p.breaks + 1] = {time = c[1], name = b.name, at = p:place(b.name, c[1])}
+    end
+  end
+  table.sort(p.breaks, function(a, b) return a.time < b.time end)
   for i, h in ipairs(hits) do
     p.contacts[i] = {time = h[1], a = p.bodies[h[2] + 1].name, b = p.bodies[h[3] + 1] and p.bodies[h[3] + 1].name or 'floor', at = {h[4], h[5], h[6]}, speed = h[7], strength = min(1, h[7] / 8)}
   end
@@ -254,8 +301,14 @@ function V.physics(v, p, o)
   local whole = S.after(outer, S.placed(o))
   for i, b in ipairs(p.bodies) do
     if not b.hidden then
-      v.m = S.after(whole, pose_of(p, i, time))
-      b.draw(v)
+      if b.broke and time >= b.broke then
+        local poses = {}
+        for k = 1, b.count do poses[k] = S.after(whole, pose_at(p, b.first + k, time)) end
+        shattered(b.breaks, b.draw, v, poses)
+      else
+        v.m = S.after(whole, pose_of(p, i, time))
+        b.draw(v)
+      end
     end
   end
   v.m = outer

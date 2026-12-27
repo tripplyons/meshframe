@@ -35,7 +35,9 @@ priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.p
     let has_floor = r.flag()
     let floor = mf.physics.Ground { y: r.next(), bounce: r.next(), friction: r.next() }
     if has_floor { out.floor = .Some(floor) }
-    for _ in 0..r.count() {
+    let shards: Vec<mf.physics.BodySpec> = []
+    let bodies = r.count()
+    for _ in 0..bodies {
         let kind = r.count()
         let turn = mf.physics.M3 { x: r.place(), y: r.place(), z: r.place() }
         let at = r.place()
@@ -46,6 +48,13 @@ priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.p
         let density = r.next()
         let mass = r.next()
         let hold = r.next()
+        let breaks: Option<mf.physics.Breaks> = .None
+        if r.flag() {
+            let time = r.next()
+            let speed = r.next()
+            // Below 0 is never.
+            breaks = .Some(mf.physics.Breaks { time: if time < 0.0 { std.f64.INFINITY } else { time }, speed: if speed < 0.0 { std.f64.INFINITY } else { speed }, push: r.next(), around: r.place(), first: 0, count: 0 })
+        }
         let where = op_text(co, r.next().to_i32())
         let items: Vec<mf.space.Item> = []
         for _ in 0..r.count() { items.push(read_item(mut r, mut fonts, [], co) catch { ScriptFailure { message } => fail ScriptFailure { message: "$where: $message" } }) }
@@ -56,8 +65,23 @@ priv fn read_world(mut r: OpReader, mut fonts: mf.render.Fonts, co: u64) -> mf.p
             path.push(mf.physics.Pose { at: m.map(solid.middle).add(r.place()), turn: mf.physics.turn_of(m) })
         }
         if mass <= 0.0 { mass = density * solid.volume }
-        out.bodies.push(mf.physics.BodySpec { kind: if kind == 0 { .Free } else if kind == 1 { .Fixed } else { .Moving }, solid, at, turn, velocity, spin, bounce, friction, mass, hold, path })
+        if breaks is .Some(how) {
+            let b = how
+            let pieces = mf.space.shards_of(items[0], mut fonts) catch { mf.space.SpaceError { message } => fail ScriptFailure { message: "$where: $message" } }
+            b.first = bodies + shards.len()
+            b.count = pieces.len()
+            if b.first + b.count > mf.physics.MAX_BODIES { fail ScriptFailure { message: "$where: physics can have ${mf.physics.MAX_BODIES} bodies, and each piece of what breaks is one: use fewer pieces" } }
+            breaks = .Some(b)
+            let volume: f64 = 0.0
+            for p in pieces { volume += p.volume }
+            for p in move pieces {
+                let share = mass * p.volume / volume
+                shards.push(mf.physics.BodySpec { kind: .Free, solid: p, at, turn, bounce, friction, mass: share })
+            }
+        }
+        out.bodies.push(mf.physics.BodySpec { kind: if kind == 0 { .Free } else if kind == 1 { .Fixed } else { .Moving }, solid, at, turn, velocity, spin, bounce, friction, mass, hold, path, breaks })
     }
+    for b in move shards { out.bodies.push(b) }
     out
 }
 
@@ -104,7 +128,8 @@ fn Evaluator.simulate(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machin
     lua_push_json(co, .List([.List([.Num(h.time), .Num(h.a.to_f64()), .Num(h.b.to_f64()), .Num(h.at.x), .Num(h.at.y), .Num(h.at.z), .Num(h.speed)]) for h in m.hits]))
     lua_push_json(co, .List([.List([.Num(p.x), .Num(p.y), .Num(p.z)]) for p in m.middles]))
     mf.native.Lua.pushnumber(co, m.still.to_f64() / mf.physics.RATE)
-    4
+    lua_push_json(co, .List([.List([.Num(b.time), .Num(b.first.to_f64()), .Num(b.count.to_f64())]) for b in m.broken()]))
+    5
 }
 
 /// Pushes where all bodies of a simulation are at a time: three columns and an origin for each.
