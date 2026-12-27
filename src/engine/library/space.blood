@@ -128,9 +128,18 @@ end
 local MATERIALS = {
   matte = {roughness = 0.95}, plastic = {roughness = 0.35}, gloss = {roughness = 0.3, coat = 1}, metal = {metal = 1, roughness = 0.32},
   chrome = {metal = 1, roughness = 0.05, color = '#f1f3f6'}, gold = {metal = 1, roughness = 0.2, color = '#ffcb6b'}, glass = {roughness = 0.04, opacity = 0.16, coat = 1},
+  wood = {pattern = 'wood', roughness = 0.45, color = '#b57a45'}, marble = {pattern = 'marble', roughness = 0.12, color = '#efece7', subsurface = 0.25},
+  stone = {pattern = 'stone', roughness = 0.85, color = '#a39c92'}, concrete = {pattern = 'concrete', roughness = 0.9, color = '#b9b6b0'},
+  brushed = {pattern = 'brushed', metal = 1, roughness = 0.32, color = '#c9ccd2', anisotropy = 0.8}, leather = {pattern = 'leather', roughness = 0.45, color = '#7a4526'},
+  fabric = {pattern = 'fabric', roughness = 0.95, sheen = 0.4}, velvet = {roughness = 1, sheen = 1}, ceramic = {pattern = 'glaze', roughness = 0.4, coat = 1, color = '#4f8f96'},
+  wax = {roughness = 0.4, color = '#f2d9a6', subsurface = 0.8}, skin = {roughness = 0.5, color = '#dba68a', subsurface = 0.5}, pearl = {roughness = 0.25, coat = 0.6, color = '#efeae4', film = 0.35},
+  crystal = {roughness = 0, ior = 1.5}, frosted = {roughness = 0.4, ior = 1.5},
 }
+-- The number of each pattern, and how dark its second color is beside the first.
+local PATTERNS = {wood = {1, 0.42}, marble = {2, 0.42}, stone = {3, 0.6}, concrete = {4, 0.72}, brushed = {5, 0.8}, leather = {6, 0.45}, fabric = {7, 0.6}, glaze = {8, 0.45}, noise = {9, 0.35}}
+local ALONG = {x = 0, y = 1, z = 2, round = 3}
 local PLACE = set'at turn scale shadow'
-local LOOK = set'material color metal roughness emission opacity coat texture screen side'
+local LOOK = set'material color metal roughness emission opacity coat texture screen side pattern ior density dispersion subsurface sheen anisotropy film wet'
 local SCREEN = set'draw w h glow'
 
 -- A canvas for a drawing on a face, w x h of its own pixels.
@@ -155,6 +164,48 @@ local function media_of(m, what)
   if type(m) ~= 'table' or not m.name then bad(what .. " needs a file: mf.import('...')") end
   return m
 end
+local function share(v, d, what)
+  local x = number(v, d, what)
+  if x < 0 or x > 1 then bad(what .. ' must be 0 to 1') end
+  return x
+end
+local function along(v, d, what)
+  v = value(v)
+  if v == nil then return d end
+  return ALONG[v] or bad(what .. " runs along 'x', 'y' or 'z', or goes 'round'")
+end
+-- An option that is one number, or a table with strength and more: {strength = 0.5, color = 'accent'}.
+local function parts(o, k, base, own)
+  local v = value(o[k])
+  if v == nil then return base[k] or 0, {} end
+  if type(v) ~= 'table' then return share(v, 0, k), {} end
+  check(v, k, own)
+  return share(v.strength, base[k] or 1, k), v
+end
+local SUBSURFACE, SHEEN, LINES, FILM, PATTERN = set'strength color depth', set'strength color', set'strength along', set'strength thickness', set'kind scale colors bump seed along'
+PATTERN[1] = true
+-- Adds what few materials have, or 0. (r, g, b) is the color of the material.
+local function look(v, o, base, ior, pattern, r, g, b)
+  local under, sub = parts(o, 'subsurface', base, SUBSURFACE)
+  local hair, sheen = parts(o, 'sheen', base, SHEEN)
+  local lines, run = parts(o, 'anisotropy', base, LINES)
+  local film, thin = parts(o, 'film', base, FILM)
+  local wet = share(o.wet, 0, 'wet')
+  if not pattern and ior == 0 and under == 0 and hair == 0 and lines == 0 and film == 0 and wet == 0 then add(v.materials, 0) return end
+  add(v.materials, 1)
+  local p = pattern or {}
+  local kind = pattern and PATTERNS[pattern.kind] or {0, 1}
+  local r2, g2, b2 = r * kind[2], g * kind[2], b * kind[2]
+  if p.colors and p.colors[2] ~= nil then r2, g2, b2 = color(p.colors[2], {r2, g2, b2}, 'a pattern') end
+  add(v.materials, kind[1], above(p.scale, 1, 'scale of a pattern'), r2, g2, b2, number(p.bump, 1, 'bump'), number(p.seed, 0, 'seed'), along(p.along, pattern and pattern.kind == 'wood' and 1 or 0, 'a pattern'))
+  add(v.materials, ior, max(0, number(o.density, 1, 'density')), share(o.dispersion, 0, 'dispersion'))
+  -- Inside, light keeps more of its color.
+  local ur, ug, ub = color(sub.color, {r ^ 0.6, (g * 0.85) ^ 0.8, (b * 0.75) ^ 0.9}, 'subsurface')
+  add(v.materials, under, ur, ug, ub, above(sub.depth, 0.2, 'depth of subsurface'))
+  add(v.materials, hair, color(sheen.color, {r + (1 - r) * 0.6, g + (1 - g) * 0.6, b + (1 - b) * 0.6}, 'sheen'))
+  v.materials.n = v.materials.n - 1
+  add(v.materials, lines, along(run.along, along(p.along, 0, 'a pattern'), 'anisotropy'), film, above(thin.thickness, 400, 'thickness of a film'), wet)
+end
 -- Adds what a thing is made of. `aspect` is how wide a face is for its height, or nil when that is not known.
 local function material(v, o, who, usual, aspect)
   local base = {}
@@ -163,8 +214,26 @@ local function material(v, o, who, usual, aspect)
   local given = 0
   local function have(k, bit) if o[k] ~= nil or base[k] ~= nil then given = given + bit end end
   have('color', 1); have('metal', 2); have('roughness', 4); have('emission', 8); have('opacity', 16); have('coat', 32)
-  local r, g, b, a = color(o.color, base.color or usual or '#ffffff', 'color')
-  local opacity = number(o.opacity, base.opacity or 1, 'opacity')
+  local ior = number(o.ior, base.ior or 0, 'ior')
+  if ior ~= 0 and (ior < 1 or ior > 3) then bad('ior is how strongly glass bends light: 1.33 for water, 1.5 for glass, 2.4 for diamond') end
+  if ior <= 1 then ior = 0 end
+  local pattern = value(o.pattern)
+  if pattern == nil then pattern = base.pattern end
+  if type(pattern) == 'string' then pattern = {kind = pattern} elseif pattern and type(pattern) ~= 'table' then bad("pattern is a name or a table: pattern = {'marble', scale = 2}") end
+  if pattern then
+    check(pattern, 'pattern', PATTERN)
+    pattern = copy(pattern)
+    pattern.kind = value(pattern[1] or pattern.kind) or base.pattern
+    if not PATTERNS[pattern.kind] then bad("no pattern '" .. tostring(pattern.kind) .. "'; use " .. names(PATTERNS)) end
+    pattern.colors = value(pattern.colors)
+    if pattern.colors ~= nil and type(pattern.colors) ~= 'table' then bad("colors of a pattern are two: colors = {'#eee', '#333'}") end
+  end
+  -- Clear glass has no color of its own unless it is given one.
+  if ior > 0 then usual = '#ffffff' end
+  if (pattern or ior > 0) and o.color == nil and base.color == nil then given = given + 1 end
+  if ior > 0 and o.opacity == nil and base.opacity == nil then given = given + 16 end
+  local r, g, b, a = color(pattern and pattern.colors and pattern.colors[1] or o.color, base.color or usual or '#ffffff', 'color')
+  local opacity = number(o.opacity, ior > 0 and 0 or base.opacity or 1, 'opacity')
   if a < 1 and o.opacity == nil and base.opacity == nil then given = given + 16 end
   local er, eg, eb, strength = 0, 0, 0, 0
   local glow = value(o.emission)
@@ -201,8 +270,15 @@ local function material(v, o, who, usual, aspect)
   end
   add(v.materials, given, r, g, b, opacity * a, number(o.metal, base.metal or 0, 'metal'), number(o.roughness, base.roughness or 0.4, 'roughness'),
     er, eg, eb, strength, number(o.coat, base.coat or 0, 'coat'), face, glows)
+  look(v, o, base, ior, pattern or nil, r, g, b)
   v.made = v.made + 1
   return v.made - 1
+end
+-- A material without what is on its face or shines.
+local function plain(o)
+  local out = {}
+  for k in pairs(LOOK) do if k ~= 'emission' and k ~= 'texture' and k ~= 'screen' and k ~= 'side' then out[k] = o[k] end end
+  return out
 end
 -- The materials of a face and of the rest, which is like the face unless `side` says otherwise.
 local function materials(v, o, who, usual, aspect)
@@ -212,9 +288,9 @@ local function materials(v, o, who, usual, aspect)
   if side ~= nil then
     check(side, 'side', LOOK)
     if side.screen or side.texture or side.side then bad('side is a plain material: side = {color = ..., metal = 1}') end
-    side = copy({material = o.material, metal = o.metal, roughness = o.roughness, coat = o.coat, opacity = o.opacity, color = o.color}, side)
+    side = copy(plain(o), side)
   elseif o.texture or o.screen then
-    side = {material = o.material, metal = o.metal, roughness = o.roughness, coat = o.coat, opacity = o.opacity, color = o.color}
+    side = plain(o)
   else return face, face end
   return face, material(v, side, 'side', usual)
 end
@@ -333,7 +409,7 @@ function V.svg(v, m, o)
   local size = above(o.size, 2, 'size')
   local face = material(v, o, 'an SVG', '#ffffff')
   if m.pending then if rigid then rigid.waits = true end return end
-  item(v, 8, o, face, face, o.color ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].color ~= nil, text_at(rigid and m.path or m.name), size, max(0, number(o.depth, 0.1 * size, 'depth')), max(0, number(o.bevel, 0.005 * size, 'bevel')))
+  item(v, 8, o, face, face, o.color ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].color ~= nil or o.pattern ~= nil or o.ior ~= nil or value(o.material) ~= nil and MATERIALS[value(o.material)].ior ~= nil, text_at(rigid and m.path or m.name), size, max(0, number(o.depth, 0.1 * size, 'depth')), max(0, number(o.bevel, 0.005 * size, 'bevel')))
 end
 
 local MODEL = things'size animation time loop materials'
@@ -476,7 +552,7 @@ end
 ---------------------------------------------------------------- the view
 
 local SKIES = {studio = 0, soft = 1, sunset = 2, night = 3}
-local VIEW = set'camera light lights floor exposure'
+local VIEW = set'camera light lights floor exposure fog'
 local FRAME = set'x y w h opacity'
 local function read_camera(c)
   c = value(c) or {}
@@ -510,16 +586,30 @@ local function read_camera(c)
 end
 local function read_sky(o)
   o = value(o)
-  if o == false then return 0, 0, 0 end
-  if type(o) == 'string' then o = {o} elseif o == nil then o = {} end
+  if o == false then return 0, 0, 0, 0 end
+  if type(o) == 'string' then o = {o} elseif o == nil then o = {} elseif type(o) == 'table' and o.name then o = {o} end
   if type(o) ~= 'table' then bad("light is one of " .. names(SKIES) .. ", {'studio', strength = 0.8, turn = 40}, or false") end
   check(o, 'light', {[1] = true, strength = true, turn = true})
   local kind = value(o[1]) or 'studio'
-  return SKIES[kind] or bad("no light '" .. tostring(kind) .. "'; use " .. names(SKIES)), max(0, number(o.strength, 1, 'strength')), rad(number(o.turn, 0, 'turn'))
+  if type(kind) == 'table' then
+    local m = media_of(kind, 'light')
+    if not m.pending and m.path:lower():sub(-4) ~= '.hdr' then bad("'" .. m.name .. "' is not a picture of light all around; import an .hdr file") end
+    if m.pending then return 0, 0, 0, 0 end
+    return 4, max(0, number(o.strength, 1, 'strength')), rad(number(o.turn, 0, 'turn')), text_at(m.name)
+  end
+  return SKIES[kind] or bad("no light '" .. tostring(kind) .. "'; use " .. names(SKIES)), max(0, number(o.strength, 1, 'strength')), rad(number(o.turn, 0, 'turn')), 0
+end
+local function read_fog(o)
+  o = value(o)
+  if not o then return 0 end
+  if type(o) == 'number' then o = {density = o} elseif type(o) ~= 'table' then bad("fog is how dense it is, or a table: fog = {density = 0.1, color = 'bg'}") end
+  check(o, 'fog', set'color density from y fall behind')
+  local r, g, b = color(o.color, 'bg', 'fog')
+  return 1, r, g, b, max(0, number(o.density, 0.1, 'density')), max(0, number(o.from, 0, 'from')), number(o.y, 0, 'y'), max(0, number(o.fall, 0, 'fall')), max(0, number(o.behind, 0, 'behind'))
 end
 -- What `fn` puts in a space, as numbers.
 local function view(g, o, fn)
-  local v = setmetatable({g = g or false, m = false, made = 0, count = 0, lights = {n = 0, count = 0}, materials = {n = 0}, items = {n = 0}, screens = {}, floor_ = false, broken = false}, META)
+  local v = setmetatable({g = g or false, m = false, made = 0, count = 0, lights = {n = 0, count = 0}, fog = {n = 0}, materials = {n = 0}, items = {n = 0}, screens = {}, floor_ = false, broken = false}, META)
   local head = {n = 0}
   add(head, read_camera(o.camera))
   add(head, read_sky(o.light))
@@ -529,6 +619,7 @@ local function view(g, o, fn)
     for _, l in ipairs(o.lights) do v:light(l) end
   end
   if o.floor then v:floor(o.floor) end
+  add(v.fog, read_fog(o.fog))
   fn(v)
   return v, head
 end
@@ -578,6 +669,7 @@ function canvas.space(g, o, fn)
   all(head)
   local f = v.floor_ or {0, 0, 0, 0, 0, 0, 0}
   put(g, f[1], f[2], f[3], f[4], f[5], f[6], f[7], fades and 1 or 0)
+  all(v.fog)
   put(g, v.lights.count); all(v.lights)
   put(g, #v.screens)
   for _, s in ipairs(v.screens) do put(g, s[1], s[2], s[3].n); all(s[3]) end
