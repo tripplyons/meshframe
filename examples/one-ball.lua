@@ -249,7 +249,7 @@ mf.scene({name = 'screens', bars = 2, color = BLUE, transition = 'push', camera 
 end)
 
 -- 13. Seconds to export, before and after, measured on an M3 Max on 27 December 2026.
-local TIMES = {{'3D', 1.39, 0.28}, {'3D, lens, blur', 4.93, 1.70}, {'dots, blur', 5.64, 0.94}}
+local TIMES = {{'3D', 1.39, 0.17}, {'3D, lens, blur', 4.93, 1.39}, {'dots, blur', 5.64, 0.66}}
 mf.scene({name = 'fast', bars = 2, color = YELLOW, transition = {'push', dir = 'up'}, camera = false}, function(s)
   local function high(i, u) local a = i * 1.0; return lerp(TIMES[i][2], TIMES[i][3], ease('ease-out-expo', (u - a) / 0.45)) * 0.46 end
   local X, BASE = {-0.75, 1.5, 3.75}, 1.15        -- where the plinths stand, and how high they are
