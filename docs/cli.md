@@ -38,7 +38,8 @@ meshframe-cli --project video.mfproj export video.mp4 wait=true lufs=-14 motionB
 
 `motionBlur` averages that many moments within half of each frame, and never
 across a cut. `shutter` is that part of the frame, 0.5 unless given.
-[`examples/opus-intro.lua`](../examples/opus-intro.lua) is a complete video with
+[`examples/one-ball.lua`](../examples/one-ball.lua), mostly in 3D, and
+[`examples/opus-intro.lua`](../examples/opus-intro.lua) are complete videos with
 music. [The scene reference](../skills/meshframe/references/scenes.md) lists the
 elements, transitions, and sounds that scripts have.
 

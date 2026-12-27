@@ -281,6 +281,8 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
 
 The repository's `examples` are complete videos in one script each: `space.lua` (3D: a buoy, a phone with a live app, solid letters),
 `shaders.lua` (ink in paper, a transition through heat, cloth), and `cards.lua` (a batch in two formats).
+`examples/one-ball.lua` is a 58-second video that shows what spaces can do: one red ball goes through physics, a word that
+breaks, cloth, liquid, modelling, glass, traced light, screens, and bars, with the line of the script that does it in most scenes.
 `examples/opus-intro.lua` in the repository is a complete 45-second video in one script. It makes four effects of its
 own and uses them in most scenes. It also fills words with a moving picture, presses rings into paper with a map, holds
 a lens with a `.cube` table over a mistake, leans a wall of 81 pictures back in 3D, animates the parts of an SVG file, and opens a scene through a full stop. Read it before a video that has to impress.
