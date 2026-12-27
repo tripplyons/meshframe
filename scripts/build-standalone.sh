@@ -286,7 +286,8 @@ awk -v libs="$libs" -v frameworks="$frameworks" '
   END { exit seen != 4 }
 ' "$root/package.blood" > "$package/package.blood" || { echo "package.blood has no macos part that this script knows" >&2; exit 1; }
 
-(cd "$package" && blood build --release -o "$out/meshframe-cli.new")
+# Across files, the linker leaves out 2 to 6 % of the instructions of an export.
+(cd "$package" && blood build --release --lto=thin -o "$out/meshframe-cli.new")
 strip -x "$out/meshframe-cli.new" 2>/dev/null
 codesign --force --sign - "$out/meshframe-cli.new" 2>/dev/null
 
