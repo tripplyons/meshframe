@@ -19,6 +19,8 @@ pub struct Surface {
     /// Pixels outside this are clear, so effects and drawing skip them. It is all of a surface until
     /// `pad` or `apply_effects` know better.
     ink: Reach
+    /// How many frames were done when it was last part of one.
+    used: u64 = 0
 }
 
 priv fn surface(w: i64, h: i64, buffer: mf.native.Obj, cap: u64) -> Surface { Surface { w, h, buffer, cap, ink: Reach { x0: 0.0, y0: 0.0, x1: w.to_f32(), y1: h.to_f32() } } }
@@ -29,7 +31,7 @@ fn Surface.span(s: Surface) -> Bounds { s.ink.pixels(s.w, s.h) ?? Bounds { x0: 0
 /// The same surface when all outside `b` is clear.
 pub fn Surface.within(s: Surface, b: Bounds) -> Surface { if b.is_empty() { s.inked(Reach.new()) } else { s.inked(b.reach()) } }
 
-fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { w: s.w, h: s.h, buffer: s.buffer, cap: s.cap, ink } }
+fn Surface.inked(s: Surface, ink: Reach) -> Surface { Surface { ink, ..s } }
 
 /// Where a span starts, for kernels that take it.
 priv fn corner(b: Bounds) -> u32 { word(b.x0) | word(b.y0) << 16 }
@@ -58,12 +60,18 @@ priv struct Recording {
     encoder: mf.native.Obj
 }
 
+/// Commands that the GPU has, and what is free again once they are done, and all before them.
+priv struct Flight {
+    commands: mf.native.Obj
+    retired: Vec<Surface>
+}
+
 /// A frame the GPU is working on. Pass it to `finish`.
 pub struct GpuFrame {
     commands: mf.native.Obj
     canvas: Surface
-    /// Free again once the frame is done.
-    retired: Vec<Surface>
+    /// Those that the GPU got before the end of the frame.
+    parts: Vec<mf.native.Obj>
     /// The script's shaders that it runs.
     programs: Vec<mf.native.Program>
 }
@@ -78,16 +86,28 @@ pub struct Gpu {
     failed: bool
     /// Done with in this frame, so later steps may write to them but the CPU may not.
     retired: Vec<Surface>
+    /// What the GPU has, in order.
+    flights: Vec<Flight>
+    /// The parts of the frame being recorded that the GPU has.
+    parts: Vec<mf.native.Obj>
+    /// Bytes that the CPU wrote for the part being recorded.
+    brought: u64
     /// Not used by any frame, oldest first.
     free: Vec<Surface>
+    /// How many frames are done.
+    done: u64
     /// The script's shaders that this frame runs.
     programs: Vec<mf.native.Program>
     letters: Letters
 }
 
-pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], free: [], programs: [], letters: Letters.new() } }
+pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], flights: [], parts: [], brought: 0, free: [], done: 0, programs: [], letters: Letters.new() } }
 
+/// The most that is kept for later frames, and how many frames it is kept without use.
 priv const FREE_BYTES: u64 = 256 << 20
+priv const FREE_FRAMES: u64 = 8
+/// How much the CPU writes for a frame before the GPU gets what is recorded so far.
+priv const PART_BYTES: u64 = 4 << 20
 /// The pixels a group of `blur_rows` reads.
 priv const BLUR_TILE: u64 = 128
 /// `setBytes` takes 4 KiB, which is this many color effects.
@@ -168,15 +188,56 @@ pub fn Gpu.begin(mut g: Gpu) -> bool needs { mf.native.Metal } {
     let pool = mf.native.Metal.pool_push()
     g.failed = false
     g.programs = []
-    if g.device is .Some(d) {
-        if mf.native.Metal.command_buffer(d.queue) is .Some(commands) {
-            if mf.native.Metal.encoder(commands) is .Some(encoder) {
-                g.recording = .Some(Recording { commands: mf.native.Metal.retain(commands), encoder: mf.native.Metal.retain(encoder) })
-            }
-        }
-    }
+    g.record()
     mf.native.Metal.pool_pop(pool)
     g.recording.is_some()
+}
+
+/// Begins to record commands.
+priv fn Gpu.record(mut g: Gpu) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(d) = g.device else { return }
+    let .Some(commands) = mf.native.Metal.command_buffer(d.queue) else { return }
+    let .Some(encoder) = mf.native.Metal.encoder(commands) else { return }
+    g.recording = .Some(Recording { commands: mf.native.Metal.retain(commands), encoder: mf.native.Metal.retain(encoder) })
+}
+
+/// Hands the GPU what is recorded so far when the CPU wrote much for it, so that it starts early and what
+/// it is done with serves the rest of the frame.
+pub fn Gpu.pass_on(mut g: Gpu) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    // A script's shader may never end, which only the end of a frame looks after.
+    if g.brought < PART_BYTES || g.failed || !g.programs.is_empty() { return }
+    let .Some(r) = g.recording else { return }
+    let pool = mf.native.Metal.pool_push()
+    g.recording = .None
+    g.record()
+    if g.recording.is_none() { g.recording = .Some(r) } else {
+        mf.native.Metal.end_encoding(r.encoder)
+        mf.native.Metal.release(r.encoder)
+        g.parts.push(mf.native.Metal.retain(r.commands))
+        g.send(r.commands)
+    }
+    mf.native.Metal.pool_pop(pool)
+}
+
+/// Gives commands to the GPU, with all that was retired so far.
+priv fn Gpu.send(mut g: Gpu, commands: mf.native.Obj) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    mf.native.Metal.commit(commands)
+    g.flights.push(Flight { commands, retired: std.mem.replace(mut g.retired, []) })
+    g.brought = 0
+}
+
+/// Frees what the GPU is done with. Later commands can be done before earlier ones that they do not need,
+/// so this goes in order.
+priv fn Gpu.land(mut g: Gpu) needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    while !g.flights.is_empty() && mf.native.Metal.status(g.flights[0].commands) >= 4 {
+        let .Ok(f) = try g.flights.remove(0) else { return }
+        mf.native.Metal.release(f.commands)
+        for s in f.retired { g.free.push(Surface { used: g.done, ..s }) }
+    }
 }
 
 fn Gpu.pipeline(mut g: Gpu, kernel: u64) -> Option<Pipeline> needs { mf.native.Metal } {
@@ -213,7 +274,7 @@ priv fn take(mut list: Vec<Surface>, bytes: u64) -> Option<Surface> {
     let i = list.len()
     while i > 0 {
         i -= 1
-        if list[i].cap >= bytes && list[i].cap <= bytes * 2 && (best == NONE || list[i].cap < list[best].cap) { best = i }
+        if list[i].cap >= bytes && list[i].cap <= std.num.max(bytes * 2, 4096) && (best == NONE || list[i].cap < list[best].cap) { best = i }
     }
     if best == NONE { return .None }
     (try list.remove(best)).ok()
@@ -222,6 +283,7 @@ priv fn take(mut list: Vec<Surface>, bytes: u64) -> Option<Surface> {
 fn Gpu.allocate(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return .None }
     let bytes = (w * h * 4).to_u64()
+    g.land()
     if take(mut g.free, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
     if g.device is .Some(d) {
         if mf.native.Metal.new_buffer(d.object, size_class(bytes), 0) is .Some(buffer) { return .Some(surface(w, h, buffer, size_class(bytes))) }
@@ -236,6 +298,7 @@ pub fn Gpu.upload(mut g: Gpu, img: Image) -> Option<Surface> needs { mf.native.M
     if img.is_empty() { return .None }
     let s = g.allocate(img.w, img.h)?
     mf.native.Mem.copy_in(mf.native.Metal.contents(s.buffer), img.px, s.bytes())
+    g.brought += s.bytes()
     .Some(s)
 }
 
@@ -274,6 +337,9 @@ pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs
     g.recording = .None
     mf.native.Metal.end_encoding(r.encoder)
     mf.native.Metal.release(r.encoder)
+    let parts = std.mem.replace(mut g.parts, [])
+    g.brought = 0
+    if g.failed || target.is_none() { for p in parts { mf.native.Metal.release(p) } }
     let .Some(canvas) = target else {
         mf.native.Metal.release(r.commands)
         return .None
@@ -283,8 +349,8 @@ pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs
         g.retire(canvas)
         return .None
     }
-    mf.native.Metal.commit(r.commands)
-    .Some(GpuFrame { commands: r.commands, canvas, retired: std.mem.replace(mut g.retired, []), programs: std.mem.replace(mut g.programs, []) })
+    g.send(mf.native.Metal.retain(r.commands))
+    .Some(GpuFrame { commands: r.commands, canvas, parts, programs: std.mem.replace(mut g.programs, []) })
 }
 
 /// Waits for a frame and frees what it used. Copies as many of its bytes to `out` as fit there.
@@ -296,14 +362,23 @@ pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { m
         mf.native.Metal.status(f.commands) == 4
     } else { wait_for(f.commands, f.programs) }
     // The GPU still writes to what a frame has that will not end.
-    if mf.native.Metal.status(f.commands) < 4 { return false }
+    if mf.native.Metal.status(f.commands) < 4 {
+        g.flights.retain { x => x.commands != f.commands }
+        return false
+    }
     mf.native.Metal.release(f.commands)
+    for p in f.parts {
+        mf.native.Metal.wait(p)
+        ok = ok && mf.native.Metal.status(p) == 4
+        mf.native.Metal.release(p)
+    }
     if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out, mf.native.Metal.contents(f.canvas.buffer), std.num.min(out.len(), f.canvas.bytes())) }
-    for s in f.retired { g.free.push(s) }
-    g.free.push(f.canvas)
+    g.done += 1
+    g.land()
+    g.free.push(Surface { used: g.done, ..f.canvas })
     let bytes: u64 = 0
     for s in g.free { bytes += s.cap }
-    while bytes > FREE_BYTES {
+    while bytes > FREE_BYTES || !g.free.is_empty() && g.free[0].used + FREE_FRAMES < g.done {
         let .Ok(s) = try g.free.remove(0) else { break }
         bytes -= s.cap
         mf.native.Metal.release(s.buffer)

@@ -504,6 +504,38 @@ test "motion blur is the mean of its moments" {
     }
 }
 
+test "a frame that the GPU gets in parts is the same, and its buffers serve again" {
+    provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
+        let g = Gpu.new()
+        let w: i64 = 1200
+        let h: i64 = 900
+        let moments = [stripes(w, h), solid_image(w, h, [100, 10, 0, 255]), solid_image(w, h, [7, 80, 0, 255])]
+        let sum: Vec<u16> = Vec.filled((w * h * 4).to_u64(), 0)
+        for m in moments { add_exposure(mut sum, m) }
+        let want = Image.new(w, h)
+        develop(sum, 3, mut want)
+        for _ in 0..FREE_FRAMES + 3 {
+            if !g.begin() { return }
+            let on: Option<Surface> = .None
+            for m in moments {
+                if g.upload(m) is .Some(s) { on = g.expose(on, s) }
+                g.pass_on()
+            }
+            assert g.parts.len() == 3
+            if on is .Some(s) { on = g.develop(s, 3) }
+            assert furthest(read(mut g, on), want) == 0
+            // The moments, their sum and their mean at most.
+            assert g.flights.is_empty() && g.parts.is_empty() && g.free.len() <= 5
+        }
+        // Small frames have no use for them.
+        for _ in 0..FREE_FRAMES + 2 {
+            assert g.begin()
+            let _ = read(mut g, g.clear(8, 8))
+        }
+        assert g.free.len() == 1
+    }
+}
+
 test "transitions and shapes match between the GPU and the CPU" {
     provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
