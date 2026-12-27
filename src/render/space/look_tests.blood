@@ -262,3 +262,60 @@ test "a picture gives light from where it is bright" {
         assert at_pixel(left, 20, 32)[0] > at_pixel(left, 44, 32)[0] + 40
     }
 }
+
+test "a pattern on cloth goes with the sheet" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let sums: Vec<i64> = []
+        for sized in [true, false] {
+            let shots: Vec<mf.render.Image> = []
+            for off in [0.0f64, 0.31] {
+                let fonts = mf.render.Fonts.new()
+                let store = SpaceStore.new()
+                // A flat sheet that moves to the right, with the camera, while its thing stays where it is.
+                let points: Vec<mf.physics.P3> = []
+                for j in 0..5u64 { for i in 0..5u64 { points.push(mf.physics.P3 { x: i.to_f64() * 0.5 - 1.0 + off, y: 1.0 - j.to_f64() * 0.5, z: 0.0 }) } }
+                store.made.push(MadeMesh { id: 1, part: 0, time: 0.0, look: [], mesh: sheet_mesh(4, 4, points, false), kind: .Sheet, size: if sized { [2.0, 2.0] } else { [0.0; 2] } })
+                let s = front([put(.Simulated { id: 1, part: 0, time: 0.0, look: [] }, 0.0, 0.0, 0.0, 0)], [with_look(colored(0.8, 0.8, 0.8), Look { pattern: .Noise, other: v3(0.0, 0.0, 0.0) })])
+                s.camera.eye.x = off.to_f32()
+                s.camera.target.x = off.to_f32()
+                shots.push(store.draw(s, mut fonts, [], 64, 64)?)
+                fonts.close()
+            }
+            let sum: i64 = 0
+            for i in 0..shots[0].px.len() { sum += (shots[0].px[i].to_i64() - shots[1].px[i].to_i64()).abs() }
+            sums.push(sum)
+        }
+        assert sums[0] < 64 * 64 * 4 && sums[1] > sums[0] * 5 + 20000
+    }
+}
+
+test "looks are written in the terms of glTF" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let glass = glassy(Look { ior: 1.5, density: 2.0, dispersion: 0.5 })
+        glass.color = v3(0.5, 1.0, 0.5)
+        let ball = Form.Sphere { r: 0.5 }
+        let s = front([put(ball, 0.0, 0.0, 0.0, 0), put(ball, 1.0, 0.0, 0.0, 1), put(ball, 2.0, 0.0, 0.0, 2), put(ball, 3.0, 0.0, 0.0, 3), put(.Plane { w: 1.0, h: 1.0, corner: 0.0 }, 4.0, 0.0, 0.0, 0)], [
+            glass
+            with_look(colored(0.8, 0.8, 0.8), Look { pattern: .Noise, other: v3(0.0, 0.0, 0.0), sheen: 0.5, wet: 1.0 })
+            with_look(colored(0.5, 0.5, 0.5), Look { film: 0.5, film_nm: 300.0, stretch: 0.75, subsurface: 0.5 })
+            colored(0.25, 0.25, 0.25)
+        ])
+        let fonts = mf.render.Fonts.new()
+        let store = SpaceStore.new()
+        let (file, size) = store.glb(s, mut fonts, [])?
+        fonts.close()
+        assert size.things == 5 && size.materials == 5
+        let long = file[12].to_u64() | (file[13].to_u64() << 8) | (file[14].to_u64() << 16)
+        let j = mf.core.Json.parse(std.text.from_utf8_lossy(file[20..20 + long]))?
+        let all: Vec<str> = []
+        if j.get("materials") is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(m) { all.push(m.dump()) } } }
+        for part in ["KHR_materials_ior\":{\"ior\":1.5", "transmissionFactor\":1", "attenuationDistance\":0.5", "attenuationColor\":[0.5,1.0,0.5]", "KHR_materials_dispersion"] { assert all[0].contains(part) }
+        assert !all[0].contains("BLEND")
+        assert all[1].contains("KHR_materials_sheen") && all[1].contains("clearcoatFactor\":1") && !all[1].contains("KHR_materials_ior")
+        assert all[2].contains("iridescenceThicknessMaximum\":300") && all[2].contains("anisotropyStrength\":0.75")
+        assert !all[3].contains("extensions")
+        // A sheet has no inside.
+        assert all[4].contains("KHR_materials_transmission") && !all[4].contains("KHR_materials_volume")
+        assert j.dump().contains("TANGENT")
+    }
+}

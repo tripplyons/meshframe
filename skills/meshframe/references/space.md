@@ -94,7 +94,8 @@ group that is made on its own first.
 
 `meshframe-cli glb out.glb 3.2` writes the things of a space as they are at 3.2 seconds to a `.glb` file, for Blender, a website, or
 `mf.import`. Each thing is a node, with its materials, screens, and textures. Lights, the camera, the floor, and animations are not in it. When several
-spaces show at that time, `space=2` chooses one.
+spaces show at that time, `space=2` chooses one. [Glass](#glass), sheen, films, anisotropy, and `wet` are written in the terms of glTF, as far as
+the program that reads them knows those. A [pattern](#patterns) becomes one color, and `subsurface` stays behind.
 
 ## Materials
 
@@ -147,7 +148,8 @@ v:sphere{material = 'gloss', pattern = {'noise', scale = 2, colors = {'#ffcf40',
 | `seed` | Any number, for another piece of the same |
 | `along` | Where grain and lines run: `'x'`, `'y'`, `'z'`, or `'round'` the upright axis. `'y'` for wood, otherwise `'x'` |
 
-What is finer than a pixel fades, so nothing flickers when it moves away.
+What is finer than a pixel fades, so nothing flickers when it moves away. On [cloth](#cloth) it lies on the sheet and folds with it. Liquid flows
+through its pattern, so give it a plain color or `ior = 1.33`.
 
 ### Glass
 

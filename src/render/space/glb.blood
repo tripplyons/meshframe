@@ -64,6 +64,14 @@ priv fn GlbFile.image(mut g: GlbFile, key: str, w: i64, h: i64, px: Vec<u8>) -> 
     g.images.len() - 1
 }
 
+/// Adds what a material has beyond the core of glTF.
+priv fn GlbFile.extend(mut g: GlbFile, mut more: mf.core.Json, name: str, values: Vec<(str, mf.core.Json)>) {
+    let e = mf.core.Json.object()
+    for v in values { e.set(v.0, v.1.clone()) }
+    more.set(name, e)
+    g.uses(name)
+}
+
 priv fn wrap_code(w: Wrap) -> i64 { match w { .Clamp => 33071, .Mirror => 33648, .Repeat => 10497 } }
 
 /// What a material writes to use an image.
@@ -129,11 +137,21 @@ priv fn over_color(t: Texture, color: V3, glow: bool, under: bool) -> Vec<u8> {
 }
 
 /// The number of a material in the file.
-priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, screens: Vec<Texture>, mut samplers: Vec<(i64, i64)>) -> u64 fails { SpaceError } {
+priv fn GlbFile.material(mut g: GlbFile, f: Finish, look: Look, thick: f32, models: Vec<KeptModel>, screens: Vec<Texture>, mut samplers: Vec<(i64, i64)>) -> u64 fails { SpaceError } {
     let j = mf.core.Json.object()
     let p = mf.core.Json.object()
     let more = mf.core.Json.object()
-    let color = f.color
+    let bends = look.bends()
+    // A pattern has no picture, so it is one color, and what lies in puddles is spread evenly.
+    let mean = look.mean()
+    let color = f.color.mix(look.other, mean.0)
+    let rough = std.f32.min(f.roughness * mean.1, 1.0)
+    color = color.mix(color.times(color.mix(v3(1.0, 1.0, 1.0), 0.45)).mul(0.85), look.wet * (1.0 - f.metal))
+    rough += (std.f32.min(rough, 0.14) - rough) * look.wet
+    let coat = std.f32.max(f.coat, look.wet)
+    // The color of glass is in its volume, and what is milky has it on the surface.
+    let inside = color
+    if bends && thick > 0.0 { color = v3(1.0, 1.0, 1.0).mix(color, f.opacity) }
     let emission = f.emission
     if f.color_map is .Some(m) {
         if m.model is .Some(i) {
@@ -142,7 +160,7 @@ priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, scre
             p.set("baseColorTexture", g.texture(at, m.use, mut samplers))
         } else {
             let t = screens[m.use.texture]
-            let key = "screen ${m.use.texture} ${f.color.x} ${f.color.y} ${f.color.z}"
+            let key = "screen ${m.use.texture} ${color.x} ${color.y} ${color.z}"
             if f.glows {
                 let at = g.image("glow $key", t.width(), t.height(), over_color(t, color, true, false))?
                 j.set("emissiveTexture", g.texture(at, m.use, mut samplers))
@@ -156,9 +174,9 @@ priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, scre
             color = v3(1.0, 1.0, 1.0)
         }
     }
-    p.set("baseColorFactor", nums([std.f32.min(1.0, color.x), std.f32.min(1.0, color.y), std.f32.min(1.0, color.z), f.opacity]))
+    p.set("baseColorFactor", nums([std.f32.min(1.0, color.x), std.f32.min(1.0, color.y), std.f32.min(1.0, color.z), if bends { 1.0 } else { f.opacity }]))
     p.set("metallicFactor", num(f.metal))
-    p.set("roughnessFactor", num(f.roughness))
+    p.set("roughnessFactor", num(rough))
     for (map, name, inside) in [(f.metal_map, "metallicRoughnessTexture", true), (f.normal_map, "normalTexture", false), (f.occlusion_map, "occlusionTexture", false), (f.emission_map, "emissiveTexture", false)] {
         let .Some(m) = map else { continue }
         let .Some(i) = m.model else { continue }
@@ -180,12 +198,21 @@ priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, scre
             g.uses("KHR_materials_emissive_strength")
         }
     }
-    if f.coat > 0.0 {
-        let e = mf.core.Json.object()
-        e.set("clearcoatFactor", num(f.coat))
-        more.set("KHR_materials_clearcoat", e)
-        g.uses("KHR_materials_clearcoat")
+    if coat > 0.0 { g.extend(mut more, "KHR_materials_clearcoat", [("clearcoatFactor", num(coat))]) }
+    if bends {
+        g.extend(mut more, "KHR_materials_ior", [("ior", num(look.ior))])
+        g.extend(mut more, "KHR_materials_transmission", [("transmissionFactor", num(1.0 - f.opacity))])
+        if thick > 0.0 {
+            let volume: Vec<(str, mf.core.Json)> = [("thicknessFactor", num(thick)), ("attenuationColor", triple(inside))]
+            if look.density > 0.0 { volume.push(("attenuationDistance", num(1.0 / look.density))) }
+            g.extend(mut more, "KHR_materials_volume", volume)
+            // 20 over the Abbe number, which is how far red and blue are apart.
+            if look.dispersion > 0.0 { g.extend(mut more, "KHR_materials_dispersion", [("dispersion", num(look.dispersion * 5.6))]) }
+        }
     }
+    if look.sheen > 0.0 { g.extend(mut more, "KHR_materials_sheen", [("sheenColorFactor", triple(look.sheen_color.mul(look.sheen))), ("sheenRoughnessFactor", num(0.5))]) }
+    if look.film > 0.0 { g.extend(mut more, "KHR_materials_iridescence", [("iridescenceFactor", num(look.film)), ("iridescenceIor", num(1.38)), ("iridescenceThicknessMaximum", num(look.film_nm))]) }
+    if look.stretch > 0.0 && f.normal_map.is_none() { g.extend(mut more, "KHR_materials_anisotropy", [("anisotropyStrength", num(look.stretch))]) }
     if f.unlit {
         more.set("KHR_materials_unlit", mf.core.Json.object())
         g.uses("KHR_materials_unlit")
@@ -194,7 +221,7 @@ priv fn GlbFile.material(mut g: GlbFile, f: Finish, models: Vec<KeptModel>, scre
     if f.cutoff is .Some(c) {
         j.put_text("alphaMode", "MASK")
         j.set("alphaCutoff", num(c))
-    } else if f.clear { j.put_text("alphaMode", "BLEND") }
+    } else if f.clear && !bends { j.put_text("alphaMode", "BLEND") }
     if f.two_sided { j.put_bool("doubleSided", true) }
     // Things that look the same share one.
     let key = j.dump()
@@ -266,9 +293,12 @@ pub fn SpaceStore.glb(mut store: SpaceStore, space: Space, mut fonts: mf.render.
         let colored = false
         let second = false
         let bumpy = false
+        // Fine lines spread light across them, which the file says with tangents.
+        let lines: Option<Look> = .None
         for b in first..last {
             let f = s.finishes[s.batches[b].finish]
             bumpy = bumpy || f.normal_map.is_some()
+            if f.look > 0 && lines.is_none() && s.looks[f.look - 1].stretch > 0.0 { lines = .Some(s.looks[f.look - 1]) }
             for m in [f.color_map, f.metal_map, f.normal_map, f.occlusion_map, f.emission_map] { if m is .Some(x) { second = second || x.use.second } }
         }
         let b = Box3.none()
@@ -281,12 +311,20 @@ pub fn SpaceStore.glb(mut store: SpaceStore, space: Space, mut fonts: mf.render.
             for v in [c.normal.x, c.normal.y, c.normal.z] { normals.push(v) }
             for v in c.uv { uv.push(v) }
             if second { for v in c.uv2 { uv2.push(v) } }
-            if bumpy { for v in c.tangent { tangents.push(v) } }
+            if bumpy { for v in c.tangent { tangents.push(v) } } else if lines is .Some(l) {
+                let n = c.normal.unit()
+                let t = n.cross(l.line(l.back.map(c.at), n))
+                for v in [t.x, t.y, t.z, 1.0] { tangents.push(v) }
+            }
             for v in c.color {
                 colors.push(v)
                 colored = colored || v != 1.0
             }
         }
+        // About how far light goes inside.
+        let size = b.size()
+        let thick = std.f32.min(size.x, std.f32.min(size.y, size.z))
+        if thick < 1e-4 { thick = 0.0 }
         let has = mf.core.Json.object()
         let places = g.floats(at, 3)
         g.accessors[places].set("min", triple(b.lo))
@@ -295,7 +333,7 @@ pub fn SpaceStore.glb(mut store: SpaceStore, space: Space, mut fonts: mf.render.
         has.set("NORMAL", index_of(g.floats(normals, 3)))
         has.set("TEXCOORD_0", index_of(g.floats(uv, 2)))
         if second { has.set("TEXCOORD_1", index_of(g.floats(uv2, 2))) }
-        if bumpy { has.set("TANGENT", index_of(g.floats(tangents, 4))) }
+        if !tangents.is_empty() { has.set("TANGENT", index_of(g.floats(tangents, 4))) }
         if colored { has.set("COLOR_0", index_of(g.floats(colors, 4))) }
         let parts = mf.core.Json.list()
         for q in first..last {
@@ -311,7 +349,9 @@ pub fn SpaceStore.glb(mut store: SpaceStore, space: Space, mut fonts: mf.render.
             let part = mf.core.Json.object()
             part.set("attributes", has.clone())
             part.set("indices", index_of(g.accessors.len() - 1))
-            part.set("material", index_of(g.material(s.finishes[batch.finish], store.models, screens, mut samplers)?))
+            let f = s.finishes[batch.finish]
+            let look: Look = if f.look > 0 { s.looks[f.look - 1] } else { Look {} }
+            part.set("material", index_of(g.material(f, look, thick, store.models, screens, mut samplers)?))
             parts.push(part)
             triangles += batch.count
         }
