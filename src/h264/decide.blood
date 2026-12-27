@@ -485,10 +485,10 @@ fn Block.code_16(b: Block, f: Frame) needs { std.Unsafe } {
     put(b.record + MODES + 8, 0x0202020202020202u64)
 }
 
-/// Codes luma in blocks of 4 or 8, each predicted from those around it. Stops when the cost passes
-/// `limit`. Returns the cost.
+/// Codes luma in blocks of 8, each predicted from those around it. Stops when the cost passes `limit`.
+/// Returns the cost.
 @overflow(wrap)
-fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.Unsafe, Loops } {
+fn Block.code_eights(b: Block, f: Frame, limit: i32) -> i32 needs { std.Unsafe, Loops } {
     let qp = b.qp
     let six = (qp % 6).to_u64()
     let r = b.record
@@ -500,21 +500,18 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
     let kept = b.scratch + OTHER
     let some: u32 = 0
     let parts: u32 = 0
-    let total = (b.lambda * (if n == 8 { 8 } else { 24 })) >> 4
-    let step = n * n / 16
-    let k: u64 = 0
-    while k < 16 {
-        let i = RASTER[k].to_u64()
-        let bx = i & 3
-        let by = i >> 2
+    let total = (b.lambda * 8) >> 4
+    for k in 0u64..4u64 {
+        let bx = (k & 1) * 2
+        let by = (k >> 1) * 2
+        let i = by * 4 + bx
         let src = b.source + (by * f.stride + bx) * 4
         let at = b.made + (by * f.stride + bx) * 4
         let has_left = b.left || bx > 0
         let has_above = b.above || by > 0
-        let corner = if bx > 0 && by > 0 { true } else if bx > 0 { b.above } else if by > 0 { b.left } else { b.left && b.above }
-        let wide = n / 4
-        let right = if by == 0 { b.above && (bx + wide < 4 || b.x + 1 < f.across) } else if bx + wide >= 4 { false } else if n == 8 { true } else { bx != 1 || (by & 1) == 0 }
-        gather(ring, at, f.stride, n, has_left, has_above, corner, right)
+        let corner = if k == 3 { true } else if bx > 0 { b.above } else if by > 0 { b.left } else { b.left && b.above }
+        let right = if by == 0 { b.above && (bx == 0 || b.x + 1 < f.across) } else { bx == 0 }
+        gather(ring, at, f.stride, has_left, has_above, corner, right)
         let guess = expected_mode(r, left, above, i)
         let best = std.i32.MAX
         let mode = MEAN
@@ -522,8 +519,8 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
             if !usable(m, has_left, has_above, corner) { continue }
             let c = (b.lambda * (if m == guess { 1 } else { 4 })) >> 4
             if c >= best { continue }
-            around(trial, ring, n, m, has_left, has_above)
-            let d = c + (if n == 8 { (Loops.satd_both(src, f.stride, trial, 16, 8, 8) >> 32).to_i32() } else { satd4(src, f.stride, trial, 16) })
+            around(trial, ring, m, has_left, has_above)
+            let d = c + (Loops.satd_both(src, f.stride, trial, 16, 8, 8) >> 32).to_i32()
             if d < best {
                 best = d
                 mode = m
@@ -532,37 +529,87 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
         }
         total += best
         if total >= limit { return total }
-        let to = b.levels + k * 32
-        if n == 8 {
-            put(r + MODES + i, [mode.to_u8(); 2])
-            put(r + MODES + i + 4, [mode.to_u8(); 2])
-            difference8(c, src, f.stride, kept, 16)
-            if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTRA8, qp) {
-                arrange64(to, c)
-                some |= 0x33u32 << i.to_u32()
-                parts |= 1u32 << (k >> 2).to_u32()
-                restore64(c, f.tables + SCALE8_AT + six * 256, qp)
-                rebuild8(at, f.stride, kept, 16, c)
-            } else { Loops.copy_part(at, f.stride, kept, 16, 8, 8) }
-        } else {
-            put(r + MODES + i, mode.to_u8())
-            difference_one(c, src, f.stride, kept, 16)
-            if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
-                arrange16(to, c)
-                some |= 1u32 << i.to_u32()
-                parts |= 1u32 << (k >> 2).to_u32()
-                restore16(c, f.tables + SCALE4_AT + six * 64, qp)
-                rebuild_one(at, f.stride, kept, 16, c)
-            } else { for y in 0u64..4u64 { put(at + f.stride * y, get<u32>(kept + 16 * y)) } }
-        }
-        k += step
+        put(r + MODES + i, [mode.to_u8(); 2])
+        put(r + MODES + i + 4, [mode.to_u8(); 2])
+        difference8(c, src, f.stride, kept, 16)
+        if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTRA8, qp) {
+            arrange64(b.levels + k * 128, c)
+            some |= 0x33u32 << i.to_u32()
+            parts |= 1u32 << k.to_u32()
+            restore64(c, f.tables + SCALE8_AT + six * 256, qp)
+            rebuild8(at, f.stride, kept, 16, c)
+        } else { Loops.copy_part(at, f.stride, kept, 16, 8, 8) }
     }
-    put(r + KIND, if n == 8 { INTRA8 } else { INTRA4 })
-    put(r + WHOLE, if n == 8 { 1u8 } else { 0u8 })
-    put(r + LUMA, parts.to_u8())
-    put(r + SOME, some)
-    put(r + MEANS, 0u8)
+    put(r + KIND, INTRA8)
+    put(r + WHOLE, 1u8)
+    b.keep_small(parts, some)
     total
+}
+
+/// The same in blocks of 4.
+@overflow(wrap)
+fn Block.code_fours(b: Block, f: Frame, limit: i32) -> i32 needs { std.Unsafe } {
+    let qp = b.qp
+    let six = (qp % 6).to_u64()
+    let r = b.record
+    let left = if b.left { r - RECORD } else { 0u64 }
+    let above = if b.above { r - f.across.to_u64() * RECORD } else { 0u64 }
+    let c = b.scratch + NUMBERS
+    let kept = b.scratch + OTHER
+    let some: u32 = 0
+    let parts: u32 = 0
+    let total = (b.lambda * 24) >> 4
+    for k in 0u64..16u64 {
+        let i = RASTER[k].to_u64()
+        let bx = i & 3
+        let by = i >> 2
+        let src = b.source + (by * f.stride + bx) * 4
+        let at = b.made + (by * f.stride + bx) * 4
+        let has_left = b.left || bx > 0
+        let has_above = b.above || by > 0
+        let corner = if bx > 0 && by > 0 { true } else if bx > 0 { b.above } else if by > 0 { b.left } else { b.left && b.above }
+        let right = if by == 0 { b.above && (bx < 3 || b.x + 1 < f.across) } else { bx != 3 && (bx != 1 || (by & 1) == 0) }
+        let line = line4(at, f.stride, has_left, has_above, corner, right)
+        let here = halves(rows4(src, f.stride))
+        let guess = expected_mode(r, left, above, i)
+        let best = std.i32.MAX
+        let mode = MEAN
+        let found = std.simd.u8x16.splat(0)
+        for m in 0i32..9i32 {
+            if !usable(m, has_left, has_above, corner) { continue }
+            let c = (b.lambda * (if m == guess { 1 } else { 4 })) >> 4
+            if c >= best { continue }
+            let trial = around4(line, m)
+            let d = c + satd4(here, halves(trial))
+            if d < best {
+                best = d
+                mode = m
+                found = trial
+            }
+        }
+        total += best
+        if total >= limit { return total }
+        put(kept, found)
+        put(r + MODES + i, mode.to_u8())
+        difference_one(c, src, f.stride, kept, 4)
+        if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
+            arrange16(b.levels + k * 32, c)
+            some |= 1u32 << i.to_u32()
+            parts |= 1u32 << (k >> 2).to_u32()
+            restore16(c, f.tables + SCALE4_AT + six * 64, qp)
+            rebuild_one(at, f.stride, kept, 4, c)
+        } else { for y in 0u64..4u64 { put(at + f.stride * y, get<u32>(kept + 4 * y)) } }
+    }
+    put(r + KIND, INTRA4)
+    put(r + WHOLE, 0u8)
+    b.keep_small(parts, some)
+    total
+}
+
+fn Block.keep_small(b: Block, parts: u32, some: u32) needs { std.Unsafe } {
+    put(b.record + LUMA, parts.to_u8())
+    put(b.record + SOME, some)
+    put(b.record + MEANS, 0u8)
 }
 
 /// Finds the best way to predict a 16x16 macroblock from the pixels around it, and leaves that at TRIAL.
@@ -599,14 +646,14 @@ fn Block.code_intra(b: Block, f: Frame, whole: (i32, i32)) needs { std.Unsafe, L
     let kind = INTRA16
     // Flat macroblocks have nothing to win.
     if best > (b.lambda * 12) >> 4 {
-        let eight = b.code_small(f, 8, best)
+        let eight = b.code_eights(f, best)
         if eight < best {
             best = eight
             kind = INTRA8
         }
-        let four = b.code_small(f, 4, best)
+        let four = b.code_fours(f, best)
         if four < best { kind = INTRA4 }
-        if kind == INTRA8 { let _ = b.code_small(f, 8, std.i32.MAX) }
+        if kind == INTRA8 { let _ = b.code_eights(f, std.i32.MAX) }
     }
     if kind == INTRA16 {
         around16(b.scratch + TRIAL, b.made, f.stride, whole.0, b.left, b.above)
@@ -725,8 +772,8 @@ fn Block.try_intra(b: Block, f: Frame, cost: i32) -> bool needs { std.Unsafe, Lo
     let intra = around.1 + b.lambda / 2
     if intra >= cost * 2 { return false }
     if intra >= cost {
-        let eight = b.code_small(f, 8, cost)
-        if eight < cost { intra = eight } else { intra = b.code_small(f, 4, cost) }
+        let eight = b.code_eights(f, cost)
+        if eight < cost { intra = eight } else { intra = b.code_fours(f, cost) }
         if intra >= cost { return false }
     }
     b.code_intra(f, around)

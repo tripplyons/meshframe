@@ -82,18 +82,68 @@ priv fn around_chroma(to: u64, at: u64, stride: u64, mode: i32, left: bool, abov
     }
 }
 
-// The pixels around a block of n, in a line from below on the left, over the corner, to the right above:
-// one repeated, n on the left, the corner, 2n above, and one repeated. Then their means by two and by three.
+/// The pixels around a 4x4 block: one repeated, 4 on the left from below, the corner, 8 above, and one repeated.
+/// Then their means by two and by three.
+@derive(Copy)
+priv struct Line { line: [u8; 16], twos: [u8; 16], threes: [u8; 16], mean: u8 }
+
+@inline(always)
+@overflow(wrap)
+priv fn line4(at: u64, stride: u64, left: bool, above: bool, corner: bool, right: bool) -> Line needs { std.Unsafe } {
+    let l = if left { [get<u8>(at - 1), get<u8>(at + stride - 1), get<u8>(at + stride * 2 - 1), get<u8>(at + stride * 3 - 1)] } else { [128u8; 4] }
+    let a = if above { get<[u8; 8]>(at - stride) } else { [128u8; 8] }
+    if !right { a = [a[0], a[1], a[2], a[3], a[3], a[3], a[3], a[3]] }
+    let c = if corner { get<u8>(at - stride - 1) } else { 128u8 }
+    let q = [l[3], l[3], l[2], l[1], l[0], c, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[7], a[7]]
+    let v = std.simd.u8x16.from_array(q)
+    let one = std.simd.u8x16.from_array([q[1], q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15], q[15]])
+    let two = std.simd.u8x16.from_array([q[2], q[3], q[4], q[5], q[6], q[7], q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15], q[15], q[15]])
+    // The mean of the outer two rounded down, with the middle one rounded up, is right for all three.
+    let outer = std.simd.u8x16.wrapping_add(v & two, (v ^ two) >> 1)
+    let up = a[0].to_i32() + a[1].to_i32() + a[2].to_i32() + a[3].to_i32()
+    let side = l[0].to_i32() + l[1].to_i32() + l[2].to_i32() + l[3].to_i32()
+    // Those that are not there count as 128, so with one side alone the other must not count.
+    let mean = if left && above || !left && !above { (up + side + 4) >> 3 } else if left { (side + 2) >> 2 } else { (up + 2) >> 2 }
+    Line { line: q, twos: std.simd.u8x16.to_array(mean_of(v, one)), threes: std.simd.u8x16.to_array(mean_of(outer, one)), mean: mean.to_u8() }
+}
+
+/// Rounded means of two rows of pixels.
+@inline(always)
+@overflow(wrap)
+priv fn mean_of(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_sub(p | q, (p ^ q) >> 1) }
+
+/// Predicts a 4x4 block, whose rows follow each other.
+@inline(always)
+priv fn around4(l: Line, mode: i32) -> simd<u8, 16> {
+    let q = l.line
+    let b = l.twos
+    let c = l.threes
+    std.simd.u8x16.from_array(match mode {
+        0 => [q[6], q[7], q[8], q[9], q[6], q[7], q[8], q[9], q[6], q[7], q[8], q[9], q[6], q[7], q[8], q[9]]
+        1 => [q[4], q[4], q[4], q[4], q[3], q[3], q[3], q[3], q[2], q[2], q[2], q[2], q[1], q[1], q[1], q[1]]
+        2 => [l.mean; 16]
+        3 => [c[6], c[7], c[8], c[9], c[7], c[8], c[9], c[10], c[8], c[9], c[10], c[11], c[9], c[10], c[11], c[12]]
+        4 => [c[4], c[5], c[6], c[7], c[3], c[4], c[5], c[6], c[2], c[3], c[4], c[5], c[1], c[2], c[3], c[4]]
+        5 => [b[5], b[6], b[7], b[8], c[4], c[5], c[6], c[7], c[3], b[5], b[6], b[7], c[2], c[4], c[5], c[6]]
+        6 => [b[4], c[4], c[5], c[6], b[3], c[3], b[4], c[4], b[2], c[2], b[3], c[3], b[1], c[1], b[2], c[2]]
+        7 => [b[6], b[7], b[8], b[9], c[6], c[7], c[8], c[9], b[7], b[8], b[9], b[10], c[7], c[8], c[9], c[10]]
+        _ => [b[3], c[2], b[2], c[1], b[2], c[1], b[1], c[0], b[1], c[0], q[1], q[1], q[1], q[1], q[1], q[1]]
+    })
+}
+
+// The pixels around an 8x8 block, in a line from below on the left, over the corner, to the right above:
+// one repeated, 8 on the left, the corner, 16 above, and one repeated. Then their means by two and by three.
 priv const LINE: u64 = 0
 priv const TWOS: u64 = 48
 priv const THREES: u64 = 96
 /// The rows of the slanted modes, each with room before and after.
 priv const SLANTS: u64 = 144
 
-/// Gathers the line around the block at `at`, smoothed for blocks of 8 as the standard has it.
+/// Gathers the line around the 8x8 block at `at`, smoothed as the standard has it.
 @inline(always)
 @overflow(wrap)
-priv fn gather(s: u64, at: u64, stride: u64, n: u64, left: bool, above: bool, corner: bool, right: bool) needs { std.Unsafe } {
+priv fn gather(s: u64, at: u64, stride: u64, left: bool, above: bool, corner: bool, right: bool) needs { std.Unsafe } {
+    let n: u64 = 8
     let q: [i16; 32] = [128i16; 32]
     if left { for i in 0..n { q[(n - i) & 31] = get<u8>(at + stride * i - 1).to_i16() } }
     if corner { q[n + 1] = get<u8>(at - stride - 1).to_i16() }
@@ -102,20 +152,18 @@ priv fn gather(s: u64, at: u64, stride: u64, n: u64, left: bool, above: bool, co
         for i in n..n * 2 { q[(n + 2 + i) & 31] = if right { get<u8>(at - stride + i).to_i16() } else { q[n * 2 + 1] } }
     }
     let end = n * 3 + 1
-    if n == 8 {
-        let f = q
-        if !corner { q[n + 1] = if above { q[n + 2] } else { q[n] } }
-        q[0] = q[1]
-        q[end + 1] = q[end]
-        let o = q
-        for i in 1u64..=25u64 { f[i] = (q[i - 1] + 2 * q[i] + q[i + 1] + 2) >> 2 }
-        // Next to a side that is not there, the pixel itself stands in for it.
-        if !corner {
-            f[n] = (3 * o[n] + o[n - 1] + 2) >> 2
-            f[n + 2] = (3 * o[n + 2] + o[n + 3] + 2) >> 2
-        }
-        q = f
+    let f = q
+    if !corner { q[n + 1] = if above { q[n + 2] } else { q[n] } }
+    q[0] = q[1]
+    q[end + 1] = q[end]
+    let o = q
+    for i in 1u64..=25u64 { f[i] = (q[i - 1] + 2 * q[i] + q[i + 1] + 2) >> 2 }
+    // Next to a side that is not there, the pixel itself stands in for it.
+    if !corner {
+        f[n] = (3 * o[n] + o[n - 1] + 2) >> 2
+        f[n + 2] = (3 * o[n + 2] + o[n + 3] + 2) >> 2
     }
+    q = f
     q[0] = q[1]
     q[end + 1] = q[end]
     let a: [u8; 32] = [0u8; 32]
@@ -143,20 +191,19 @@ priv fn usable(mode: i32, left: bool, above: bool, corner: bool) -> bool {
 }
 
 @inline(always)
-priv fn lay(to: u64, y: u64, from: u64, n: u64) needs { std.Unsafe } {
-    if n == 8 { put(to + y * 16, get<u64>(from)) } else { put(to + y * 16, get<u32>(from)) }
-}
+priv fn lay(to: u64, y: u64, from: u64) needs { std.Unsafe } { put(to + y * 16, get<u64>(from)) }
 
-/// Predicts a block of n, 4 or 8, from its gathered line.
+/// Predicts an 8x8 block from its gathered line.
 @inline(never)
 @overflow(wrap)
-priv fn around(to: u64, s: u64, n: u64, mode: i32, left: bool, above: bool) needs { std.Unsafe } {
+priv fn around(to: u64, s: u64, mode: i32, left: bool, above: bool) needs { std.Unsafe } {
+    let n: u64 = 8
     let line = s + LINE + 1
     let twos = s + TWOS + 1
     let threes = s + THREES + 1
     let slants = s + SLANTS + 16
     match mode {
-        0 => { for y in 0..n { lay(to, y, line + n + 1, n) } }
+        0 => { for y in 0..n { lay(to, y, line + n + 1) } }
         1 => { for y in 0..n { fill(to + y * 16, get<u8>(line + n - 1 - y), n, 1) } }
         2 => {
             let t: i32 = 0
@@ -166,8 +213,8 @@ priv fn around(to: u64, s: u64, n: u64, mode: i32, left: bool, above: bool) need
             let v = if above && left { (t + k) / (2 * k) } else if above || left { (t + k / 2) / k } else { 128 }
             fill(to, v.to_u8(), n, n)
         }
-        3 => { for y in 0..n { lay(to, y, threes + n + 1 + y, n) } }
-        4 => { for y in 0..n { lay(to, y, threes + n - 1 - y, n) } }
+        3 => { for y in 0..n { lay(to, y, threes + n + 1 + y) } }
+        4 => { for y in 0..n { lay(to, y, threes + n - 1 - y) } }
         5 => {
             // Even rows, then odd ones, each half a pixel to the right of the last.
             for i in 0..n {
@@ -178,7 +225,7 @@ priv fn around(to: u64, s: u64, n: u64, mode: i32, left: bool, above: bool) need
                 put(slants - i, get<u8>(threes + n - 2 * i))
                 put(slants + 32 - i, get<u8>(threes + n - 1 - 2 * i))
             }
-            for y in 0..n { lay(to, y, slants + (y & 1) * 32 - (y >> 1), n) }
+            for y in 0..n { lay(to, y, slants + (y & 1) * 32 - (y >> 1)) }
         }
         6 => {
             for i in 0..n {
@@ -186,16 +233,16 @@ priv fn around(to: u64, s: u64, n: u64, mode: i32, left: bool, above: bool) need
                 put(slants + 1 - 2 * i, get<u8>(threes + n - 1 - i))
             }
             for i in 2u64..n { put(slants + i, get<u8>(threes + n - 2 + i)) }
-            for y in 0..n { lay(to, y, slants - 2 * y, n) }
+            for y in 0..n { lay(to, y, slants - 2 * y) }
         }
-        7 => { for y in 0..n { lay(to, y, (if (y & 1) == 0 { twos } else { threes }) + n + 1 + (y >> 1), n) } }
+        7 => { for y in 0..n { lay(to, y, (if (y & 1) == 0 { twos } else { threes }) + n + 1 + (y >> 1)) } }
         _ => {
             for i in 0..n * 3 { put(slants + i, get<u8>(line)) }
             for k in 0..n - 1 {
                 put(slants + 2 * k, get<u8>(twos + n - 2 - k))
                 put(slants + 2 * k + 1, get<u8>(threes + n - 3 - k))
             }
-            for y in 0..n { lay(to, y, slants + 2 * y, n) }
+            for y in 0..n { lay(to, y, slants + 2 * y) }
         }
     }
 }
