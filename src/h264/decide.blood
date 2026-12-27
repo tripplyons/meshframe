@@ -114,42 +114,54 @@ fn Block.limit(b: Block, mv: i32) -> i32 { vector(within(vx(mv), b.low_x * 4, b.
 @derive(Copy)
 priv struct Part { x: i32, y: i32, w: u64, h: u64, guess: i32 }
 
-/// Compares a part with the one that a vector in whole pixels points at.
+/// What a search compares: a part of the source, and where it would be in a frame that has not moved.
+@derive(Copy)
+priv struct Hunt { source: u64, from: Planes, at: i64, stride: u64, w: u64, h: u64, bits: u64, lambda: i32, gx: i32, gy: i32 }
+
+/// The cost of a vector in quarter pixels.
 @inline(always)
 @overflow(wrap)
-fn Block.at_whole(b: Block, f: Frame, from: Planes, p: Part, x: i32, y: i32) -> i32 needs { std.Unsafe, Loops } {
-    let px = b.x.to_i32() * 16 + p.x
-    let py = b.y.to_i32() * 16 + p.y
-    let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
-    let there = on(from.y, (py + y).to_i64() * f.stride.to_i64() + (px + x).to_i64())
-    Loops.sad(src, f.stride, there, f.stride, p.w, p.h, ALL) + b.cost(f, vector(x * 4, y * 4), p.guess)
+fn Hunt.cost(h: Hunt, x: i32, y: i32) -> i32 needs { std.Unsafe } {
+    (h.lambda * (u8_at(h.bits + least(size_of(x - h.gx), 8191).to_u64()) + u8_at(h.bits + least(size_of(y - h.gy), 8191).to_u64()))) >> 4
 }
 
-/// Compares a part with the one that a vector points at, by what the difference takes to code.
+/// Compares the part with the one that a vector in whole pixels points at. What is no less than `limit` is not
+/// worked out to the end.
 @inline(always)
 @overflow(wrap)
-fn Block.at_quarter(b: Block, f: Frame, from: Planes, p: Part, mv: i32) -> i32 needs { std.Unsafe, Loops } {
-    let px = b.x.to_i32() * 16 + p.x
-    let py = b.y.to_i32() * 16 + p.y
-    let src = b.source + p.y.to_u64() * f.stride + p.x.to_u64()
-    let at = (py + (vy(mv) >> 2)).to_i64() * f.stride.to_i64() + (px + (vx(mv) >> 2)).to_i64()
-    let (one, two) = sources(from, at, f.stride, (vy(mv) & 3) * 4 + (vx(mv) & 3))
-    let d = if two == 0 { Loops.satd(src, f.stride, one, f.stride, p.w, p.h, ALL) } else { Loops.satd_mean(src, f.stride, one, two, f.stride, p.w, p.h, ALL) }
-    d + b.cost(f, mv, p.guess)
+fn Hunt.at_whole(h: Hunt, x: i32, y: i32, limit: i32) -> i32 needs { std.Unsafe, Loops } {
+    let c = h.cost(x * 4, y * 4)
+    if c >= limit { return c }
+    c + Loops.sad(h.source, h.stride, on(h.from.y, h.at + y.to_i64() * h.stride.to_i64() + x.to_i64()), h.stride, h.w, h.h, limit - c)
+}
+
+/// The same for a vector in quarter pixels, by what the difference takes to code.
+@inline(always)
+@overflow(wrap)
+fn Hunt.at_quarter(h: Hunt, x: i32, y: i32, limit: i32) -> i32 needs { std.Unsafe, Loops } {
+    let c = h.cost(x, y)
+    if c >= limit { return c }
+    let (one, two) = sources(h.from, h.at + (y >> 2).to_i64() * h.stride.to_i64() + (x >> 2).to_i64(), h.stride, (y & 3) * 4 + (x & 3))
+    c + (if two == 0 { Loops.satd(h.source, h.stride, one, h.stride, h.w, h.h, limit - c) } else { Loops.satd_mean(h.source, h.stride, one, two, h.stride, h.w, h.h, limit - c) })
 }
 
 /// Finds a good vector for a part, beginning with `starts`. Returns it and its cost.
 @overflow(wrap)
 fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i32, i32) needs { std.Unsafe, Loops } {
+    let place = (b.y * 16 + p.y.to_i64()) * f.stride.to_i64() + b.x * 16 + p.x.to_i64()
+    let h = Hunt {
+        source: on(f.source.y, place), from, at: place, stride: f.stride, w: p.w, h: p.h, bits: f.tables + BITS_AT, lambda: b.lambda
+        gx: vx(p.guess), gy: vy(p.guess)
+    }
     let bx: i32 = 0
     let by: i32 = 0
-    let best = b.at_whole(f, from, p, 0, 0)
+    let best = h.at_whole(0, 0, ALL)
     for s in starts {
         let m = b.limit(s)
         let x = (vx(m) + 2) >> 2
         let y = (vy(m) + 2) >> 2
         if x == bx && y == by || x == 0 && y == 0 { continue }
-        let c = b.at_whole(f, from, p, x, y)
+        let c = h.at_whole(x, y, best)
         if c < best {
             best = c
             bx = x
@@ -174,7 +186,7 @@ fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i3
                 let x = cx + HEX_X[k.to_u64()]
                 let y = cy + HEX_Y[k.to_u64()]
                 if x < b.low_x || x > b.high_x || y < b.low_y || y > b.high_y { continue }
-                let c = b.at_whole(f, from, p, x, y)
+                let c = h.at_whole(x, y, best)
                 if c < best {
                     best = c
                     bx = x
@@ -192,7 +204,7 @@ fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i3
             let x = cx + SQUARE_X[k]
             let y = cy + SQUARE_Y[k]
             if x < b.low_x || x > b.high_x || y < b.low_y || y > b.high_y { continue }
-            let c = b.at_whole(f, from, p, x, y)
+            let c = h.at_whole(x, y, best)
             if c < best {
                 best = c
                 bx = x
@@ -202,33 +214,35 @@ fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i3
     }
     // Halves, then quarters.
     let mv = vector(bx * 4, by * 4)
-    let cost = b.at_quarter(f, from, p, mv)
+    let cost = h.at_quarter(bx * 4, by * 4, ALL)
     let exact = b.limit(p.guess)
     if exact != mv {
-        let c = b.at_quarter(f, from, p, exact)
+        let c = h.at_quarter(vx(exact), vy(exact), cost)
         if c < cost {
             cost = c
             mv = exact
         }
     }
     for step in [2i32, 1i32] {
+        // The way of the last step, behind which all is known.
+        let last: u64 = 8
         for _ in 0..2 {
             let hx = vx(mv)
             let hy = vy(mv)
-            let moved = false
+            let behind = last ^ 2
+            last = 8
             for k in 0u64..4u64 {
                 let x = hx + CROSS_X[k] * step
                 let y = hy + CROSS_Y[k] * step
-                if x < b.low_x * 4 || x > b.high_x * 4 || y < b.low_y * 4 || y > b.high_y * 4 { continue }
-                let m = vector(x, y)
-                let c = b.at_quarter(f, from, p, m)
+                if k == behind || x < b.low_x * 4 || x > b.high_x * 4 || y < b.low_y * 4 || y > b.high_y * 4 { continue }
+                let c = h.at_quarter(x, y, cost)
                 if c < cost {
                     cost = c
-                    mv = m
-                    moved = true
+                    mv = vector(x, y)
+                    last = k
                 }
             }
-            if !moved { break }
+            if last == 8 { break }
         }
     }
     (mv, cost)
@@ -482,8 +496,10 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
         let mode = MEAN
         for m in 0i32..9i32 {
             if !usable(m, has_left, has_above, corner) { continue }
+            let c = (b.lambda * (if m == guess { 1 } else { 4 })) >> 4
+            if c >= best { continue }
             around(trial, ring, n, m, has_left, has_above)
-            let d = (if n == 8 { (Loops.satd_both(src, f.stride, trial, 16, 8, 8) >> 32).to_i32() } else { satd4(src, f.stride, trial, 16) }) + ((b.lambda * (if m == guess { 1 } else { 4 })) >> 4)
+            let d = c + (if n == 8 { (Loops.satd_both(src, f.stride, trial, 16, 8, 8) >> 32).to_i32() } else { satd4(src, f.stride, trial, 16) })
             if d < best {
                 best = d
                 mode = m
@@ -541,7 +557,8 @@ fn Block.best_16(b: Block, f: Frame) -> (i32, i32) needs { std.Unsafe, Loops } {
             _ => b.left && b.above
         }) { continue }
         around16(other, b.made, f.stride, m, b.left, b.above)
-        let d = Loops.satd(b.source, f.stride, other, 16, 16, 16, ALL) + ((b.lambda * 4) >> 4)
+        let c = (b.lambda * 4) >> 4
+        let d = c + Loops.satd(b.source, f.stride, other, 16, 16, 16, best - c)
         if d < best {
             best = d
             mode = m
