@@ -11,6 +11,10 @@ priv const CODE: u64 = 2
 /// Room before the bytes of a frame for a `Pause`.
 priv const PAUSE: u64 = 1024
 
+/// Rows of macroblocks whose levels there is room for in a frame, or all when it has fewer. The threads are only a few rows
+/// ahead of what is written.
+priv const LEVEL_ROWS: u64 = 24
+
 /// How far a frame is that is done.
 priv const WHOLE_FRAME: i64 = 1 << 40
 
@@ -40,6 +44,21 @@ priv fn there(at: u64, need: i64) -> bool needs { std.Unsafe, Cores } {
     false
 }
 
+/// Where a frame says how many rows of macroblocks are written, whose levels may be written over.
+@inline(always)
+@overflow(wrap)
+fn Frame.wrote(f: Frame) -> u64 { f.size + 64 }
+
+/// The same frame with `levels` such that those of row y are where there is room for them.
+@inline(always)
+@overflow(wrap)
+priv fn Frame.at_row(f: Frame, y: i64) -> Frame {
+    let g = f
+    let row = y.to_u64()
+    g.levels -= (row - row % LEVEL_ROWS) * f.across.to_u64() * LEVELS * 2
+    g
+}
+
 /// Decides on a row of macroblocks, each when the row above is two ahead, and finishes the row above.
 /// Returns whether all is done.
 @overflow(wrap)
@@ -51,7 +70,9 @@ priv fn code_row(f: Frame, y: i64) -> bool needs { std.Unsafe, Cores } {
         // Vectors reach this many rows of pixels down at most.
         let need = y * 16 + 18 + f.lag.to_i64()
         if f.kind != ALONE && !there(f.past_ready, need) || f.kind == BETWEEN && !there(f.next_ready, need) { return false }
+        if !there(f.wrote(), y + 1 - LEVEL_ROWS.to_i64()) { return false }
     }
+    let own = f.at_row(y)
     let known: i64 = if y > 0 { 0 } else { f.across + 2 }
     while x < f.across {
         let need = std.num.min(x + 2, f.across)
@@ -63,7 +84,7 @@ priv fn code_row(f: Frame, y: i64) -> bool needs { std.Unsafe, Cores } {
                 return false
             }
         }
-        decide(f, x, y)
+        decide(own, x, y)
         x += 1
         Cores.reach(mine, x)
     }
@@ -127,11 +148,13 @@ priv fn write_slice(f: Frame) -> bool needs { std.Unsafe, Cores } {
             Cores.park(f.settled, std.num.min(p.y + 4, f.down))
             return false
         }
+        let own = f.at_row(p.y)
         for x in 0..f.across {
-            p.coder.macroblock(f, x, p.y, mut p.written)
+            p.coder.macroblock(own, x, p.y, mut p.written)
             p.coder.stop(p.y == f.down - 1 && x == f.across - 1)
         }
         p.y += 1
+        Cores.reach(f.wrote(), p.y)
     }
     put(f.size, p.coder.finish().to_i64())
     true
