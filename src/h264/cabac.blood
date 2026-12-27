@@ -1,33 +1,39 @@
 /// The arithmetic coder of the standard, and how a macroblock is written with it.
 namespace mf.h264
 
+/// The part of what is written that can still change. Loops over many symbols keep it out of memory.
+@derive(Copy)
+priv struct Span {
+    low: u32
+    range: u32
+    /// Bits of `low` still free.
+    left: i32
+}
+
 /// Codes yes-or-no symbols with the probabilities that each of its contexts has learned.
 @derive(Copy)
 struct Coder {
     /// Where the next byte goes, and where the first one went.
     at: u64
     start: u64
-    low: u32
-    range: u32
-    /// Bits of `low` still free.
-    left: i32
+    span: Span
     /// A byte that a carry can still change, followed by `held` - 1 bytes of 255.
     byte: u32
     held: i32
     /// The state of each context, times two, plus the more probable symbol.
-    states: [u8; 460]
+    states: [u8; 512]
 }
 
 @overflow(wrap)
 fn Coder.new(at: u64, intra: bool, qp: i32) -> Coder {
-    let states: [u8; 460] = [0u8; 460]
+    let states: [u8; 512] = [0u8; 512]
     for i in 0u64..460u64 {
         let m = (if intra { CONTEXT_I[i * 2] } else { CONTEXT_P[i * 2] }).to_i32()
         let n = (if intra { CONTEXT_I[i * 2 + 1] } else { CONTEXT_P[i * 2 + 1] }).to_i32()
         let s = within(((m * qp) >> 4) + n, 1, 126)
         states[i] = (if s <= 63 { (63 - s) * 2 } else { (s - 64) * 2 + 1 }).to_u8()
     }
-    Coder { at, start: at, low: 0, range: 510, left: 23, byte: 0, held: 0, states }
+    Coder { at, start: at, span: Span { low: 0, range: 510, left: 23 }, byte: 0, held: 0, states }
 }
 
 @inline(always)
@@ -37,12 +43,12 @@ fn Coder.emit(mut c: Coder, b: u32) needs { std.Unsafe } {
     c.at += 1
 }
 
+/// Takes the bits that are done out of a span, and returns what is left of it.
 @inline(never)
 @overflow(wrap)
-fn Coder.spill(mut c: Coder) needs { std.Unsafe } {
-    let lead = c.low >> (24 - c.left).to_u32()
-    c.left += 8
-    c.low = c.low & (0xffffffffu32 >> c.left.to_u32())
+fn Coder.spill(mut c: Coder, s: Span) -> Span needs { std.Unsafe } {
+    let lead = s.low >> (24 - s.left).to_u32()
+    let left = s.left + 8
     if lead == 255 { c.held += 1 } else if c.held > 0 {
         let carry = lead >> 8
         c.emit(c.byte + carry)
@@ -56,32 +62,40 @@ fn Coder.spill(mut c: Coder) needs { std.Unsafe } {
         c.held = 1
         c.byte = lead
     }
+    Span { low: s.low & (0xffffffffu32 >> left.to_u32()), range: s.range, left }
 }
 
 /// Codes a symbol in a context.
 @inline(always)
 @overflow(wrap)
-fn Coder.bit(mut c: Coder, context: u64, on: bool) needs { std.Unsafe } {
-    let s = c.states[context].to_u32()
-    let state = s >> 1
-    let lps = RANGE_LPS[(state * 4 + ((c.range >> 6) & 3)).to_u64()].to_u32()
-    c.range -= lps
+fn Coder.code(mut c: Coder, mut p: Span, context: u64, on: bool) needs { std.Unsafe } {
+    let s = c.states[context & 511].to_u32()
+    let state = (s >> 1) & 63
+    let lps = RANGE_LPS[(state * 4 + ((p.range >> 6) & 3)).to_u64()].to_u32()
+    p.range -= lps
     let symbol = if on { 1u32 } else { 0u32 }
     if symbol != (s & 1) {
-        let n = LEADING[(lps >> 3).to_u64()].to_u32()
-        c.low = (c.low + c.range) << n
-        c.range = lps << n
-        c.left -= n.to_i32()
+        let n = LEADING[((lps >> 3) & 31).to_u64()].to_u32()
+        p.low = (p.low + p.range) << n
+        p.range = lps << n
+        p.left -= n.to_i32()
         let flip = if state == 0 { 1u32 } else { 0u32 }
-        c.states[context] = ((NEXT_LPS[state.to_u64()].to_u32() << 1) | ((s & 1) ^ flip)).to_u8()
+        c.states[context & 511] = ((NEXT_LPS[state.to_u64()].to_u32() << 1) | ((s & 1) ^ flip)).to_u8()
     } else {
-        if state < 62 { c.states[context] = (s + 2).to_u8() }
-        if c.range >= 256 { return }
-        c.low = c.low << 1
-        c.range = c.range << 1
-        c.left -= 1
+        if state < 62 { c.states[context & 511] = (s + 2).to_u8() }
+        if p.range >= 256 { return }
+        p.low = p.low << 1
+        p.range = p.range << 1
+        p.left -= 1
     }
-    if c.left < 12 { c.spill() }
+    if p.left < 12 { p = c.spill(p) }
+}
+
+@inline(always)
+fn Coder.bit(mut c: Coder, context: u64, on: bool) needs { std.Unsafe } {
+    let p = c.span
+    c.code(mut p, context, on)
+    c.span = p
 }
 
 /// How far a range must shift to reach 256, by its top bits.
@@ -90,38 +104,38 @@ priv const LEADING: [u8; 32] = [6, 5, 4, 4, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2, 
 /// Codes `n` bits, at most 8, that are as likely 0 as 1.
 @inline(always)
 @overflow(wrap)
-fn Coder.even(mut c: Coder, v: u32, n: u32) needs { std.Unsafe } {
-    c.low = (c.low << n) + c.range * v
-    c.left -= n.to_i32()
-    if c.left < 12 { c.spill() }
+fn Coder.even(mut c: Coder, mut p: Span, v: u32, n: u32) needs { std.Unsafe } {
+    p.low = (p.low << n) + p.range * v
+    p.left -= n.to_i32()
+    if p.left < 12 { p = c.spill(p) }
 }
 
 /// Codes whether the slice ends, or raw samples follow.
 @overflow(wrap)
 fn Coder.stop(mut c: Coder, on: bool) needs { std.Unsafe } {
-    c.range -= 2
+    c.span.range -= 2
     if on {
-        c.low = (c.low + c.range) << 7
-        c.range = 256
-        c.left -= 7
-    } else if c.range >= 256 { return } else {
-        c.low = c.low << 1
-        c.range = c.range << 1
-        c.left -= 1
+        c.span.low = (c.span.low + c.span.range) << 7
+        c.span.range = 256
+        c.span.left -= 7
+    } else if c.span.range >= 256 { return } else {
+        c.span.low = c.span.low << 1
+        c.span.range = c.span.range << 1
+        c.span.left -= 1
     }
-    if c.left < 12 { c.spill() }
+    if c.span.left < 12 { c.span = c.spill(c.span) }
 }
 
 /// Writes what is left with the closing bit. Returns the number of bytes since the start.
 @overflow(wrap)
 fn Coder.finish(mut c: Coder) -> u64 needs { std.Unsafe } {
-    if (c.low >> (32 - c.left).to_u32()) != 0 {
+    if (c.span.low >> (32 - c.span.left).to_u32()) != 0 {
         c.emit(c.byte + 1)
         while c.held > 1 {
             c.emit(0)
             c.held -= 1
         }
-        c.low -= 1u32 << (32 - c.left).to_u32()
+        c.span.low -= 1u32 << (32 - c.span.left).to_u32()
     } else {
         if c.held > 0 { c.emit(c.byte) }
         while c.held > 1 {
@@ -129,9 +143,9 @@ fn Coder.finish(mut c: Coder) -> u64 needs { std.Unsafe } {
             c.held -= 1
         }
     }
-    let n = (24 - c.left).to_u32()
+    let n = (24 - c.span.left).to_u32()
     // The bits, a one, and zeros up to a whole byte.
-    let v = (((c.low >> 8) << 1) | 1u32) << (31 - n)
+    let v = (((c.span.low >> 8) << 1) | 1u32) << (31 - n)
     let i: u32 = 0
     while i < n + 1 {
         c.emit((v >> (24 - i)) & 255)
@@ -142,20 +156,20 @@ fn Coder.finish(mut c: Coder) -> u64 needs { std.Unsafe } {
 
 /// The bits of an Exp-Golomb number of order `k`.
 @overflow(wrap)
-fn Coder.golomb(mut c: Coder, v: u32, k: u32) needs { std.Unsafe } {
+fn Coder.golomb(mut c: Coder, mut p: Span, v: u32, k: u32) needs { std.Unsafe } {
     let n = k
     let x = v
     while x >= (1u32 << n) {
-        c.even(1, 1)
+        c.even(mut p, 1, 1)
         x -= 1u32 << n
         n += 1
     }
-    c.even(0, 1)
+    c.even(mut p, 0, 1)
     while n > 8 {
         n -= 8
-        c.even((x >> n) & 255, 8)
+        c.even(mut p, (x >> n) & 255, 8)
     }
-    if n > 0 { c.even(x & ((1u32 << n) - 1), n) }
+    if n > 0 { c.even(mut p, x & ((1u32 << n) - 1), n) }
 }
 
 /// Kinds of blocks, as the standard numbers them: the means of a 16x16 macroblock, the rest of it, a 4x4
@@ -165,55 +179,68 @@ priv const PLACED: [u64; 6] = [105, 120, 134, 149, 152, 402]
 priv const ENDED: [u64; 6] = [166, 181, 195, 210, 213, 417]
 priv const HEIGHT: [u64; 6] = [227, 237, 247, 257, 266, 426]
 
+/// Which of 16 levels are not 0, one bit each.
+@inline(always)
+priv fn present(at: u64) -> u64 needs { std.Unsafe } {
+    let none = get<simd<i16, 16>>(at) == std.simd.i16x16.splat(0)
+    (std.simd.boolx16.bitmask(none) ^ 0xffff).to_u64()
+}
+
 /// Writes the levels of a block that has some, from `count` in scan order at `from`.
 @overflow(wrap)
 fn Coder.levels(mut c: Coder, from: u64, count: u64, kind: u64) needs { std.Unsafe } {
-    let places: [u8; 64] = [0u8; 64]
-    let n: u64 = 0
-    for i in 0..count {
-        if get<i16>(from + i * 2) != 0 {
-            places[n & 63] = i.to_u8()
-            n += 1
-        }
-    }
-    let last = places[(n - 1) & 63].to_u64()
+    // Blocks of 15 have room for one more before them, the others after.
+    let some = if count == 64 {
+        present(from) | present(from + 32) << 16 | present(from + 64) << 32 | present(from + 96) << 48
+    } else if count == 15 { present(from - 2) >> 1 } else if count == 4 { present(from) & 15 } else { present(from) }
+    let last = 63 - (std.u64.leading_zeros(some) & 63)
+    let p = c.span
     let sig = PLACED[kind]
     let end = ENDED[kind]
-    for i in 0..std.num.min(last + 1, count - 1) {
-        let some = get<i16>(from + i * 2) != 0
-        let (a, b) = match kind {
-            5 => (SIG8[i].to_u64(), LAST8[i].to_u64())
-            3 => (std.num.min(i, 2u64), std.num.min(i, 2u64))
-            _ => (i, i)
+    let most = std.num.min(last + 1, count - 1)
+    if kind == 5 {
+        for i in 0..most {
+            let on = (some >> i) & 1 != 0
+            c.code(mut p, sig + SIG8[i].to_u64(), on)
+            if on { c.code(mut p, end + LAST8[i].to_u64(), i == last) }
         }
-        c.bit(sig + a, some)
-        if some { c.bit(end + b, i == last) }
+    } else {
+        // The context goes by the place, up to 2 for the means of chroma.
+        let far: u64 = if kind == 3 { 2 } else { 15 }
+        for i in 0..most {
+            let on = (some >> i) & 1 != 0
+            let k = std.num.min(i, far)
+            c.code(mut p, sig + k, on)
+            if on { c.code(mut p, end + k, i == last) }
+        }
     }
     let base = HEIGHT[kind]
-    let ones: u64 = 0
+    let ones: u64 = 1
     let more: u64 = 0
     let top: u64 = if kind == 3 { 3 } else { 4 }
-    while n > 0 {
-        n -= 1
-        let v = get<i16>(from + places[n & 63].to_u64() * 2).to_i32()
+    while some != 0 {
+        let at = 63 - (std.u64.leading_zeros(some) & 63)
+        some ^= 1u64 << at
+        let v = get<i16>(from + at * 2).to_i32()
         let a = size_of(v) - 1
-        let first = base + (if more > 0 { 0u64 } else { std.num.min(4u64, 1 + ones) })
+        let first = base + (if more > 0 { 0u64 } else { std.num.min(4u64, ones) })
         if a == 0 {
-            c.bit(first, false)
+            c.code(mut p, first, false)
             ones += 1
         } else {
-            c.bit(first, true)
+            c.code(mut p, first, true)
             let rest = base + 5 + std.num.min(top, more)
             let k = 1
             while k < least(a, 14) {
-                c.bit(rest, true)
+                c.code(mut p, rest, true)
                 k += 1
             }
-            if a < 14 { c.bit(rest, false) } else { c.golomb((a - 14).to_u32(), 0) }
+            if a < 14 { c.code(mut p, rest, false) } else { c.golomb(mut p, (a - 14).to_u32(), 0) }
             more += 1
         }
-        c.even(if v < 0 { 1 } else { 0 }, 1)
+        c.even(mut p, if v < 0 { 1 } else { 0 }, 1)
     }
+    c.span = p
 }
 
 /// One part of a motion vector's difference. `around` is the size of the neighbors' together.
@@ -221,16 +248,19 @@ fn Coder.levels(mut c: Coder, from: u64, count: u64, kind: u64) needs { std.Unsa
 fn Coder.difference(mut c: Coder, base: u64, v: i32, around: i32) needs { std.Unsafe } {
     let a = size_of(v)
     let first: u64 = if around < 3 { 0 } else if around > 32 { 2 } else { 1 }
+    let p = c.span
     if a == 0 {
-        c.bit(base + first, false)
+        c.code(mut p, base + first, false)
+        c.span = p
         return
     }
-    c.bit(base + first, true)
+    c.code(mut p, base + first, true)
     let k = 1
     while k < least(a, 9) {
-        c.bit(base + std.num.min(2 + k.to_u64(), 6u64), true)
+        c.code(mut p, base + std.num.min(2 + k.to_u64(), 6u64), true)
         k += 1
     }
-    if a < 9 { c.bit(base + std.num.min(2 + a.to_u64(), 6u64), false) } else { c.golomb((a - 9).to_u32(), 3) }
-    c.even(if v < 0 { 1 } else { 0 }, 1)
+    if a < 9 { c.code(mut p, base + std.num.min(2 + a.to_u64(), 6u64), false) } else { c.golomb(mut p, (a - 9).to_u32(), 3) }
+    c.even(mut p, if v < 0 { 1 } else { 0 }, 1)
+    c.span = p
 }

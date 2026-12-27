@@ -255,22 +255,42 @@ priv const SQUARE_Y: [i32; 8] = [0, 1, 0, -1, 1, -1, 1, -1]
 priv const CROSS_X: [i32; 4] = [1, 0, -1, 0]
 priv const CROSS_Y: [i32; 4] = [0, 1, 0, -1]
 
-/// Puts levels in raster order at `from` into scan order. Returns what they are worth: 9 or more unless
-/// they are a few ones far apart, which cost more bits than they do good.
+/// Puts 16 levels in raster order at `from` into scan order.
+@inline(always)
 @overflow(wrap)
-priv fn arrange(to: u64, from: u64, n: u64, first: u64) -> i32 needs { std.Unsafe } {
+priv fn arrange16(to: u64, from: u64) needs { std.Unsafe } {
+    let v = get<[i16; 16]>(from)
+    put(to, std.simd.i16x16.from_array([v[0], v[1], v[4], v[8], v[5], v[2], v[3], v[6], v[9], v[12], v[13], v[10], v[7], v[11], v[14], v[15]]))
+}
+
+/// The same for 64, of which most are 0.
+@inline(always)
+@overflow(wrap)
+priv fn arrange64(to: u64, from: u64) needs { std.Unsafe } {
+    put(to, [0i16; 64])
+    let some = present(from) | present(from + 32) << 16 | present(from + 64) << 32 | present(from + 96) << 48
+    while some != 0 {
+        let i = std.u64.trailing_zeros(some)
+        some = some & (some - 1)
+        put(to + PLACE8[i & 63].to_u64() * 2, get<i16>(from + i * 2))
+    }
+}
+
+/// What `n` levels in scan order are worth, from the one at `first` on: 9 or more unless they are a few ones far
+/// apart, which cost more bits than they do good.
+@inline(always)
+@overflow(wrap)
+priv fn worth_of(at: u64, n: u64, first: u64) -> i32 needs { std.Unsafe } {
+    let some = if n == 64 { present(at) | present(at + 32) << 16 | present(at + 64) << 32 | present(at + 96) << 48 } else { present(at) & (0xffffu64 << first) }
     let worth: i32 = 0
-    let run: i32 = 0
-    for i in first..n {
-        let v = get<i16>(from + (if n == 16 { SCAN4[i & 15] } else { SCAN8[i & 63] }).to_u64() * 2)
-        put(to + i * 2, v)
-        if v == 0 { run += 1 } else {
-            if v > 1 || v < -1 { worth += 9 } else {
-                let r = if n == 64 { run >> 2 } else { run }
-                worth += if r == 0 { 3 } else if r < 3 { 2 } else if r < 6 { 1 } else { 0 }
-            }
-            run = 0
-        }
+    let next = first
+    while some != 0 {
+        let i = std.u64.trailing_zeros(some)
+        some = some & (some - 1)
+        let run = if n == 64 { (i - next) >> 2 } else { i - next }
+        next = i + 1
+        let v = get<i16>(at + i * 2)
+        worth += if v > 1 || v < -1 { 9 } else if run == 0 { 3 } else if run < 3 { 2 } else if run < 6 { 1 } else { 0 }
     }
     worth
 }
@@ -294,7 +314,8 @@ fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsaf
         if whole {
             difference8(c, src, f.stride, p, 16)
             if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTER8, qp) {
-                let w = arrange(to, c, 64, 0)
+                arrange64(to, c)
+                let w = worth_of(to, 64, 0)
                 if w >= 4 {
                     parts |= 1u32 << q.to_u32()
                     worth += w
@@ -306,7 +327,8 @@ fn Block.code_luma(b: Block, f: Frame, from: u64, whole: bool) needs { std.Unsaf
             let w: i32 = 0
             for n in 0u64..4u64 {
                 if quantize16(c + n * 32, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTER4, qp) {
-                    w += arrange(to + n * 32, c + n * 32, 16, 0)
+                    arrange16(to + n * 32, c + n * 32)
+                    w += worth_of(to + n * 32, 16, 0)
                     mine |= 1u32 << RASTER[q * 4 + n].to_u32()
                 }
             }
@@ -375,7 +397,9 @@ fn Block.code_chroma(b: Block, f: Frame, intra: bool) needs { std.Unsafe, Loops 
         for i in 0u64..4u64 {
             put(c + i * 32, 0i16)
             if quantize16(c + i * 32, f.tables + QUANT4_AT + six * 64, f.tables + (if intra { FLOOR_INTRA4 } else { FLOOR_INTER4 }), qp) {
-                worth += arrange(b.levels + (CHROMA_REST + (p * 4 + i) * 16) * 2, c + i * 32, 16, 1)
+                let to = b.levels + (CHROMA_REST + (p * 4 + i) * 16) * 2
+                arrange16(to, c + i * 32)
+                worth += worth_of(to, 16, 1)
                 some |= 1u32 << (p * 4 + i).to_u32()
             }
         }
@@ -425,7 +449,7 @@ fn Block.code_16(b: Block, f: Frame) needs { std.Unsafe } {
         v[(i & 15).to_u64()] = get<i16>(c).to_i32()
         put(c, 0i16)
         if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
-            let _ = arrange(b.levels + n * 32, c, 16, 1)
+            arrange16(b.levels + n * 32, c)
             some |= 1u32 << i.to_u32()
         }
     }
@@ -514,7 +538,7 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
             put(r + MODES + i + 4, [mode.to_u8(); 2])
             difference8(c, src, f.stride, kept, 16)
             if quantize64(c, f.tables + QUANT8_AT + six * 256, f.tables + FLOOR_INTRA8, qp) {
-                let _ = arrange(to, c, 64, 0)
+                arrange64(to, c)
                 some |= 0x33u32 << i.to_u32()
                 parts |= 1u32 << (k >> 2).to_u32()
                 restore64(c, f.tables + SCALE8_AT + six * 256, qp)
@@ -524,7 +548,7 @@ fn Block.code_small(b: Block, f: Frame, n: u64, limit: i32) -> i32 needs { std.U
             put(r + MODES + i, mode.to_u8())
             difference_one(c, src, f.stride, kept, 16)
             if quantize16(c, f.tables + QUANT4_AT + six * 64, f.tables + FLOOR_INTRA4, qp) {
-                let _ = arrange(to, c, 16, 0)
+                arrange16(to, c)
                 some |= 1u32 << i.to_u32()
                 parts |= 1u32 << (k >> 2).to_u32()
                 restore16(c, f.tables + SCALE4_AT + six * 64, qp)
