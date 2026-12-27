@@ -34,7 +34,7 @@ struct Frame {
     ShadowSet sets[10];                               // of the lamps, the sun of the sky, and then of the light around
     uint4 count;                                      // boxes, lamps, batches, triangles
     uint4 size;                                       // width, height, pixels around, levels of cells
-    uint4 whole;                                      // width and height with those around, where the floor's maps start
+    uint4 whole;                                      // width and height with those around, where the floor's maps start, and which eyes this moment looks from
     uint4 at, at2;                                    // where tables start: pieces, batches, finishes, looks; maps, pictures, eyes
     uint4 sky_size;                                   // of the picture, and its levels
     uint4 sky_copies[3];
@@ -205,26 +205,30 @@ static float3 eye_look(const device Eye &e, bool lamp, float3 p) {
     if (q.z < 1e-4) return float3(-1, -1, 0);
     return float3(q.xy, 1) / q.z;
 }
-static float shadow_reach(thread const World &w, uint set, float3 at, float3 n) {
+// The moments of a frame take turns with the eyes of a light, where it has many: the first, and how far on the next is.
+static uint2 turn_of(constant Frame &f, uint eyes) { uint n = f.whole.w >> 8; return n > 1 && eyes % n == 0 ? uint2(f.whole.w & 255, n) : uint2(0, 1); }
+static float shadow_reach(thread const World &w, uint set, float3 at, float3 n, bool all = false) {
     constant ShadowSet &s = w.f.sets[set];
     if (s.eyes.y == 0) return 1;
     bool lamp = s.how.z > 0;
     int side = s.eyes.z;
     float3 p = at + n * s.how.x;
     float sum = 0;
-    for (uint i = 0; i < s.eyes.y; i++) {
+    uint2 turn = all ? uint2(0, 1) : turn_of(w.f, s.eyes.y);
+    for (uint i = turn.x; i < s.eyes.y; i += turn.y) {
         float3 q = eye_look(eye_at(w, s.eyes.x + i), lamp, p);
         float z = lamp ? q.z * 1.002 : q.z;
         const device uint *map = w.light + s.eyes.w + i * uint(s.how.w);
         sum += s.how.y > 0 ? shadow_pass((const device uint2 *)map, side, s.how.y, q.xy, z) : sharp_pass((const device float *)map, side, q.xy, z);
     }
-    return sum / s.eyes.y;
+    return sum * turn.y / s.eyes.y;
 }
-static float shadow_open(thread const World &w, float3 at, float3 n) {
+static float shadow_open(thread const World &w, float3 at, float3 n, bool every = false) {
     constant ShadowSet &s = w.f.sets[9];
     float3 p = at + n * s.how.x;
     float all = 0, got = 0;
-    for (uint i = 0; i < s.eyes.y; i++) {
+    uint2 turn = every ? uint2(0, 1) : turn_of(w.f, s.eyes.y);
+    for (uint i = turn.x; i < s.eyes.y; i += turn.y) {
         const device Eye &e = eye_at(w, s.eyes.x + i);
         float k = dot(e.toward.xyz, n) * e.toward.w;
         if (!(k > 0)) continue;
@@ -1018,7 +1022,7 @@ kernel void space_floor(uint2 g [[thread_position_in_grid]], constant Frame &f [
     if (f.sky_down.w > 0) {
         float k = power(sky_falling(f, n));
         all += k;
-        got += k * shadow_open(w, at - n * (f.sets[9].how.x * 0.8), n);
+        got += k * shadow_open(w, at - n * (f.sets[9].how.x * 0.8), n, true);
     }
     for (uint i = 0; i < f.count.y + (f.sky_down.w > 0 ? 1 : 0); i++) {
         float3 to = f.sun_to.xyz, c = f.sun.xyz;
@@ -1033,7 +1037,7 @@ kernel void space_floor(uint2 g [[thread_position_in_grid]], constant Frame &f [
         }
         if (!(k > 0)) continue;
         all += k;
-        got += k * shadow_reach(w, i, at - n * (f.sets[i].how.x * 0.8), n);
+        got += k * shadow_reach(w, i, at - n * (f.sets[i].how.x * 0.8), n, true);
     }
     ((device float *)(light + f.whole.z))[(part.y ? NEAR_SIDE * NEAR_SIDE : 0) + g.y * side + g.x] = 1 - got / all;
 }
@@ -1135,6 +1139,14 @@ static bool next(thread Walk &k, constant Frame &f, thread uint &id) {
     return true;
 }
 static Walk walk(const device uint *starts, const device uint *list, const threadgroup uint *near, uint2 at, uint count) { return {starts, list, near, at, count, 0, 0, 0, 0, 0}; }
+
+// Whether two triangles are of one surface that goes on smoothly here, so that shading one is enough.
+static bool goes_on(const device Tri &a, const device Tri &b, float3 d) {
+    if (a.batch != b.batch) return false;
+    float3 n = a.near, m = b.near;
+    float x = dot(n, d), y = dot(m, d), k = dot(n, m);
+    return abs(x - y) < 0.002 * abs(x) && k > 0 && k * k > 0.995 * dot(n, n) * dot(m, m);
+}
 
 static uint mask_of(bool4 h) { uint4 q = select(uint4(0), uint4(1, 2, 4, 8), h); return q.x | q.y | q.z | q.w; }
 struct Pane { float near; uint id, mask; };
@@ -1303,7 +1315,14 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
             if (left) {
                 uint i = ctz(left);
                 id = i < 4 ? show0[i] : show1[i - 4];
-                for (uint j = i; j < 8; j++) if ((j < 4 ? show0[j] : show1[j - 4]) == id) mask |= 1u << j;
+                uint last = id;
+                bool on = true;
+                for (uint j = i; j < 8; j++) {
+                    if (!(left >> j & 1)) continue;
+                    uint other = j < 4 ? show0[j] : show1[j - 4];
+                    if (other != last) { last = other; on = other == id || goes_on(tris[id], tris[other], d); }
+                    if (on) mask |= 1u << j;
+                }
                 left &= ~mask;
             } else {
                 if (!HAS_CLEAR) break;

@@ -147,24 +147,28 @@ pub fn space_glb(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.S
     cache.space.glb(v, mut e.fonts, screens)?
 }
 
-/// Whether a space among these commands is traced.
-fn traces(cmds: Vec<mf.render.DrawCmd>) -> bool {
+/// Whether there is a space among these commands.
+fn has_space(cmds: Vec<mf.render.DrawCmd>) -> bool {
     for cmd in cmds {
-        if cmd is .Space(v) { if v.traced.is_some() { return true } }
-        if cmd is .Group { cmds: inner, .. } { if traces(inner) { return true } }
-        if cmd is .Treated(t) { if traces(t.cmds) { return true } }
+        if cmd is .Space(_) { return true }
+        if cmd is .Group { cmds: inner, .. } { if has_space(inner) { return true } }
+        if cmd is .Treated(t) { if has_space(t.cmds) { return true } }
     }
     false
 }
 
-/// Lets the moments of a frame share the samples of its traced spaces, whose noise then averages out. What stands still
-/// from the first to the last is drawn once, with all of them. Only the frame's own moments tell, so that frames look the
+/// Lets the moments of a frame share the work on its spaces: the samples of those that are traced, and the places that light
+/// comes from. What stands still from the first to the last is drawn once, with all of it. Only the frame's own moments tell, so that frames look the
 /// same in any order.
 fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
     let now = e.time
     let n = e.moments.len()
     // A trail shows other times.
     if e.moments[e.moment] != now { return cmds }
+    let key = (clip, e.moments[0], e.moments[n - 1])
+    let known: Option<bool> = .None
+    for m in e.moving { if m.0 == key { known = .Some(m.1) } }
+    if known is .Some(moves) { return if moves { split_samples(cmds, n.to_u32(), e.moment.to_u32()) } else { cmds } }
     let moves = false
     for t in [e.moments[0], e.moments[n - 1]] {
         if t == now || moves { continue }
@@ -173,6 +177,8 @@ fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>)
         moves = if other is .Ok(list) { list != cmds } else { true }
     }
     e.set_time(now)
+    e.moving.retain { m => m.0.1 == key.1 }
+    e.moving.push((key, moves))
     // Drawing a list leaves notes that belong to it.
     let again = (try e.draw_generator(clip)).ok() ?? cmds
     if moves { split_samples(again, n.to_u32(), e.moment.to_u32()) } else { again }
@@ -193,8 +199,11 @@ priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32) -> V
                     let own = how
                     own.samples = (how.samples + n - 1) / n
                     own.part = part
+                    own.moments = n
                     v.traced = .Some(own)
                 }
+                v.part = part
+                v.parts = n
                 out.push(.Space(v))
             }
             other => out.push(other)

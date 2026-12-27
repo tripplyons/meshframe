@@ -23,19 +23,20 @@ priv const TRACE_DEPTH: u64 = 16
 priv const TRACE_CLEAN: u64 = 17
 priv const TRACE_IMAGE: u64 = 18
 priv const TRACE_SCRATCH: u64 = 19
-/// A box around each triangle.
-priv const TRACE_BOXES: u64 = 20
 /// What only some materials have, and a picture of the sky.
-pub const TRACE_EXTRAS: u64 = 21
-pub const TRACE_SKY: u64 = 22
+pub const TRACE_EXTRAS: u64 = 20
+pub const TRACE_SKY: u64 = 21
+/// How many samples each pixel gets.
+priv const TRACE_WANTED: u64 = 22
 priv const TRACE_SLOTS: u64 = 23
-priv const PIXEL_BYTES: [(u64, u64); 8] = [(TRACE_LIT, 16), (TRACE_DARK, 16), (TRACE_SHOWN, 8), (TRACE_PAINT, 8), (TRACE_FACING, 8), (TRACE_DEPTH, 4), (TRACE_CLEAN, 16), (TRACE_IMAGE, 4)]
+priv const PIXEL_BYTES: [(u64, u64); 9] = [(TRACE_WANTED, 2), (TRACE_LIT, 16), (TRACE_DARK, 16), (TRACE_SHOWN, 8), (TRACE_PAINT, 8), (TRACE_FACING, 8), (TRACE_DEPTH, 4), (TRACE_CLEAN, 16), (TRACE_IMAGE, 4)]
 
 priv const TRACE_LIGHT: u64 = 0
 priv const TRACE_SETTLE: u64 = 1
 priv const TRACE_SPREAD: u64 = 2
 priv const TRACE_DEVELOP: u64 = 3
-priv const TRACE_KERNELS: [str; 4] = ["trace_light", "trace_settle", "trace_spread", "trace_develop"]
+priv const TRACE_JUDGE: u64 = 4
+priv const TRACE_KERNELS: [str; 5] = ["trace_light", "trace_settle", "trace_spread", "trace_develop", "trace_judge"]
 
 /// Paths in one run of the kernel. The system stops one that takes seconds, and others want the GPU too.
 priv const RUN_PATHS: i64 = 4 << 20
@@ -43,6 +44,8 @@ priv const RUN_PATHS: i64 = 4 << 20
 priv const SPREADS: u64 = 5
 /// Buffers that only the GPU sees.
 priv const PRIVATE: u64 = 32
+/// MTLIndexTypeUInt32.
+priv const INDEX_32: u64 = 1
 
 /// How a space is traced.
 @derive(Copy, Eq)
@@ -54,6 +57,14 @@ pub struct Tracing {
     pub denoise: bool = true
     /// Which part of a pixel's paths these are, when the moments of a frame share them.
     pub part: u32 = 0
+    /// How many moments share them.
+    pub moments: u32 = 1
+}
+
+/// Samples that every pixel gets, before it is known which need more.
+pub fn Tracing.first(how: Tracing) -> u32 {
+    if !how.denoise { return how.samples }
+    std.num.clamp((how.samples * how.moments / 8 + how.moments - 1) / how.moments, 1, how.samples)
 }
 
 @derive(Copy)
@@ -62,7 +73,7 @@ priv struct Slot { buffer: Option<mf.native.Obj>, bytes: u64 }
 /// The GPU's side of spaces that are traced. Whoever has it closes it.
 pub struct Tracer {
     opened: bool = false
-    /// The GPU, its queue, and the four kernels, when it can trace.
+    /// The GPU, its queue, and the kernels, when it can trace.
     device: Option<(mf.native.Obj, mf.native.Obj)> = .None
     kernels: Vec<Pipeline> = []
     slots: Vec<Slot> = []
@@ -188,7 +199,7 @@ pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>) ->
     if t.things is .Some(old) { mf.native.Metal.release(old) }
     t.things = .None
     t.things_bytes = 0
-    if !t.fill(TRACE_PLACES, places) || !t.fill(TRACE_INDEX, index) || !t.fill(TRACE_BOXES, boxes_of(places, index)) { return false }
+    if !t.fill(TRACE_PLACES, places) || !t.fill(TRACE_INDEX, index) { return false }
     let pool = mf.native.Metal.pool_push()
     let made = t.build(index.len() / 3)
     mf.native.Metal.pool_pop(pool)
@@ -199,32 +210,19 @@ pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>) ->
     true
 }
 
-/// The least and the most of each triangle in x, y and z, with a little room, so that no rounding leaves out a ray that
-/// touches it.
-priv fn boxes_of(places: Vec<u32>, index: Vec<u32>) -> Vec<u32> {
-    let out: Vec<u32> = Vec.filled(index.len() * 2, 0)
-    for i in 0..index.len() / 3 {
-        for axis in 0..3u64 {
-            let a = std.f32.from_bits(places[index[i * 3].to_u64() * 3 + axis])
-            let b = std.f32.from_bits(places[index[i * 3 + 1].to_u64() * 3 + axis])
-            let c = std.f32.from_bits(places[index[i * 3 + 2].to_u64() * 3 + axis])
-            let lo = std.f32.min(a, std.f32.min(b, c))
-            let hi = std.f32.max(a, std.f32.max(b, c))
-            let room = std.f32.max(lo.abs(), hi.abs()) * 4e-6 + 1e-6
-            out[i * 6 + axis] = std.f32.to_bits(lo - room)
-            out[i * 6 + 3 + axis] = std.f32.to_bits(hi + room)
-        }
-    }
-    out
-}
-
 priv fn Tracer.build(mut t: Tracer, count: u64) -> bool needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return false }
     let .Some(d) = t.device else { return false }
-    let .Some(boxes) = t.slots[TRACE_BOXES].buffer else { return false }
-    let shape = mf.native.Metal.descriptor(mf.native.Metal.boxes_class())
-    mf.native.Metal.set_boxes(shape, boxes)
-    mf.native.Metal.set_box_count(shape, count)
+    let .Some(places) = t.slots[TRACE_PLACES].buffer else { return false }
+    let .Some(index) = t.slots[TRACE_INDEX].buffer else { return false }
+    let shape = mf.native.Metal.descriptor(mf.native.Metal.triangles_class())
+    mf.native.Metal.set_corners(shape, places)
+    mf.native.Metal.set_corner_bytes(shape, 12)
+    mf.native.Metal.set_index(shape, index)
+    mf.native.Metal.set_index_type(shape, INDEX_32)
+    mf.native.Metal.set_triangle_count(shape, count)
+    // Shadows add up all that they pass, so each may come once.
+    mf.native.Metal.set_twice(shape, false)
     let plan = mf.native.Metal.descriptor(mf.native.Metal.accel_class())
     mf.native.Metal.set_geometry(plan, mf.native.Metal.array_of(mf.native.Metal.array_class(), shape))
     let sizes = mf.native.Metal.accel_sizes(d.0, plan)
@@ -260,12 +258,12 @@ priv fn Tracer.record(t: Tracer, e: mf.native.Obj, kernel: u64, slots: [u64], fi
 }
 
 /// Traces a picture of `w` x `h` pixels. `frame` has the words of the kernels' `Frame`. None when the GPU could not.
-pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, samples: u32, denoise: bool, w: i64, h: i64) -> Option<Image> needs { mf.native.Metal, mf.native.Mem } {
+pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, how: Tracing, w: i64, h: i64) -> Option<Image> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
     for p in PIXEL_BYTES { if !t.hold(p.0, (w * h).to_u64() * p.1, if p.0 == TRACE_IMAGE { 0 } else { PRIVATE }) { return .None } }
     let pool = mf.native.Metal.pool_push()
     let runs: Vec<mf.native.Obj> = []
-    let whole = t.record_all(frame, samples, denoise, w, h, mut runs)
+    let whole = t.record_all(frame, how, w, h, mut runs)
     let done = whole
     for r in runs {
         mf.native.Metal.wait(r)
@@ -280,15 +278,16 @@ pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, samples: u32, denoise: bool, 
 }
 
 /// Hands all work to the GPU, in runs that follow each other. Returns false when some of it could not be recorded.
-priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, samples: u32, denoise: bool, w: i64, h: i64, mut runs: Vec<mf.native.Obj>) -> bool needs { mf.native.Metal } {
+priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, how: Tracing, w: i64, h: i64, mut runs: Vec<mf.native.Obj>) -> bool needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return false }
     let d = t.device ?? return false
     let things = t.things ?? return false
     let rows = std.num.clamp(RUN_PATHS / w, 1, h)
     let each = if rows < h { 1u32 } else { std.num.clamp(RUN_PATHS / (w * h), 1, 64).to_u32() }
     let first: u32 = 0
-    while first < samples {
-        let count = std.num.min(each, samples - first)
+    let begin = how.first()
+    while first < how.samples {
+        let count = std.num.min(each, (if first < begin { begin } else { how.samples }) - first)
         let y: i64 = 0
         while y < h {
             let commands = mf.native.Metal.command_buffer(d.1) ?? return false
@@ -298,6 +297,7 @@ priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, samples: u32, denoise:
             mf.native.Metal.set_words(e, [first, count, y.to_u32(), 0], 16, 17)
             if t.slots[TRACE_EXTRAS].buffer is .Some(b) { mf.native.Metal.set_buffer(e, b, 0, 18) }
             if t.slots[TRACE_SKY].buffer is .Some(b) { mf.native.Metal.set_buffer(e, b, 0, 19) }
+            if t.slots[TRACE_WANTED].buffer is .Some(b) { mf.native.Metal.set_buffer(e, b, 0, 20) }
             t.record(e, TRACE_LIGHT, [TRACE_PLACES, TRACE_INDEX, TRACE_CORNERS, TRACE_MARKS, TRACE_MATERIALS, TRACE_PICTURES, TRACE_OWN, TRACE_SCREENS, TRACE_GLOWS, TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_FACING, TRACE_DEPTH], 2, w, std.num.min(rows, h - y))
             mf.native.Metal.end_encoding(e)
             mf.native.Metal.commit(commands)
@@ -305,14 +305,23 @@ priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, samples: u32, denoise:
             y += rows
         }
         first += count
+        if first == begin {
+            let commands = mf.native.Metal.command_buffer(d.1) ?? return false
+            let e = mf.native.Metal.encoder(commands) ?? return false
+            mf.native.Metal.set_words(e, frame, frame.len() * 4, 0)
+            t.record(e, TRACE_JUDGE, [TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_FACING, TRACE_WANTED], 1, w, h)
+            mf.native.Metal.end_encoding(e)
+            mf.native.Metal.commit(commands)
+            runs.push(mf.native.Metal.retain(commands))
+        }
     }
     let commands = mf.native.Metal.command_buffer(d.1) ?? return false
     let e = mf.native.Metal.encoder(commands) ?? return false
     mf.native.Metal.set_words(e, frame, frame.len() * 4, 0)
-    t.record(e, TRACE_SETTLE, [TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_CLEAN], 1, w, h)
+    t.record(e, TRACE_SETTLE, [TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_CLEAN, TRACE_FACING, TRACE_DEPTH, TRACE_WANTED], 1, w, h)
     let from = TRACE_CLEAN
     let to = TRACE_LIT
-    if denoise {
+    if how.denoise {
         for i in 0..SPREADS {
             mf.native.Metal.set_words(e, [1u32 << i.to_u32()], 4, 8)
             t.record(e, TRACE_SPREAD, [from, to, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_FACING, TRACE_DEPTH], 1, w, h)

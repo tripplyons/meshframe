@@ -448,7 +448,7 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 
 | Option | Meaning |
 | --- | --- |
-| `samples` | Paths for each pixel, 1 to 4096 (64). Four times as many leave half the noise. 16 is enough to try things out |
+| `samples` | The most paths for a pixel, 1 to 4096 (64). Edges, glass and noisy places get them all, even ones about an eighth. Four times as many leave half the noise. 16 is enough to try things out |
 | `bounces` | How often light goes from one thing to the next, 0 to 32 (4). More for rooms and things that hold light; passing through glass does not count |
 | `denoise = false` | Leaves the noise in |
 
@@ -464,10 +464,10 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 - The floor still shows nothing but shadows. It does not take the color of things on it; for that, put a wide, flat `v:box` there.
 - Materials, lights, the sky, the lens and the clear background are the same, so a space can change over with little to adjust. Corners and insides get darker or
   take on color, as they do.
-- A picture is the same each time it is drawn. Noise changes only when something moves, and a space where nothing does is traced once.
-- With `motionBlur`, the moments of a frame share the samples, so it takes hardly longer. What moves fast gets few for each moment: raise both together.
+- A picture is the same each time it is drawn, but for the last digit of a color. Noise changes only when something moves, and a space where nothing does is traced once.
+- With `motionBlur`, the moments of a frame share the samples. What moves fast gets few for each moment: raise both together.
 - It needs a Mac whose GPU can trace rays: all with Apple silicon can, and those from M3 on are much faster. Others tell so, and leave the space out. A 1080p frame
-  with 64 samples takes an M3 Max 1 to 3 seconds, and over 5 with much glass. Half the samples take about half the time.
+  with 64 samples takes an M3 Max about a fifth of a second, and twice that with much glass.
 
 ## What to know
 

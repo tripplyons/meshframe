@@ -19,7 +19,7 @@ struct Frame {
     float4 falls[9];
     uint4 size;                                       // width, height, all samples, bounces
     uint4 count;                                      // boxes, lamps, triangles that shine, whether shadows may pass
-    uint4 seed;                                       // seed, first of the sequence
+    uint4 seed;                                       // seed, first of the sequence, moments that share a frame, samples that every pixel gets
     SoftBox boxes[6];
     Lamp lamps[8];
     float4 ground;                                    // the color of the scene behind
@@ -45,6 +45,10 @@ constant uint CLEAR = 1, THIN = 2, TWO_SIDED = 4, UNLIT = 8, GLOWS = 16, DRAWN =
 constant uint NO_MAP = 0xffffffff;
 // Smoother than this, a reflection is a mirror's.
 constant float MIRROR = 0.006;
+// Light that turned back inside glass this often is dim or goes round for ever, and all others would wait for it.
+constant uint TRAPPED = 4;
+// Who asks for no more bounces than this gets the last of them guessed.
+constant uint SHORT = 6;
 
 struct World {
     primitive_acceleration_structure things;
@@ -80,6 +84,9 @@ static float2 roll(thread Dice &r) {
     y = scramble(y, mixed(s ^ 0x63d83595u));
     return min(float2(x, y) * 0x1p-32f, 0.99999994f);
 }
+
+// Samples for what is seen through glass: as many red as green and blue.
+static uint through_glass(constant Frame &f) { return min(f.size.z, 3 * max((7 + f.seed.z) / f.seed.z, (f.size.z + 5) / 6)); }
 
 // ---- Small things.
 
@@ -422,6 +429,16 @@ static bool take(thread const World &w, thread const Choice &c, float3 p, float3
     return t.chance > 0 && top(t.matte + t.gloss) > 0;
 }
 
+// ---- Several places on lights are weighed, and one is taken for its shadow, more likely the more light it would give (after Talbot).
+
+struct Best { float3 light, to; float far, all, share; bool shadow, alone, sky, any; };
+static void weigh(thread Best &b, float3 light, float share, thread const Taken &t, float u) {
+    float k = power(light);
+    if (!(k > 0)) return;
+    b.all += k;
+    if (u * b.all < k) { b.light = light / k; b.to = t.to; b.far = t.far; b.share = share; b.shadow = t.shadow; b.alone = t.alone; b.sky = t.sky; b.any = true; }
+}
+
 // ---- Rays.
 
 static float bare(float c, float ior) {               // The share that a smooth clear surface sends back; ior is that beyond over that here.
@@ -439,94 +456,66 @@ static float to_floor(constant Frame &f, float3 o, float3 d, thread float &there
     there = saturate((1 - length(p) / f.floor.z) * 3);
     return there > 0 ? t : INFINITY;
 }
-// The structure has a box for each triangle, and whether a ray meets the triangle is worked out here. The GPU's own test
-// for triangles would be faster, but on edges it gives one or the other as the structure happens to be built, which is
-// not the same each time, and then pictures would not be either.
 struct Met { bool none; uint id; float2 b; float far; };
-static bool meets(thread const World &w, uint id, float3 o, float3 d, thread Met &m) {
-    uint3 k = uint3(w.index[id]);
-    float3 p = w.places[k.x], a = float3(w.places[k.y]) - p, b = float3(w.places[k.z]) - p, q = cross(d, b), s = o - p;
-    float whole = dot(a, q);
-    if (whole == 0) return false;
-    float side = whole < 0 ? -1 : 1, x = dot(s, q) * side;
-    whole *= side;
-    // As much as the numbers may be off, so that nothing gets through between two triangles.
-    float ex = 3e-7 * dot(abs(s), abs(q));
-    if (x < -ex || x > whole + ex) return false;
-    float3 r = cross(s, a);
-    float y = dot(d, r) * side, ey = 3e-7 * dot(abs(d), abs(r));
-    if (y < -ey || x + y > whole + ex + ey) return false;
-    m.none = false; m.id = id; m.far = dot(b, r) * side / whole;
-    m.b.x = saturate(x / whole); m.b.y = clamp(y / whole, 0.0f, 1 - m.b.x);
-    return m.far >= 0;
+static bool meets_any(thread const World &w, float3 o, float3 d, float limit) {
+    intersector<triangle_data> any;
+    any.assume_geometry_type(geometry_type::triangle);
+    any.force_opacity(forced_opacity::opaque);
+    any.accept_any_intersection(true);
+    return any.intersect(ray(o, d, 0, limit), w.things).type != intersection_type::none;
 }
-static intersection_params only_boxes() {
+static intersection_params each_triangle() {
     intersection_params how;
-    how.assume_geometry_type(geometry_type::bounding_box);
+    how.assume_geometry_type(geometry_type::triangle);
+    how.force_opacity(forced_opacity::non_opaque);
     return how;
 }
-static bool meets_any(thread const World &w, float3 o, float3 d, float limit) {
-    intersection_query<> all;
-    all.reset(ray(o, d, 0, limit), w.things, only_boxes());
-    Met m;
-    while (all.next()) if (meets(w, all.get_candidate_primitive_id(), o, d, m) && m.far <= limit) { all.abort(); return true; }
-    return false;
-}
-// The first triangle that a ray meets, and where some are met at once, the first in our own order. For shadows, what throws
-// none is left out, and `skipped` is how near the first of that is.
-static Met meet(thread const World &w, float3 o, float3 d, float limit, thread float *skipped = nullptr) {
-    Met best = {true, 0, float2(0), INFINITY}, m;
-    float slack = 4e-6 * length(o);
-    bool tied = false;
-    intersection_query<> all;
-    all.reset(ray(o, d, 0, limit), w.things, only_boxes());
-    while (all.next()) {
-        if (!meets(w, all.get_candidate_primitive_id(), o, d, m) || m.far > limit) continue;
-        if (skipped && !(w.marks[m.id] >> 31)) { *skipped = min(*skipped, m.far); continue; }
-        if (!best.none && abs(m.far - best.far) <= slack + 4e-6 * max(m.far, best.far)) tied = true;
-        if (m.far < best.far) {
-            best = m;
-            all.commit_bounding_box_intersection(min(m.far * (1 + 4e-6f) + slack, limit));
-        }
+// The first triangle that a ray meets. Where faces of two things lie in one plane, the GPU gives either, as the structure
+// happens to be built. What the viewer sees is `exact`: there it is the first in our own order, or it would flicker.
+static Met meet(thread const World &w, float3 o, float3 d, bool exact) {
+    intersector<triangle_data> first;
+    first.assume_geometry_type(geometry_type::triangle);
+    first.force_opacity(forced_opacity::opaque);
+    auto hit = first.intersect(ray(o, d, 0, INFINITY), w.things);
+    if (hit.type == intersection_type::none) return {true, 0, float2(0), INFINITY};
+    Met best = {false, hit.primitive_id, hit.triangle_barycentric_coord, hit.distance};
+    if (!exact) return best;
+    float slack = 4e-6 * (length(o) + best.far);
+    intersection_query<triangle_data> near;
+    near.reset(ray(o, d, max(best.far - slack, 0.0f), best.far + slack), w.things, each_triangle());
+    while (near.next()) {
+        uint id = near.get_candidate_primitive_id();
+        if (id < best.id) best = {false, id, near.get_candidate_triangle_barycentric_coord(), near.get_candidate_triangle_distance()};
     }
-    if (!tied) return best;
-    float least = best.far, most = least * (1 + 4e-6f) + slack;
-    intersection_query<> near;
-    near.reset(ray(o, d, least, most), w.things, only_boxes());
-    while (near.next()) if (meets(w, near.get_candidate_primitive_id(), o, d, m) && m.far <= min(most, limit) && m.id < best.id && !(skipped && !(w.marks[m.id] >> 31))) best = m;
     return best;
 }
 // How much light comes through. `passed` is set when it went through something that bends it or throws no shadow.
+// All that lies on the way is met once, in any order: what each lets through is multiplied.
 static float3 through(thread const World &w, float3 o, float3 d, float far, bool to_sky, thread bool &passed) {
     passed = false;
     float there;
     if (to_sky && to_floor(w.f, o, d, there) < INFINITY) return 0;
     if (w.f.count.w == 0) return meets_any(w, o, d, far) ? 0.0 : 1.0;
-    float3 left = 1, dark = 0;                        // dark: how fast the glass that it is in takes light away
-    for (uint i = 0; i < 24; i++) {
-        float skipped = INFINITY;
-        Met hit = meet(w, o, d, far, &skipped);
-        if (skipped < hit.far) passed = true;
-        if (hit.none) return left;
-        const device Material &m = w.materials[w.marks[hit.id] & 0x7fffffff];
-        if (!(m.flags & (CLEAR | HOLES))) return 0;
-        Spot s = spot(w, hit.id, hit.b, d);
+    float3 left = 1, dark = 0;                        // dark: what light loses on its way inside glass, from where it goes in to where it comes out
+    intersection_query<triangle_data> all;
+    all.reset(ray(o, d, 0, far), w.things, each_triangle());
+    while (all.next()) {
+        uint id = all.get_candidate_primitive_id(), mark = w.marks[id];
+        if (!(mark >> 31)) { passed = true; continue; }
+        const device Material &m = w.materials[mark & 0x7fffffff];
+        if (!(m.flags & (CLEAR | HOLES))) { all.abort(); return 0; }
+        Spot s = spot(w, id, all.get_candidate_triangle_barycentric_coord(), d);
         Look l = look(w, m, s, 0, 0.5);
-        if (!l.hole) {
-            if (!(m.flags & CLEAR)) return 0;
-            float k = saturate(l.opacity);
-            bool bends = (m.flags & BENDS) && !(m.flags & THIN);
-            left *= exp(-dark * hit.far) * (bends ? float3(1) : mix(float3(1), l.color, m.flags & BENDS ? 1 : k)) * ((1 - k) * (1 - bare(abs(dot(s.normal, d)), m.look.z)));
-            dark = bends && s.front ? -log(max(l.color, 1e-4)) * w.extras[m.extra - 1].more.x : float3(0);
-            passed = true;
-        }
-        if (top(left) < 1e-3) return 0;
-        float3 next = off(s.at, dot(s.flat, d) > 0 ? s.flat : -s.flat);
-        far -= hit.far;
-        if (far <= 0) return left;
-        o = next;
+        if (l.hole) continue;
+        if (!(m.flags & CLEAR)) { all.abort(); return 0; }
+        float k = saturate(l.opacity);
+        bool bends = (m.flags & BENDS) && !(m.flags & THIN);
+        left *= (bends ? float3(1) : mix(float3(1), l.color, m.flags & BENDS ? 1 : k)) * ((1 - k) * (1 - bare(abs(dot(s.normal, d)), m.look.z)));
+        if (bends) dark += -log(max(l.color, 1e-4)) * (w.extras[m.extra - 1].more.x * all.get_candidate_triangle_distance() * (s.front ? -1 : 1));
+        passed = true;
+        if (top(left) < 1e-3) { all.abort(); return 0; }
     }
-    return left;
+    return left * exp(-max(dark, 0.0f));
 }
 
 // ---- Rough reflections (GGX), as in `shade.blood`.
@@ -590,11 +579,15 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]], const device Glow *glows [[buffer(10)]],
     device float4 *sum_lit [[buffer(11)]], device float4 *sum_dark [[buffer(12)]], device half4 *mean_shown [[buffer(13)]], device half4 *mean_paint [[buffer(14)]],
     device half4 *mean_facing [[buffer(15)]], device float *sum_depth [[buffer(16)]], constant Part &part [[buffer(17)]],
-    const device Extra *extras [[buffer(18)]], const device float4 *around [[buffer(19)]]) {
+    const device Extra *extras [[buffer(18)]], const device float4 *around [[buffer(19)]], const device ushort *wanted [[buffer(20)]]) {
     World w = {things, f, places, index, corners, marks, materials, pictures, own, screens, glows, extras, around};
     uint2 pixel = uint2(g.x, g.y + part.top);
     uint at = pixel.y * f.size.x + pixel.x;
     bool begins = part.first == 0;
+    // Only the pixels that need it get more than the first few.
+    uint most = wanted[at], count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
+    if (count == 0) return;
+    float clears = 0;
     float4 lit = begins ? float4(0) : sum_lit[at], dark = begins ? float4(0) : sum_dark[at];
     float4 shown = 0, paint = 0;
     float3 facing = 0;
@@ -606,7 +599,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     float fade = saturate(min(edge2.x, edge2.y) / (0.3 * min(f.right.w, f.up.w)));
     fade = f.floor_color.w > 0 ? fade * fade * (3 - 2 * fade) : 1;
 
-    for (uint n = 0; n < part.count; n++) {
+    for (uint n = 0; n < count; n++) {
         Dice dice = {f.seed.y + part.first + n, seed, 0};
         float2 j = roll(dice), lens = roll(dice);
         float2 q = (float2(pixel) + j - float2(f.right.w, f.up.w)) / f.back.w;
@@ -634,9 +627,21 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
         bool soft_sky = false;                        // the last place was matte
         float clearer = 1;                            // what fog in front of glass has left
         float band = -9;                              // which colors it still has, after glass that parts them
+        // What the first clear thing reflects, which some samples follow afterwards.
+        bool split = false, waits = false;
+        uint trapped = 0;                             // how often it turned back inside glass
+        float3 side_o = 0, side_d = 0, side_left = 0;
+        float side_wide = 0, side_grows = 0;
 
+        for (uint branch = 0; branch < 2; branch++) {
+        if (branch > 0) {
+            if (!waits) break;
+            o = side_o; d = side_d; left = side_left; wide = side_wide; grows = side_grows;
+            straight = false; counted = false; lost = false; later_on = false; soft_sky = false;
+            shine = f.sky_up.w; band = -9; stain = 0; floor_k = 0; bounce = 1; trapped = 0;
+        }
         for (uint step = 0; step < f.size.w + 256; step++) {
-            Met hit = meet(w, o, d, INFINITY);
+            Met hit = meet(w, o, d, straight);
             bool none = hit.none;
             float far = hit.far;
 
@@ -658,7 +663,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 Choice c = choose(f, p, up, false);
                 float all = 0, got = 0;
                 // One place more makes shadows much cleaner, and costs little.
-                for (uint i = 0; i < (straight ? 2 : 1); i++) {
+                for (uint i = 0; i < (straight && f.seed.z < 4 ? 2 : 1); i++) {
                     Taken t;
                     float2 u = roll(dice), which = roll(dice);
                     if (!take(w, c, p, up, u, which, t) || t.to.y <= 0) continue;
@@ -723,6 +728,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             }
             if (!met) { met = true; hits += 1; deep += dot(start - s.at, f.back.xyz); }
             bool clear = m.flags & CLEAR, thin = m.flags & THIN;
+            if (clear && straight && !told) clears += 1;
             float opacity = clear || haze ? saturate(l.opacity) : 1;
 
             // Haze lies over what the viewer sees, as much as that covers.
@@ -816,8 +822,25 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 float3 sent = back;
                 if (m.extra && extras[m.extra - 1].sheet.z > 0) { sent = min(filmed(extras[m.extra - 1], sent, c), 1.0f); back = max(back, power(sent)); }
                 bool bends = m.flags & BENDS;
-                // Few rays go back, and more of them make less noise.
-                float p = straight && back < 1 && band < -8 ? clamp(back, 0.2f, 0.8f) : back;
+                float p = back;
+                if (straight && !split && back < 0.9) {
+                    // What is behind has no noise when all samples go on. Few are enough for the little that comes back.
+                    split = true;
+                    float often = clamp(back * 3, 0.25f, 1.0f);
+                    float3 to = reflect(d, h);
+                    if (dot(to, out) <= 0) to = reflect(d, out);
+                    if (which.x < often) {
+                        waits = true;
+                        side_o = off(s.at, out); side_d = to; side_wide = wide; side_grows = grows + b.a.y;
+                        side_left = left * sent / often * (b.a.y < MIRROR ? 1 : hidden(b, normal, to));
+                    }
+                    p = 0;
+                } else if (straight && !s.front && back < 0.2) {
+                    // The little that stays inside comes out somewhere, and shows about what the sky has there.
+                    float3 e = left * sent * sky(f, around, reflect(d, out)) * f.sky_up.w;
+                    sum += e * min(1.0f, bright / max(power(e), 1e-6f));
+                    p = 0;
+                }
                 float body = s.front || thin ? opacity : 0;
                 if (!told) { told = true; paint.xyz += 1; facing += normal; }
                 if (body > 0.01) {
@@ -842,6 +865,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     o = off(s.at, out); d = to;
                     straight = false; counted = false; shine = f.sky_up.w; soft_sky = false;
                     if (s.front || thin) { bounce++; lost = false; }
+                    else if (++trapped > TRAPPED) break;
                     grows += b.a.y;
                 } else {
                     left *= (1 - sent) / (1 - p);
@@ -860,9 +884,11 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                             if (parts > 0) {
                                 // Each path keeps red, green or blue, and a place in it that says how far it is bent.
                                 if (band < -8) {
-                                    float k = min((which.x - p) / (1 - p), 0.999999f) * 3, i = floor(k);
-                                    band = k - 1.5;
-                                    left *= float3(i == 0, i == 1, i == 2) * 3;
+                                    // They take turns, and each counts for as much as there are few of it, so that white stays white.
+                                    // What is seen through glass gets all samples.
+                                    uint shift = seed % 3, i = (part.first + n + shift) % 3, all = max(through_glass(f), f.seed.w), have = (all + 2 - (i + 3 - shift) % 3) / 3;
+                                    band = float(i) + min((which.x - p) / (1 - p), 0.999999f) - 1.5;
+                                    left *= float3(i == 0, i == 1, i == 2) * (straight && all >= 3 ? float(all) / float(have) : 3.0);
                                 }
                                 float own = max(m.look.z + parts * 0.14 * (m.look.z - 1) * band, 1.01f);
                                 ior = s.front ? own : 1 / own;
@@ -871,7 +897,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                             if (dot(to, out) >= 0) to = refract(d, out, 1 / ior);
                             // The way inside says how much color light takes on.
                             bool within = s.front;
-                            if (all(to == 0)) { to = reflect(d, out); within = !within; out = -out; }
+                            if (all(to == 0)) { if (++trapped > TRAPPED) break; to = reflect(d, out); within = !within; out = -out; }
                             d = normalize(to);
                             stain = bends && within ? -log(max(l.color, 1e-4)) * extras[m.extra - 1].more.x : float3(0);
                         } else if (bends && b.a.y >= MIRROR) {
@@ -911,28 +937,38 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     // In a mirror, what it shows says more than it does.
                     if (!mirror || kd > 0.01) { told = true; paint.xyz += c; facing += normal; }
                 }
+                // Light that comes this far is soft and faint. What the lights give here is enough of it, and where the sky is
+                // hidden, something of about the same color is taken to be lit by it.
+                bool last = bounce >= 2 && f.size.w <= SHORT && b.a.y > 0.02;
                 if (!mirror || kd > 0) {
                     choice = choose(f, s.at, normal, true);
-                    Taken t;
-                    if (take(w, choice, s.at, normal, roll(dice), roll(dice), t)) {
+                    Best best = {};
+                    uint tries = straight ? 4 : 1;
+                    for (uint i = 0; i < tries; i++) {
+                        Taken t;
+                        float2 place = roll(dice), one = roll(dice);
+                        if (!take(w, choice, s.at, normal, place, one, t)) continue;
                         float nl = dot(normal, t.to);
-                        if (nl > 0 && dot(out, t.to) > 0) {
-                            bool passed = false;
-                            float3 k = t.shadow ? through(w, start_of(s, out, t.to), t.to, t.far, t.sky, passed) : float3(1);
-                            if (top(k) > 0) {
-                                bool all_of_it = t.alone || passed;
-                                float3 e = matte * t.matte * (nl / M_PI_F * (all_of_it ? 1 : balance(t.chance, (1 - pc) * (1 - ps) * nl / M_PI_F)));
-                                if (!mirror) {
-                                    float own_chance;
-                                    float3 r = gloss(b, normal, v, t.to, own_chance);
-                                    e += r * t.gloss * (all_of_it ? 1 : balance(t.chance, (1 - pc) * ps * own_chance));
-                                }
-                                e *= left * k * ((1 - coat) / t.chance);
-                                sum += e * min(1.0f, (later_on ? later : bright) / max(power(e), 1e-6f));
-                            }
+                        if (nl <= 0 || dot(out, t.to) <= 0) continue;
+                        // `whole` is what it would give if no path could find the light by itself.
+                        float3 whole = matte * t.matte * (nl / M_PI_F), e = whole * (t.alone || last ? 1 : balance(t.chance, (1 - pc) * (1 - ps) * nl / M_PI_F));
+                        if (!mirror) {
+                            float own_chance;
+                            float3 r = gloss(b, normal, v, t.to, own_chance) * t.gloss;
+                            whole += r;
+                            e += r * (t.alone || last ? 1 : balance(t.chance, (1 - pc) * ps * own_chance));
                         }
+                        weigh(best, e / t.chance, power(whole) / max(power(e), 1e-12f), t, roll(dice).x);
+                    }
+                    if (best.any) {
+                        bool passed = false;
+                        float3 k = best.shadow ? through(w, start_of(s, out, best.to), best.to, best.far, best.sky, passed) : float3(1);
+                        if (last && best.sky) k = max(k, matte);
+                        float3 e = best.light * left * k * ((1 - coat) * best.all / tries * (passed && !best.alone ? best.share : 1));
+                        sum += e * min(1.0f, (later_on ? later : bright) / max(power(e), 1e-6f));
                     }
                 }
+                if (last) break;
                 straight = false; lost = false; soft_sky = false;
                 bounce++;
                 if (which.x < pc) {
@@ -973,11 +1009,13 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 o = start_of(s, out, d);
             }
             if (!sound(left) || !sound(d)) break;
-            if (bounce > 2) {
-                float p = min(top(left), 0.95f);
+            // Dim paths end early, and the others stand for them.
+            if (bounce > 1) {
+                float p = clamp(top(left) * 1.2f, 0.3f, 0.95f);
                 if (roll(dice).x >= p) break;
                 left /= p;
             }
+        }
         }
         if (met && !told) { paint.xyz += 1; facing -= d; }
         if (!sound(sum)) sum = 0;
@@ -987,11 +1025,11 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     }
     sum_lit[at] = lit;
     sum_dark[at] = dark;
-    float share = 1 / float(part.first + part.count), old = begins ? 0 : float(part.first) * share;
+    float share = 1 / float(part.first + count), old = begins ? 0 : float(part.first) * share;
     shown.w = hits;
     mean_shown[at] = half4((begins ? float4(0) : float4(mean_shown[at]) * old) + shown * share);
     mean_paint[at] = half4((begins ? float4(0) : float4(mean_paint[at]) * old) + paint * share);
-    mean_facing[at] = half4((begins ? float4(0) : float4(mean_facing[at]) * old) + float4(facing, 0) * share);
+    mean_facing[at] = half4((begins ? float4(0) : float4(mean_facing[at]) * old) + float4(facing, clears) * share);
     sum_depth[at] = (begins ? 0 : sum_depth[at]) + deep;
 }
 
@@ -1001,17 +1039,71 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
 struct Clean { half4 light, other; };
 struct Step { uint size; };
 // How far apart two pixels may be, in what each may be off by, to be taken for the same.
-constant float ALIKE = 2.4, ALIKE_DARK = 5;
+constant float ALIKE = 4, ALIKE_DARK = 5;
 
-kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], const device float4 *dark [[buffer(2)]],
-    const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device Clean *to [[buffer(5)]]) {
+// Whether two pixels show the same surface.
+static bool alike(half4 facing, half4 other) { return dot(normalize(float3(facing.xyz) + float3(0, 0, 1e-6)), normalize(float3(other.xyz) + float3(0, 0, 1e-6))) > 0.9; }
+// About how bright a light looks.
+static float seen_as(float x) { return pow(min(x, 4.0f), 0.45f); }
+
+// Noise that a pixel may have before it is taken out, which leaves about a tenth.
+constant float ROUGHLY = 0.08;
+
+// How many samples each pixel needs, after the first few. Smooth places need no more, as what is around them helps. Edges
+// need some, and what is seen through glass gets all.
+kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], const device float4 *dark [[buffer(2)]],
+    const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], const device half4 *facing [[buffer(5)]], device ushort *wanted [[buffer(6)]]) {
+    int w = f.size.x, h = f.size.y, at = int(g.y) * w + int(g.x);
+    float first = f.seed.w, moments = f.seed.z, hits = shown[at].w;
+    bool all = facing[at].w > 0, edge = false;
+    float2 sum = 0, square = 0, n = 0;
+    float3 color = float3(paint[at].xyz), own = float3(shown[at].xyz);
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        int2 q = int2(g) + int2(x, y);
+        if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
+        int i = q.y * w + q.x;
+        float there = shown[i].w;
+        bool near = abs(x) <= 1 && abs(y) <= 1, same = hits > 0 && there > 0 && alike(facing[at], facing[i]);
+        if (near) {
+            all = all || facing[i].w > 0;
+            edge = edge || abs(there - hits) > 0.01 || (hits > 0 && (!same || top(abs(float3(paint[i].xyz) - color)) > 0.1 || top(abs(float3(shown[i].xyz) - own)) > 0.1));
+        }
+        if (same) { float v = seen_as(power(lit[i].xyz) / (there * first) * f.more.y); sum.x += v; square.x += v * v; n.x += 1; }
+        if (dark[at].x > 0 && dark[i].x > 0 && dark[i].z > 0) { float v = f.floor.y * (1 - dark[i].y / dark[i].z); sum.y += v; square.y += v * v; n.y += 1; }
+    }
+    float2 off = sqrt(max(square / max(n, 1.0f) - (sum / max(n, 1.0f)) * (sum / max(n, 1.0f)), 0.0f));
+    float noise = max(off.x, off.y) / ROUGHLY, need = noise * noise * first / moments;
+    if (edge) need = max(need, 16 / moments);
+    if (all) need = through_glass(f);
+    wanted[at] = ushort(clamp(ceil(need), first, float(f.size.z)));
+}
+
+// After this, `dark` and `depth` are means as well.
+kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], device float4 *dark [[buffer(2)]],
+    const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device Clean *to [[buffer(5)]], const device half4 *facing [[buffer(6)]],
+    device float *depth [[buffer(7)]], const device ushort *wanted [[buffer(8)]]) {
+    int w = f.size.x, h = f.size.y;
     uint at = g.y * f.size.x + g.x;
-    float n = f.size.z, hits = float(shown[at].w) * n;
+    float n = wanted[at], hits = float(shown[at].w) * n;
     Clean c = {half4(0), half4(0)};
     if (hits > 0.5) {
         float3 mean = lit[at].xyz / hits, color = max(float3(paint[at].xyz) * n / hits, 0.02);
-        float p = power(mean), var = max(lit[at].w / hits - p * p, 0.0f) / hits;
-        c.light = half4(float4(min(mean / color, 6e4), hits < 2 ? 1 : min(sqrt(var) / power(color), 1e3f)));
+        float p = power(mean), off = hits < 2 ? 0 : min(sqrt(max(lit[at].w / hits - p * p, 0.0f) / hits) / power(color), 1e3f);
+        if (hits < 8) {
+            // A few samples may agree by chance, and then the pixels around know better.
+            float sum = 0, square = 0, all = 0;
+            for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+                int2 q = int2(g) + int2(x, y);
+                if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
+                int i = q.y * w + q.x;
+                float there = shown[i].w;
+                if (!(there > 0) || !alike(facing[at], facing[i])) continue;
+                float v = power(lit[i].xyz) / (there * float(wanted[i])) / power(max(float3(paint[i].xyz) / there, 0.02));
+                sum += v; square += v * v; all += 1;
+            }
+            off = max(off, all < 4 ? power(mean / color) : min(sqrt(max(square / all - (sum / all) * (sum / all), 0.0f)), 1e3f));
+        }
+        c.light = half4(float4(min(mean / color, 6e4), off));
         float pass = float(paint[at].w) * n / hits;
         c.other.zw = half2(pass, sqrt(max(dark[at].w / hits - pass * pass, 0.0f) / hits));
     }
@@ -1019,6 +1111,8 @@ kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f 
         float k = saturate(1 - dark[at].y / dark[at].z);
         c.other.xy = half2(k, sqrt(max(k * (1 - k), 0.25 / n) / n));
     }
+    dark[at].x /= n;
+    depth[at] /= max(hits, 1e-6f);
     to[at] = c;
 }
 
@@ -1031,7 +1125,7 @@ kernel void trace_spread(uint2 g [[thread_position_in_grid]], constant Frame &f 
     if (hits <= 0 && ground <= 0) { to[at] = c; return; }
     // How far off it may be, from the pixels around as well.
     float3 off3 = 0;
-    float all = 0;
+    float all = 0, mine = 0, mines = 0;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         int2 q = int2(g) + int2(x, y);
         if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
@@ -1040,17 +1134,19 @@ kernel void trace_spread(uint2 g [[thread_position_in_grid]], constant Frame &f 
         float3 e = float3(o.light.w, o.other.y, o.other.w);
         off3 += e * e * k;
         all += k;
+        // How bright it is itself, which one bright sample must not decide.
+        int i = q.y * w + q.x;
+        if (hits > 0 && shown[i].w > 0 && alike(facing[at], facing[i])) { mine += power(float3(o.light.xyz)) * k; mines += k; }
     }
     off3 = sqrt(off3 / all);
-    float n = f.size.z;
     float3 normal = normalize(float3(facing[at].xyz) + float3(0, 0, 1e-6)), color = float3(paint[at].xyz) / max(hits, 1e-6f);
-    float z = depth[at] / max(hits * n, 1e-6f), p = power(float3(c.light.xyz));
+    float z = depth[at], p = mines > 0 ? mine / mines : power(float3(c.light.xyz));
     // How depth changes from one pixel to the next.
     float2 slope = 1e9;
     for (int k = -1; k <= 1; k += 2) {
         int2 a = int2(g) + int2(k, 0), b = int2(g) + int2(0, k);
-        if (a.x >= 0 && a.x < w) { int i = a.y * w + a.x; if (shown[i].w > 0) { float e = depth[i] / (float(shown[i].w) * n) - z; if (abs(e) < abs(slope.x)) slope.x = e * k; } }
-        if (b.y >= 0 && b.y < h) { int i = b.y * w + b.x; if (shown[i].w > 0) { float e = depth[i] / (float(shown[i].w) * n) - z; if (abs(e) < abs(slope.y)) slope.y = e * k; } }
+        if (a.x >= 0 && a.x < w) { int i = a.y * w + a.x; if (shown[i].w > 0) { float e = depth[i] - z; if (abs(e) < abs(slope.x)) slope.x = e * k; } }
+        if (b.y >= 0 && b.y < h) { int i = b.y * w + b.x; if (shown[i].w > 0) { float e = depth[i] - z; if (abs(e) < abs(slope.y)) slope.y = e * k; } }
     }
     slope = select(slope, float2(0), abs(slope) > 1e8);
     const float weights[3] = {0.375, 0.25, 0.0625};
@@ -1068,11 +1164,11 @@ kernel void trace_spread(uint2 g [[thread_position_in_grid]], constant Frame &f 
             float s = k;
             if (!same) {
                 float turn = saturate(dot(normal, normalize(float3(facing[i].xyz) + float3(0, 0, 1e-6))));
-                float far = depth[i] / (there * n) - z - dot(slope, float2(e));
+                float far = depth[i] - z - dot(slope, float2(e));
                 float3 paler = float3(paint[i].xyz) / there - color;
                 s *= pow(turn, 96.0f) * exp(-abs(far) / (0.5 * dot(abs(slope), abs(float2(e))) + 0.002 * max(z, 1e-3f)) - dot(paler, paler) * 60) * min(there / max(hits, 1e-3f), 1.0f);
             }
-            float a = s * (same ? 1 : exp(-abs(power(float3(o.light.xyz)) - p) / (ALIKE * off3.x + 1e-4)));
+            float a = s * exp(-abs(power(float3(o.light.xyz)) - p) / (ALIKE * off3.x + 1e-4));
             float b = s * (same ? 1 : exp(-abs(float(o.other.z) - float(c.other.z)) / (ALIKE * off3.z + 1e-4)));
             light.xyz += float3(o.light.xyz) * a; light.w += float(o.light.w) * float(o.light.w) * a * a; kl += a;
             other.z += float(o.other.z) * b; other.w += float(o.other.w) * float(o.other.w) * b * b; kp += b;
@@ -1112,7 +1208,7 @@ kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f
         float whole = solid + (1 - solid) * saturate(power(light) - solid);
         if (whole > 1e-4) out = float4(to_frame(tone(light / whole) + float3(shown[at].xyz) / (hits * whole)), 1) * (whole * saturate(hits));
     }
-    float k = saturate(f.floor.y * dark[at].x / float(f.size.z) * float(c.other.x));
+    float k = saturate(f.floor.y * dark[at].x * float(c.other.x));
     out += float4(f.floor_color.xyz, 1) * k;
     to[at] = uchar4(floor(saturate(out) * 255 + 0.5));
 }

@@ -212,9 +212,21 @@ edges of glass.
 
 Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which
 are read back. `src/render/space/trace.blood` writes down what is in the space, `src/render/gpu/trace.blood` builds the
-structure that Metal finds triangles with, and `trace_shaders.blood` follows the light. The structure holds a box for
-each triangle, and the kernels test the triangles themselves. Metal's own test takes half as long, but on edges its
-answers change with the way the structure was built, which differs each time.
+structure that Metal finds triangles with, and `trace_shaders.blood` follows the light. Metal's own test finds the
+triangles; on edges its answers change with the way the structure was built, so what the camera sees is looked up again
+within a hair's breadth, and the first triangle in order wins.
+
+Light is only followed as far as it shows:
+
+- A pixel gets an eighth of its samples first. `trace_judge` looks at how much those differ around it, and only edges,
+  glass and noisy places get more.
+- With motion blur, the moments of a frame share the samples, and one denoiser cleans the sum.
+- Of all lights, each sample takes one that matters there, by weighing a few of them. Paths that carry little end early,
+  and from the third surface on, the sky that is hidden is stood in for by the color of the surface.
+- The first glass splits a path into what goes through, always, and what it mirrors, now and then.
+
+Without `traced`, the moments of a frame take turns with the places that a soft light or the sky looks from, and a smooth
+surface is shaded once for each pixel, however many of its triangles meet there.
 
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
