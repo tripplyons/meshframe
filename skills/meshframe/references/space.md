@@ -179,7 +179,7 @@ body. Their places are those at the start. A body also takes:
   Sizes cannot be functions. Colors and screens can.
 - `each = function(i, letter, count)` returns options for one letter: `hold`, `color`, `velocity`, and so on; `at` and `turn` move it from its place in the text.
 - `mf.physics` takes `seconds` (10, at most 60; then all stays as it is), `gravity` (9.8, or three numbers), `floor` (0, its height; `{y, bounce, friction}`;
-  `false` for none), `bounce` and `friction` for all bodies, `seed`, and `wind` for [cloth](#cloth). `w:random(-1, 1)` gives numbers that only change with the seed.
+  `false` for none), `bounce` and `friction` for all bodies, `seed`, and `wind` for [cloth](#cloth) and [particles](#particles). `w:random(-1, 1)` gives numbers that only change with the seed.
 - `v:physics(p, {time = function(u) return 0.3 * u end})` shows it slower, and `at`, `turn`, and `scale` place the whole.
 - The floor only stops things. For its shadow, give the space `floor = {y = 0}` too.
 
@@ -258,11 +258,38 @@ With functions in `at` or `turn`, the pins move and take the cloth along: `at = 
 `wind` of the world is a speed: `{4, 0, 0}`, a number along x, or functions of time. 3 is a breeze and 8 blows a flag out. `gusts`
 from 0 to 1 let it come and go. Bodies do not feel it.
 
+### Particles
+
+`w:particles` throws many small things: sparks, snow, confetti, dust, smoke.
+
+```lua
+w:particles{at = {0, 0.1, 0}, rate = 300, life = {1, 2}, velocity = {0, 6, 0}, spread = 12, size = {0.1, 0.03}, color = {'accent2', 'accent'}}
+w:particles{at = {2, 0, 0}, form = 'soft', rate = 60, life = 3, velocity = {0, 1.2, 0}, gravity = -0.05, turbulence = 1.5,      -- smoke
+  size = {0.3, 1.4}, opacity = {0, 0.35, 0}, color = '#cdd6e4'}
+w:particles{at = {0, 5, 0}, area = {6, 0, 3}, form = 'flake', rate = 80, life = 6, drag = 3, turbulence = 2, color = 'accent'}   -- confetti
+```
+
+| Option | Meaning |
+| --- | --- |
+| `rate`, `count` | How many a second (100), and how many at once at the start |
+| `start`, `stop`, `life` | When it throws, and how long each lives (2, or `{from, to}`) |
+| `area`, `shape` | They start in a `'box'` or `'ball'` of this size |
+| `velocity`, `spread`, `uneven` | How they start, up to how many degrees they stray from that, and by what share some are slower (0.3) |
+| `gravity`, `drag` | The share of the world's gravity that they feel (1; below 0 they rise), and how fast the air takes them along (0.3) |
+| `turbulence`, `whirl` | How hard whirls in the air push them, and how large those are (1.5) |
+| `collide`, `bounce`, `friction` | Whether they hit bodies and the floor (yes, and no for soft ones), and how |
+| `form` | `'ball'`, `'cube'`, `'flake'`, or `'soft'` for discs without an edge |
+| `size`, `color`, `opacity` | One value, or a list of what it is from birth to death |
+| `vary`, `emission` | The share by which some are smaller (0.4), and above 0 they shine by themselves |
+
+`at` and `turn` may be functions, so an emitter can fly and leave a trail. Particles do not feel each other: a heap of them is flat.
+
 
 ### Limits
 
-Cloth feels the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel it,
-and two sheets do not feel each other. A world can have 20 of them, each up to 100 squares a side. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces, and 1 for cloth
+Cloth and particles feel the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel them,
+and they do not feel each other. A world can have 20 of them; a sheet 100 squares a side, and an emitter 20,000 particles at a time and
+200,000 in all. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, and 1 for cloth
 (8 with `detail = 100`), once for each change of the world.
 
 ## Light

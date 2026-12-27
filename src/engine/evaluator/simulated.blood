@@ -1,4 +1,4 @@
-/// Cloth of a simulation: read from what the script asks for, and made into triangles to draw.
+/// Cloth and particles of a simulation: read from what the script asks for, and made into triangles to draw.
 namespace mf.engine
 
 /// Reads the wind of a world, and what moves in it without moving its bodies.
@@ -9,11 +9,11 @@ fn read_soft(mut r: OpReader, seconds: f64) -> (mf.physics.Wind, Vec<mf.physics.
     let kept: u64 = 0
     for _ in 0..r.count() {
         let kind = r.count()
-        let s: mf.physics.SoftSpec = if kind == 0 { .Cloth(read_cloth(mut r)) } else { fail ScriptFailure { message: "physics has no such thing" } }
+        let s: mf.physics.SoftSpec = if kind == 0 { .Cloth(read_cloth(mut r)) } else if kind == 1 { .Swarm(read_swarm(mut r, seconds)?) } else { fail ScriptFailure { message: "physics has no such thing" } }
         kept += s.keeps(seconds)
         out.push(s)
     }
-    if kept > mf.physics.MAX_KEPT { fail ScriptFailure { message: "this is ${kept / (mf.physics.MAX_KEPT / 100)}% of what the cloth of a world can remember: use fewer seconds, or less detail" } }
+    if kept > mf.physics.MAX_KEPT { fail ScriptFailure { message: "this is ${kept / (mf.physics.MAX_KEPT / 100)}% of what cloth and particles of a world can remember: use fewer seconds, or less detail" } }
     (wind, out)
 }
 
@@ -33,6 +33,36 @@ priv fn read_cloth(mut r: OpReader) -> mf.physics.ClothSpec {
     c
 }
 
+priv fn read_swarm(mut r: OpReader, seconds: f64) -> mf.physics.SwarmSpec fails { ScriptFailure } {
+    let s = mf.physics.SwarmSpec {
+        path: [], burst: r.count(), rate: r.next(), start: r.next(), stop: r.next(), life: (r.next(), r.next()), area: r.place(), ball: r.flag(), velocity: r.place(), spread: r.next(), uneven: r.next()
+        gravity: r.next(), drag: r.next(), turbulence: r.next(), whirl: r.next(), r: r.next(), bounce: r.next(), friction: r.next(), seed: r.count()
+    }
+    if s.stop < 0.0 { s.stop = std.f64.INFINITY }
+    for _ in 0..r.count() {
+        let turn = mf.physics.turn_of(r.turned())
+        s.path.push(mf.physics.Pose { at: r.place(), turn })
+    }
+    if s.burst > mf.physics.MAX_THROWN || (std.f64.min(s.stop, seconds) - s.start) * s.rate > mf.physics.MAX_THROWN.to_f64() { fail ScriptFailure { message: "an emitter can throw ${mf.physics.MAX_THROWN} particles in all, and this one throws more" } }
+    let (_, most) = s.counts(seconds)
+    if most > mf.physics.MAX_ALIVE { fail ScriptFailure { message: "an emitter can have ${mf.physics.MAX_ALIVE} particles at a time, and this one has $most: use a lower rate or a shorter life" } }
+    s
+}
+
+priv fn speck_look(n: Vec<f32>) -> (mf.space.SpeckLook, bool) {
+    let r = OpReader { ops: [x.to_f64() for x in n], at: 0 }
+    let form: mf.space.SpeckForm = match r.count() { 0 => .Ball, 1 => .Cube, 2 => .Flake, _ => .Soft }
+    let glows = r.flag()
+    let out = mf.space.SpeckLook { form, vary: r.small(), sizes: [], colors: [], opacity: [] }
+    for _ in 0..r.count() { out.sizes.push(r.small()) }
+    for _ in 0..r.count() {
+        let c = r.point()
+        out.colors.push(mf.space.V3 { x: mf.space.linear(c.x), y: mf.space.linear(c.y), z: mf.space.linear(c.z) })
+    }
+    for _ in 0..r.count() { out.opacity.push(r.small()) }
+    (out, glows)
+}
+
 /// Gives a store the triangles of what simulations made for a space, and lets go of others.
 fn Evaluator.make_simulated(e: Evaluator, mut store: mf.space.SpaceStore, v: mf.space.Space) needs { std.tasks.Tasks } {
     store.made.retain { m => wants(v, m) }
@@ -43,10 +73,21 @@ fn Evaluator.make_simulated(e: Evaluator, mut store: mf.space.SpaceStore, v: mf.
         if known { continue }
         for s in e.simulations {
             if s.id != id || part >= s.soft.len() { continue }
+            let kind = mf.space.MadeKind.Solid
             let mesh = match s.soft[part] {
-                .Cloth(c) => mf.space.sheet_mesh(c.cols, c.rows, c.at(time), item.face != item.body)
+                .Cloth(c) => {
+                    kind = .Sheet
+                    mf.space.sheet_mesh(c.cols, c.rows, c.at(time), item.face != item.body)
+                }
+                .Swarm(c) => {
+                    let (own, glows) = speck_look(look)
+                    let clear = false
+                    for o in own.opacity { if o < 1.0 { clear = true } }
+                    kind = if own.form is .Soft { if glows { .SoftGlowing } else { .Soft } } else if glows { .Glowing } else if clear { .Clear } else { .Solid }
+                    mf.space.specks_mesh(c.at(time), own, c.most, item.place.back(v.camera.eye))
+                }
             }
-            store.made.push(mf.space.MadeMesh { id, part, time, look: look.clone(), mesh, kind: .Sheet })
+            store.made.push(mf.space.MadeMesh { id, part, time, look: look.clone(), mesh, kind })
         }
     }
 }

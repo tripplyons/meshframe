@@ -1,0 +1,244 @@
+/// Particles that an emitter throws: each feels gravity, air, whirls, the floor and the bodies, and not the others.
+namespace mf.physics
+
+/// Of so many steps one is kept.
+priv const KEEP_SPECKS: u64 = 2
+/// The most particles that an emitter has at a time, and throws in all.
+pub const MAX_ALIVE: u64 = 20000
+pub const MAX_THROWN: u64 = 200000
+
+pub struct SwarmSpec {
+    /// Where the emitter is and how it is turned: once, or at each step.
+    pub path: Vec<Pose>
+    /// How many at once at the start, and how many a second after it, from `start` until `stop`.
+    pub burst: u64
+    pub rate: f64
+    pub start: f64
+    pub stop: f64
+    /// Seconds that each lives, from and to.
+    pub life: (f64, f64)
+    /// They start in a box of this size, or with `ball` in a ball that fits it.
+    pub area: P3
+    pub ball: bool
+    /// How they start, before the emitter's turn. `spread` is the angle by which they stray, and `uneven` the share by
+    /// which some are slower.
+    pub velocity: P3
+    pub spread: f64
+    pub uneven: f64
+    /// How much of the world's gravity they feel.
+    pub gravity: f64
+    pub drag: f64
+    /// How hard whirls as large as `whirl` throw them about.
+    pub turbulence: f64
+    pub whirl: f64
+    /// The size for the floor and bodies, or below 0 to pass through them.
+    pub r: f64
+    pub bounce: f64
+    pub friction: f64
+    pub seed: u64
+}
+
+@derive(Copy)
+pub struct Speck {
+    pub at: P3
+    /// How far it is through its life, from 0 to 1.
+    pub age: f64
+    /// How far it has rolled, in radians, and a number of its own from 0 to 1.
+    pub roll: f64
+    pub own: f64
+}
+
+@derive(Copy)
+priv struct Life { from: f64, long: f64, first: u64, count: u64, frame: u64 }
+
+pub struct SwarmMotion {
+    lives: Vec<Life>
+    /// Four numbers for each: a place and how far it rolled. The first of a particle is that of its birth.
+    points: Vec<f32>
+    /// The most that live at a time.
+    pub most: u64
+}
+
+/// When each particle is born and how long it lives, and all numbers that they keep.
+priv fn SwarmSpec.births(s: SwarmSpec, seconds: f64) -> (Vec<Life>, u64) {
+    let out: Vec<Life> = []
+    let dice = Dice.new(s.seed)
+    let every = 1.0 / RATE * KEEP_SPECKS.to_f64()
+    let last = (seconds / every).ceil().to_u64()
+    let sum: u64 = 0
+    let stop = std.f64.min(s.stop, seconds)
+    let later: u64 = if s.rate > 0.0 && stop > s.start { std.f64.min(((stop - s.start) * s.rate).ceil(), MAX_THROWN.to_f64() + 1.0).to_u64() } else { 0 }
+    for i in 0..s.burst + later {
+        let from = if i < s.burst { s.start } else { s.start + (i - s.burst).to_f64() / s.rate }
+        let long = dice.between(s.life.0, s.life.1)
+        if from >= seconds { continue }
+        let frame = (from / every).floor().to_u64() + 1
+        let end = std.num.min(((from + long) / every).ceil().to_u64(), last)
+        let count = 1 + if end + 1 > frame { end + 1 - frame } else { 0 }
+        out.push(Life { from, long, first: sum, count, frame })
+        sum += count
+    }
+    (out, sum)
+}
+
+pub fn SwarmSpec.keeps(s: SwarmSpec, seconds: f64) -> u64 { s.births(seconds).1 * 4 }
+
+/// How many it throws, and the most that live at a time.
+pub fn SwarmSpec.counts(s: SwarmSpec, seconds: f64) -> (u64, u64) {
+    let (lives, _) = s.births(seconds)
+    (lives.len(), most_alive(lives))
+}
+
+priv fn most_alive(lives: Vec<Life>) -> u64 {
+    let ends = [l.from + l.long for l in lives]
+    ends.sort_by { a, b => order_of(a, b) }
+    let gone: u64 = 0
+    let most: u64 = 0
+    for i in 0..lives.len() {
+        while gone < ends.len() && ends[gone] <= lives[i].from { gone += 1 }
+        most = std.num.max(most, i + 1 - gone)
+    }
+    most
+}
+
+@derive(Copy)
+priv struct Flying { life: u64, x: P3, v: P3, roll: f64 }
+
+pub fn swarm(world: WorldSpec, motion: Motion, wind: Wind, s: SwarmSpec) -> SwarmMotion {
+    let (lives, sum) = s.births(world.seconds)
+    let out = SwarmMotion { lives, points: Vec.filled(sum * 4, 0.0f32), most: 0 }
+    out.most = most_alive(out.lives)
+    let dice = Dice.new(s.seed + 77)
+    let whirl = Whirl.new(s.seed + 5, s.whirl)
+    let gust = Whirl.new(wind.seed * 7919, 3.0)
+    let gravity = world.gravity.mul(s.gravity)
+    let h = 1.0 / RATE
+    let steps = (world.seconds * RATE).ceil().to_u64()
+    let flying: Vec<Flying> = []
+    let next: u64 = 0
+    let found: Vec<Surface> = []
+    for k in 0..steps {
+        let now = k.to_f64() * h
+        let old = flying.len()
+        while next < out.lives.len() && out.lives[next].from < now + h {
+            let f = s.born(next, out.lives[next].from, h, mut dice)
+            out.write(f, 0)
+            flying.push(f)
+            next += 1
+        }
+        let blows = wind.at(now)
+        let strong = blows.length() * wind.gusts
+        let lo = p3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+        let hi = lo.mul(-1.0)
+        for i in 0..flying.len() {
+            let f = flying[i]
+            // One that is born in this step has less of it.
+            let part = if i < old { h } else { std.f64.max(0.0, now + h - out.lives[f.life].from) }
+            let a = gravity
+            if s.drag > 0.0 {
+                let air = blows
+                if strong > 0.0 { air = air.plus(gust.at(f.x, now), strong) }
+                // As the air slows it down, however long the step is.
+                f.v = f.v.plus(air.sub(f.v), 1.0 - (-s.drag * part).exp())
+            }
+            if s.turbulence > 0.0 { a = a.plus(whirl.at(f.x, now), s.turbulence) }
+            f.v = f.v.plus(a, part)
+            f.x = f.x.plus(f.v, part)
+            f.roll += f.v.length() * part / std.f64.max(s.r.abs(), 1e-6) * 0.35
+            lo = least(lo, f.x)
+            hi = greatest(hi, f.x)
+            flying[i] = f
+        }
+        if s.r >= 0.0 && !flying.is_empty() {
+            let near = around(world, motion, k + 1, lo, hi, s.r)
+            if near.floor.is_some() || !near.parts.is_empty() {
+                for i in 0..flying.len() {
+                    near.near(world, flying[i].x, s.r, mut found)
+                    for t in found {
+                        let f = flying[i]
+                        f.x = f.x.plus(t.n, std.f64.min(s.r - t.gap, s.r * 2.0 + 0.1))
+                        let v = f.v.sub(t.v)
+                        let into = v.dot(t.n)
+                        if into < 0.0 {
+                            let along = v.plus(t.n, -into)
+                            let fast = along.length()
+                            // What hardly moves does not bounce.
+                            let bounce = if into < -0.3 { s.bounce } else { 0.0 }
+                            let slower = if fast > 1e-9 { std.f64.max(0.0, 1.0 - (t.friction * s.friction).sqrt() * -into * (1.0 + bounce) / fast) } else { 0.0 }
+                            f.v = t.v.add(along.mul(slower)).plus(t.n, -into * bounce)
+                        }
+                        flying[i] = f
+                    }
+                }
+            }
+        }
+        if (k + 1) % KEEP_SPECKS == 0 || k + 1 == steps {
+            let frame = (k + KEEP_SPECKS) / KEEP_SPECKS
+            for f in flying {
+                let l = out.lives[f.life]
+                if frame >= l.frame && frame - l.frame + 1 < l.count { out.write(f, frame - l.frame + 1) }
+            }
+            flying.retain { f => out.lives[f.life].from + out.lives[f.life].long > now + h - KEEP_SPECKS.to_f64() * h }
+        }
+    }
+    out
+}
+
+priv fn SwarmMotion.write(mut m: SwarmMotion, f: Flying, at: u64) {
+    let i = (m.lives[f.life].first + at) * 4
+    m.points[i] = f.x.x.to_f32()
+    m.points[i + 1] = f.x.y.to_f32()
+    m.points[i + 2] = f.x.z.to_f32()
+    m.points[i + 3] = f.roll.to_f32()
+}
+
+/// A particle as it leaves the emitter.
+priv fn SwarmSpec.born(s: SwarmSpec, life: u64, from: f64, h: f64, mut dice: Dice) -> Flying {
+    let place = if s.ball { dice.in_ball() } else { p3(dice.between(-1.0, 1.0), dice.between(-1.0, 1.0), dice.between(-1.0, 1.0)) }
+    place = p3(place.x * s.area.x / 2.0, place.y * s.area.y / 2.0, place.z * s.area.z / 2.0)
+    let fast = s.velocity.length()
+    let v = ZERO
+    if fast > 0.0 {
+        // Evenly over the part of a ball that the angle cuts out.
+        let way = s.velocity.unit()
+        let up = dice.between(s.spread.cos(), 1.0)
+        let turn = dice.between(0.0, std.f64.TAU)
+        let side = std.f64.max(0.0, 1.0 - up * up).sqrt()
+        let u = way.beside()
+        v = way.mul(up).plus(u, side * turn.cos()).plus(way.cross(u), side * turn.sin()).mul(fast * (1.0 - s.uneven * dice.roll()))
+    }
+    let k = std.num.min((from / h).floor().to_u64(), s.path.len() - 1)
+    let a = s.path[k]
+    let b = s.path[std.num.min(k + 1, s.path.len() - 1)]
+    let share = mf.core.clamp(from / h - k.to_f64(), 0.0, 1.0)
+    let turn = a.turn.towards(b.turn, share).map()
+    // They keep the emitter's own speed.
+    Flying { life, x: turn.map(place).add(a.at).plus(b.at.sub(a.at), share), v: turn.map(v).plus(b.at.sub(a.at), 1.0 / h), roll: 0.0 }
+}
+
+/// The particles that live at a time, in the order of their births.
+pub fn SwarmMotion.at(m: SwarmMotion, time: f64) -> Vec<Speck> {
+    let out: Vec<Speck> = []
+    let every = KEEP_SPECKS.to_f64() / RATE
+    for i in 0..m.lives.len() {
+        let l = m.lives[i]
+        if l.from > time { break }
+        let age = (time - l.from) / l.long
+        if age >= 1.0 || l.count < 2 { continue }
+        let first = l.frame.to_f64() * every
+        let k: u64 = 0
+        let share: f64 = 0.0
+        if time < first { share = (time - l.from) / (first - l.from) } else {
+            let t = (time - first) / every
+            k = std.num.min(t.floor().to_u64() + 1, l.count - 1)
+            share = mf.core.clamp(t + 1.0 - k.to_f64(), 0.0, 1.0)
+        }
+        let a = (l.first + k) * 4
+        let b = (l.first + std.num.min(k + 1, l.count - 1)) * 4
+        let v: [f64; 4] = [0.0; 4]
+        for j in 0..4u64 { v[j] = m.points[a + j].to_f64() + (m.points[b + j] - m.points[a + j]).to_f64() * share }
+        let dice = Dice.new(i * 31 + 7)
+        out.push(Speck { at: p3(v[0], v[1], v[2]), age, roll: v[3], own: dice.roll() })
+    }
+    out
+}

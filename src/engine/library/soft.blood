@@ -1,4 +1,4 @@
-/// Cloth in the worlds of `physics.blood`: `w:cloth`. `made.blood`
+/// Cloth and particles in the worlds of `physics.blood`: `w:cloth` and `w:particles`. `made.blood`
 /// reads what it writes.
 namespace mf.engine
 
@@ -29,7 +29,7 @@ local function look_of(o)
   return out
 end
 local function soft(w, list, draw)
-  if #w.soft >= 20 then bad('physics can have 20 pieces of cloth') end
+  if #w.soft >= 20 then bad('physics can have 20 pieces of cloth and emitters of particles') end
   w.soft[#w.soft + 1] = {list = list, draw = draw}
 end
 
@@ -90,6 +90,77 @@ function W.cloth(w, o)
     -- Its back is like its front, unless it has a side of its own.
     if look.side == nil then back = face end
     S.item(v, 10, {shadow = look.shadow}, face, back, false, id, part, time, 0)
+  end)
+end
+
+---------------------------------------------------------------- particles
+
+local PARTICLES = S.set'at turn count rate start stop life area shape velocity spread uneven gravity drag turbulence whirl collide bounce friction form size vary color opacity emission metal roughness coat shadow'
+local FORMS = {ball = 0, cube = 1, flake = 2, soft = 3}
+-- One number, or the lower and the higher end.
+local function range(o, k, d)
+  local v = single(o, k)
+  if type(v) == 'table' then return above(v[1], 1, k), above(v[2], 1, k) end
+  v = above(v, d, k)
+  return v, v
+end
+-- One value, or a list of what it is over a life.
+local function over(v)
+  v = S.value(v)
+  if type(v) == 'table' and v.r == nil then return v end
+  return {v}
+end
+-- w:particles{at = {0, 0, 0}, rate = 200, life = {1, 2}, velocity = {0, 5, 0}, spread = 20, size = {0.1, 0}, color = {'accent2', 'accent'}}
+function W.particles(w, o)
+  o = options(o, 'particles', PARTICLES)
+  local count = whole(o, 'count', 0, 0, 200000)
+  local rate = from_zero(o, 'rate', o.count == nil and 100 or 0)
+  if count == 0 and rate == 0 then bad('particles need a rate, as many a second, or a count, as many at once') end
+  local form = FORMS[o.form or 'ball'] or bad("no form '" .. tostring(o.form) .. "' of particles; use " .. S.names(FORMS))
+  local shape = o.shape or 'box'
+  if shape ~= 'box' and shape ~= 'ball' then bad("shape is that of the area: 'box' or 'ball'") end
+  local low, high = range(o, 'life', 2)
+  local size = 0
+  for _, v in ipairs(type(o.size) == 'table' and o.size or {type(o.size) == 'number' and o.size or 0.08}) do size = max(size, tonumber(v) or 0) end
+  local list = {n = 0}
+  add(list, 1, count, rate, from_zero(o, 'start', 0), o.stop ~= nil and from_zero(o, 'stop', 0) or -1, min(low, high), max(low, high))
+  add(list, vec(single(o, 'area'), 0, 0, 0, 'area', function(v) return v, v, v end))
+  add(list, shape == 'ball' and 1 or 0)
+  add(list, vec(single(o, 'velocity'), 0, 0, 0, 'velocity'))
+  add(list, math.rad(min(180, from_zero(o, 'spread', 0))), min(1, from_zero(o, 'uneven', 0.3)), number(single(o, 'gravity'), 1, 'gravity'), from_zero(o, 'drag', 0.3), from_zero(o, 'turbulence', 0), above(single(o, 'whirl'), 1.5, 'whirl'))
+  -- Soft ones have no edge that could lie on something.
+  add(list, S.flag(single(o, 'collide'), form ~= 3) and size / 2 or -max(size, 0.001) / 2, min(1, from_zero(o, 'bounce', 0.3)), from_zero(o, 'friction', w.friction), w.seed * 100 + #w.soft)
+  local pose = function() return S.placed{at = o.at, turn = o.turn} end
+  local steps = (moves(o.at) or moves(o.turn)) and ceil(w.seconds * P.RATE) + 1 or 1
+  add(list, steps)
+  for i = 0, steps - 1 do
+    local m = S.at(i / P.RATE, pose)
+    for k = 1, 12 do list[list.n + k] = m[k] end
+    list.n = list.n + 12
+  end
+  local vary = min(1, from_zero(o, 'vary', 0.4))
+  local look = {color = '#ffffff', metal = o.metal, roughness = o.roughness or (form == 3 and 1 or nil), coat = o.coat, shadow = o.shadow}
+  soft(w, list, function(v, id, part, time)
+    local face = S.material(v, look, 'particles', '#ffffff')
+    local more = {n = 0}
+    local glow = number(o.emission, 0, 'emission')
+    add(more, form, glow > 0 and 1 or 0, vary)
+    local sizes = over(o.size == nil and 0.08 or o.size)
+    add(more, #sizes)
+    for _, x in ipairs(sizes) do add(more, max(0, number(x, 0, 'size'))) end
+    local colors = over(o.color == nil and 'accent' or o.color)
+    -- Three numbers are one color.
+    if type(colors[1]) == 'number' then colors = {colors} end
+    add(more, #colors)
+    for _, c in ipairs(colors) do
+      local r, g, b = S.color(c, nil, 'particles')
+      if glow > 0 then r, g, b = min(1, r * glow), min(1, g * glow), min(1, b * glow) end
+      add(more, r, g, b)
+    end
+    local clear = over(o.opacity == nil and 1 or o.opacity)
+    add(more, #clear)
+    for _, x in ipairs(clear) do add(more, min(1, max(0, number(x, 1, 'opacity')))) end
+    S.item(v, 10, {shadow = o.shadow}, face, face, false, id, part, time, more.n, unpack(more, 1, more.n))
   end)
 end
 
