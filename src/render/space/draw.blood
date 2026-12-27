@@ -450,18 +450,14 @@ fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.rende
         stage.lay_floor(y, ball)
         floor_y = .Some(y)
     }
-    let sky = Sky.new(space.sky, space.sky_strength, space.sky_turn)
-    let lights = space.lights.clone()
-    let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
     let kept = space.sky_strength > 0.0
-    lights.push(sun)
-    let shadows: Vec<ShadowSet> = []
-    for i in 0..lights.len() {
-        let l = lights[i]
-        if (i + 1 == lights.len() && !kept) || !l.shadow || stage.casts.is_empty() { shadows.push(ShadowSet.none()) } else { shadows.push(shadows_of(l, ball, lights.len() > 2, stage.places, stage.casts)) }
+    let known = store.lit.is_for(space, stage, floor_y)
+    if !known {
+        // The maps before go first, so that there are never two sets of them.
+        store.lit = Lit.none()
+        store.lit = light_up(space, stage, ball, floor_y)
     }
-    let _ = lights.try_pop()
-    let around = if kept { shadows_around(sky, ball, space.floor.is_some(), stage.places, stage.casts) } else { ShadowSet.none() }
+    let lit = std.mem.replace(mut store.lit, Lit.none())
     let view = View.new(space.camera, w, h, ball.r)
     let lens = Lens.new(space.camera, view, stage.places, w, h)
     let pad = if lens is .Some(l) { l.pad } else { 0 }
@@ -474,15 +470,15 @@ fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.rende
         wide.cy -= up.to_f64() * view.k / space.camera.focus.to_f64()
     }
     let tris = set_up(mut stage, wide, w + pad * 2, h + pad * 2)
-    let rows = around.rows()
-    let scene = Scene { stage, sky, sky_kept: kept, exposure: space.exposure, eye: wide.eye, lights, shadows, around, rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: FloorMap { near: [], far: [] } }
-    if floor_y is .Some(y) { scene.map_floor(y) }
+    let scene = Scene { stage, sky: lit.sky, sky_kept: kept, exposure: space.exposure, eye: wide.eye, lights: lit.lights, shadows: lit.shadows, around: lit.around, rows: lit.rows, screens, floor: space.floor, view, ball, curves: Curves.new(), shade_map: lit.shade_map }
+    if !known { if floor_y is .Some(y) { scene.map_floor(y) } }
     let size = (1.0 / view.k).to_f32()
     let across = (w + pad * 2 + TILE - 1) / TILE
     let down = (h + pad * 2 + TILE - 1) / TILE
     let bins = bins_of(tris, across, down)
     if lens is .Some(l) {
         scene.through(store.models, l, tris, bins, across, down, mut out)
+        store.lit = scene.unlit(space, floor_y)
         return out
     }
     // Tiles lie one after another here, so that each thread has its own.
@@ -517,6 +513,7 @@ fn SpaceStore.seen_from(mut store: SpaceStore, space: Space, mut fonts: mf.rende
             }
         }
     })
+    store.lit = scene.unlit(space, floor_y)
     out
 }
 
