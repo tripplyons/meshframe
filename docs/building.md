@@ -202,9 +202,10 @@ a space and `src/render/gpu/space_shaders.blood` draws it, all in compute kernel
 16 pixels and more, each square of 8 x 8 pixels lists those that may touch it, and each pixel finds what its eight samples
 show and shades that. Shapes, textures and skies are copied to the GPU once and stay, and so do the shadow maps while
 neither lights nor things move. A moment of motion blur then costs the CPU just a few numbers. A render pass of Metal would
-take 235 MB for the driver alone, so shadow maps are drawn by a kernel, too. A space whose camera has a lens, or that has
-glass that bends light, is drawn on the CPU as a whole, as spaces in `frame` and `sheet` are. Both give the same picture
-but for rounding and a few pixels on edges.
+take 235 MB for the driver alone, so shadow maps are drawn by a kernel, too. A lens is drawn in slices by how blurred things are
+(`src/render/space/lens.blood`), one after another from the nearest on, so that only one is in memory. A space that has glass
+that bends light is drawn on the CPU as a whole, as spaces in `frame` and `sheet` are. Both give the same picture but for
+rounding and a few pixels on edges.
 
 Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which are read back. `src/render/space/trace.blood` writes down what is in the space,
 `src/render/gpu/trace.blood` builds the structure that Metal finds triangles with, and `trace_shaders.blood` follows

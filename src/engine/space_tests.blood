@@ -48,19 +48,22 @@ test "spaces look the same on the CPU and the GPU, and in any order of frames" {
         assert e.script.error.is_none()
         let gpu = FrameRenderer.new()
         let kept = FrameRenderer.new()
+        let wrong = ""
         for t in [1.5f64, 0.5, 3.5, 4.5, 2.2, 2.9, 0.5] {
             let whole = kept.render(mut e, mut cache, t, 640, 360)
             let fresh = FrameRenderer.new()
             assert fresh.render(mut e, mut cache, t, 640, 360) == whole
             let frame = gpu.begin(mut e, mut cache, [t], 640, 360)
             let drawn = gpu.finish(mut e, mut cache, frame)
-            assert unlike(whole, drawn) == ""
+            let off = unlike(whole, drawn)
+            if !off.is_empty() { wrong.push("$t: $off; ") }
             // How much differs from the ground in the corner at the bottom right, which nothing covers.
             let ground = whole.px.len() - 4
             let seen: i64 = 0
             for i in 0..whole.px.len() { if (whole.px[i].to_i64() - whole.px[ground + i % 4].to_i64()).abs() > 40 { seen += 1 } }
             assert seen > 10000
         }
+        assert wrong == ""
         assert e.runtime_messages.is_empty()
         cache.clear()
         e.close()
@@ -145,34 +148,48 @@ scene('inside', {camera = {distance = 1.8, orbit = {20, 30}}, light = 'night', f
 end)
 "#
 
+/// Draws every space of a script on the CPU and on the GPU, and says which look different.
+priv fn compared(script: str, count: u64) -> str needs { mf.native.Machine } {
+    let p = mf.model.Project.make_default()
+    p.settings.width = 480
+    p.settings.height = 270
+    p.script = script.clone()
+    let e = Evaluator.new()
+    let cache = mf.media.MediaCache.new(1 << 24)
+    e.set_project(p)
+    let gpu = FrameRenderer.new()
+    let cpu = FrameRenderer.new()
+    let wrong = if e.script.error.is_some() { "an error in the script; " } else { "" }
+    for i in 0..count {
+        let t = i.to_f64() + 0.5
+        let want = cpu.render(mut e, mut cache, t, 480, 270)
+        let frame = gpu.begin(mut e, mut cache, [t], 480, 270)
+        let off = unlike(want, gpu.finish(mut e, mut cache, frame))
+        if !off.is_empty() { wrong.push("$i: $off; ") }
+    }
+    for m in e.runtime_messages { wrong.push("$m; ") }
+    // Where there is a GPU, it was that.
+    if gpu.gpu.device.is_some() && gpu.gpu.spaces.clock != count { wrong.push("drawn on the CPU; ") }
+    cache.clear()
+    e.close()
+    wrong
+}
+
 @tag("slow")
 test "the GPU draws all kinds of things in a space as the CPU does" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        let p = mf.model.Project.make_default()
-        p.settings.width = 480
-        p.settings.height = 270
-        p.script = "$VARIED"
-        let e = Evaluator.new()
-        let cache = mf.media.MediaCache.new(1 << 24)
-        e.set_project(p)
-        assert e.script.error.is_none()
-        let gpu = FrameRenderer.new()
-        let cpu = FrameRenderer.new()
-        let wrong = ""
-        for i in 0..11u64 {
-            let t = i.to_f64() + 0.5
-            let want = cpu.render(mut e, mut cache, t, 480, 270)
-            let frame = gpu.begin(mut e, mut cache, [t], 480, 270)
-            let got = gpu.finish(mut e, mut cache, frame)
-            let off = unlike(want, got)
-            if !off.is_empty() { wrong.push("$i: $off; ") }
+        assert compared(VARIED, 11) == ""
+    }
+}
+
+@tag("slow")
+test "the GPU blurs what a lens has out of focus as the CPU does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        // Near things in focus, and far ones.
+        for lens in ["aperture = 0.5, focus = 5", "aperture = 0.8, focus = 7.5"] {
+            let script = VARIED.replace("distance = 6,", "distance = 6, $lens,").replace("distance = 7,", "distance = 7, $lens,").replace("distance = 1.8,", "distance = 1.8, aperture = 0.2, focus = 1.4,")
+            assert compared(script, 11) == ""
         }
-        assert wrong == ""
-        assert e.runtime_messages.is_empty()
-        // Where there is a GPU, it was that.
-        assert gpu.gpu.device.is_none() || gpu.gpu.spaces.clock == 11
-        cache.clear()
-        e.close()
     }
 }
 

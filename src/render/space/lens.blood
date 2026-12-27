@@ -34,6 +34,24 @@ struct Lens {
 
 /// None when everything is sharp.
 fn Lens.new(c: Camera, view: View, places: Vec<V3>, w: i64, h: i64) -> Option<Lens> {
+    let lens = Lens.of(c, view, w, h)?
+    let widest: f32 = 0.0
+    for p in places {
+        let q = view.place(p)
+        if q.near > 0.0 { widest = std.f32.max(widest, lens.radius(q.near)) }
+    }
+    if lens.reaches(widest) { .Some(lens) } else { .None }
+}
+
+/// Makes room for discs that are so wide, in whole tiles: so what is looked up in squares of pixels has them at the same
+/// places of the picture, however wide the discs are. Returns false when they are too small to see.
+fn Lens.reaches(mut l: Lens, widest: f32) -> bool {
+    l.pad = (widest.ceil().to_i64() + TILE) / TILE * TILE
+    widest >= 0.05
+}
+
+/// The lens of a camera, if it has one, before it is known what it shows.
+fn Lens.of(c: Camera, view: View, w: i64, h: i64) -> Option<Lens> {
     if !(c.aperture > 0.0) || !(c.focus > 0.0) { return .None }
     let k = c.aperture / 2.0 * view.k.to_f32()
     if !k.is_finite() || !(k > 1e-6) { return .None }
@@ -44,27 +62,20 @@ fn Lens.new(c: Camera, view: View, places: Vec<V3>, w: i64, h: i64) -> Option<Le
         if e < most { lens.limits.push(lens.at - e / k) }
     }
     for e in EDGES { if e < most { lens.limits.push(lens.at + e / k) } }
-    let widest: f32 = 0.0
-    for p in places {
-        let q = view.place(p)
-        if q.near > 0.0 { widest = std.f32.max(widest, lens.radius(q.near)) }
-    }
-    if widest < 0.05 { return .None }
-    lens.pad = widest.ceil().to_i64() + 1
     .Some(lens)
 }
 
 @inline
-priv fn Lens.radius(l: Lens, near: f32) -> f32 { std.f32.min((l.k * (near - l.at)).abs(), l.most) }
+fn Lens.radius(l: Lens, near: f32) -> f32 { std.f32.min((l.k * (near - l.at)).abs(), l.most) }
 
-priv fn Lens.slice(l: Lens, near: f32) -> u64 {
+fn Lens.slice(l: Lens, near: f32) -> u64 {
     let n: u64 = 0
     while n < l.limits.len() && near >= l.limits[n] { n += 1 }
     n
 }
 
 /// How often a slice is made half as large before its discs are drawn.
-priv fn Lens.level(l: Lens, slice: u64) -> u32 {
+fn Lens.level(l: Lens, slice: u64) -> u32 {
     let mid = l.limits.len() / 2
     let i = if slice >= mid { slice - mid } else { mid - slice }
     let r = if i < EDGES.len() { std.f32.min(EDGES[i], l.most) } else { l.most }
@@ -280,6 +291,30 @@ fn gather_light(c: V3) -> V3 {
     if top <= BRIGHT { return c }
     let g = (top - BRIGHT) / (1.0 - BRIGHT)
     c.mul((BRIGHT + (1.0 - BRIGHT) * g / (1.0 + HIGHLIGHT * g)) / top)
+}
+
+/// The widest disc of a slice, in pixels of the copy that it is spread in.
+fn Lens.disc(l: Lens, slice: u64) -> i64 {
+    let mid = l.limits.len() / 2
+    let i = if slice >= mid { slice - mid } else { mid - slice }
+    let r = if i < EDGES.len() { std.f32.min(EDGES[i], l.most) } else { l.most }
+    std.num.min((r / (1u32 << l.level(slice)).to_f32() + 0.5).ceil().to_i64(), DISC_ROWS.to_i64() - 1)
+}
+
+/// For each size of a disc, how far its rows go to each side of the middle, from the middle row on, and one over its area.
+fn disc_table() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..(DISC * DISC_STEPS).to_u64() + 1 {
+        let r = std.f64.max(i.to_f64() / DISC_STEPS.to_f64(), 0.25)
+        let sum: f64 = 0.0
+        for dy in 0..DISC_ROWS {
+            let half = (cut(r, dy.to_f64() + 0.5) - cut(r, dy.to_f64() - 0.5)) / 2.0
+            out.push(half.to_f32())
+            sum += half * if dy == 0 { 2.0 } else { 4.0 }
+        }
+        out.push((1.0 / sum).to_f32())
+    }
+    out
 }
 
 /// Shades what a tile shows of a slice.

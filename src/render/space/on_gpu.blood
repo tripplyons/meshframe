@@ -2,7 +2,7 @@
 /// skies go to the GPU once and stay there, and so do the maps of shadows while neither lights nor things move. So a camera
 /// that moves costs the CPU little more than a few numbers.
 ///
-/// What looks through a lens or bends light is drawn on the CPU, a whole space at a time.
+/// What bends light is drawn on the CPU, a whole space at a time.
 namespace mf.space
 
 /// What the GPU keeps of spaces between pictures.
@@ -30,9 +30,10 @@ priv const MODEL: u64 = 1
 priv const PIXELS: u64 = 2
 priv const SKY: u64 = 3
 priv const GROUND: u64 = 4
+priv const DISCS: u64 = 5
 
 @derive(Copy)
-priv struct Held { name: Name, at: Streams, first: u64, words: u64, used: u64 }
+priv struct Held { name: Name, at: Streams, first: u64, words: u64, used: u64, box: Box3 }
 
 /// Where the numbers of a mesh start. Those that are written for one picture have the highest bit set.
 @derive(Copy)
@@ -74,7 +75,7 @@ pub fn OnGpu.unlight(mut o: OnGpu) -> Vec<mf.render.Surface> {
 
 /// Whether the GPU draws all that is in a space.
 pub fn Space.fits_gpu(s: Space) -> bool {
-    if s.traced.is_some() || s.camera.aperture > 0.0 && s.camera.focus > 0.0 { return false }
+    if s.traced.is_some() { return false }
     for m in s.materials { if m.look is .Some(l) { if l.bends() { return false } } }
     true
 }
@@ -157,7 +158,7 @@ priv fn make_room(mut g: mf.render.Gpu, words: u64) -> bool needs { mf.native.Me
             for i in 0..g.spaces.held.len() {
                 let h = g.spaces.held[i]
                 let _ = mf.native.Mem.copy_over(bigger.contents() + to * 4, old.contents() + h.first * 4, h.words * 4)
-                g.spaces.held[i].at = if h.name.kind == PIXELS || h.name.kind == SKY { h.at } else { h.at.moved(h.first, to) }
+                g.spaces.held[i].at = if h.name.kind == PIXELS || h.name.kind == SKY || h.name.kind == DISCS { h.at } else { h.at.moved(h.first, to) }
                 g.spaces.held[i].first = to
                 to += h.words
             }
@@ -173,7 +174,7 @@ priv fn make_room(mut g: mf.render.Gpu, words: u64) -> bool needs { mf.native.Me
 priv fn OnGpu.place(mut o: OnGpu, name: Name, words: u64) -> u64 {
     let first = o.used
     o.used += words
-    o.held.push(Held { name, at: Streams { places: 0, normals: 0, uv: 0, uv2: 0, tangents: 0, colors: 0, index: 0 }, first, words, used: o.clock })
+    o.held.push(Held { name, at: Streams { places: 0, normals: 0, uv: 0, uv2: 0, tangents: 0, colors: 0, index: 0 }, first, words, used: o.clock, box: Box3.none() })
     first
 }
 
@@ -183,7 +184,30 @@ priv fn hold_mesh(mut g: mf.render.Gpu, name: Name, m: Mesh) needs { mf.native.M
     if g.spaces.find(name).is_some() { return }
     let first = g.spaces.place(name, mesh_words(m))
     let at = write_mesh(shelf_at(g), first, m, m.places, m.normals, 0)
-    g.spaces.held[g.spaces.held.len() - 1].at = at
+    let last = g.spaces.held.len() - 1
+    g.spaces.held[last].at = at
+    g.spaces.held[last].box = box_around(m.places)
+}
+
+priv fn box_around(places: Vec<V3>) -> Box3 {
+    let b = Box3.none()
+    for q in places { b = b.with(q) }
+    b
+}
+
+/// The least and the most nearness in a box that `map` puts in its place. None when it is behind the camera.
+priv fn View.depths(v: View, b: Box3, map: Map3) -> Option<(f32, f32)> {
+    let least = std.f32.INFINITY
+    let most: f32 = 0.0
+    let behind = false
+    for i in 0..8u64 {
+        let q = v.place(map.map(v3(if i & 1 == 0 { b.lo.x } else { b.hi.x }, if i & 2 == 0 { b.lo.y } else { b.hi.y }, if i & 4 == 0 { b.lo.z } else { b.hi.z })))
+        behind = behind || q.near <= 0.0
+        if q.near > 0.0 { least = std.f32.min(least, q.near) }
+        most = std.f32.max(most, q.near)
+    }
+    if most <= 0.0 { return .None }
+    .Some((least, if behind { 1.0 / v.near } else { most }))
 }
 
 /// The numbers of a texture with its smaller copies.
@@ -208,7 +232,7 @@ priv fn hold_sky(mut g: mf.render.Gpu, name: Name, p: Panorama) needs { mf.nativ
 }
 
 /// Puts all that stays of a space on the shelf. Returns false when there is no memory.
-priv fn stock(mut g: mf.render.Gpu, store: SpaceStore, stage: Stage, picture: Option<Name>, floor: bool) -> bool needs { mf.native.Metal, mf.native.Mem } {
+priv fn stock(mut g: mf.render.Gpu, store: SpaceStore, stage: Stage, picture: Option<Name>, floor: bool, discs: bool) -> bool needs { mf.native.Metal, mf.native.Mem } {
     let asked: Vec<Name> = []
     let words: u64 = 0
     let ground = Name { kind: GROUND, a: 0 }
@@ -218,6 +242,8 @@ priv fn stock(mut g: mf.render.Gpu, store: SpaceStore, stage: Stage, picture: Op
         words += g.spaces.want(Name { kind: PIXELS, a: k, b: m.use.texture }, texture_words(store.models[k].model.textures[m.use.texture]), mut asked)
     } } } }
     if picture is .Some(name) { words += g.spaces.want(name, store.skies[name.a].light.px.len(), mut asked) }
+    let table = if discs { disc_table() } else { [] }
+    if discs { words += g.spaces.want(Name { kind: DISCS, a: 0 }, (table.len() + 3) / 4 * 4, mut asked) }
     if words == 0 { return true }
     if !make_room(mut g, words) { return false }
     for p in stage.placed { if store.name_of(p.shape) is .Some(name) { hold_mesh(mut g, name, store.mesh_of(p.shape)) } }
@@ -226,6 +252,9 @@ priv fn stock(mut g: mf.render.Gpu, store: SpaceStore, stage: Stage, picture: Op
         hold_texture(mut g, Name { kind: PIXELS, a: k, b: m.use.texture }, store.models[k].model.textures[m.use.texture])
     } } } }
     if picture is .Some(name) { hold_sky(mut g, name, store.skies[name.a].light) }
+    if discs && g.spaces.find(Name { kind: DISCS, a: 0 }).is_none() {
+        let _ = mf.native.Mem.copy_floats(shelf_at(g) + g.spaces.place(Name { kind: DISCS, a: 0 }, (table.len() + 3) / 4 * 4) * 4, table, table.len() * 4)
+    }
     true
 }
 
@@ -454,7 +483,9 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         for i in 0..store.skies.len() { if store.skies[i].path == space.sky_path { picture = .Some(Name { kind: SKY, a: i }) } }
     }
     if !stage.looks.is_empty() { has |= mf.render.HAS_LOOKS }
-    if !stock(mut g, store, stage, picture, space.floor.is_some()) { return .None }
+    let view = View.new(space.camera, w, h, g.spaces.lights[lamp].ball.r)
+    let lens = Lens.of(space.camera, view, w, h)
+    if !stock(mut g, store, stage, picture, space.floor.is_some(), lens.is_some()) { return .None }
 
     // The shapes of this picture alone.
     let made = g.room(std.num.max(extra, 4))?
@@ -467,10 +498,20 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     let sets = light.sets.clone()
     let eyes = light.eyes.clone()
     let where_: Vec<Streams> = []
+    // How near things are, at least and at most.
+    let least = std.f32.INFINITY
+    let most: f32 = 0.0
     for p in stage.placed {
         let m = store.mesh_of(p.shape)
-        if store.name_of(p.shape) is .Some(name) {
-            let .Some(i) = g.spaces.find(name) else { return .None }
+        let kept: Option<u64> = if store.name_of(p.shape) is .Some(name) { .Some(g.spaces.find(name)?) } else { .None }
+        if lens.is_some() {
+            let box = if kept is .Some(i) { g.spaces.held[i].box } else if p.shape is .Bent { places, .. } { box_around(places) } else { box_around(m.places) }
+            if !box.is_none() { if view.depths(box, p.map) is .Some(d) {
+                least = std.f32.min(least, d.0)
+                most = std.f32.max(most, d.1)
+            } }
+        }
+        if kept is .Some(i) {
             where_.push(g.spaces.held[i].at)
             continue
         }
@@ -478,6 +519,14 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         used += mesh_words(m)
     }
     let shelf = g.spaces.shelf ?? made
+    if lens is .Some(found) {
+        let l = found.clone()
+        lens = if l.reaches(if most > 0.0 { std.f32.max(l.radius(least), l.radius(most)) } else { 0.0 }) { .Some(l) } else { .None }
+    }
+    // What is drawn around the picture, because it reaches into it. With a lens, all sides can be halved five times.
+    let pad = if lens is .Some(l) { l.pad } else { 0 }
+    let wide = if lens.is_some() { (w + pad * 2 + 31) / 32 * 32 } else { w }
+    let high = if lens.is_some() { (h + pad * 2 + 31) / 32 * 32 } else { h }
 
     // The tables.
     let t = Tables { words: [], at: [0; 7] }
@@ -535,15 +584,14 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     let _ = mf.native.Mem.copy_words(tables.contents(), t.words, t.words.len() * 4)
 
     // The numbers of the whole space.
-    let view = View.new(space.camera, w, h, ball.r)
     let levels: u64 = 1
-    while (16i64 << levels.to_i64() >> 1) < std.num.max(w, h) { levels += 1 }
+    while (16i64 << levels.to_i64() >> 1) < std.num.max(wide, high) { levels += 1 }
     let cells: i64 = 0
-    for l in 0..levels.to_i64() { cells += ((w + (16i64 << l) - 1) >> (4 + l)) * ((h + (16i64 << l) - 1) >> (4 + l)) }
+    for l in 0..levels.to_i64() { cells += ((wide + (16i64 << l) - 1) >> (4 + l)) * ((high + (16i64 << l) - 1) >> (4 + l)) }
     let f: Vec<u32> = []
     put4(mut f, view.right, view.k.to_f32())
-    put4(mut f, view.up, view.cx.to_f32())
-    put4(mut f, view.back, view.cy.to_f32())
+    put4(mut f, view.up, (view.cx + pad.to_f64()).to_f32())
+    put4(mut f, view.back, (view.cy + pad.to_f64()).to_f32())
     put4(mut f, view.eye, 1.0 / view.near)
     for v in [view.cx, view.cy, 1.0 / view.k, space.exposure.to_f64()] { f.push(word(v.to_f32())) }
     put4(mut f, ball.at, ball.r)
@@ -591,14 +639,19 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     }
     for v in sets { f.push(v) }
     whole(mut f, sky.boxes.len(), space.lights.len(), count, triangles)
-    whole(mut f, w.to_u64(), h.to_u64(), 0, levels)
-    whole(mut f, w.to_u64(), h.to_u64(), ground.to_u64(), 0)
+    whole(mut f, w.to_u64(), h.to_u64(), pad.to_u64(), levels)
+    whole(mut f, wide.to_u64(), high.to_u64(), ground.to_u64(), 0)
     whole(mut f, t.at[0], t.at[1], t.at[2], t.at[3])
     whole(mut f, t.at[4], t.at[5], t.at[6], 0)
     whole(mut f, sky.picture.w.to_u64(), sky.picture.h.to_u64(), sky.picture.levels, 0)
     let sky_first: u64 = 0
     if picture is .Some(name) { if g.spaces.find(name) is .Some(i) { sky_first = g.spaces.held[i].first } }
     for c in sky.picture.copies { f.push(((sky_first + c) / 4).to_u32()) }
+
+    if lens is .Some(l) {
+        for v in [l.k, l.at, l.most, (l.limits.len() + 1).to_f32()] { f.push(word(v)) }
+        for i in 0..32u64 { f.push(word(if i < l.limits.len() { l.limits[i] } else { std.f32.INFINITY })) }
+    } else { for _ in 0..36u64 { f.push(0) } }
 
     // From here on, the GPU works.
     if fresh {
@@ -631,9 +684,55 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     g.run_space(mf.render.SPACE_SET_UP, 0, f, [tables, shelf, made, tris, begin, cell], [], (n, 1, 1), .Threads)
     g.run_space(mf.render.SPACE_SCAN, 0, [], [begin], [[(cells + 1).to_u32()]], (1, 1, 1), .Groups(0, 1, [0, 0]))
     g.run_space(mf.render.SPACE_FILL, 0, [], [begin, cell, list], [], (n, 1, 1), .Threads)
-    g.run_space(mf.render.SPACE_DRAW, has, f, [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out], [], ((w + 7) / 8, (h + 7) / 8, 1), .Groups(8, 8, [12288, 16]))
+    let scene: [mf.render.Surface; 10] = [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf]
+    if lens is .Some(l) {
+        let slices = if floor_y.is_some() { (0u64, l.limits.len()) } else { (l.slice(least * 0.9999), l.slice(most * 1.0001)) }
+        if !draw_through(mut g, l, slices, scene, f, has, (w, h), (wide, high), out) { return .None }
+    } else { g.run_space(mf.render.SPACE_DRAW, has, f, [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out], [], ((w + 7) / 8, (h + 7) / 8, 1), SQUARES) }
     for s in [made, tables, faces, tris, cell, list, begin] { g.retire(s) }
     .Some(out)
+}
+
+/// Squares of 8 x 8 pixels, with room for the triangles in each.
+priv const SQUARES: mf.render.Shares = .Groups(8, 8, [12288, 16])
+
+/// Draws the slices of a lens from the nearest on, each onto those before. `slices` has the first and the last that can have
+/// something. Returns false when there is no memory.
+priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: [mf.render.Surface; 10], frame: Vec<u32>, has: u64, inner: (i64, i64), size: (i64, i64), out: mf.render.Surface) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let first: u64 = if g.spaces.find(Name { kind: DISCS, a: 0 }) is .Some(i) { g.spaces.held[i].first } else { return false }
+    let w = size.0
+    let h = size.1
+    let squares = (w / 8, h / 8, 1i64)
+    let area = w * h
+    let .Some(front) = g.scratch(area / 1024 * 1365 * 3 + area, 1) else { return false }
+    let .Some(masks) = g.scratch(squares.0 * squares.1 * 2, 1) else { return false }
+    let .Some(slice) = g.scratch(area * 6, 1) else { return false }
+    let .Some(small) = g.scratch(area / 4 * 6, 1) else { return false }
+    let .Some(spread) = g.scratch(area / 4 * 6, 1) else { return false }
+    let .Some(some) = g.scratch(squares.0 * squares.1, 1) else { return false }
+    let .Some(laid) = g.scratch(inner.0 * inner.1 * 6, 1) else { return false }
+    let kinds = has | mf.render.HAS_LENS
+    g.run_space(mf.render.SPACE_FRONT, kinds, frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[7], s[8], front, masks], [], squares, SQUARES)
+    g.run_space(mf.render.SPACE_WHOLE, 0, frame, [front], [], (w, h, 1), .Threads)
+    for level in 1..6i64 { g.run_space(mf.render.SPACE_FRONT_HALF, 0, frame, [front], [[level.to_u32(), 0, 0, 0]], (w >> level, h >> level, 3), .Threads) }
+    g.run_space(mf.render.SPACE_ZERO, 0, [], [laid], [], (inner.0 * inner.1 * 6, 1, 1), .Threads)
+    let clear = has & mf.render.HAS_CLEAR
+    for i in 0..slices.1 - slices.0 + 1 {
+        let n = slices.1 - i
+        let level = lens.level(n)
+        let part: Vec<u32> = [n.to_u32(), level, lens.disc(n).to_u32(), first.to_u32()]
+        g.run_space(mf.render.SPACE_DRAW, kinds, frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], slice, front, masks], [part.clone()], squares, SQUARES)
+        if level > 0 {
+            let lw = w >> level.to_i64()
+            let lh = h >> level.to_i64()
+            g.run_space(mf.render.SPACE_SLICE_HALF, 0, frame, [slice, small, masks], [part.clone()], (lw, lh, 1), .Threads)
+            g.run_space(mf.render.SPACE_SPREAD, clear, frame, [small, spread, masks, some, s[1]], [part.clone()], ((lw + 7) / 8, (lh + 7) / 8, 1), .Groups(8, 8, [0, 0]))
+        }
+        g.run_space(mf.render.SPACE_LAY, clear, frame, [if level > 0 { spread } else { slice }, laid, front, masks, some, s[1]], [part], (inner.0, inner.1, 1), .Threads)
+    }
+    g.run_space(mf.render.SPACE_DEVELOP, 0, frame, [laid, front, out], [], (inner.0, inner.1, 1), .Threads)
+    for b in [front, masks, slice, small, spread, some, laid] { g.retire(b) }
+    true
 }
 
 /// The words of a mesh that `map` puts in its place.

@@ -10,6 +10,8 @@ constant bool HAS_LOOKS [[function_constant(0)]];
 constant bool HAS_MAPS [[function_constant(1)]];
 constant bool HAS_PICTURE [[function_constant(2)]];
 constant bool HAS_CLEAR [[function_constant(3)]];
+constant bool HAS_LENS [[function_constant(4)]];
+constant bool HAS_NO_LENS = !HAS_LENS;
 
 struct Lamp { float4 at, toward, color, more; };      // kind, softness; then angle and edge
 struct ShadowSet { uint4 eyes; float4 how; };         // first eye, count, side, where its maps start; step, spread, whether it is a lamp, words of a map
@@ -32,6 +34,8 @@ struct Frame {
     uint4 at, at2;                                    // where tables start: pieces, batches, finishes, looks; maps, pictures, eyes
     uint4 sky_size;                                   // of the picture, and its levels
     uint4 sky_copies[3];
+    float4 lens;                                      // pixels of radius for each unit of nearness from the focus, the focus, the most, how many slices
+    float4 limits[8];                                 // nearness where slices end, the furthest first
 };
 struct Piece {
     float4 x, y, z, move;                             // columns
@@ -844,15 +848,20 @@ struct Pane { float near; uint id, mask; };
 constant uint PANES = 12;                             // clear things that a pixel sorts at a time
 static bool behind(float z, uint id, float z2, uint id2) { return z != z2 ? z < z2 : id < id2; }
 
-kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]],
-    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
-    const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uint *light [[buffer(7)]], const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]],
-    const device float4 *sky [[buffer(10)]], device uchar4 *out [[buffer(11)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
-    World w = {f, tables, kept, made, light, own, screens, sky};
+// Which samples a triangle covers, and how near it is there.
+#define COVERS(t) \
+    float turned = t.batch & BACK ? -1 : 1, n = dot(float3(t.near), d); \
+    float3 e = rows_at(t, d) * turned, nx = float3(t.a[0], t.b[0], t.c[0]) * turned, ny = float3(t.a[1], t.b[1], t.c[1]) * turned; \
+    float4 e0 = e.x + nx.x * sx0 + ny.x * sy0, e1 = e.y + nx.y * sx0 + ny.y * sy0, e2 = e.z + nx.z * sx0 + ny.z * sy0; \
+    float4 e3 = e.x + nx.x * sx1 + ny.x * sy1, e4 = e.y + nx.y * sx1 + ny.y * sy1, e5 = e.z + nx.z * sx1 + ny.z * sy1; \
+    float4 n0 = n + t.near[0] * sx0 + t.near[1] * sy0, n1 = n + t.near[0] * sx1 + t.near[1] * sy1; \
+    bool4 h0 = min(e0, min(e1, e2)) >= 0 && n0 < f.eye.w, h1 = min(e3, min(e4, e5)) >= 0 && n1 < f.eye.w; \
+    if (HAS_LENS) { h0 = h0 && n0 >= lo && n0 < hi; h1 = h1 && n1 >= lo && n1 < hi; }
+
+// Lists the triangles that may touch a square of pixels, for its 64 threads together. Returns how many there are.
+static uint list_near(constant Frame &f, const device Tri *tris, const device uint *starts, const device uint *list, threadgroup uint *near, threadgroup atomic_uint &listed, uint2 corner, uint li) {
     if (li == 0) atomic_store_explicit(&listed, 0, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    uint2 corner = group * 8;
-    // The threads share the cells around, and keep what may touch the square.
     float3 mid = way_at(f, float2(corner) + 4);
     float reach = 4 * f.view.z;
     Walk cells = walk(starts, list, near, corner >> 4, NONE);
@@ -868,10 +877,90 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    return atomic_load_explicit(&listed, memory_order_relaxed);
+}
+// Adds haze where the clear background is taken to be. It ends where the floor would be.
+static float4 hazy(constant Frame &f, float4 sum, float3 d) {
+    if (!(f.fog.w > 0 && f.fog_color.w > 0 && sum.w < 1)) return sum;
+    float3 way = unit(f.right.xyz * d.x + f.up.xyz * d.y - f.back.xyz);
+    float far = f.fog.w;
+    if (f.floor.w > 0 && way.y < 0 && f.floor.z < f.eye.y) far = min(far, (f.floor.z - f.eye.y) / way.y);
+    return sum + float4(to_frame(f.fog_color.xyz), 1) * (hazed(f.eye.xyz, f.eye.xyz + way * far, f.fog_color, f.fog) * (1 - sum.w));
+}
+
+// What a pixel shows of one slice of a lens: colors multiplied by how much they cover, the share that clear things cover, and
+// the radius of the discs of both in parts of 64.
+struct Sliced { half4 solid, clear; half cover; ushort solid_q, clear_q, unused; };
+static float limit_at(constant Frame &f, uint i) { return f.limits[i / 4][i % 4]; }
+static float radius_at(constant Frame &f, float near) { return min(abs(f.lens.x * (near - f.lens.y)), f.lens.z); }
+static uint slice_of(constant Frame &f, float near) { uint n = 0, end = uint(f.lens.w) - 1; while (n < end && near >= limit_at(f, n)) n++; return n; }
+// Real highlights are brighter than white, so what is brighter than this spreads more light than its color says.
+constant float BRIGHT = 0.85, HIGHLIGHT = 0.94;
+static float3 spread_light(float3 c) {
+    c = max(c, 0.0f);
+    float most = min(top(c), 1.0f);
+    if (most <= BRIGHT) return c;
+    float u = (most - BRIGHT) / (1 - BRIGHT);
+    return c * ((BRIGHT + (1 - BRIGHT) * u / (1 - HIGHLIGHT * u)) / most);
+}
+static float3 gather_light(float3 c) {
+    float most = top(c);
+    if (most <= BRIGHT) return c;
+    float g = (most - BRIGHT) / (1 - BRIGHT);
+    return c * ((BRIGHT + (1 - BRIGHT) * g / (1 + HIGHLIGHT * g)) / most);
+}
+// How near solid things are: the nearest sample of each pixel, the furthest, and that again but 0 where one thing ends before
+// another, each with five smaller copies, and then how near the surface is in the middle of each pixel.
+static uint front_size(constant Frame &f) { return f.whole.x * f.whole.y / 1024 * 1365; }
+static uint front_at(constant Frame &f, uint level) { uint n = f.whole.x * f.whole.y, at = 0; for (uint i = 0; i < level; i++) at += n >> (2 * i); return at; }
+// The nearest and the furthest (as `kind` has it) within `far` pixels, or a little more. It stops at what is as far away as `until`.
+static float2 around(constant Frame &f, const device float *front, uint kind, int2 g, int far, float until) {
+    uint l = 0;
+    while (l < 5 && far >> l > 2) l++;
+    const device float *nearest = front + front_at(f, l), *back = nearest + kind * front_size(f);
+    int2 from = max(g - far, 0) >> l, to = min(g + far, int2(f.whole.xy) - 1) >> l;
+    int across = f.whole.x >> l;
+    float near = 0, least = INFINITY;
+    for (int y = from.y; y <= to.y; y++) for (int x = from.x; x <= to.x; x++) {
+        near = max(near, nearest[y * across + x]);
+        least = min(least, back[y * across + x]);
+        if (least <= until) return float2(near, least);
+    }
+    return float2(near, least);
+}
+static float level_at(constant Frame &f, const device Tri &t, int2 g) { return dot(float3(t.near), way_at(f, float2(g) + 0.5)); }
+// Whether any place on the lens sees what a triangle shows at a pixel with this nearness, past what is in front of it there.
+static bool shows(constant Frame &f, const device float *front, const device Tri &t, int2 g, float near) {
+    uint at = g.y * f.whole.x + g.x, all = front_size(f);
+    const device float *middle = front + 3 * all;
+    if (level_at(f, t, g) * 1.00005 >= middle[at]) return true;
+    float reach = min(f.lens.x * (front[at] - near), f.lens.z * 2) + 1;
+    if (reach <= 4) {
+        // Two surfaces may lie closely one over the other, and both lean away. So compare them place by place.
+        int far = int(ceil(reach));
+        int2 from = max(g - far, 0), to = min(g + far, int2(f.whole.xy) - 1);
+        for (int y = from.y; y <= to.y; y++) for (int x = from.x; x <= to.x; x++) if (level_at(f, t, int2(x, y)) * 1.00005 >= middle[y * int(f.whole.x) + x]) return true;
+        return false;
+    }
+    // It shows past an edge where what is in front ends, also when the ground there comes a little nearer.
+    float past_ = (near + front[at]) / 2;
+    return around(f, front, 1, g, int(ceil(reach)), past_).y <= past_;
+}
+
+kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]],
+    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
+    const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uint *light [[buffer(7)]], const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]],
+    const device float4 *sky [[buffer(10)]], device uchar4 *out [[buffer(11), function_constant(HAS_NO_LENS)]], device Sliced *slices [[buffer(11), function_constant(HAS_LENS)]],
+    const device float *front [[buffer(12), function_constant(HAS_LENS)]], const device uint2 *masks [[buffer(13), function_constant(HAS_LENS)]], constant uint4 &part [[buffer(14), function_constant(HAS_LENS)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
+    World w = {f, tables, kept, made, light, own, screens, sky};
+    uint2 corner = group * 8;
+    uint slice = HAS_LENS ? part.x : 0;
+    if (HAS_LENS && !((masks[group.y * ((f.whole.x + 7) / 8) + group.x].x | masks[group.y * ((f.whole.x + 7) / 8) + group.x].y) >> slice & 1)) return;
+    float lo = HAS_LENS && slice > 0 ? limit_at(f, slice - 1) : 0, hi = HAS_LENS && slice + 1 < uint(f.lens.w) ? limit_at(f, slice) : INFINITY;
+    uint count = list_near(f, tris, starts, list, near, listed, corner, li);
     uint2 g = corner + lid;
     if (g.x >= f.whole.x || g.y >= f.whole.y) return;
-    device uchar4 &to = out[g.y * f.size.x + g.x];
-    uint count = atomic_load_explicit(&listed, memory_order_relaxed);
+    Sliced here = {half4(0), half4(0), 0, 0, 0, 0};
     float2 at = float2(g) + 0.5;
     float3 d = way_at(f, at);
     float4 sum = 0;
@@ -883,14 +972,6 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         uint id;
         bool any_clear = false;
         Walk k = walk(starts, list, near, g >> 4, count);
-        // Which samples a triangle covers, and how near it is there.
-        #define COVERS(t) \
-            float turned = t.batch & BACK ? -1 : 1, n = dot(float3(t.near), d); \
-            float3 e = rows_at(t, d) * turned, nx = float3(t.a[0], t.b[0], t.c[0]) * turned, ny = float3(t.a[1], t.b[1], t.c[1]) * turned; \
-            float4 e0 = e.x + nx.x * sx0 + ny.x * sy0, e1 = e.y + nx.y * sx0 + ny.y * sy0, e2 = e.z + nx.z * sx0 + ny.z * sy0; \
-            float4 e3 = e.x + nx.x * sx1 + ny.x * sy1, e4 = e.y + nx.y * sx1 + ny.y * sy1, e5 = e.z + nx.z * sx1 + ny.z * sy1; \
-            float4 n0 = n + t.near[0] * sx0 + t.near[1] * sy0, n1 = n + t.near[0] * sx1 + t.near[1] * sy1; \
-            bool4 h0 = min(e0, min(e1, e2)) >= 0 && n0 < f.eye.w, h1 = min(e3, min(e4, e5)) >= 0 && n1 < f.eye.w;
         while (next(k, f, id)) {
             const device Tri &t = tris[id];
             if (any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
@@ -915,6 +996,7 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         Pane panes[PANES];
         uint some = 0, done = 0;
         float last_z = -1; uint last_id = 0;
+        float parts = 0, wide = 0; uint over = 0;
         bool more = any_clear;
         while (true) {
             uint mask = 0;
@@ -954,12 +1036,41 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
             }
             const device Tri &t = tris[id];
             Spot s = spot(w, t, id, mask, at);
+            if (HAS_LENS) {
+                float there = pane ? panes[done - 1].near : 1 / max(-dot(s.at - f.eye.xyz, f.back.xyz), 1e-9f);
+                if (!shows(f, front, t, int2(g), there)) continue;
+                float n = popcount(mask);
+                const device Finish &m = finish_at(w, batch_at(w, t.batch & BATCH_BITS).finish);
+                Shaded q = shade(w, m, s, f.view.z * length(s.at - f.eye.xyz));
+                if (!pane) {
+                    here.solid += half4(float4(spread_light(q.color), 1) * (n / 8));
+                    wide += radius_at(f, there) * n;
+                    parts += n;
+                    continue;
+                }
+                if (q.alpha < 0.001) continue;
+                if (over == 0) { here.solid_q = parts > 0 ? ushort(round(wide / parts * 64)) : 0; parts = 0; wide = 0; }
+                wide += radius_at(f, there) * n;
+                parts += n;
+                over |= mask;
+                float3 l = spread_light(q.color);
+                for (uint j = 0; j < 8; j++) if (mask >> j & 1) c[j] = float4(l, 1) * q.alpha + (q.instead ? float4(0) : c[j] * (1 - q.alpha));
+                continue;
+            }
             const device Finish &m = finish_at(w, batch_at(w, t.batch & BATCH_BITS).finish);
             Shaded q = shade(w, m, s, f.view.z * length(s.at - f.eye.xyz));
             float3 light_ = saturate(q.color);
             if (!pane) { for (uint j = 0; j < 8; j++) if (mask >> j & 1) c[j] = float4(light_, 1); continue; }
             if (q.alpha <= 0 && !q.instead) continue;
             for (uint j = 0; j < 8; j++) if (mask >> j & 1) c[j] = float4(light_, 1) * q.alpha + (q.instead ? float4(0) : c[j] * (1 - q.alpha));
+        }
+        if (HAS_LENS) {
+            ushort q = parts > 0 ? ushort(round(wide / parts * 64)) : 0;
+            if (over == 0) here.solid_q = q;
+            else {
+                for (uint j = 0; j < 8; j++) sum += c[j];
+                here.clear = half4(sum / 8); here.cover = popcount(over) / 8.0; here.clear_q = q;
+            }
         }
         float3 was = -1, same = 0;
         for (uint j = 0; j < 8; j++) {
@@ -970,14 +1081,228 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         }
         sum /= 8;
     }
-    if (f.fog.w > 0 && f.fog_color.w > 0 && sum.w < 1) {
-        // Haze where the clear background is taken to be. It ends where the floor would be.
-        float3 way = unit(f.right.xyz * d.x + f.up.xyz * d.y - f.back.xyz);
-        float far = f.fog.w;
-        if (f.floor.w > 0 && way.y < 0 && f.floor.z < f.eye.y) far = min(far, (f.floor.z - f.eye.y) / way.y);
-        float k = hazed(f.eye.xyz, f.eye.xyz + way * far, f.fog_color, f.fog) * (1 - sum.w);
-        sum += float4(to_frame(f.fog_color.xyz), 1) * k;
+    if (HAS_LENS) { slices[g.y * f.whole.x + g.x] = here; return; }
+    out[g.y * f.size.x + g.x] = uchar4(clamp(hazy(f, sum, d) * 255 + 0.5, 0.0f, 255.0f));
+}
+
+// ---- The picture through a lens, whose slices `space/lens.blood` explains. `space_front` finds how near things are and which
+// squares of 8 x 8 pixels have something of which slice. Then each slice is drawn, spread and laid on those before it, from the
+// nearest on, so that no more than one is in memory. What spreads far is spread in a smaller copy.
+
+kernel void space_front(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]],
+    constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
+    const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uchar4 *own [[buffer(7)]], const device uchar4 *screens [[buffer(8)]],
+    device float *front [[buffer(9)]], device atomic_uint *masks [[buffer(10)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
+    World w = {f, tables, kept, made, 0, own, screens, 0};
+    uint2 corner = group * 8, g = corner + lid;
+    device atomic_uint *mask = masks + (group.y * ((f.whole.x + 7) / 8) + group.x) * 2;
+    if (li == 0) { atomic_store_explicit(mask, 0, memory_order_relaxed); atomic_store_explicit(mask + 1, 0, memory_order_relaxed); }
+    uint count = list_near(f, tris, starts, list, near, listed, corner, li);
+    threadgroup_barrier(mem_flags::mem_device);
+    float2 at = float2(g) + 0.5;
+    float3 d = way_at(f, at), mid = way_at(f, float2(corner) + 4);
+    float4 sx0 = float4(SAMPLE_X[0], SAMPLE_X[1], SAMPLE_X[2], SAMPLE_X[3]) * f.view.z, sx1 = float4(SAMPLE_X[4], SAMPLE_X[5], SAMPLE_X[6], SAMPLE_X[7]) * f.view.z;
+    float4 sy0 = float4(SAMPLE_Y[0], SAMPLE_Y[1], SAMPLE_Y[2], SAMPLE_Y[3]) * -f.view.z, sy1 = float4(SAMPLE_Y[4], SAMPLE_Y[5], SAMPLE_Y[6], SAMPLE_Y[7]) * -f.view.z;
+    float4 z0 = 0, z1 = 0;
+    uint4 show0 = NONE, show1 = NONE;
+    uint id, mine[2] = {0, 0}, turn = 0;
+    const float lo = 0, hi = INFINITY;
+    Walk k = walk(starts, list, near, corner >> 4, count);
+    while (next(k, f, id)) {
+        const device Tri &t = tris[id];
+        if (turn++ % 64 == li && all(uint2(t.box.xy) <= corner + 7) && all(uint2(t.box.zw) >= corner)) {
+            // The slices that it can have in this square.
+            float m = dot(float3(t.near), mid), off = (abs(t.near[0]) + abs(t.near[1])) * 4.5 * f.view.z + abs(m) * 1e-6;
+            uint first = slice_of(f, m - off), last = slice_of(f, m + off);
+            mine[t.batch & SEEN_CLEAR ? 1 : 0] |= (last >= 31 ? NONE : (1u << (last + 1)) - 1) & ~((1u << first) - 1);
+        }
+        if ((t.batch & SEEN_CLEAR) || any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
+        COVERS(t)
+        h0 = h0 && (n0 > z0 || (n0 == z0 && uint4(id) < show0));
+        h1 = h1 && (n1 > z1 || (n1 == z1 && uint4(id) < show1));
+        if (!any(h0) && !any(h1)) continue;
+        if (HAS_MAPS && (t.batch & HOLED) && !solid(w, t, id, mask_of(h0) | mask_of(h1) << 4, at)) continue;
+        z0 = select(z0, n0, h0); z1 = select(z1, n1, h1);
+        show0 = select(show0, uint4(id), h0); show1 = select(show1, uint4(id), h1);
     }
-    to = uchar4(clamp(sum * 255 + 0.5, 0.0f, 255.0f));
+    for (uint i = 0; i < 2; i++) if (mine[i]) atomic_fetch_or_explicit(mask + i, mine[i], memory_order_relaxed);
+    float4 most = max(z0, z1), least = min(z0, z1);
+    float furthest = min(min(least.x, least.y), min(least.z, least.w)), middle = 0;
+    if (furthest > 0) {
+        middle = INFINITY;
+        for (uint i = 0; i < 8; i++) middle = min(middle, dot(float3(tris[i < 4 ? show0[i] : show1[i - 4]].near), d));
+    }
+    uint n = g.y * f.whole.x + g.x, all = front_size(f);
+    front[n] = max(max(most.x, most.y), max(most.z, most.w));
+    front[all + n] = furthest;
+    front[3 * all + n] = middle;
+}
+// The surface goes on where discs do not change much from one pixel to the next.
+kernel void space_whole(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], device float *front [[buffer(1)]]) {
+    uint n = g.y * f.whole.x + g.x, all = front_size(f);
+    float near = front[n], least = front[all + n];
+    if (g.x + 1 < f.whole.x) { near = max(near, front[n + 1]); least = min(least, front[all + n + 1]); }
+    if (g.y + 1 < f.whole.y) { near = max(near, front[n + f.whole.x]); least = min(least, front[all + n + f.whole.x]); }
+    front[2 * all + n] = (near - least) * f.lens.x > 1.5 ? 0 : least;
+}
+kernel void space_front_half(uint3 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], device float *front [[buffer(1)]], constant uint4 &part [[buffer(2)]]) {
+    uint level = part.x, across = f.whole.x >> level;
+    device float *px = front + g.z * front_size(f);
+    const device float *q = px + front_at(f, level - 1) + g.y * 2 * across * 2 + g.x * 2;
+    float a = q[0], b = q[1], c = q[across * 2], d = q[across * 2 + 1];
+    px[front_at(f, level) + g.y * across + g.x] = g.z == 0 ? max(max(a, b), max(c, d)) : min(min(a, b), min(c, d));
+}
+
+// Whether a square of so many pixels has something of a slice.
+static bool has_slice(constant Frame &f, const device uint2 *masks, uint slice, int2 square) {
+    int2 end = int2(f.whole.xy + 7) / 8;
+    if (any(square < 0) || any(square >= end)) return false;
+    uint2 m = masks[square.y * end.x + square.x];
+    return (m.x | m.y) >> slice & 1;
+}
+kernel void space_slice_half(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Sliced *from [[buffer(1)]], device Sliced *to [[buffer(2)]], const device uint2 *masks [[buffer(3)]], constant uint4 &part [[buffer(4)]]) {
+    uint level = part.y, side = 1 << level;
+    float4 solid = 0, clear = 0;
+    float cover = 0, solid_q = 0, clear_q = 0;
+    uint step = min(side, 8u);
+    for (uint by = 0; by < side; by += step) for (uint bx = 0; bx < side; bx += step) {
+        uint2 at = g * side + uint2(bx, by);
+        if (!has_slice(f, masks, part.x, int2(at / 8))) continue;
+        for (uint y = 0; y < step; y++) for (uint x = 0; x < step; x++) {
+            const device Sliced &s = from[(at.y + y) * f.whole.x + at.x + x];
+            solid += float4(s.solid); clear += float4(s.clear);
+            cover += s.cover; solid_q += float(s.solid_q) * s.solid.w; clear_q += float(s.clear_q) * s.cover;
+        }
+    }
+    float small = 1 / float(side * side);
+    ushort a = solid.w > 0 ? ushort(min(round(solid_q / solid.w / side), 512.0f)) : 0, b = cover > 0 ? ushort(min(round(clear_q / cover / side), 512.0f)) : 0;
+    to[g.y * (f.whole.x >> level) + g.x] = {half4(solid * small), half4(clear * small), half(cover * small), a, b, 0};
+}
+
+// What the discs of a slice around a pixel bring there. `there` has a bit for each of the 3 x 3 squares around that has something.
+struct Brought { float4 solid, clear; float cover; };
+static Brought brought(const device Sliced *px, int2 size, const device float *discs, int2 g, int reach, uint there) {
+    Brought b = {float4(0), float4(0), 0};
+    int2 square = g / 8;
+    for (uint i = 0; i < 9; i++) {
+        if (!(there >> i & 1)) continue;
+        int2 from = (square + int2(int(i % 3) - 1, int(i / 3) - 1)) * 8, to = min(min(from + 7, g + reach), size - 1);
+        from = max(max(from, g - reach), 0);
+        for (int y = from.y; y <= to.y; y++) for (int x = from.x; x <= to.x; x++) {
+            const device Sliced &s = px[y * size.x + x];
+            int row = abs(y - g.y); float off = abs(x - g.x);
+            if (s.solid.w > 0) {
+                const device float *disc = discs + min(uint(s.solid_q), 512u) * 10;
+                float half_ = disc[row], k = min(off + 0.5, half_) - max(off - 0.5, -half_);
+                if (k > 0) b.solid += float4(s.solid) * (k * disc[9]);
+            }
+            if (HAS_CLEAR && s.cover > 0) {
+                const device float *disc = discs + min(uint(s.clear_q), 512u) * 10;
+                float half_ = disc[row], k = min(off + 0.5, half_) - max(off - 0.5, -half_);
+                if (k > 0) { k *= disc[9]; b.clear += float4(s.clear) * k; b.cover += s.cover * k; }
+            }
+        }
+    }
+    return b;
+}
+// A smaller copy of a slice. `some` says which squares of it have something then.
+kernel void space_spread(uint2 g [[thread_position_in_grid]], uint2 group [[threadgroup_position_in_grid]], constant Frame &f [[buffer(0)]], const device Sliced *from [[buffer(1)]], device Sliced *to [[buffer(2)]],
+    const device uint2 *masks [[buffer(3)]], device uint *some [[buffer(4)]], const device float *discs [[buffer(5)]], constant uint4 &part [[buffer(6)]]) {
+    int level = part.y;
+    int2 size = int2(f.whole.xy) >> level;
+    discs += part.w;
+    if (any(int2(g) >= size)) return;
+    uint there = 0;
+    for (int i = 0; i < 9; i++) {
+        int2 first = (int2(group) + int2(i % 3 - 1, i / 3 - 1)) << level;
+        for (int j = 0; j < 1 << (2 * level) && !(there >> i & 1); j++) if (has_slice(f, masks, part.x, first + int2(j & ((1 << level) - 1), j >> level))) there |= 1u << i;
+    }
+    if (all(g == group * 8)) some[group.y * ((size.x + 7) / 8) + group.x] = there;
+    Brought b = {float4(0), float4(0), 0};
+    if (there) b = brought(from, size, discs, int2(g), part.z, there);
+    to[g.y * size.x + g.x] = {half4(b.solid), half4(b.clear), half(b.cover), 0, 0, 0};
+}
+
+// What is laid on a pixel so far.
+struct Laid { half4 sum, solid; half full, panes, hides; ushort state; }; // the last slice that can show, and then the bits below
+constant uint BEGUN = 1u << 8, SURE = 1u << 9, ENDS = 1u << 10, DONE = 1u << 11;
+static float open_at(float full, float start) { return full < start ? 1 - full : max(0.0f, 1 - start - (full - start) * 1.4f); }
+// The furthest that the whole lens sees at a pixel, when solid things fill all that it sees there, and otherwise 0.
+static float ends_at(constant Frame &f, const device float *front, int2 g) {
+    float least = front[2 * front_size(f) + g.y * f.whole.x + g.x];
+    if (least <= 0) return 0;
+    float reach = ceil(radius_at(f, least));
+    for (uint i = 0; i < 5; i++) {
+        float2 q = around(f, front, 2, g, int(reach), 0);
+        if (q.y <= 0) return 0;
+        float most = max(radius_at(f, q.x), radius_at(f, q.y));
+        if (most <= reach) return q.y;
+        reach = ceil(most);
+    }
+    return 0;
+}
+kernel void space_lay(uint2 p [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Sliced *from [[buffer(1)]], device Laid *laid [[buffer(2)]], const device float *front [[buffer(3)]],
+    const device uint2 *masks [[buffer(4)]], const device uint *some [[buffer(5)]], const device float *discs [[buffer(6)]], constant uint4 &part [[buffer(7)]]) {
+    device Laid &to = laid[p.y * f.size.x + p.x];
+    uint state = to.state, slice = part.x, level = part.y;
+    if (state & DONE) return;
+    discs += part.w;
+    int2 g = int2(p + f.size.z);
+    uint own = g.y * f.whole.x + g.x;
+    float full = to.full;
+    if (!(state & BEGUN)) {
+        float least = front[2 * front_size(f) + own];
+        state = BEGUN | (least > 0 ? slice_of(f, least * 0.9999) : SURE);
+    }
+    if (full > 0.999) { to.state = state | DONE; return; }
+    if (slice < (state & 255) && !(state & SURE)) {
+        float end = ends_at(f, front, g);
+        state = BEGUN | SURE | (end > 0 ? ENDS | slice_of(f, end * 0.9999) : 0);
+    }
+    if (slice < (state & 255)) { to.state = state | DONE; return; }
+    to.state = state;
+    Brought b = {float4(0), float4(0), 0};
+    if (level == 0) {
+        uint there = 0;
+        for (int i = 0; i < 9; i++) if (has_slice(f, masks, slice, g / 8 + int2(i % 3 - 1, i / 3 - 1))) there |= 1u << i;
+        if (!there) return;
+        b = brought(from, int2(f.whole.xy), discs, g, part.z, there);
+    } else {
+        int2 size = int2(f.whole.xy) >> level;
+        float2 q = (float2(g) + 0.5) / float(1 << level) - 0.5, k = fract(q);
+        int2 a = clamp(int2(floor(q)), 0, size - 1), c = min(a + 1, size - 1), s = a / 8, e = c / 8;
+        int across = (size.x + 7) / 8;
+        if (!(some[s.y * across + s.x] | some[s.y * across + e.x] | some[e.y * across + s.x] | some[e.y * across + e.x])) return;
+        for (uint i = 0; i < 4; i++) {
+            const device Sliced &v = from[(i & 2 ? c.y : a.y) * size.x + (i & 1 ? c.x : a.x)];
+            float n = (i & 1 ? k.x : 1 - k.x) * (i & 2 ? k.y : 1 - k.y);
+            b.solid += float4(v.solid) * n; b.clear += float4(v.clear) * n; b.cover += v.cover * n;
+        }
+    }
+    // Where things are nearly sharp and lean away steeply, the sum is off the most, and closing early does not show.
+    float start = min(0.6 + radius_at(f, front[own]) * 0.06, 0.9), hides = to.hides, panes = to.panes, cover = min(b.cover, 1.0f);
+    if (cover > 1e-4) {
+        float beside = min(cover, 1 - panes), through = panes > 1e-4 ? 1 - hides / panes : 1, share = min((beside + (cover - beside) * through) / cover, 1.0f);
+        to.sum += half4(b.clear * (share * open_at(full, start)));
+        hides = min(hides + b.clear.w * share, 1.0f);
+        to.hides = hides;
+        to.panes = panes + beside;
+    }
+    cover = b.solid.w;
+    if (cover > 1e-4) {
+        float share = min(cover, 1 - full);
+        to.solid += half4(b.solid * ((open_at(full, start) - open_at(full + share, start)) / cover * (1 - hides)));
+        to.full = full + share;
+    }
+}
+kernel void space_develop(uint2 p [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Laid *laid [[buffer(1)]], const device float *front [[buffer(2)]], device uchar4 *out [[buffer(3)]]) {
+    const device Laid &l = laid[p.y * f.size.x + p.x];
+    uint2 g = p + f.size.z;
+    float4 solid = float4(l.solid), c;
+    if ((l.state & ENDS) && l.full > 0.05) solid /= 1 - open_at(l.full, min(0.6 + radius_at(f, front[g.y * f.whole.x + g.x]) * 0.06, 0.9));
+    c = float4(l.sum) + solid;
+    float4 sum = 0;
+    if (c.w >= 0.001) { float alpha = min(c.w, 1.0f); sum = float4(to_frame(gather_light(c.xyz / c.w)) * alpha, alpha); }
+    out[p.y * f.size.x + p.x] = uchar4(clamp(hazy(f, sum, way_at(f, float2(g) + 0.5)) * 255 + 0.5, 0.0f, 255.0f));
 }
 "##

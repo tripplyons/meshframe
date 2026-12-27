@@ -2,8 +2,8 @@
 /// within rounding.
 ///
 /// A frame records its work in one serial encoder, so each step sees the pixels of the ones before
-/// it. Scratch buffers are reused inside a frame for that reason. A buffer the CPU writes must come
-/// from a frame that has finished.
+/// it, and Metal starts what writes to a buffer after all that used it before. So scratch buffers serve
+/// again at once, also in the next frame. A buffer the CPU writes must come from a frame that has finished.
 ///
 /// On other systems `begin` returns false, and frames are drawn on the CPU.
 namespace mf.render
@@ -64,6 +64,8 @@ priv struct Recording {
 priv struct Flight {
     commands: mf.native.Obj
     retired: Vec<Surface>
+    /// It runs a script's shaders, which may never end.
+    wild: bool
 }
 
 /// A frame the GPU is working on. Pass it to `finish`.
@@ -228,7 +230,7 @@ pub fn Gpu.pass_on(mut g: Gpu) needs { mf.native.Metal } {
 priv fn Gpu.send(mut g: Gpu, commands: mf.native.Obj) needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return }
     mf.native.Metal.commit(commands)
-    g.flights.push(Flight { commands, retired: std.mem.replace(mut g.retired, []) })
+    g.flights.push(Flight { commands, retired: std.mem.replace(mut g.retired, []), wild: !g.programs.is_empty() })
     g.brought = 0
 }
 
@@ -404,7 +406,13 @@ pub fn Gpu.retire(mut g: Gpu, s: Surface) { g.retired.push(s) }
 /// A surface that only the GPU writes. It holds old pixels until then.
 pub fn Gpu.scratch(mut g: Gpu, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal } {
     if w <= 0 || h <= 0 { return .None }
-    if take(mut g.retired, (w * h * 4).to_u64()) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
+    let bytes = (w * h * 4).to_u64()
+    if take(mut g.retired, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
+    // What the GPU still reads for a frame before is free for it, too, once it gets to this one, as it does them in order.
+    for i in 0..g.flights.len() {
+        if g.flights[i].wild { continue }
+        if take(mut g.flights[i].retired, bytes) is .Some(s) { return .Some(surface(w, h, s.buffer, s.cap)) }
+    }
     g.allocate(w, h)
 }
 
