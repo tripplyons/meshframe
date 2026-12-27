@@ -182,9 +182,15 @@ usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion
 blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`
-effects still run on the CPU, and so do generators that draw text, strokes, or
-polygons that are not convex, which hands over the finished layer. With effects
-in a generator, it draws only those shapes.
+effects still run on the CPU. Of what generators draw, the CPU draws only text and
+polygons with a texture, and hands those over as a layer.
+
+`src/render/gpu/batch.blood` collects shapes, strokes and soft lights that follow each other, up to about 4096
+parts, and the GPU draws them in one pass, in their order. The CPU lists what touches each square of 128 pixels, and
+each tile of 16 pixels finds in its square's list what touches it. Large polygons are cut into cells of 32 pixels
+first, so that a pixel looks only at the edges near it. In measurements this took fewer instructions of the CPU than
+filling the shapes there, from one label to 20000 dots, so there is no limit above which the CPU takes over.
+
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 

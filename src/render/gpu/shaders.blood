@@ -504,77 +504,29 @@ kernel void lut_image(device uchar4* img [[buffer(0)]], device const ushort4* po
     img[index] = pack(float4(clamp(c, 0.0f, 1.0f) * a, a));
 }
 
-struct RectParams {
-    uint4 sizes;
-    float4 bounds;
-    float4 color;
-};
-
-kernel void raster_rect(device uchar4* dst [[buffer(0)]], constant RectParams& p [[buffer(1)]],
-                        uint2 xy [[thread_position_in_grid]]) {
-    uint2 pos = xy + p.sizes.zw;
-    float2 coverage = clamp(min(float2(pos) + 1.0f, p.bounds.zw) - max(float2(pos), p.bounds.xy), 0.0f, 1.0f);
-    float cov = coverage.x * coverage.y;
-    if (cov <= 0.002f) return;
-    uint index = pos.y * p.sizes.x + pos.x;
-    float alpha = p.color.a * cov;
-    float4 source = float4(p.color.rgb * p.color.a, p.color.a) * cov * 255.0f;
-    dst[index] = uchar4(min(255.0f, source + float4(dst[index]) * (1.0f - alpha) + 0.5f));
-}
-
-struct ConvexParams {
-    uint4 sizes;
-    float4 color;
-    float4 shape;
-    uint4 count;
-};
-
 // Area under f(x) = clamp(1 - x, 0, 1): the part of a unit pixel right of x.
 float rightArea(float x) { return x <= 0 ? x : x >= 1 ? 0.5f : x - 0.5f * x * x; }
 
-// Exact area of a pixel inside a polygon, as the CPU accumulates it: each
-// edge adds its signed height in the pixel's row times the mean part of the
-// pixel right of it. Pixels well inside or outside the radii skip the edges.
-kernel void raster_convex(device uchar4* dst [[buffer(0)]], constant ConvexParams& p [[buffer(1)]],
-                          constant float2* pts [[buffer(2)]], constant float2* blocks [[buffer(3)]],
-                          uint2 xy [[thread_position_in_grid]]) {
-    uint2 pos = xy + p.sizes.zw;
-    float2 origin = float2(pos);
-    float d = distance(origin + 0.5f, p.shape.xy);
-    if (d - 0.75f >= p.shape.w) return;
-    float cov = 1.0f;
-    if (d + 0.75f > p.shape.z) {
-        float sum = 0;
-        // Blocks of 16 edges with their y range skip edges outside this row.
-        for (uint block = 0; block * 16 < p.count.x; ++block) {
-            if (blocks[block].y <= origin.y || blocks[block].x >= origin.y + 1) continue;
-            for (uint e = block * 16; e < min(block * 16 + 16, p.count.x); ++e) {
-                float2 a = pts[e] - origin, b = pts[e + 1 == p.count.x ? 0 : e + 1] - origin;
-                float dir = 1;
-                if (a.y > b.y) {
-                    float2 t = a;
-                    a = b, b = t;
-                    dir = -1;
-                }
-                if (b.y <= 0 || a.y >= 1 || b.y - a.y <= 1e-6f) continue;
-                float dxdy = (b.x - a.x) / (b.y - a.y);
-                float top = max(a.y, 0.0f), bottom = min(b.y, 1.0f);
-                float xa = a.x + (top - a.y) * dxdy, xb = a.x + (bottom - a.y) * dxdy;
-                // Away from the pixel the mean is exact. Dividing there would magnify rounding when
-                // both ends are far off and close together.
-                float mean = max(xa, xb) <= 0 ? 1.0f : min(xa, xb) >= 1 ? 0.0f
-                           : abs(xb - xa) < 1e-4f ? clamp(1 - 0.5f * (xa + xb), 0.0f, 1.0f)
-                                                  : (rightArea(xb) - rightArea(xa)) / (xb - xa);
-                sum += dir * (bottom - top) * mean;
-            }
-        }
-        cov = min(1.0f, abs(sum));
+// How much of a pixel lies right of an edge, with the sign of the edge's direction, as the CPU adds it up:
+// the edge's height in the pixel's row times the mean part of the pixel right of it. The ends are seen from
+// the pixel's corner.
+float edgeArea(float2 a, float2 b) {
+    float dir = 1;
+    if (a.y > b.y) {
+        float2 t = a;
+        a = b, b = t;
+        dir = -1;
     }
-    if (cov <= 0.002f) return;
-    uint index = pos.y * p.sizes.x + pos.x;
-    float alpha = p.color.a * cov;
-    float4 source = float4(p.color.rgb * p.color.a, p.color.a) * cov * 255.0f;
-    dst[index] = uchar4(min(255.0f, source + float4(dst[index]) * (1.0f - alpha) + 0.5f));
+    if (b.y <= 0 || a.y >= 1 || b.y - a.y <= 1e-6f) return 0;
+    float dxdy = (b.x - a.x) / (b.y - a.y);
+    float top = max(a.y, 0.0f), bottom = min(b.y, 1.0f);
+    float xa = a.x + (top - a.y) * dxdy, xb = a.x + (bottom - a.y) * dxdy;
+    // Away from the pixel the mean is exact. Dividing there would magnify rounding when
+    // both ends are far off and close together.
+    float mean = max(xa, xb) <= 0 ? 1.0f : min(xa, xb) >= 1 ? 0.0f
+               : abs(xb - xa) < 1e-4f ? clamp(1 - 0.5f * (xa + xb), 0.0f, 1.0f)
+                                      : (rightArea(xb) - rightArea(xa)) / (xb - xa);
+    return dir * (bottom - top) * mean;
 }
 
 // Noise of half a level each way, which hides the steps in a smooth gradient.
@@ -602,23 +554,6 @@ kernel void raster_shade(device uchar4* dst [[buffer(0)]], constant ShadeParams&
     dst[index] = uchar4(clamp(v + float4(float3(dither(pos)), 0) + 0.5f, 0.0f, 255.0f));
 }
 
-struct GlowParams {
-    uint4 sizes;
-    float4 circle;
-    float4 color;
-};
-kernel void raster_glow(device uchar4* dst [[buffer(0)]], constant GlowParams& p [[buffer(1)]],
-                        uint2 xy [[thread_position_in_grid]]) {
-    uint2 pos = xy + p.sizes.zw;
-    float2 d = float2(pos) + 0.5f - p.circle.xy;
-    float q = 1.0f - dot(d, d) * p.circle.z;
-    if (q <= 0) return;
-    float a = p.color.a * q * q * q;
-    uint index = pos.y * p.sizes.x + pos.x;
-    float4 v = float4(p.color.rgb * a, a) * 255.0f + float4(dst[index]) * (1.0f - a);
-    dst[index] = uchar4(clamp(v + dither(pos) + 0.5f, 0.0f, 255.0f));
-}
-
 // See figure.blood for what each number is.
 float textureAt(float kind, float t, float2 d, float size, float2 turn, uint seed, float strength, float edge) {
     if (kind < 0.5f) return t;
@@ -632,6 +567,128 @@ float textureAt(float kind, float t, float2 d, float size, float2 turn, uint see
     }
     return mix(t, clamp(k / edge + 0.5f, 0.0f, 1.0f) * clamp(t * size, 0.0f, 1.0f), strength);
 }
+// One item of a batch: see batch.blood for what `a` and `b` are for each kind.
+struct BatchItem {
+    uint lo;
+    uint hi;
+    uint kind;
+    // Items next to each other with one number are parts of one shape, and cover together.
+    uint shape;
+    float4 color;
+    uint4 a;
+    uint4 b;
+};
+// Whether an item may reach a tile of 16 x 16 pixels.
+bool reaches(device const BatchItem& t, uint2 tile) {
+    if (any(corner(t.lo) >= tile + 16) || any(corner(t.hi) <= tile)) return false;
+    float2 middle = float2(tile) + 8;
+    // Half a tile's diagonal is 11.32 pixels.
+    if (t.kind == 1) return distance(middle, as_type<float2>(t.a.xy)) < as_type<float>(t.b.z) + 11.4f;
+    if (t.kind == 3) {
+        float4 l = as_type<float4>(t.a);
+        float2 d = l.zw - l.xy, m = middle - l.xy;
+        return abs(d.x * m.y - d.y * m.x) < (as_type<float>(t.b.x) + 11.4f) * length(d);
+    }
+    if (t.kind == 4) {
+        float2 d = middle - as_type<float2>(t.a.xy);
+        return length(d) < as_type<float>(t.b.x) + 11.4f;
+    }
+    return true;
+}
+float coverage(device const BatchItem& t, device const float2* points, uint2 pos) {
+    float2 origin = float2(pos);
+    switch (t.kind) {
+        case 0: {
+            float4 e = as_type<float4>(t.a);
+            float2 c = clamp(min(origin + 1.0f, e.zw) - max(origin, e.xy), 0.0f, 1.0f);
+            return c.x * c.y;
+        }
+        case 1: {
+            float2 middle = as_type<float2>(t.a.xy);
+            float d = distance(origin + 0.5f, middle);
+            if (d - 0.75f >= as_type<float>(t.b.z)) return 0;
+            if (d + 0.75f <= as_type<float>(t.b.y)) return 1;
+            float scale = as_type<float>(t.a.z), sum = 0;
+            device const float2* pts = points + t.a.w;
+            middle -= origin;
+            float2 last = pts[t.b.x - 1] * scale + middle;
+            for (uint e = 0; e < t.b.x; ++e) {
+                float2 next = pts[e] * scale + middle;
+                sum += edgeArea(last, next);
+                last = next;
+            }
+            return min(1.0f, abs(sum));
+        }
+        case 2: {
+            float sum = as_type<float>(t.a.x);
+            device const float2* pts = points + t.a.y;
+            for (uint e = 0; e < t.a.z; ++e) sum += edgeArea(pts[e * 2] - origin, pts[e * 2 + 1] - origin);
+            return min(1.0f, abs(sum));
+        }
+        case 3: {
+            float4 l = as_type<float4>(t.a);
+            float2 from = l.xy - origin, to = l.zw - origin, d = to - from;
+            float2 n = float2(-d.y, d.x) / length(d) * as_type<float>(t.b.x);
+            return min(1.0f, abs(edgeArea(from + n, to + n) + edgeArea(to + n, to - n) + edgeArea(to - n, from - n) + edgeArea(from - n, from + n)));
+        }
+        default: return 0;
+    }
+}
+uchar4 layOver(uchar4 under, float4 color, float cov) {
+    if (cov <= 0.002f) return under;
+    cov = min(cov, 1.0f);
+    return uchar4(clamp(color * cov * 255.0f + float4(under) * (1.0f - color.a * cov) + 0.5f, 0.0f, 255.0f));
+}
+// Draws the items of a batch in their order. `words` has the items, for each cell of 128 x 128 pixels where its
+// list starts, the lists, and the points. Each tile of 16 x 16 pixels first finds those of its cell that touch it.
+kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* words [[buffer(1)]],
+                         constant uint4* p [[buffer(2)]], uint2 tid [[thread_position_in_threadgroup]], uint i [[thread_index_in_threadgroup]],
+                         uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup atomic_uint near[8];
+    device const BatchItem* items = (device const BatchItem*)words;
+    device const uint* starts = words + p[1].x;
+    device const float2* points = (device const float2*)(words + p[1].y);
+    uint2 tile = (p[0].zw + group) * 16, pos = tile + tid;
+    uint cell = tile.y / 128 * p[1].z + tile.x / 128, from = starts[cell], to = starts[cell + 1];
+    if (from == to) return;
+    bool on = all(pos < p[0].xy);
+    uint index = pos.y * p[0].x + pos.x;
+    uchar4 first = on ? dst[index] : uchar4(0), c = first;
+    // The shape whose parts are being added up.
+    uint shape = ~0u;
+    float4 color = 0;
+    float cov = 0;
+    for (; from < to; from += 256) {
+        if (i < 8) atomic_store_explicit(&near[i], 0, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (from + i < to && reaches(items[words[from + i]], tile)) atomic_fetch_or_explicit(&near[i / 32], 1u << (i % 32), memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint word = 0; word < 8; ++word) {
+            for (uint left = atomic_load_explicit(&near[word], memory_order_relaxed); left != 0; left &= left - 1) {
+                device const BatchItem& t = items[words[from + word * 32 + ctz(left)]];
+                if (any(pos < corner(t.lo)) || any(pos >= corner(t.hi))) continue;
+                if (t.shape != shape) {
+                    c = layOver(c, color, cov);
+                    shape = t.shape;
+                    color = t.color;
+                    cov = 0;
+                }
+                if (cov >= 1) continue;
+                if (t.kind == 4) {
+                    float2 d = float2(pos) + 0.5f - as_type<float2>(t.a.xy);
+                    float q = 1.0f - dot(d, d) * as_type<float>(t.a.z);
+                    if (q <= 0) continue;
+                    float4 v = color * (q * q * q);
+                    c = uchar4(clamp(v * 255.0f + float4(c) * (1.0f - v.a) + dither(pos) + 0.5f, 0.0f, 255.0f));
+                } else cov += coverage(t, points, pos);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    c = layOver(c, color, cov);
+    if (on && any(c != first)) dst[index] = c;
+}
+
 struct FigureParams {
     int4 bounds;
     float p[32];

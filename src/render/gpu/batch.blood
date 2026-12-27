@@ -1,0 +1,371 @@
+/// Shapes that the GPU draws in one pass, one over the other.
+///
+/// Each becomes one or more items of 16 words: the pixels it may touch, its kind, its shape's number and color, and
+/// eight words that differ by kind:
+///
+/// 0, a rectangle: its left, top, right and bottom.
+/// 1, a small polygon: a middle, a scale, its first point, how many it has, and the radii of a circle inside it and of
+/// one around it. Its points are from the middle, before the scale.
+/// 2, a cell of a large polygon: how often the polygon winds around the cell's top left corner, the first point of the
+/// edges in the cell, two for each, and how many edges there are.
+/// 3, a line: its ends, and half its width.
+/// 4, a soft light: its middle, one over its radius squared, and its radius.
+///
+/// What the items of one shape cover adds up, as the CPU adds up the parts of a stroke.
+namespace mf.render
+
+priv const ITEM_WORDS: u64 = 16
+/// Items after which a batch ends. Each may be in the list of every cell.
+const MAX_ITEMS: u64 = 4096
+/// Sides of the squares that each have a list of items, and of those that large polygons are cut into.
+priv const LIST_CELL: i64 = 128
+priv const POLYGON_CELL: i64 = 32
+/// Points up to which each pixel looks at all edges of a polygon.
+priv const SMALL_POLYGON: u64 = 16
+
+pub struct Batch {
+    count: u64
+    items: Vec<u32>
+    points: Vec<u32>
+    /// Circles of radius 1 by how many points they have, and where those start.
+    circles: Vec<(i64, u32)>
+    /// The same for the four corners of a rounded rectangle, by the steps of each.
+    corners: Vec<(i64, u32)>
+    around: Reach
+    shape: u32
+}
+
+fn Batch.new() -> Batch { Batch { count: 0, items: [], points: [], circles: [], corners: [], around: Reach.new(), shape: 0 } }
+
+/// Adds what there is to a list of shapes, and starts anew.
+fn Batch.end(mut b: Batch, mut out: Vec<GpuShape>) { if b.count > 0 { out.push(.Batch(std.mem.replace(mut b, Batch.new()))) } }
+
+priv fn Batch.item(mut b: Batch, at: Bounds, kind: u32, c: mf.core.Color, words: [u32; 8]) {
+    b.items.push(word(at.x0) | word(at.y0) << 16)
+    b.items.push(word(at.x1) | word(at.y1) << 16)
+    b.items.push(kind)
+    b.items.push(b.shape)
+    b.items.push(bits(c.r * c.a))
+    b.items.push(bits(c.g * c.a))
+    b.items.push(bits(c.b * c.a))
+    b.items.push(bits(c.a))
+    for v in words { b.items.push(v) }
+    b.around = b.around.with(at.reach())
+    b.count += 1
+}
+
+/// Adds a command. Returns false when it is not one for a batch.
+fn Batch.add(mut b: Batch, cmd: DrawCmd, s: f32, w: i64, h: i64) -> bool {
+    b.shape += 1
+    match cmd {
+        .Rect { x, y, w: rw, h: rh, color } => b.rect(x * s, y * s, rw * s, rh * s, color, w, h)
+        .Circle { x, y, r, color } => b.circle(x * s, y * s, r * s, color, w, h)
+        .Line { x1, y1, x2, y2, width, color } => b.line(x1 * s, y1 * s, x2 * s, y2 * s, width * s, color, w, h)
+        .Round { x, y, w: rw, h: rh, r, color } => b.round(x * s, y * s, rw * s, rh * s, r * s, color, w, h)
+        .Poly { points, color } => {
+            let pts: Vec<Vec2> = []
+            for i in 0..points.len() / 2 { pts.push(Vec2 { x: points[i * 2] * s, y: points[i * 2 + 1] * s }) }
+            b.polygon(pts, color, w, h)
+        }
+        .Stroke { points, width, closed, color } => b.stroke(points, width * s, closed, color, s, w, h)
+        .Glow { x, y, r, color } => {
+            if !(color.a > 0.0) || !(r > 0.0) { return true }
+            let k = r * s
+            if touched(x * s - k, y * s - k, x * s + k, y * s + k, w, h) is .Some(at) { b.item(at, 4, color, [bits(x * s), bits(y * s), bits(1.0 / (k * k)), 0, bits(k), 0, 0, 0]) }
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn Batch.rect(mut b: Batch, x: f32, y: f32, rw: f32, rh: f32, c: mf.core.Color, w: i64, h: i64) {
+    if !(c.a > 0.0) { return }
+    let e: [f32; 4] = [std.f32.min(x, x + rw), std.f32.min(y, y + rh), std.f32.max(x, x + rw), std.f32.max(y, y + rh)]
+    if touched(e[0], e[1], e[2], e[3], w, h) is .Some(at) { b.item(at, 0, c, [bits(e[0]), bits(e[1]), bits(e[2]), bits(e[3]), 0, 0, 0, 0]) }
+}
+
+/// The same points as `circle_points` has.
+priv fn Batch.circle(mut b: Batch, x: f32, y: f32, radius: f32, c: mf.core.Color, w: i64, h: i64) {
+    let r = radius.abs()
+    if !(c.a > 0.0) || !(r > 0.0) { return }
+    let .Some(at) = touched(x - r, y - r, x + r + 1.0, y + r + 1.0, w, h) else { return }
+    let n = clamp32(radius * 0.75, 16.0, 256.0).to_i64()
+    let first: Option<u32> = .None
+    for k in b.circles { if k.0 == n { first = .Some(k.1) } }
+    if first.is_none() {
+        first = .Some((b.points.len() / 2).to_u32())
+        b.circles.push((n, (b.points.len() / 2).to_u32()))
+        for p in circle_points(0.0, 0.0, 1.0, n) { b.point(p.x, p.y) }
+    }
+    b.item(at, 1, c, [bits(x), bits(y), bits(radius), first ?? 0, word(n), bits(r * (std.f32.PI / n.to_f32()).cos()), bits(r), 0])
+}
+
+@inline
+priv fn Batch.point(mut b: Batch, x: f32, y: f32) {
+    b.points.push(bits(x))
+    b.points.push(bits(y))
+}
+
+priv fn Batch.line(mut b: Batch, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, c: mf.core.Color, w: i64, h: i64) {
+    let long = std.f32.hypot(x2 - x1, y2 - y1)
+    if !(c.a > 0.0) || !(long > 0.0) { return }
+    let half = std.f32.max(0.5, width * 0.5)
+    let rx = (y2 - y1).abs() / long * half
+    let ry = (x2 - x1).abs() / long * half
+    let at = touched(std.f32.min(x1, x2) - rx, std.f32.min(y1, y2) - ry, std.f32.max(x1, x2) + rx + 1.0, std.f32.max(y1, y2) + ry + 1.0, w, h)
+    if at is .Some(on) { b.item(on, 3, c, [bits(x1), bits(y1), bits(x2), bits(y2), bits(half), 0, 0, 0]) }
+}
+
+/// A rounded rectangle is three rectangles and four corners, so that few pixels have to look at the edges.
+priv fn Batch.round(mut b: Batch, x: f32, y: f32, rw: f32, rh: f32, r: f32, c: mf.core.Color, w: i64, h: i64) {
+    let k = clamp32(r, 0.0, std.f32.min(rw, rh) / 2.0)
+    if k < 0.25 {
+        b.rect(x, y, rw, rh, c, w, h)
+        return
+    }
+    if !(c.a > 0.0) || touched(x, y, x + rw, y + rh, w, h) is .None { return }
+    let n = clamp32(k * 0.35, 6.0, 48.0).to_i64()
+    let first: Option<u32> = .None
+    for q in b.corners { if q.0 == n { first = .Some(q.1) } }
+    if first.is_none() {
+        first = .Some((b.points.len() / 2).to_u32())
+        b.corners.push((n, (b.points.len() / 2).to_u32()))
+        for corner in 0..4i64 {
+            b.point(0.0, 0.0)
+            for i in 0..n + 1 {
+                let a = (corner.to_f32() + i.to_f32() / n.to_f32()) * std.f32.PI / 2.0
+                b.point(a.cos(), a.sin())
+            }
+        }
+    }
+    b.rect(x, y + k, rw, rh - 2.0 * k, c, w, h)
+    b.rect(x + k, y, rw - 2.0 * k, k, c, w, h)
+    b.rect(x + k, y + rh - k, rw - 2.0 * k, k, c, w, h)
+    for corner in 0..4i64 {
+        let left = corner == 1 || corner == 2
+        let cx = if left { x + k } else { x + rw - k }
+        let cy = if corner < 2 { y + rh - k } else { y + k }
+        let x0 = if left { cx - k } else { cx }
+        let y0 = if corner < 2 { cy } else { cy - k }
+        if touched(x0, y0, x0 + k + 1.0, y0 + k + 1.0, w, h) is .Some(at) {
+            b.item(at, 1, c, [bits(cx), bits(cy), bits(k), (first ?? 0) + (corner * (n + 2)).to_u32(), word(n + 2), 0, bits(k), 0])
+        }
+    }
+}
+
+priv fn Batch.stroke(mut b: Batch, pts: Vec<f32>, width: f32, closed: bool, c: mf.core.Color, s: f32, w: i64, h: i64) {
+    let n = pts.len() / 2
+    for v in pts { if !v.is_finite() { return } }
+    for i in 0..n {
+        let x = pts[i * 2] * s
+        let y = pts[i * 2 + 1] * s
+        b.circle(x, y, std.f32.max(0.5, width / 2.0), c, w, h)
+        if i + 1 == n && !closed { break }
+        let k = (i + 1) % n
+        b.line(x, y, pts[k * 2] * s, pts[k * 2 + 1] * s, width, c, w, h)
+    }
+}
+
+priv fn Batch.polygon(mut b: Batch, pts: Vec<Vec2>, c: mf.core.Color, w: i64, h: i64) {
+    let n = pts.len()
+    if n < 3 || !(c.a > 0.0) { return }
+    let lo = pts[0]
+    let hi = pts[0]
+    let cx: f32 = 0.0
+    let cy: f32 = 0.0
+    for p in pts {
+        if !p.x.is_finite() || !p.y.is_finite() { return }
+        lo = Vec2 { x: std.f32.min(lo.x, p.x), y: std.f32.min(lo.y, p.y) }
+        hi = Vec2 { x: std.f32.max(hi.x, p.x), y: std.f32.max(hi.y, p.y) }
+        cx += p.x
+        cy += p.y
+    }
+    let .Some(at) = touched(lo.x, lo.y, hi.x + 1.0, hi.y + 1.0, w, h) else { return }
+    if n > SMALL_POLYGON {
+        b.cells(pts, at, c)
+        return
+    }
+    cx /= n.to_f32()
+    cy /= n.to_f32()
+    let first = (b.points.len() / 2).to_u32()
+    // All edges pass the middle on one side, and this far away, or there is no circle that is surely inside.
+    let left: f32 = std.f32.INFINITY
+    let right: f32 = std.f32.INFINITY
+    let outer: f32 = 0.0
+    for i in 0..n {
+        let p = pts[i]
+        let q = pts[(i + 1) % n]
+        b.point(p.x - cx, p.y - cy)
+        let ex = q.x - p.x
+        let ey = q.y - p.y
+        let long = std.f32.hypot(ex, ey)
+        if long > 0.0 {
+            let far = (ex * (cy - p.y) - ey * (cx - p.x)) / long
+            left = std.f32.min(left, far)
+            right = std.f32.min(right, 0.0 - far)
+        }
+        outer = std.f32.max(outer, std.f32.hypot(p.x - cx, p.y - cy))
+    }
+    let inner = std.f32.max(left, right)
+    if !inner.is_finite() { return }
+    b.item(at, 1, c, [bits(cx), bits(cy), bits(1.0), first, n.to_u32(), bits(std.f32.max(0.0, inner)), bits(outer), 0])
+}
+
+/// Cuts a polygon into cells, so that each pixel looks only at the edges in its own. Cells that are all inside
+/// become rectangles.
+///
+/// In a cell, an edge to its left counts by its height alone, and edges that follow each other there add up to
+/// where the outline enters and leaves. So a cell needs only how often the polygon winds around its top left corner,
+/// the edges in it, and for each place where the outline crosses its left side an upright edge from there down.
+priv fn Batch.cells(mut b: Batch, pts: Vec<Vec2>, at: Bounds, c: mf.core.Color) {
+    let size = POLYGON_CELL.to_f32()
+    let left = at.x0 / POLYGON_CELL * POLYGON_CELL
+    let top = at.y0 / POLYGON_CELL * POLYGON_CELL
+    let fx = left.to_f32()
+    let fy = top.to_f32()
+    let across = (at.x1 - left + POLYGON_CELL - 1) / POLYGON_CELL
+    let down = (at.y1 - top + POLYGON_CELL - 1) / POLYGON_CELL
+    let total = (across * down).to_u64()
+    // How the winding changes from each cell's corner to the next one's, with one more in each row.
+    let turns: Vec<i32> = Vec.filled(((across + 1) * down).to_u64(), 0)
+    let counts: Vec<u32> = Vec.filled(total + 1, 0)
+    let owners: Vec<u64> = []
+    let edges: Vec<[f32; 4]> = []
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let q = pts[(i + 1) % pts.len()]
+        let r0 = clamp32(((std.f32.min(p.y, q.y) - fy) / size).floor(), 0.0, down.to_f32()).to_i64()
+        let r1 = clamp32(((std.f32.max(p.y, q.y) - fy) / size).floor(), -1.0, (down - 1).to_f32()).to_i64()
+        for r in r0..r1 + 1 {
+            let y0 = fy + r.to_f32() * size
+            let y1 = y0 + size
+            // The part of the edge in this row of cells.
+            let a = p
+            let z = q
+            if p.y < y0 { a = Vec2 { x: cross_at(p.y, p.x, q.y, q.x, y0), y: y0 } } else if p.y >= y1 { a = Vec2 { x: cross_at(p.y, p.x, q.y, q.x, y1), y: y1 } }
+            if q.y < y0 { z = Vec2 { x: cross_at(p.y, p.x, q.y, q.x, y0), y: y0 } } else if q.y >= y1 { z = Vec2 { x: cross_at(p.y, p.x, q.y, q.x, y1), y: y1 } }
+            // Cells to the right of where it comes in from above, or leaves, wind once more or less.
+            if (p.y < y0) != (q.y < y0) {
+                let k = clamp32(((if p.y < y0 { a.x } else { z.x }) - fx) / size, -1.0, across.to_f32()).floor().to_i64() + 1
+                if k <= across { turns[(r * (across + 1) + k).to_u64()] += if p.y < y0 { 1 } else { -1 } }
+            }
+            let k0 = clamp32(((std.f32.min(a.x, z.x) - fx) / size).floor(), -1.0, across.to_f32()).to_i64()
+            let k1 = clamp32(((std.f32.max(a.x, z.x) - fx) / size).floor(), -1.0, across.to_f32()).to_i64()
+            for k in std.num.max(k0, 0)..std.num.min(k1, across - 1) + 1 {
+                let x0 = fx + k.to_f32() * size
+                let x1 = x0 + size
+                let cell = (r * across + k).to_u64()
+                let from = a
+                let to = z
+                if a.x < x0 { from = Vec2 { x: x0, y: cross_at(a.x, a.y, z.x, z.y, x0) } } else if a.x >= x1 { from = Vec2 { x: x1, y: cross_at(a.x, a.y, z.x, z.y, x1) } }
+                if z.x < x0 { to = Vec2 { x: x0, y: cross_at(a.x, a.y, z.x, z.y, x0) } } else if z.x >= x1 { to = Vec2 { x: x1, y: cross_at(a.x, a.y, z.x, z.y, x1) } }
+                if from.y != to.y {
+                    edges.push([from.x, from.y, to.x, to.y])
+                    owners.push(cell)
+                    counts[cell] += 1
+                }
+                if (a.x < x0) != (z.x < x0) {
+                    let y = if a.x < x0 { from.y } else { to.y }
+                    edges.push(if a.x < x0 { [x0, y1, x0, y] } else { [x0, y, x0, y1] })
+                    owners.push(cell)
+                    counts[cell] += 1
+                }
+            }
+        }
+    }
+    // The edges in the order of their cells.
+    let first = (b.points.len() / 2).to_u32()
+    let starts: Vec<u32> = Vec.filled(total, 0)
+    let sum: u32 = 0
+    for i in 0..total {
+        starts[i] = sum
+        sum += counts[i]
+    }
+    let sorted: Vec<u32> = Vec.filled(edges.len() * 4, 0)
+    let next = starts.clone()
+    for i in 0..edges.len() {
+        let to = next[owners[i]].to_u64() * 4
+        next[owners[i]] += 1
+        for n in 0..4u64 { sorted[to + n] = bits(edges[i][n]) }
+    }
+    for v in sorted { b.points.push(v) }
+    for r in 0..down {
+        let y0 = std.num.max(at.y0, top + r * POLYGON_CELL)
+        let y1 = std.num.min(at.y1, top + (r + 1) * POLYGON_CELL)
+        let wind: i32 = 0
+        // Where a run of cells that are all inside starts.
+        let run: Option<i64> = .None
+        for k in 0..across + 1 {
+            wind += turns[(r * (across + 1) + k).to_u64()]
+            let cell = (r * across + k).to_u64()
+            let x0 = std.num.max(at.x0, left + k * POLYGON_CELL)
+            let mixed = k < across && counts[cell] > 0
+            if k < across && !mixed && wind != 0 {
+                if run.is_none() { run = .Some(x0) }
+                continue
+            }
+            if run is .Some(from) {
+                let to = std.num.min(x0, at.x1)
+                b.item(Bounds { x0: from, y0, x1: to, y1 }, 0, c, [bits(from.to_f32()), bits(y0.to_f32()), bits(to.to_f32()), bits(y1.to_f32()), 0, 0, 0, 0])
+                run = .None
+            }
+            if mixed { b.item(Bounds { x0, y0, x1: std.num.min(at.x1, left + (k + 1) * POLYGON_CELL), y1 }, 2, c, [bits(wind.to_f32()), first + starts[cell] * 2, counts[cell], 0, 0, 0, 0, 0]) }
+        }
+    }
+}
+
+/// Where a line from (u0, v0) to (u1, v1) has the given u.
+@inline
+priv fn cross_at(u0: f32, v0: f32, u1: f32, v1: f32, u: f32) -> f32 { clamp32(v0 + (v1 - v0) * ((u - u0) / (u1 - u0)), std.f32.min(v0, v1), std.f32.max(v0, v1)) }
+
+/// Draws a batch.
+fn Gpu.draw_batch(mut g: Gpu, dst: Surface, b: Batch) needs { mf.native.Metal, mf.native.Mem } {
+    let across = (dst.w + LIST_CELL - 1) / LIST_CELL
+    let cells = (across * ((dst.h + LIST_CELL - 1) / LIST_CELL)).to_u64()
+    // How many items each cell has, then where its list ends, and then where it starts.
+    let starts: Vec<u32> = Vec.filled(cells + 1, 0)
+    for i in 0..b.count {
+        let on = b.cells_of(i)
+        for y in on.y0..on.y1 { for x in on.x0..on.x1 { starts[(y * across + x).to_u64()] += 1 } }
+    }
+    let after = (b.items.len() + starts.len()).to_u32()
+    for i in 0..starts.len() {
+        after += starts[i]
+        starts[i] = after
+    }
+    // Points have two words each.
+    let points = (after.to_u64() + 1) / 2 * 2
+    let lists: Vec<u32> = Vec.filled(points - b.items.len() - starts.len(), 0)
+    let base = (b.items.len() + starts.len()).to_u32()
+    let i = b.count
+    while i > 0 {
+        i -= 1
+        let on = b.cells_of(i)
+        for y in on.y0..on.y1 {
+            for x in on.x0..on.x1 {
+                let cell = (y * across + x).to_u64()
+                starts[cell] -= 1
+                lists[(starts[cell] - base).to_u64()] = i.to_u32()
+            }
+        }
+    }
+    let .Some(list) = g.allocate((points + b.points.len()).to_i64(), 1) else { return }
+    let to = mf.native.Metal.contents(list.buffer)
+    let _ = mf.native.Mem.copy_words(to, b.items, b.items.len() * 4)
+    let _ = mf.native.Mem.copy_words(to + b.items.len() * 4, starts, starts.len() * 4)
+    if !lists.is_empty() { let _ = mf.native.Mem.copy_words(to + base.to_u64() * 4, lists, lists.len() * 4) }
+    if !b.points.is_empty() { let _ = mf.native.Mem.copy_words(to + points * 4, b.points, b.points.len() * 4) }
+    let x0 = b.around.x0.to_i64() / 16
+    let y0 = b.around.y0.to_i64() / 16
+    let p: Vec<u32> = [word(dst.w), word(dst.h), word(x0), word(y0), b.items.len().to_u32(), points.to_u32(), word(across), 0]
+    g.run(BATCH, [dst, list], [p], ((b.around.x1.to_i64() + 15) / 16 - x0, (b.around.y1.to_i64() + 15) / 16 - y0), .Some((16, 16)))
+    g.retire(list)
+}
+
+/// The cells whose lists an item is in.
+@inline
+priv fn Batch.cells_of(b: Batch, i: u64) -> Bounds {
+    let lo = b.items[i * ITEM_WORDS]
+    let hi = b.items[i * ITEM_WORDS + 1]
+    Bounds { x0: (lo & 0xffff).to_i64() / LIST_CELL, y0: (lo >> 16).to_i64() / LIST_CELL, x1: ((hi & 0xffff).to_i64() - 1) / LIST_CELL + 1, y1: ((hi >> 16).to_i64() - 1) / LIST_CELL + 1 }
+}

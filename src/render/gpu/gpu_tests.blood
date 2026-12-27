@@ -242,7 +242,6 @@ test "a group with effects draws the same on the GPU and the CPU" {
             .Clear(mf.core.Color { r: 0.9, g: 0.9, b: 0.8 })
             .Treated(Treatment { cmds: [.Treated(inner)], effects: effects.clone(), opacity: 0.8, x: 300.0, y: 150.0, clip: .Some(Box4 { x0: 100.0, y0: 20.0, x1: 580.5, y1: 280.0 }) })
             .Group { cmds: shapes.clone(), opacity: 0.4, clip: .None }
-            // Only the CPU draws these, in the middle of the rest.
             .Text(TextRun { text: "Over", x: 700.0, y: 60.0, size: 120.0, color: red, turn: .None })
             .Stroke { points: [700.0, 220.0, 900.0, 250.0, 1000.0, 200.0], width: 9.0, closed: false, color: red }
             .Treated(Treatment { cmds: [.Text(TextRun { text: "In", x: 1000.0, y: 60.0, size: 120.0, color: red, turn: .Some(0.3) })], effects: effects.clone(), opacity: 0.7, x: 1050.0, y: 120.0 })
@@ -252,7 +251,7 @@ test "a group with effects draws the same on the GPU and the CPU" {
         let cpu = Image.new(1280, 300)
         draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
         if !g.begin() { return }
-        let .Some(list) = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300) else { assert false }
+        let list = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300)
         assert g.takes(list)
         let drawn = g.rasterize(list, [], 1280, 300)
         let gpu = read(mut g, drawn)
@@ -283,7 +282,7 @@ test "pictures match between the GPU and the CPU" {
             let cpu = Image.new(1280, 300)
             draw_list(mut cpu, mut fonts, cmds, pictures, s)
             if !g.begin() { return }
-            let .Some(list) = gpu_shapes(mut fonts, cmds, pictures, s, 1280, 300) else { assert false }
+            let list = gpu_shapes(mut fonts, cmds, pictures, s, 1280, 300)
             let drawn = g.rasterize(list, pictures.images, 1280, 300)
             assert furthest(read(mut g, drawn), cpu) <= 2
         }
@@ -311,7 +310,7 @@ test "textured figures and gradients match between the GPU and the CPU" {
         let cpu = Image.new(1280, 300)
         draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
         if !g.begin() { return }
-        let .Some(list) = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300) else { assert false }
+        let list = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300)
         let drawn = g.rasterize(list, [], 1280, 300)
         let gpu = read(mut g, drawn)
         let far: i64 = 0
@@ -319,6 +318,107 @@ test "textured figures and gradients match between the GPU and the CPU" {
         assert far * 1000 <= cpu.px.len().to_i64()
         // The box is cut at x = 640.
         assert cpu.px[cpu.at(650, 40)] == cpu.px[cpu.at(790, 290)]
+    }
+}
+
+/// Draws commands on both, and returns the largest difference and how many channels differ by more than 2.
+priv fn drawn_apart(mut g: Gpu, mut fonts: Fonts, cmds: Vec<DrawCmd>, s: f32, w: i64, h: i64) -> (i64, i64) needs { std.tasks.Tasks, mf.native.Ft, mf.native.Shaders } {
+    let cpu = Image.new(w, h)
+    draw_list(mut cpu, mut fonts, cmds, Pictures.new(), s)
+    if !g.begin() { return (0, 0) }
+    let list = gpu_shapes(mut fonts, cmds, Pictures.new(), s, w, h)
+    assert g.takes(list)
+    let drawn = g.rasterize(list, [], w, h)
+    let gpu = read(mut g, drawn)
+    let far: i64 = 0
+    for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 2 { far += 1 } }
+    let ink: i64 = 0
+    for i in 0..cpu.px.len() { if cpu.px[i] > 0 { ink += 1 } }
+    assert ink > 1000
+    (furthest(gpu, cpu), far)
+}
+
+test "thousands of small shapes match between the GPU and the CPU, in their order" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem, std.sys.Host } {
+        let g = Gpu.new()
+        let fonts = Fonts.new()
+        let cmds: Vec<DrawCmd> = []
+        // More than one batch holds, and more in one place than a tile looks at in one go.
+        for i in 0..5000i64 {
+            let k = i.to_f32()
+            let c = mf.core.Color { r: (i % 5).to_f32() / 4.0, g: (i % 7).to_f32() / 6.0, b: (i % 3).to_f32() / 2.0, a: if i % 4 == 0 { 0.6 } else { 1.0 } }
+            let x = if i % 9 == 0 { 300.0 + 20.0 * (k * 1.7).sin() } else { 640.0 + 660.0 * (k * 1.37).sin() }
+            let y = 150.0 + 160.0 * (k * 2.11).sin()
+            let r = 0.7 + (i % 11).to_f32() * 1.3
+            cmds.push(match i % 4 {
+                0 => .Circle { x, y, r, color: c }
+                1 => .Rect { x, y, w: r, h: 0.0 - r, color: c }
+                2 => .Line { x1: x, y1: y, x2: x + r * 3.0, y2: y - r, width: r / 4.0, color: c }
+                _ => .Round { x, y, w: r * 2.0, h: r, r: r / 3.0, color: c }
+            })
+        }
+        let apart = drawn_apart(mut g, mut fonts, cmds, 1.0, 1280, 300)
+        assert "${apart.0 <= 3} ${apart.1 < 100} $apart" == "true true $apart"
+        // One that covers all, and one of each that is far too large.
+        let ink = mf.core.Color { r: 0.2, g: 0.7, b: 0.4, a: 0.5 }
+        let large: Vec<DrawCmd> = [
+            .Rect { x: -1e6, y: -50.0, w: 2e6, h: 200.5, color: ink }, .Circle { x: 640.0, y: 900.0, r: 800.3, color: ink }
+            .Round { x: -30.0, y: 40.2, w: 900.0, h: 500.0, r: 200.0, color: ink }, .Line { x1: -5000.0, y1: -900.0, x2: 6000.0, y2: 1100.0, width: 90.0, color: ink }
+            .Glow { x: 900.0, y: 100.0, r: 300.0, color: ink }
+        ]
+        for s in [1.0f32, 0.37] {
+            let off = drawn_apart(mut g, mut fonts, large, s, 1280, 300)
+            assert "${off.0 <= 2} $off" == "true $off"
+        }
+    }
+}
+
+test "strokes and polygons of any form match between the GPU and the CPU" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, mf.native.Mem, std.sys.Host } {
+        let g = Gpu.new()
+        let fonts = Fonts.new()
+        let ink = mf.core.Color { r: 0.9, g: 0.5, b: 0.1, a: 0.7 }
+        let wave: Vec<f32> = []
+        let area: Vec<f32> = [-40.0, 400.0]
+        let flower: Vec<f32> = []
+        let stairs: Vec<f32> = [64.0, 32.0]
+        for i in 0..400i64 {
+            let k = i.to_f32()
+            wave.push(k * 3.3)
+            wave.push(150.0 + 90.0 * (k * 0.13).sin() + 20.0 * (k * 1.9).cos())
+            area.push(k * 3.5 - 40.0)
+            area.push(170.0 + 140.0 * (k * 0.21).sin() * (k * 0.017).cos())
+            // It winds around its middle more than once, and leaves the picture on two sides.
+            let a = k / 400.0 * std.f32.PI * 6.0
+            let r = 180.0 + 90.0 * (a * 7.0 / 3.0).cos()
+            flower.push(200.0 + r * a.cos())
+            flower.push(120.0 + r * a.sin())
+        }
+        area.push(1400.0)
+        area.push(400.0)
+        // Corners and sides that lie on those of the cells.
+        for i in 0..12i64 {
+            for v in [64.0 + 32.0 * (i + 1).to_f32(), 32.0 + 16.0 * i.to_f32(), 64.0 + 32.0 * (i + 1).to_f32(), 48.0 + 16.0 * i.to_f32()] { stairs.push(v) }
+        }
+        stairs.push(64.0)
+        stairs.push(224.0)
+        let star: Vec<f32> = [600.0, 20.0, 660.0, 270.0, 500.0, 100.0, 700.0, 100.0, 540.0, 270.0]
+        let lists: Vec<(str, Vec<DrawCmd>)> = [
+            ("thin", [.Stroke { points: wave.clone(), width: 1.5, closed: false, color: ink }])
+            ("wide", [.Stroke { points: wave.clone(), width: 24.0, closed: true, color: ink }])
+            ("same point", [.Stroke { points: [90.0, 90.0, 90.0, 90.0, 400.0, 200.0, 90.0, 90.0], width: 60.0, closed: true, color: ink }])
+            ("area", [.Poly { points: area, color: ink }])
+            ("flower", [.Poly { points: flower, color: ink }])
+            ("stairs", [.Poly { points: stairs.clone(), color: ink }])
+            ("star", [.Poly { points: star, color: ink }])
+            ("arrow", [.Poly { points: [820.0, 40.0, 860.0, 200.0, 900.0, 40.0, 860.0, 90.0], color: ink }])
+        ]
+        for l in lists {
+            for s in [1.0f32, 0.73] {
+                let apart = drawn_apart(mut g, mut fonts, l.1, s, 1280, 300)
+                assert "${l.0} ${apart.0 <= 2} $apart" == "${l.0} true $apart"
+            }
+        }
     }
 }
 
@@ -404,12 +504,10 @@ test "transitions and shapes match between the GPU and the CPU" {
         let fonts = Fonts.new()
         let cpu = Image.new(1280, 300)
         draw_list(mut cpu, mut fonts, cmds, Pictures.new(), 1.0)
-        let shapes = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300)
+        let list = gpu_shapes(mut fonts, cmds, Pictures.new(), 1.0, 1280, 300)
         assert g.begin()
-        let .Some(list) = shapes else { assert false }
         let drawn = g.rasterize(list, [], 1280, 300)
         assert furthest(read(mut g, drawn), cpu) <= 1
-        assert gpu_shapes(mut fonts, [.Text(TextRun { text: "a", x: 0.0, y: 0.0, size: 20.0, color: red, turn: .None })], Pictures.new(), 1.0, 1280, 300) is .None
     }
 }
 
