@@ -358,3 +358,141 @@ void mf_h264_halve(const uint8_t *at, uint64_t stride, uint8_t *right, uint8_t *
 #undef COLUMN
 #undef NEXT
 }
+
+// Makes `w` pixels, and up to a multiple of 16, of a row half as large: each the rounded mean of four from two rows.
+void mf_h264_shrink(uint8_t *to, const uint8_t *a, uint64_t stride, uint64_t w) {
+    for (uint64_t x = 0; x < w; x += 16, a += 32) {
+        Half r[2];
+        for (int i = 0; i < 2; ++i) {
+            Sums p = (Sums)load16(a + i * 16), q = (Sums)load16(a + i * 16 + stride);
+            r[i] = __builtin_convertvector(((p & 255) + (p >> 8) + (q & 255) + (q >> 8) + 2) >> 2, Half);
+        }
+        save(to + x, r[0], r[1]);
+    }
+}
+
+INLINE Bytes all(int32_t v) { return (Bytes){0} + (uint8_t)v; }
+INLINE Bytes join(Half a, Half b) { return __builtin_shufflevector(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15); }
+INLINE Bytes away(Bytes a, Bytes b) { return __builtin_elementwise_max(a, b) - __builtin_elementwise_min(a, b); }
+INLINE Bytes choose(Bytes mask, Bytes a, Bytes b) { return (a & mask) | (b & ~mask); }
+INLINE Bytes clip(Bytes v, Bytes lo, Bytes hi) { return __builtin_elementwise_min(__builtin_elementwise_max(v, lo), hi); }
+INLINE Bytes more(Bytes a, Bytes b) { return __builtin_elementwise_add_sat(a, b); }
+INLINE Bytes fewer(Bytes a, Bytes b) { return __builtin_elementwise_sub_sat(a, b); }
+
+// Turns rows into columns, separately in both halves of the vectors. Doing it again undoes it.
+INLINE void turn(Bytes r[8]) {
+    Bytes a[8];
+    for (int i = 0; i < 8; i += 2) {
+        a[i] = __builtin_shufflevector(r[i], r[i + 1], 0, 16, 2, 18, 4, 20, 6, 22, 8, 24, 10, 26, 12, 28, 14, 30);
+        a[i + 1] = __builtin_shufflevector(r[i], r[i + 1], 1, 17, 3, 19, 5, 21, 7, 23, 9, 25, 11, 27, 13, 29, 15, 31);
+    }
+    Shorts b[8];
+    for (int i = 0; i < 8; ++i) {
+        if (i & 2) continue;
+        b[i] = even((Shorts)a[i], (Shorts)a[i + 2]);
+        b[i + 2] = odd((Shorts)a[i], (Shorts)a[i + 2]);
+    }
+    for (int i = 0; i < 4; ++i) {
+        r[i] = (Bytes)__builtin_shufflevector((Words)b[i], (Words)b[i + 4], 0, 4, 2, 6);
+        r[i + 4] = (Bytes)__builtin_shufflevector((Words)b[i], (Words)b[i + 4], 1, 5, 3, 7);
+    }
+}
+
+// Where a seam is to be filtered: where the pixels at both sides are near enough to each other.
+INLINE Bytes seam(Bytes p1, Bytes p0, Bytes q0, Bytes q1, Bytes soft, int32_t alpha, int32_t beta) {
+    return (Bytes)(away(p0, q0) < all(alpha)) & (Bytes)(away(p1, p0) < all(beta)) & (Bytes)(away(q1, q0) < all(beta)) & (Bytes)(soft < 128);
+}
+
+INLINE int none(Bytes v) { return __builtin_reduce_or(v) == 0; }
+
+// Moves the pixels at a seam toward each other by `most` at most.
+INLINE void nearer(Bytes p1, Bytes *p0, Bytes *q0, Bytes q1, Bytes most, Bytes on) {
+    Half up[2], down[2];
+    for (int i = 0; i < 2; ++i) {
+#define SIDE(v) wide(i ? high(v) : low(v))
+        Shorts d = ((SIDE(*q0) - SIDE(*p0)) * 4 + (SIDE(p1) - SIDE(q1)) + 4) >> 3, zero = {0};
+        up[i] = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(d, zero), zero + 255), Half);
+        down[i] = __builtin_convertvector(__builtin_elementwise_min(__builtin_elementwise_max(-d, zero), zero + 255), Half);
+    }
+    Bytes u = __builtin_elementwise_min(join(up[0], up[1]), most) & on, d = __builtin_elementwise_min(join(down[0], down[1]), most) & on;
+    *p0 = fewer(more(*p0, u), d);
+    *q0 = more(fewer(*q0, u), d);
+}
+
+// One side of a strong seam, from the pixel at it outward: `a` to `d`, with `e` and `f` on the other side.
+INLINE void flatten(Bytes *a, Bytes *b, Bytes *c, Bytes d, Bytes e, Bytes f, Bytes on, Bytes deep) {
+    Half x[2], y[2], z[2], w[2];
+    for (int i = 0; i < 2; ++i) {
+        Shorts a_ = SIDE(*a), b_ = SIDE(*b), c_ = SIDE(*c), d_ = SIDE(d), e_ = SIDE(e), f_ = SIDE(f), s = a_ + b_ + e_;
+        x[i] = __builtin_convertvector((c_ + 2 * s + f_ + 4) >> 3, Half);
+        y[i] = __builtin_convertvector((c_ + s + 2) >> 2, Half);
+        z[i] = __builtin_convertvector((2 * d_ + 3 * c_ + s + 4) >> 3, Half);
+        w[i] = __builtin_convertvector((2 * b_ + a_ + f_ + 2) >> 2, Half);
+#undef SIDE
+    }
+    deep &= on;
+    *a = choose(deep, join(x[0], x[1]), choose(on, join(w[0], w[1]), *a));
+    *b = choose(deep, join(y[0], y[1]), *b);
+    *c = choose(deep, join(z[0], z[1]), *c);
+}
+
+// Filters 16 places along a seam of luma: with `down` left of the column at `at`, else above the row there. `soft` has
+// a limit for each quarter in one byte, 255 where nothing is to be done.
+void mf_h264_smooth_luma(uint8_t *at, uint64_t stride, uint64_t down, int32_t alpha, int32_t beta, uint32_t soft, uint64_t strong) {
+    Bytes r[8];
+    const int64_t s = (int64_t)stride;
+    if (down) {
+        for (int i = 0; i < 8; ++i) r[i] = join(load8(at + s * i - 4), load8(at + s * (i + 8) - 4));
+        turn(r);
+    } else {
+        for (int i = 0; i < 8; ++i) r[i] = load16(at + s * (i - 4));
+    }
+    Bytes four = (Bytes)(Words){(int32_t)soft}, t = __builtin_shufflevector(four, four, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    Bytes p2 = r[1], p1 = r[2], p0 = r[3], q0 = r[4], q1 = r[5], q2 = r[6], on = seam(p1, p0, q0, q1, t, alpha, beta);
+    if (none(on)) return;
+    Bytes ap = (Bytes)(away(p2, p0) < all(beta)), aq = (Bytes)(away(q2, q0) < all(beta));
+    if (strong) {
+        Bytes near = (Bytes)(away(p0, q0) < all((alpha >> 2) + 2));
+        flatten(&r[3], &r[2], &r[1], r[0], q0, q1, on, near & ap);
+        flatten(&r[4], &r[5], &r[6], r[7], p0, p1, on, near & aq);
+    } else {
+        Bytes half = mean16(p0, q0);
+#define BESIDE(p1, p2) clip((p2 & half) + ((p2 ^ half) >> 1), fewer(p1, t), more(p1, t))
+        r[2] = choose(on & ap, BESIDE(p1, p2), p1);
+        r[5] = choose(on & aq, BESIDE(q1, q2), q1);
+#undef BESIDE
+        nearer(p1, &r[3], &r[4], q1, t - ap - aq, on);
+    }
+    if (down) {
+        turn(r);
+        for (int i = 0; i < 8; ++i) save8(at + s * i - 4, low(r[i])), save8(at + s * (i + 8) - 4, high(r[i]));
+    } else {
+        for (int i = strong ? 1 : 2; i < (strong ? 7 : 6); ++i) memcpy(at + s * (i - 4), &r[i], 16);
+    }
+}
+
+// The same for 8 places of both planes of chroma.
+void mf_h264_smooth_color(uint8_t *u, uint8_t *v, uint64_t stride, uint64_t down, int32_t alpha, int32_t beta, uint32_t soft, uint64_t strong) {
+    Bytes r[8];
+    const int64_t s = (int64_t)stride;
+    if (down) {
+        for (int i = 0; i < 8; ++i) r[i] = join(load8(u + s * i - 4), load8(v + s * i - 4));
+        turn(r);
+    } else {
+        for (int i = 2; i < 6; ++i) r[i] = join(load8(u + s * (i - 4)), load8(v + s * (i - 4)));
+    }
+    Bytes four = (Bytes)(Words){(int32_t)soft}, t = __builtin_shufflevector(four, four, 0, 0, 1, 1, 2, 2, 3, 3, 0, 0, 1, 1, 2, 2, 3, 3);
+    Bytes p1 = r[2], p0 = r[3], q0 = r[4], q1 = r[5], on = seam(p1, p0, q0, q1, t, alpha, beta);
+    if (none(on)) return;
+    if (strong) {
+        Bytes none_ = {0};
+        flatten(&r[3], &p1, &p1, p1, q0, q1, on, none_);
+        flatten(&r[4], &q1, &q1, q1, p0, p1, on, none_);
+    } else nearer(p1, &r[3], &r[4], q1, t + 1, on);
+    if (down) {
+        turn(r);
+        for (int i = 0; i < 8; ++i) save8(u + s * i - 4, low(r[i])), save8(v + s * i - 4, high(r[i]));
+    } else {
+        for (int i = 3; i < 5; ++i) save8(u + s * (i - 4), low(r[i])), save8(v + s * (i - 4), high(r[i]));
+    }
+}
