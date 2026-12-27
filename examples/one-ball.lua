@@ -145,11 +145,11 @@ mf.scene({name = 'shape', bars = 2, color = WHITE, transition = {'push', dir = '
 end)
 
 -- 8. Glass, with light that is traced.
-mf.scene({name = 'bend', bars = 2, color = WHITE, transition = {'glass', pattern = 'ribs'}, camera = false}, function(s)
+mf.scene({name = 'bend', bars = 2, color = '#a9c1f5', transition = {'glass', pattern = 'ribs'}, camera = false}, function(s)
   s:space({traced = {samples = 40, bounces = 5}, camera = {distance = 8, orbit = {function(u) return lerp(8, -8, u / 4) end, 4}, target = {0, 0, 0}, fov = 30}, light = 'studio', lights = SUN, floor = {y = -1.5, shadow = 0.4, color = INK}}, function(v)
-    for i = -5, 5 do v:box{w = 0.8, h = 5, d = 0.12, at = {i * 1.6, 0, -4}, color = i % 2 == 0 and 'accent' or 'accent2'} end
+    for i = -4, 4 do v:box{w = 1.1, h = 5, d = 0.12, at = {i * 2.2, 0, -4}, color = i % 2 == 0 and 'accent' or 'accent2'} end
     v:text('BEND', {font = FONT, size = 1.7, depth = 0.3, at = {0, 0, -2.4}, color = 'ink'})
-    v:sphere{r = 0.95, material = 'crystal', dispersion = 0.5, at = {function(u) return mf.tween(u, {{0, -3.2}, {1, -0.95, 'ease-out-cubic'}, {3, 0.95}, {4, 2.5, 'ease-in'}}) end, 0, 1.3}}
+    v:sphere{r = 0.95, material = 'crystal', dispersion = 0.5, at = {function(u) return mf.tween(u, {{0, -2.9}, {1.2, -0.8, 'ease-out-cubic'}, {3, 0.8}, {4, 1.7, 'ease-in'}}) end, 0, 1.3}}
   end)
   line(s, "v:sphere{material = 'crystal', dispersion = 0.5}")
 end)
