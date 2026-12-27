@@ -7,7 +7,13 @@
 #include <string.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_host.h>
+#include <mach/processor_info.h>
 #include <pthread/qos.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #endif
 // Not as assembly, since Blood remembers no test results of a package that has some.
 #ifdef __aarch64__
@@ -214,3 +220,65 @@ void mf_cores_park(uint64_t at, int64_t need) {
 void mf_cores_copy_in(uint64_t to, const uint8_t *from, uint64_t n) { memcpy((void *)(uintptr_t)to, from, n); }
 
 void mf_cores_copy_out(uint8_t *to, uint64_t from, uint64_t n) { memcpy(to, (const void *)(uintptr_t)from, n); }
+
+#ifdef __APPLE__
+// Seconds that all cores together were busy so far, without those of this program.
+static double others_busy(void) {
+    // The sum that host_statistics gives is often some 100 ms old.
+    natural_t cores;
+    processor_info_array_t info;
+    mach_msg_type_number_t count;
+    mach_port_t host = mach_host_self();
+    kern_return_t rc = host_processor_info(host, PROCESSOR_CPU_LOAD_INFO, &cores, &info, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (rc != KERN_SUCCESS) return 0;
+    double ticks = 0;
+    const processor_cpu_load_info_t load = (processor_cpu_load_info_t)info;
+    for (natural_t i = 0; i < cores; ++i) ticks += (double)load[i].cpu_ticks[CPU_STATE_USER] + load[i].cpu_ticks[CPU_STATE_SYSTEM] + load[i].cpu_ticks[CPU_STATE_NICE];
+    vm_deallocate(mach_task_self(), (vm_address_t)info, count * sizeof *info);
+    struct rusage own;
+    getrusage(RUSAGE_SELF, &own);
+    return ticks / sysconf(_SC_CLK_TCK) - (double)(own.ru_utime.tv_sec + own.ru_stime.tv_sec) - (own.ru_utime.tv_usec + own.ru_stime.tv_usec) / 1e6;
+}
+
+static int cores_of(const char *name) {
+    int n = 0;
+    size_t size = sizeof n;
+    return sysctlbyname(name, &n, &size, NULL, 0) ? 0 : n;
+}
+
+static double now(void) {
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    return (double)t.tv_sec + t.tv_usec / 1e6;
+}
+
+// When and what was last looked at. The first look is when the program starts.
+static double looked, seen_busy;
+
+__attribute__((constructor)) static void look(void) {
+    looked = now();
+    seen_busy = others_busy();
+}
+#endif
+
+// How many cores other programs leave free, in tenths of a fast one. A slow core does about 0.4 of the work
+// of a fast one. Takes 20 ms when the last look was long ago. Not for more than one thread at a time.
+int64_t mf_cores_free(void) {
+#ifdef __APPLE__
+    int fast = cores_of("hw.perflevel0.logicalcpu"), slow = cores_of("hw.perflevel1.logicalcpu");
+    if (!fast) fast = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    double past = now() - looked;
+    if (past < 0.015 || past > 1) {
+        look();
+        usleep(20000);
+    }
+    double from = looked, before = seen_busy;
+    look();
+    double busy = (seen_busy - before) / (looked - from);
+    double left = fast + 0.4 * slow - (busy > 0 ? busy : 0);
+    return left > 0 ? (int64_t)(left * 10) : 0;
+#else
+    return sysconf(_SC_NPROCESSORS_ONLN) * 10;
+#endif
+}

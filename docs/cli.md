@@ -87,7 +87,7 @@ The end of the path chooses what `export` writes:
 
 ```sh
 meshframe-cli export out.mp4 wait=true                       # H.264; codec=hevc for HEVC
-meshframe-cli export out.mp4 encoder=software wait=true      # not the hardware, which is the default when quicker
+meshframe-cli export out.mp4 encoder=software wait=true      # the same file every time; by default the quicker of hardware and software
 meshframe-cli export out.mov wait=true                       # ProRes 422 HQ
 meshframe-cli export out.gif width=480 fps=12 wait=true      # loops, for chats and issues
 meshframe-cli export lower.mov alpha=true wait=true          # ProRes 4444, clear where nothing is

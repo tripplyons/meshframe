@@ -526,10 +526,10 @@ meshframe-cli --project lower.mfproj export lower.gif width=480 fps=12 wait=true
   expect. HEVC holds premultiplied alpha and says so: Apple's programs read it right. In
   FFmpeg put `format=rgba,unpremultiply=inplace=1` before `overlay`.
 - FFmpeg shows the alpha of a `.webm` only with `-c:v libvpx-vp9` before `-i`.
-- H.264 comes from the computer's media engine or from meshframe's own encoder, whichever is done first at
-  the size: `encoder=fastest`, the default. That is the media engine from about 640x360 up, and it leaves the cores
-  to the drawing. `encoder=hardware` and `encoder=software` choose one. The same `crf` gives about the same quality and size with both.
-  `encoder` in the reply says which it was. Hardware may write slightly different files on another computer; software always writes the same.
+- H.264 comes from the computer's media engine or from meshframe's own encoder, whichever is done first:
+  `encoder=fastest`, the default. It looks at the size and at how many cores other programs leave free. With idle cores a large
+  Mac is quicker with its own encoder; a busy or a small one with the media engine, which takes hardly any CPU time. `encoder=hardware` and `encoder=software` choose one. The same `crf` gives about the same quality and size with both.
+  `encoder` in the reply says which it was. Hardware may write slightly different files on another computer; software always writes the same, so choose it when files must not change from run to run.
 - ProRes has one quality, so it takes no `crf`, and its files are large: about 10 MB a second at 720p.
   For HEVC with `codec=hevc`, players from Apple and most new ones work.
 - A GIF is at most 640 pixels on its longer side and 15 frames a second unless `width=`, `height=` or `fps=`

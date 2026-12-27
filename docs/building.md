@@ -55,7 +55,7 @@ FFmpeg has only these parts, which the lists in the script name one by one:
 
 It writes H.264, HEVC and HEVC with alpha (VideoToolbox), ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with
 and without alpha (libvpx), AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. PNG and GIF are
-written by meshframe itself, and so is H.264 for small videos, with `encoder=software`, and where the hardware will not start.
+written by meshframe itself, and so is H.264 when enough cores are free, with `encoder=software`, and where the hardware will not start.
 
 Files of other kinds, mostly from old games and devices, need the ordinary
 program. So do AVS, VVC, and RealVideo.

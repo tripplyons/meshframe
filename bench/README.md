@@ -27,9 +27,9 @@ bench/run.sh bin/standalone/meshframe-cli ../other/bin/standalone/meshframe-cli
 `run.sh` waits until no other command under `scripts/heavy.py` runs, and holds
 the rest back until it is done.
 
-Exports take the hardware encoder for H.264 from about 640x360 up, where it is done first. In exports of 2 to 4
-seconds on an M3 Max it cut the time by 1.2 to 2 times and the CPU time by 2 to 13 times, against
-`encoder=software`.
+Exports take the hardware or the software encoder for H.264, whichever is done first. On an M3 Max with idle cores that
+is software, by 1.2 to 1.6 times at 1080p; when other programs keep more than about 6 of the 16 cores busy it is
+hardware, by up to 2 times. Name one with `encoder=` to compare programs.
 
 The software encoder runs on all cores of the CPU. On an M3 Max it handles about 320 to
 400 1080p frames per second, and about 70 in 4K, where an export mostly waits for the GPU
