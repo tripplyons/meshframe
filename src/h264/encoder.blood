@@ -82,9 +82,12 @@ pub const LONGEST: i64 = 16384
 
 /// The most frames between two others in a row.
 priv const MOST_BETWEEN: i64 = 3
-/// How many frames can be on the way: those that others are predicted from, and the rest.
-priv const ANCHORS: u64 = 6
-priv const REST: u64 = 10
+/// How many frames there is room for: those that others are predicted from, and the rest. The third number is how many
+/// more pictures are kept than it takes to look ahead, while frames of them are on the way.
+priv struct Places { anchors: u64, rest: u64, pictures: u64 }
+
+/// A few frames of large pictures have enough rows for all cores. With still fewer, the threads wait for each other.
+priv fn places_for(count: u64) -> Places { if count > 6000 { Places { anchors: 4, rest: 5, pictures: 7 } } else { Places { anchors: 6, rest: 10, pictures: 12 } } }
 /// How many trials are made at once.
 priv const TRIALS: u64 = 9
 
@@ -122,6 +125,8 @@ pub struct Encoder {
     anchor: u64
     anchor_before: u64
     rest: u64
+    /// Those that others are predicted from come first.
+    places: Places
     /// The picture of that last frame.
     last: i64
     /// Frames since the last that stands alone which others are predicted from, and all such ones so far.
@@ -264,7 +269,8 @@ pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder
     let lag = most(least(down.to_i32() * 4, reach), 64)
     // Fewer for large pictures, whose memory would be too much.
     let ahead = std.num.clamp((160000 / count).to_i64(), 4, 16)
-    let pictures = (ahead + MOST_BETWEEN + 1).to_u64() + 12
+    let places = places_for(count)
+    let pictures = (ahead + MOST_BETWEEN + 1).to_u64() + places.pictures
     let edge = EDGE.to_u64()
     let stride = (across.to_u64() * 16 + edge * 2 + 63) / 64 * 64
     let high = rows * 16 + edge * 2
@@ -275,7 +281,6 @@ pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder
     let rim = RIM.to_u64()
     let narrow = across.to_u64() * 8 + rim * 2
     let little = narrow * (rows * 8 + rim * 2)
-    let places = ANCHORS + REST
 
     // All memory, piece by piece from its start, which is where it is counted from first.
     let at = Room { next: 0 }
@@ -285,8 +290,8 @@ pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder
     let other = at.take(count * 4)
     let kept = at.take(pictures * (align(plane + 64) + align(half * 2 + 64) + align(little + 64) + align(count * 10) + align(rows * 8) + 512))
     let own = align(count * RECORD) + align(count * LEVELS * 2) + align(count) + align(rows * SCRATCH) + align(rows * 128) + 1024 + align(count * 1536 + 8192) + align(half * 2 + 64)
-    let anchors = at.take(ANCHORS * (own + align(plane * 4 + 64)))
-    let rest = at.take(REST * (own + align(plane + 64)))
+    let anchors = at.take(places.anchors * (own + align(plane * 4 + 64)))
+    let rest = at.take(places.rest * (own + align(plane + 64)))
     let memory = Cores.calloc(1, at.next + 256)
     if memory == 0 { return .None }
     let cores = Cores.open()
@@ -311,9 +316,9 @@ pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder
             alone: costs, from: costs + count * 2, moves: costs + count * 4, detail: costs + count * 8, sums
         })
     }
-    let frames = Vec.with_capacity<Frame>(places)
-    for i in 0..places {
-        let p = Room { next: if i < ANCHORS { base + anchors + i * (own + align(plane * 4 + 64)) } else { base + rest + (i - ANCHORS) * (own + align(plane + 64)) } }
+    let frames = Vec.with_capacity<Frame>(places.anchors + places.rest)
+    for i in 0..places.anchors + places.rest {
+        let p = Room { next: if i < places.anchors { base + anchors + i * (own + align(plane * 4 + 64)) } else { base + rest + (i - places.anchors) * (own + align(plane + 64)) } }
         let records = p.take(count * RECORD)
         let levels = p.take(count * LEVELS * 2)
         let wanted = p.take(count)
@@ -345,7 +350,7 @@ pub fn Encoder.new(w: i64, h: i64, rate: (u32, u32), crf: i64) -> Option<Encoder
     .Some(Encoder {
         w, h, crf: crf.to_i32(), base: 4.4 + 2.4 * std.f64.log2(fps * 0.04), every: std.num.max(1, (fps * 2.0).to_i64()), memory, cores
         frames, seen, looks: Vec.filled(pictures, 0u64), trials: base + trials, later: base + later, other: base + other, ahead
-        came: 0, coded: 0, key: 0, flights: [], anchor: 0, anchor_before: 0, rest: 0, last: 0, number: 0, keys: 0, head, check: false
+        came: 0, coded: 0, key: 0, flights: [], anchor: 0, anchor_before: 0, rest: 0, places, last: 0, number: 0, keys: 0, head, check: false
     })
 }
 
@@ -509,7 +514,7 @@ priv fn Encoder.attempted(e: Encoder, i: u64) -> u64 needs { Cores } {
 /// Hands the frame of picture `t` to the threads. `past` is the picture that it is predicted from.
 @overflow(wrap)
 priv fn Encoder.send(mut e: Encoder, t: i64, kind: u8, past: i64, mut out: Vec<Packet>) needs { Cores } {
-    let place = if kind == BETWEEN { ANCHORS + (e.rest + 1) % REST } else { (e.anchor + 1) % ANCHORS }
+    let place = if kind == BETWEEN { e.places.anchors + (e.rest + 1) % e.places.rest } else { (e.anchor + 1) % e.places.anchors }
     while std.Vec.any(e.flights, { f => f.place == place || f.past == place || f.next == place }) { e.land(mut out) }
     let s = e.see(t)
     let f = e.frames[place]
@@ -536,7 +541,7 @@ priv fn Encoder.send(mut e: Encoder, t: i64, kind: u8, past: i64, mut out: Vec<P
     Cores.plan_code(job, f)
     e.frames[place] = f
     e.flights.push(Flight { show: t, place, past: before, next, job: Cores.queue(e.cores, job, f.down.to_u64() + 1, 0), kind, qp: f.qp, number: e.number, order: ((t - e.key) * 2).to_u32() & 0xffff, keys: e.keys })
-    if kind == BETWEEN { e.rest = place - ANCHORS } else {
+    if kind == BETWEEN { e.rest = place - e.places.anchors } else {
         e.anchor_before = e.anchor
         e.anchor = place
         e.last = t
