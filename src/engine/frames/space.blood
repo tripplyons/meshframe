@@ -166,9 +166,12 @@ fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>)
     // A trail shows other times.
     if e.moments[e.moment] != now { return cmds }
     let key = (clip, e.moments[0], e.moments[n - 1])
+    // The frame in the upper half, and the space in the lower one.
+    let time = std.f64.to_bits(e.moments[0])
+    let run = ((time ^ time >> 32) & 0x7fffffff | 1) << 32 | (clip & 0xffffff) << 8
     let known: Option<bool> = .None
     for m in e.moving { if m.0 == key { known = .Some(m.1) } }
-    if known is .Some(moves) { return if moves { split_samples(cmds, n.to_u32(), e.moment.to_u32()) } else { cmds } }
+    if known is .Some(moves) { return if moves { split_samples(cmds, n.to_u32(), e.moment.to_u32(), mut run) } else { cmds } }
     let moves = false
     for t in [e.moments[0], e.moments[n - 1]] {
         if t == now || moves { continue }
@@ -181,17 +184,17 @@ fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>)
     e.moving.push((key, moves))
     // Drawing a list leaves notes that belong to it.
     let again = (try e.draw_generator(clip)).ok() ?? cmds
-    if moves { split_samples(again, n.to_u32(), e.moment.to_u32()) } else { again }
+    if moves { split_samples(again, n.to_u32(), e.moment.to_u32(), mut run) } else { again }
 }
 
-priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32) -> Vec<mf.render.DrawCmd> {
+priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32, mut run: u64) -> Vec<mf.render.DrawCmd> {
     let out: Vec<mf.render.DrawCmd> = []
     for cmd in move cmds {
         match move cmd {
-            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, n, part), opacity, clip })
+            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, n, part, mut run), opacity, clip })
             .Treated(t) => {
                 let inner = std.mem.replace(mut t.cmds, [])
-                t.cmds = split_samples(inner, n, part)
+                t.cmds = split_samples(inner, n, part, mut run)
                 out.push(.Treated(t))
             }
             .Space(v) => {
@@ -204,6 +207,8 @@ priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32) -> V
                 }
                 v.part = part
                 v.parts = n
+                v.run = run
+                run += 1
                 out.push(.Space(v))
             }
             other => out.push(other)
