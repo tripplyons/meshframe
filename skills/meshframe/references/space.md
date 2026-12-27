@@ -308,6 +308,7 @@ It stands upright at `at` with its front to the camera, and `turn = {-90, 0, 0}`
 | `release` | When the pins let go, in seconds |
 | `gather` | By how much the sheet is pushed together into folds, like a curtain (0 to 0.7) |
 | `stiffness`, `weight` | 0 for silk to 1 for canvas (0.3), and how little the air moves it (1) |
+| `name` | For a [liquid](#liquid) that falls into it |
 
 With functions in `at` or `turn`, the pins move and take the cloth along: `at = {function(u) return -3 + u end, 2, 0}`.
 
@@ -353,20 +354,31 @@ w:liquid{pour = 3, r = 0.13, at = {0, 2.8, 0}, viscosity = 0.8, color = '#d98a1e
 | --- | --- |
 | `w`, `h`, `d`, `at` | The block (1, 1, 1) and its middle |
 | `pour`, `r` | For how many seconds it pours, out of a round mouth at `at` (0.12) along `velocity` (`{0, -2, 0}`) |
+| `shape` | `'box'`, or `'ball'` for one as round as fits into its size |
+| `cloth` | The `name` of a cloth made before it, which holds it |
 | `detail` | How many drops lie across the longest side (20) or the mouth (6). Twice as many are eight times the work |
 | `tank` | Walls and a bottom that nobody sees: `{w = 3, d = 1, at = {0, 0, 0}}`, with the middle of the bottom. Draw a `v:box` around it for the glass |
 | `viscosity` | 0 for water to 1 for honey |
 | `velocity`, `start` | How it moves at first, and when it is there |
 
-It is drawn as one surface with a plain [material](#materials). A color like `'#1f7fd1'` with `'gloss'` looks more like
-water than a clear one does, as nothing in it is bent.
+It is drawn as one surface. A color like `'#1f7fd1'` with `'gloss'` looks like water that is painted. For water as in a photograph, make it clear,
+give it many drops, and [trace](#traced-light) the space with something bright beside it, or it has nothing to reflect.
+
+With `cloth`, the two feel each other: the sheet sags, throws the liquid back, and gets darker where it is wet.
+
+```lua
+w:cloth{name = 'silk', w = 3.4, h = 3.4, detail = 100, at = {0, 1.9, 0}, turn = {-90, 0, 0}, pins = 'all', stiffness = 0.1}
+w:liquid{shape = 'ball', w = 1.15, h = 1.15, d = 1.15, at = {0, 3.3, 0}, detail = 42, viscosity = 0.15, cloth = 'silk', material = 'crystal', ior = 1.33}
+```
+
+A cloth can hold one liquid. A `time` function of `v:physics` that runs slower shows it in slow motion. See the scene `silk` in `examples/one-ball.lua`.
 
 ### Limits
 
 Cloth, particles, and liquid feel the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel them,
-and they do not feel each other. A world can have 20 of them; a sheet 100 squares a side, an emitter 20,000 particles at a time and
-200,000 in all, and a liquid 12,000 drops. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, 0.3 for cloth
-(2 with `detail = 100`), and 1 for 4,000 drops (1.5 for 10,000), once for each change of the world. Cloth, particles, and liquid
+and they do not feel each other, but for a liquid and the `cloth` that holds it. A world can have 20 of them; a sheet 100 squares a side, an emitter 20,000 particles at a time and
+200,000 in all, and a liquid 60,000 drops. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, 0.3 for cloth
+(2 with `detail = 100`), and 1 for 4,000 drops (1.5 for 10,000, and 9 for 40,000 that fall into a cloth), once for each change of the world. Cloth, particles, and liquid
 are only simulated when a frame shows them, cloth and liquid only up to that frame. What was simulated is kept on disk, so the next export
 or `frame` need not do it again.
 

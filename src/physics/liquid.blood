@@ -1,5 +1,5 @@
 /// Liquid as particles that keep their density (after "Position Based Fluids", Macklin and Müller, 2013). It feels the
-/// floor, the bodies and a tank, and bodies do not feel it.
+/// floor, the bodies and a tank, and bodies do not feel it. For cloth that holds it, see `soak.blood`.
 namespace mf.physics
 
 /// Parts of a step, and how often each evens out the density.
@@ -14,7 +14,7 @@ priv const TOUCHED: u64 = 4
 priv const LINE: u64 = NEIGHBORS + 5
 /// How many drops one task looks after.
 priv const SHARE: u64 = 256
-pub const MAX_DROPS: u64 = 12000
+pub const MAX_DROPS: u64 = 60000
 
 pub struct LiquidSpec {
     /// How far drops are apart.
@@ -29,6 +29,8 @@ pub struct LiquidSpec {
     pub thick: f64
     /// A box without a lid that keeps it in: the middle of its bottom, and its size.
     pub tank: Option<(P3, P3)>
+    /// Whether a block is as round as fits into its size.
+    pub round: bool = false
 }
 
 pub struct LiquidMotion {
@@ -79,6 +81,10 @@ priv fn LiquidSpec.block(s: LiquidSpec) -> Vec<P3> {
         for k in 0..n[2] {
             for i in 0..n[0] {
                 let p = p3(middle_of(i, n[0]), middle_of(j, n[1]), middle_of(k, n[2])).mul(s.step)
+                if s.round {
+                    let q = p3(p.x / s.size.x, p.y / s.size.y, p.z / s.size.z)
+                    if q.dot(q) > 0.25 { continue }
+                }
                 // Not quite in rows, or it would stand like bricks.
                 out.push(s.at.add(p).plus(dice.in_ball(), s.step * 0.05))
             }
@@ -91,6 +97,7 @@ priv fn middle_of(i: i64, n: i64) -> f64 { i.to_f64() - (n - 1).to_f64() / 2.0 }
 
 /// How many drops it has in the end.
 pub fn LiquidSpec.count(s: LiquidSpec, seconds: f64) -> u64 {
+    if s.round && s.pour <= 0.0 { return s.block().len() }
     if s.pour <= 0.0 { return (std.f64.max(1.0, (s.size.x / s.step).round()) * std.f64.max(1.0, (s.size.y / s.step).round()) * std.f64.max(1.0, (s.size.z / s.step).round())).to_u64() }
     let long = std.f64.max(0.0, std.f64.min(s.pour, seconds - s.start))
     s.layer().len() * ((long * s.velocity.length() / s.step).ceil().to_u64() + 1)
@@ -109,9 +116,9 @@ priv struct Drops {
     free: Vec<(u64, f64, P3)>
 }
 
-/// The surfaces that a drop touches.
+/// The surfaces that a drop touches, of which the first `cloth` are a sheet.
 @derive(Copy)
-priv struct Walls { count: u64, all: [Surface; 4] }
+priv struct Walls { count: u64, all: [Surface; 4], cloth: u64 }
 
 /// A liquid on its way: how it is after `step` steps, and where it was until then.
 pub struct LiquidRun {
@@ -154,41 +161,53 @@ fn LiquidRun.new(world: WorldSpec, motion: Motion, s: LiquidSpec) -> LiquidRun n
 
 /// Goes on until so many steps are done.
 fn LiquidRun.go_on(mut r: LiquidRun, world: WorldSpec, motion: Motion, s: LiquidSpec, until: u64) needs { std.tasks.Tasks } {
-    if r.step >= until { return }
     let steps = steps_of(world.seconds)
-    let layer = s.layer()
+    let none = Sheet.none()
+    let gained: Vec<P3> = []
+    for k in r.step..until {
+        r.step_with(world, motion, s, k, mut none, 1.0, [], mut gained)
+        r.finish(k, steps)
+    }
+}
+
+/// Keeps where the drops are after step `k`.
+fn LiquidRun.finish(mut r: LiquidRun, k: u64, steps: u64) {
+    if (k + 1) % KEEP_DROPS == 0 || k + 1 == steps { r.d.keep(mut r.motion) }
+    r.step = k + 1
+}
+
+/// Does step `k`, with a sheet of cloth in the way that weighs `heavy` at each point. What that is pushed is added to `gained`.
+fn LiquidRun.step_with(mut r: LiquidRun, world: WorldSpec, motion: Motion, s: LiquidSpec, k: u64, mut sheet: Sheet, heavy: f64, free: Vec<bool>, mut gained: Vec<P3>) needs { std.tasks.Tasks } {
     let every = s.step / std.f64.max(s.velocity.length(), 1e-6)
     let h = 1.0 / RATE / FLOWS.to_f64()
     let d = std.mem.replace(mut r.d, Drops { x: [], v: [], was: [], near: [], walls: [], free: [] })
-    for k in r.step..until {
-        for part in 0..FLOWS {
-            let now = k.to_f64() / RATE + part.to_f64() * h
-            if !r.blocked && now + 1e-9 >= s.start {
-                r.blocked = true
-                d.fill(world, motion, k, s, h)
-            }
-            while s.pour > 0.0 && r.poured.to_f64() * every <= std.f64.min(now - s.start, s.pour) + 1e-9 {
-                // A layer that should have left a little earlier is already on its way.
-                for (off, later) in layer {
-                    let left = s.start + (r.poured.to_f64() + later) * every
-                    d.free.push((d.x.len(), left, off))
-                    d.drop(s.poured(world.gravity, off, now - left), s.velocity)
-                }
-                r.poured += 1
-            }
-            let free = std.mem.replace(mut d.free, [])
-            for (i, left, off) in free {
-                let at = wide(d.x[i])
-                if at.sub(s.poured(world.gravity, off, now - left)).length() > s.step * 0.5 { continue }
-                d.v[i] = f4(s.poured(world.gravity, off, now + h - left).sub(at).mul(1.0 / h).plus(world.gravity, -h))
-                d.free.push((i, left, off))
-            }
-            if !d.x.is_empty() { d.move_on(world, motion, k, s, h, world.gravity) }
+    let layer = if s.pour > 0.0 { s.layer() } else { [] }
+    for part in 0..FLOWS {
+        let now = k.to_f64() / RATE + part.to_f64() * h
+        if !r.blocked && now + 1e-9 >= s.start {
+            r.blocked = true
+            d.fill(world, motion, k, s, h)
         }
-        if (k + 1) % KEEP_DROPS == 0 || k + 1 == steps { d.keep(mut r.motion) }
+        while s.pour > 0.0 && r.poured.to_f64() * every <= std.f64.min(now - s.start, s.pour) + 1e-9 {
+            // A layer that should have left a little earlier is already on its way.
+            for (off, later) in layer {
+                let left = s.start + (r.poured.to_f64() + later) * every
+                d.free.push((d.x.len(), left, off))
+                d.drop(s.poured(world.gravity, off, now - left), s.velocity)
+            }
+            r.poured += 1
+        }
+        let falls = std.mem.replace(mut d.free, [])
+        for (i, left, off) in falls {
+            let at = wide(d.x[i])
+            if at.sub(s.poured(world.gravity, off, now - left)).length() > s.step * 0.5 { continue }
+            d.v[i] = f4(s.poured(world.gravity, off, now + h - left).sub(at).mul(1.0 / h).plus(world.gravity, -h))
+            d.free.push((i, left, off))
+        }
+        if !d.x.is_empty() { d.move_on(world, motion, k, s, h, world.gravity, mut sheet) }
+        sheet.answer(d.x, s.step, heavy, h, free, mut gained)
     }
     r.d = d
-    r.step = until
 }
 
 priv fn Drops.drop(mut d: Drops, at: P3, v: P3) {
@@ -201,8 +220,9 @@ priv fn Drops.drop(mut d: Drops, at: P3, v: P3) {
 /// throw them apart.
 priv fn Drops.fill(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64) needs { std.tasks.Tasks } {
     for p in s.block() { d.drop(p, ZERO) }
+    let none = Sheet.none()
     for _ in 0..SETTLES {
-        d.move_on(world, motion, k, s, h, ZERO)
+        d.move_on(world, motion, k, s, h, ZERO, mut none)
         for i in 0..d.v.len() { d.v[i] = f4(ZERO) }
     }
     for i in 0..d.v.len() { d.v[i] = f4(s.velocity) }
@@ -240,7 +260,7 @@ priv fn missing(q: f64) -> (f64, f64) {
 @inline
 priv fn Surface.after(t: Surface, was: P3, at: P3) -> f64 { t.gap + at.sub(was).dot(t.n) }
 
-priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64, pull: P3) needs { std.tasks.Tasks } {
+priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64, pull: P3, mut sheet: Sheet) needs { std.tasks.Tasks } {
     let n = d.x.len()
     let reach = s.step * 1.9
     let most = (s.step / h * 0.7).to_f32()
@@ -256,7 +276,8 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
         lo = std.simd.f32x4.min(lo, d.x[i])
         hi = std.simd.f32x4.max(hi, d.x[i])
     }
-    d.find(world, motion, k, s, reach, wide(lo), wide(hi))
+    sheet.feel(d.was, reach)
+    d.find(world, motion, k, s, reach, wide(lo), wide(hi), sheet)
     let whole = full(s.step, reach)
     let per = (1.0 / (reach * reach)).to_f32()
     let steep = (-6.0 / (reach * reach) / whole).to_f32()
@@ -316,19 +337,32 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
                 if near_it.count > 0 {
                     let start = wide(was[i])
                     let at = wide(to)
+                    let pushed: f64 = 0.0
                     for m in 0..near_it.count {
+                        let before = at
                         let t = near_it.all[m]
                         let gone = missing(t.after(start, wide(own)) / reach)
                         at = at.plus(t.n, -gone.1 / reach * press.to_f64())
                         // Half a drop stays between its middle and the wall.
                         let gap = t.after(start, at) - t.v.dot(t.n) * h
                         if gap < s.step * 0.5 { at = at.plus(t.n, std.f64.min(s.step * 0.5 - gap, s.step)) }
+                        if m < near_it.cloth { pushed += at.sub(before).dot(t.n) }
                     }
-                    to = f4(at)
+                    to = f4(at) + times(std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0]), pushed.to_f32())
                 }
                 out[j] = to
             }
         })
+        if !sheet.x.is_empty() {
+            // How far the sheet pushed each drop came along as its fourth number.
+            for i in 0..n {
+                let push = std.simd.f32x4.lane(shift[i], 3)
+                if push != 0.0 {
+                    sheet.pushed[i] += push
+                    shift[i] = shift[i] * place
+                }
+            }
+        }
         d.x = shift
     }
     // Neighbors take on each other's speed.
@@ -363,7 +397,7 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
 }
 
 /// Finds the neighbors of all drops, and the walls close to them.
-priv fn Drops.find(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, reach: f64, lo: P3, hi: P3) needs { std.tasks.Tasks } {
+priv fn Drops.find(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, reach: f64, lo: P3, hi: P3, sheet: Sheet) needs { std.tasks.Tasks } {
     let n = d.x.len()
     let grid = Cells.new(d.x, (reach * 1.05).to_f32())
     let x: view Vec<simd<f32, 4>> = d.x
@@ -377,7 +411,7 @@ priv fn Drops.find(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: Li
     })
     let around_it = around(world, motion, k, lo, hi, reach)
     let blank = Surface { n: ZERO, gap: 0.0, v: ZERO, friction: 0.0 }
-    if d.walls.len() != n { d.walls = Vec.filled(n, Walls { count: 0, all: [blank; 4] }) }
+    if d.walls.len() != n { d.walls = Vec.filled(n, Walls { count: 0, all: [blank; 4], cloth: 0 }) }
     std.tasks.par_for_chunks_mut(mut d.walls, SHARE, { ci, mut out =>
         let found: Vec<Surface> = []
         for j in 0..out.len() {
@@ -394,8 +428,17 @@ priv fn Drops.find(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: Li
             }
             // The closest are what counts.
             if found.len() > TOUCHED { found.sort_by { a, b => order_of(a.gap, b.gap) } }
-            out[j].count = std.num.min(found.len(), TOUCHED)
-            for m in 0..out[j].count { out[j].all[m] = found[m] }
+            let first: u64 = 0
+            if !sheet.touch.is_empty() {
+                let t = sheet.touch[ci * SHARE + j]
+                if t.there {
+                    out[j].all[0] = t.surface
+                    first = 1
+                }
+            }
+            out[j].cloth = first
+            out[j].count = std.num.min(found.len() + first, TOUCHED)
+            for m in first..out[j].count { out[j].all[m] = found[m - first] }
         }
     })
 }

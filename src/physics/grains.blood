@@ -1,0 +1,140 @@
+/// How drops look as a surface: each is an ellipsoid that is flat where the drops around it lie in a sheet, and long
+/// where they are in a thread (after "Reconstructing Surfaces of Particle-Based Fluids Using Anisotropic Kernels", Yu and
+/// Turk, 2013).
+namespace mf.physics
+
+/// A drop as part of a surface. `to` leads from an offset in space to one in a ball of radius 1, outside of which the
+/// drop weighs nothing: xx, yy, zz, xy, xz and yz of a symmetric matrix.
+@derive(Copy)
+pub struct Grain {
+    pub at: [f32; 3]
+    pub to: [f32; 6]
+    /// How far it goes along x, y and z.
+    pub reach: [f32; 3]
+    /// What it weighs in its middle, so that the sum is 1 deep in a liquid.
+    pub weight: f32
+}
+
+/// How far a drop looks for others, and how far it goes itself inside a liquid, in units of how far they are apart.
+priv const LOOKS: f32 = 3.0
+priv const GOES: f32 = 2.6
+/// How much longer than thick a drop can get.
+priv const FLATTEST: f32 = 3.0
+/// How much a drop follows the middle of those around it, which makes surfaces smooth.
+priv const FOLLOWS: f32 = 0.88
+/// With how many neighbors it is part of the liquid, and with how few a drop of its own.
+priv const MANY: f32 = 36.0
+priv const FEW: f32 = 5.0
+priv const MOST: u64 = 160
+
+/// The drops of a liquid that are `apart` from each other, as they look.
+pub fn grains(drops: Vec<P3>, apart: f64) -> Vec<Grain> needs { std.tasks.Tasks } {
+    let x = [f4(p) for p in drops]
+    let a = apart.to_f32()
+    let grid = Cells.new(x, a * LOOKS)
+    let out: Vec<Grain> = Vec.filled(x.len(), Grain { at: [0.0; 3], to: [0.0; 6], reach: [0.0; 3], weight: 0.0 })
+    let g: view Cells = grid
+    let places: view Vec<simd<f32, 4>> = x
+    std.tasks.par_for_chunks_mut(mut out, 256, { ci, mut part =>
+        let near: Vec<u32> = Vec.filled(MOST + 8, 0u32)
+        for j in 0..part.len() {
+            let i = ci * 256 + j
+            let n = g.close(places[i], i.to_u32(), mut near, 0, MOST)
+            part[j] = grain(places, i, near, n, a)
+        }
+    })
+    out
+}
+
+priv fn grain(x: Vec<simd<f32, 4>>, i: u64, near: Vec<u32>, n: u64, a: f32) -> Grain {
+    let here = x[i]
+    let per = 1.0 / (LOOKS * a)
+    // The middle of what is around it, and how that is spread, both seen from the drop.
+    let all: f32 = 1.0
+    let mid = std.simd.f32x4.splat(0.0)
+    let s: [f32; 6] = [0.0; 6]
+    for k in 0..n {
+        let d = x[near[k].to_u64()] - here
+        let q = square_of(d).sqrt() * per
+        let w = 1.0 - q * q * q
+        if w <= 0.0 { continue }
+        all += w
+        mid = mid + times(d, w)
+        let v = std.simd.f32x4.to_array(d)
+        s[0] += w * v[0] * v[0]
+        s[1] += w * v[1] * v[1]
+        s[2] += w * v[2] * v[2]
+        s[3] += w * v[0] * v[1]
+        s[4] += w * v[0] * v[2]
+        s[5] += w * v[1] * v[2]
+    }
+    let m = std.simd.f32x4.to_array(times(mid, 1.0 / all))
+    let p = std.simd.f32x4.to_array(here)
+    let joined = std.f32.min(1.0, std.f32.max(0.0, (n.to_f32() - FEW) / (MANY - FEW)))
+    let follow = FOLLOWS * std.f32.min(1.0, n.to_f32() / 6.0)
+    let at: [f32; 3] = [p[0] + m[0] * follow, p[1] + m[1] * follow, p[2] + m[2] * follow]
+    // A drop of its own is small and round, and no two are quite the same.
+    let own = ((i * 7919 + 13) % 1009).to_f32() / 1009.0
+    let long = a * (GOES * joined + (0.55 + 0.5 * own) * (1.0 - joined))
+    let c: [f32; 6] = [s[0] / all - m[0] * m[0], s[1] / all - m[1] * m[1], s[2] / all - m[2] * m[2], s[3] / all - m[0] * m[1], s[4] / all - m[0] * m[2], s[5] / all - m[1] * m[2]]
+    let (sizes, axes) = main_axes(c)
+    let top = std.f32.max(sizes[0], std.f32.max(sizes[1], sizes[2]))
+    let r: [f32; 3] = [1.0; 3]
+    if top > 1e-12 {
+        for k in 0..3u64 { r[k] = std.f32.max(sizes[k] / top, 1.0 / FLATTEST) }
+        // As much of it as before.
+        let even = 1.0 / (r[0] * r[1] * r[2]).cbrt()
+        for k in 0..3u64 { r[k] = 1.0 + (r[k] * even - 1.0) * joined }
+    }
+    let to: [f32; 6] = [0.0; 6]
+    let reach: [f32; 3] = [0.0; 3]
+    for k in 0..3u64 {
+        let v = axes[k]
+        let wide_ = r[k] * long
+        let l = 1.0 / wide_
+        to[0] += v[0] * v[0] * l
+        to[1] += v[1] * v[1] * l
+        to[2] += v[2] * v[2] * l
+        to[3] += v[0] * v[1] * l
+        to[4] += v[0] * v[2] * l
+        to[5] += v[1] * v[2] * l
+        for b in 0..3u64 { reach[b] += v[b] * v[b] * wide_ * wide_ }
+    }
+    for b in 0..3u64 { reach[b] = reach[b].sqrt() }
+    // The weight (1 - q²)³ of a ball of radius 1 is 64π / 315 in all.
+    let k = a / long
+    Grain { at, to, reach, weight: 1.5667 * k * k * k / (r[0] * r[1] * r[2]) }
+}
+
+/// The lengths and ways of the axes of a symmetric matrix (xx, yy, zz, xy, xz, yz), by Jacobi's turns.
+priv fn main_axes(c: [f32; 6]) -> ([f32; 3], [[f32; 3]; 3]) {
+    let m: [[f32; 3]; 3] = [[c[0], c[3], c[4]], [c[3], c[1], c[5]], [c[4], c[5], c[2]]]
+    let v: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    let small = (c[0] + c[1] + c[2]).abs() * 1e-5
+    for _ in 0..5u64 {
+        if m[0][1].abs() + m[0][2].abs() + m[1][2].abs() <= small { break }
+        for (p, q) in [(0u64, 1u64), (0u64, 2u64), (1u64, 2u64)] {
+            if m[p][q].abs() <= small * 0.01 { continue }
+            let t0 = (m[q][q] - m[p][p]) / (2.0 * m[p][q])
+            let t = (if t0 < 0.0 { -1.0f32 } else { 1.0f32 }) / (t0.abs() + (t0 * t0 + 1.0).sqrt())
+            let co = 1.0 / (t * t + 1.0).sqrt()
+            let si = t * co
+            for k in 0..3u64 {
+                let (a, b) = (m[k][p], m[k][q])
+                m[k][p] = co * a - si * b
+                m[k][q] = si * a + co * b
+            }
+            for k in 0..3u64 {
+                let (a, b) = (m[p][k], m[q][k])
+                m[p][k] = co * a - si * b
+                m[q][k] = si * a + co * b
+            }
+            for k in 0..3u64 {
+                let (a, b) = (v[p][k], v[q][k])
+                v[p][k] = co * a - si * b
+                v[q][k] = si * a + co * b
+            }
+        }
+    }
+    ([m[0][0], m[1][1], m[2][2]], v)
+}

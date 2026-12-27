@@ -1,0 +1,223 @@
+/// A liquid that falls into a cloth. Both go on step by step, one after the other: the drops feel the sheet as a wall that
+/// moves, and what the sheet does to them comes back to it as a push.
+namespace mf.physics
+
+/// How heavy a sheet is for what falls on it, in units of liquid that would lie on it as high. Much more than cloth
+/// weighs, as the wet layer on it moves with it.
+priv const LAYER: f64 = 0.012
+/// How fast a wet place gets as wet as it can be, in seconds, and how fast it spreads to its neighbors.
+priv const SOAKS: f64 = 0.05
+priv const SPREADS: f64 = 1.6
+
+/// The sheet as the drops feel it. Without points there is none.
+struct Sheet {
+    x: Vec<simd<f32, 4>>
+    v: Vec<simd<f32, 4>>
+    line: u64
+    friction: f64
+    /// Where each drop is close to it.
+    touch: Vec<Rests>
+    /// How hard each drop was pushed away in this part of a step.
+    pushed: Vec<f32>
+}
+
+/// Where a drop is close to a sheet: at which corners of a triangle, with which shares, and on which side.
+@derive(Copy)
+struct Rests { there: bool, a: u32, b: u32, c: u32, u: f32, v: f32, w: f32, side: f32, edge: bool, surface: Surface }
+
+const NO_REST: Rests = Rests { there: false, a: 0, b: 0, c: 0, u: 0.0, v: 0.0, w: 0.0, side: 1.0, edge: false, surface: Surface { n: ZERO, gap: 0.0, v: ZERO, friction: 0.0 } }
+
+fn Sheet.none() -> Sheet { Sheet { x: [], v: [], line: 1, friction: 0.0, touch: [], pushed: [] } }
+
+/// Both on their way, and how wet each point of the sheet is.
+pub struct SoakRun {
+    pub cloth: ClothRun
+    pub liquid: LiquidRun
+    wet: Vec<f32>
+}
+
+fn SoakRun.new(world: WorldSpec, motion: Motion, c: ClothSpec, s: LiquidSpec) -> SoakRun needs { std.tasks.Tasks } {
+    let cloth = ClothRun.new(c)
+    let wet: Vec<f32> = Vec.filled((c.cols + 1) * (c.rows + 1), 0.0f32)
+    cloth.motion.wet = wet.clone()
+    SoakRun { cloth, liquid: LiquidRun.new(world, motion, s), wet }
+}
+
+/// The closest place on a triangle: the shares of its corners.
+priv fn on_triangle(p: P3, a: P3, b: P3, c: P3) -> (f64, f64, f64) {
+    let ab = b.sub(a)
+    let ac = c.sub(a)
+    let ap = p.sub(a)
+    let d1 = ab.dot(ap)
+    let d2 = ac.dot(ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return (1.0, 0.0, 0.0) }
+    let bp = p.sub(b)
+    let d3 = ab.dot(bp)
+    let d4 = ac.dot(bp)
+    if d3 >= 0.0 && d4 <= d3 { return (0.0, 1.0, 0.0) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let k = d1 / (d1 - d3)
+        return (1.0 - k, k, 0.0)
+    }
+    let cp = p.sub(c)
+    let d5 = ab.dot(cp)
+    let d6 = ac.dot(cp)
+    if d6 >= 0.0 && d5 <= d6 { return (0.0, 0.0, 1.0) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let k = d2 / (d2 - d6)
+        return (1.0 - k, 0.0, k)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let k = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        return (0.0, 1.0 - k, k)
+    }
+    let k = 1.0 / (va + vb + vc)
+    (va * k, vb * k, vc * k)
+}
+
+/// Finds for each drop where the sheet is closer to it than `reach`, from where both were before this part of a step.
+fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.tasks.Tasks } {
+    if t.x.is_empty() { return }
+    let count = t.x.len()
+    let line = t.line
+    let rows = count / line
+    // As far as the corners of a triangle can be that is so close.
+    let cell: f64 = 0.0
+    for i in 0..rows * line {
+        if i % line + 1 < line { cell = std.f64.max(cell, square_of(t.x[i + 1] - t.x[i]).to_f64()) }
+        if i + line < count { cell = std.f64.max(cell, square_of(t.x[i + line] - t.x[i]).to_f64()) }
+    }
+    let size = reach + std.f64.min(cell.sqrt(), reach * 1.5)
+    let grid = Cells.new(t.x, size.to_f32())
+    let x: view Vec<simd<f32, 4>> = t.x
+    let v: view Vec<simd<f32, 4>> = t.v
+    let g: view Cells = grid
+    let friction = t.friction
+    let found: Vec<Rests> = Vec.filled(was.len(), NO_REST)
+    std.tasks.par_for_chunks_mut(mut found, 256, { ci, mut out =>
+        let near: Vec<u32> = Vec.filled(count + 8, 0u32)
+        for j in 0..out.len() {
+            let here = was[ci * 256 + j]
+            let n = g.close(here, 0xffffffff, mut near, 0, count)
+            if n == 0 { continue }
+            let first: u64 = 0
+            let far: f32 = 1e30
+            for q in 0..n {
+                let d = square_of(x[near[q].to_u64()] - here)
+                if d < far {
+                    far = d
+                    first = near[q].to_u64()
+                }
+            }
+            let p = wide(here)
+            let best = reach
+            let col = first % line
+            let row = first / line
+            for dj in 0..2u64 { for di in 0..2u64 {
+                if col + di == 0 || row + dj == 0 || col + di >= line || row + dj >= rows { continue }
+                let a = (row + dj - 1) * line + col + di - 1
+                for half in 0..2u64 {
+                    let (i0, i1, i2) = if half == 0 { (a, a + line, a + line + 1) } else { (a, a + line + 1, a + 1) }
+                    let (pa, pb, pc) = (wide(x[i0]), wide(x[i1]), wide(x[i2]))
+                    let (u, s, w) = on_triangle(p, pa, pb, pc)
+                    let at = pa.mul(u).plus(pb, s).plus(pc, w)
+                    let d = p.sub(at)
+                    let long = d.length()
+                    if long >= best { continue }
+                    best = long
+                    let face = pb.sub(pa).cross(pc.sub(pa)).unit()
+                    let side: f64 = if d.dot(face) < 0.0 { -1.0 } else { 1.0 }
+                    // Past the hem it goes around, and is no wall.
+                    let c0 = at.sub(p).dot(face).abs()
+                    let edge = c0 < long * 0.7
+                    let way = if edge || long < 1e-9 { d.unit(face.mul(side)) } else { face.mul(side) }
+                    let speed = wide(v[i0]).mul(u).plus(wide(v[i1]), s).plus(wide(v[i2]), w)
+                    out[j] = Rests { there: true, a: i0.to_u32(), b: i1.to_u32(), c: i2.to_u32(), u: u.to_f32(), v: s.to_f32(), w: w.to_f32(), side: side.to_f32(), edge, surface: Surface { n: way, gap: long, v: speed, friction } }
+                }
+            } }
+        }
+    })
+    t.touch = found
+    t.pushed = Vec.filled(was.len(), 0.0f32)
+}
+
+/// Gives the sheet the push of the drops, as a change of its speed, and lets it go on for a part of a step.
+fn Sheet.answer(mut t: Sheet, x: Vec<simd<f32, 4>>, step: f64, heavy: f64, h: f64, free: Vec<bool>, mut gained: Vec<P3>) {
+    if t.x.is_empty() { return }
+    let weight = step * step * step
+    let push: Vec<P3> = Vec.filled(t.x.len(), ZERO)
+    let load: Vec<f64> = Vec.filled(t.x.len(), 0.0)
+    for i in 0..t.touch.len() {
+        let q = t.touch[i]
+        if !q.there || t.pushed[i] <= 0.0 { continue }
+        let j = q.surface.n.mul(-t.pushed[i].to_f64() / h * weight)
+        for (at, k) in [(q.a, q.u), (q.b, q.v), (q.c, q.w)] {
+            push[at.to_u64()] = push[at.to_u64()].plus(j, k.to_f64())
+            load[at.to_u64()] += k.to_f64() * weight
+        }
+    }
+    for i in 0..t.x.len() {
+        if !free[i] { continue }
+        if load[i] > 0.0 {
+            let dv = push[i].mul(1.0 / (heavy + load[i]))
+            gained[i] = gained[i].add(dv)
+            t.v[i] = t.v[i] + f4(dv)
+        }
+        t.x[i] = t.x[i] + times(t.v[i], h.to_f32())
+    }
+}
+
+/// Moves drops out of the way of where the sheet really went, on the side they were on.
+fn Sheet.settle(t: Sheet, mut x: Vec<simd<f32, 4>>, gap: f64) {
+    for i in 0..t.touch.len() {
+        let q = t.touch[i]
+        if !q.there || q.edge { continue }
+        let (a, b, c) = (wide(t.x[q.a.to_u64()]), wide(t.x[q.b.to_u64()]), wide(t.x[q.c.to_u64()]))
+        let n = b.sub(a).cross(c.sub(a)).unit().mul(q.side.to_f64())
+        let p = wide(x[i])
+        // Only while it is still over about the same place.
+        let foot = a.mul(q.u.to_f64()).plus(b, q.v.to_f64()).plus(c, q.w.to_f64())
+        let far = p.sub(foot).dot(n)
+        if far < gap && far > -gap * 6.0 && p.sub(foot).plus(n, -far).length() < gap * 4.0 { x[i] = f4(p.plus(n, gap - far)) }
+    }
+}
+
+/// Goes on until so many steps are done.
+fn SoakRun.go_on(mut r: SoakRun, world: WorldSpec, motion: Motion, wind: Wind, c: ClothSpec, s: LiquidSpec, until: u64) needs { std.tasks.Tasks } {
+    let steps = steps_of(world.seconds)
+    let line = c.cols + 1
+    let count = line * (c.rows + 1)
+    let heavy = c.w / c.cols.to_f64() * (c.h / c.rows.to_f64()) * (LAYER * c.weight + s.step * 0.1)
+    for k in r.cloth.step..until {
+        let sheet = Sheet { x: [f4(p) for p in r.cloth.s.x], v: [f4(p) for p in r.cloth.s.v], line, friction: (c.friction * 0.3).sqrt(), touch: [], pushed: [] }
+        let gained: Vec<P3> = Vec.filled(count, ZERO)
+        r.liquid.step_with(world, motion, s, k, mut sheet, heavy, r.cloth.s.free, mut gained)
+        // How wet it gets: at once where drops lie, and slowly around them.
+        let before = r.wet.clone()
+        for i in 0..count {
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            for (there, o) in [(i % line > 0, i.to_i64() - 1), (i % line + 1 < line, i.to_i64() + 1), (i >= line, i.to_i64() - line.to_i64()), (i + line < count, i.to_i64() + line.to_i64())] {
+                if there {
+                    sum += before[o.to_u64()]
+                    n += 1.0
+                }
+            }
+            r.wet[i] = std.f32.max(before[i], before[i] + (sum / n - before[i]) * (SPREADS / RATE).to_f32())
+        }
+        for i in 0..sheet.touch.len() {
+            let q = sheet.touch[i]
+            if !q.there || q.surface.gap > s.step * 0.8 { continue }
+            for (at, share) in [(q.a, q.u), (q.b, q.v), (q.c, q.w)] { r.wet[at.to_u64()] = std.f32.min(1.0, r.wet[at.to_u64()] + share * (1.0 / RATE / SOAKS).to_f32()) }
+        }
+        for i in 0..count { if r.cloth.s.free[i] { r.cloth.s.v[i] = r.cloth.s.v[i].add(gained[i]) } }
+        r.cloth.go_on(world, motion, wind, c, k + 1)
+        if (k + 1) % KEEP == 0 || k + 1 == steps { for v in r.wet { r.cloth.motion.wet.push(v) } }
+        for i in 0..count { sheet.x[i] = f4(r.cloth.s.x[i]) }
+        sheet.settle(mut r.liquid.d.x, s.step * 0.5)
+        r.liquid.finish(k, steps)
+    }
+}

@@ -9,7 +9,10 @@ fn read_soft(mut r: OpReader, seconds: f64) -> (mf.physics.Wind, Vec<mf.physics.
     let kept: u64 = 0
     for _ in 0..r.count() {
         let kind = r.count()
-        let s: mf.physics.SoftSpec = if kind == 0 { .Cloth(read_cloth(mut r)) } else if kind == 1 { .Swarm(read_swarm(mut r, seconds)?) } else { .Liquid(read_liquid(mut r, seconds)?) }
+        let s: mf.physics.SoftSpec = if kind == 0 { .Cloth(read_cloth(mut r)) } else if kind == 1 { .Swarm(read_swarm(mut r, seconds)?) } else if kind == 2 { .Liquid(read_liquid(mut r, seconds)?) } else {
+            let c = read_cloth(mut r)
+            .Soak(c, read_liquid(mut r, seconds)?)
+        }
         kept += s.keeps(seconds)
         out.push(s)
     }
@@ -55,6 +58,7 @@ priv fn read_liquid(mut r: OpReader, seconds: f64) -> mf.physics.LiquidSpec fail
         let at = r.place()
         s.tank = .Some((at, r.place()))
     }
+    s.round = r.flag()
     let count = s.count(seconds)
     if count > mf.physics.MAX_DROPS { fail ScriptFailure { message: "a liquid can have ${mf.physics.MAX_DROPS} drops, and this one has $count: use less detail, or make it smaller" } }
     s
@@ -92,7 +96,7 @@ fn Evaluator.make_simulated(mut e: Evaluator, mut store: mf.space.SpaceStore, v:
                 .Cloth(c) => {
                     kind = .Sheet
                     size = [c.motion.w.to_f32(), c.motion.h.to_f32()]
-                    mf.space.sheet_mesh(c.motion.cols, c.motion.rows, c.motion.at(time), item.face != item.body)
+                    sheet_of(c.motion, time, item.face != item.body)
                 }
                 .Swarm(c) => {
                     let (own, glows) = speck_look(look)
@@ -102,6 +106,12 @@ fn Evaluator.make_simulated(mut e: Evaluator, mut store: mf.space.SpaceStore, v:
                     mf.space.specks_mesh(c.at(time), own, c.most, item.place.back(v.camera.eye))
                 }
                 .Liquid(c) => mf.space.liquid_mesh(c.motion.at(time), c.motion.step, c.motion.walls)
+                // Its look says which of the two this is.
+                .Soak(c) => if !look.is_empty() && look[0] > 0.0 { mf.space.liquid_mesh(c.liquid.motion.at(time), c.liquid.motion.step, c.liquid.motion.walls) } else {
+                    kind = .Sheet
+                    size = [c.cloth.motion.w.to_f32(), c.cloth.motion.h.to_f32()]
+                    sheet_of(c.cloth.motion, time, item.face != item.body)
+                }
             }
             store.made.push(mf.space.MadeMesh { id, part, time, look: look.clone(), mesh, kind, size })
         }
@@ -112,3 +122,5 @@ priv fn wants(v: mf.space.Space, m: mf.space.MadeMesh) -> bool {
     for item in v.items { if item.form is .Simulated { id, part, time, look } { if m.is(id, part, time, look) { return true } } }
     false
 }
+
+priv fn sheet_of(m: mf.physics.ClothMotion, time: f64, both: bool) -> mf.space.Mesh { mf.space.sheet_mesh(m.cols, m.rows, m.at(time), both, m.wet_at(time)) }

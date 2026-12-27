@@ -3,7 +3,7 @@
 namespace mf.engine
 
 const SOFT: str = r##"
--- They feel the bodies of their world, and bodies do not feel them.
+-- They feel the bodies of their world, and bodies do not feel them. Only a liquid and the cloth that holds it feel each other.
 local D = ...
 local K = D.K
 local S, P = K.space, K.physics
@@ -28,14 +28,14 @@ local function look_of(o)
   out.shadow = o.shadow
   return out
 end
-local function soft(w, list, draw)
+local function soft(w, list, draw, name)
   if #w.soft >= 20 then bad('physics can have 20 pieces of cloth, emitters of particles and liquids') end
-  w.soft[#w.soft + 1] = {list = list, draw = draw}
+  w.soft[#w.soft + 1] = {list = list, draw = draw, name = name}
 end
 
 ---------------------------------------------------------------- cloth
 
-local CLOTH = S.things'w h detail pins release stiffness weight friction gather'
+local CLOTH = S.things'w h detail pins release stiffness weight friction gather name'
 CLOTH.scale = nil
 local PINS = {
   top = function(_, y) return y == 0 end, bottom = function(_, y) return y == 1 end, left = function(x) return x == 0 end, right = function(x) return x == 1 end,
@@ -90,7 +90,7 @@ function W.cloth(w, o)
     -- Its back is like its front, unless it has a side of its own.
     if look.side == nil then back = face end
     S.item(v, 11, {shadow = look.shadow}, face, back, false, id, part, time, 0)
-  end)
+  end, o.name)
 end
 
 ---------------------------------------------------------------- particles
@@ -166,7 +166,7 @@ end
 
 ---------------------------------------------------------------- liquid
 
-local LIQUID = S.things'w h d detail tank pour r velocity start viscosity'
+local LIQUID = S.things'w h d detail tank pour r velocity start viscosity shape cloth'
 LIQUID.scale, LIQUID.turn, LIQUID.side, LIQUID.screen, LIQUID.texture = nil, nil, nil, nil, nil
 -- w:liquid{w = 1, h = 1, d = 1, at = {0, 1, 0}, tank = {w = 3, d = 1}} or w:liquid{pour = 2, r = 0.1, at = {0, 3, 0}}
 function W.liquid(w, o)
@@ -179,7 +179,10 @@ function W.liquid(w, o)
   local x, y, z = vec(single(o, 'at'), 0, high / 2, 0, 'at')
   local vx, vy, vz = vec(single(o, 'velocity'), 0, pour > 0 and -2 or 0, 0, 'velocity')
   if pour > 0 and vx * vx + vy * vy + vz * vz < 0.01 then bad('what is poured needs a velocity') end
-  local detail = whole(o, 'detail', pour > 0 and 6 or 20, 3, 60)
+  local detail = whole(o, 'detail', pour > 0 and 6 or 20, 3, 100)
+  local shape = o.shape or 'box'
+  if shape ~= 'box' and shape ~= 'ball' then bad("shape is that of the block: 'box' or 'ball'") end
+  if shape == 'ball' and pour > 0 then bad('what is poured has no shape') end
   -- So many drops across the longest side, or across the mouth.
   local step = (pour > 0 and 2 * r or max(wide, high, deep)) / detail
   local list = {n = 0}
@@ -195,10 +198,28 @@ function W.liquid(w, o)
     if pour == 0 and (math.abs(x - a) + wide / 2 > tw / 2 + 1e-6 or math.abs(z - c) + deep / 2 > td / 2 + 1e-6 or y - high / 2 < b - 1e-6) then bad('the liquid starts outside its tank') end
     add(list, 1, a, b, c, tw, 0, td)
   else add(list, 0) end
+  add(list, shape == 'ball' and 1 or 0)
+  -- A cloth that holds it: the two are one simulation, which comes in the place of the cloth.
+  local sheet
+  if o.cloth ~= nil then
+    for _, s in ipairs(w.soft) do if s.name ~= nil and s.name == o.cloth then sheet = s end end
+    if not sheet then bad("no cloth named '" .. tostring(o.cloth) .. "'; make it before the liquid: w:cloth{name = 'sheet'} w:liquid{cloth = 'sheet'}") end
+    if sheet.full then bad('a cloth can hold one liquid') end
+  end
   local look = look_of(o)
-  soft(w, list, function(v, id, part, time)
+  local function draw(v, id, part, time)
     local face = S.material(v, look, 'a liquid', 'accent')
-    S.item(v, 11, {shadow = look.shadow}, face, face, false, id, part, time, 0)
-  end)
+    if sheet then S.item(v, 11, {shadow = look.shadow}, face, face, false, id, part, time, 1, 1)
+    else S.item(v, 11, {shadow = look.shadow}, face, face, false, id, part, time, 0) end
+  end
+  if not sheet then return soft(w, list, draw) end
+  local cloth, both = sheet.draw, {n = 0}
+  add(both, 3)
+  for _, l in ipairs{sheet.list, list} do
+    for i = 2, l.n do both[both.n + i - 1] = l[i] end
+    both.n = both.n + l.n - 1
+  end
+  sheet.list, sheet.full = both, true
+  sheet.draw = function(...) cloth(...) draw(...) end
 end
 "##

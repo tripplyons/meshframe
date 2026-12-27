@@ -261,12 +261,17 @@ dropped. Decoders that no frame has used for 60 frames are closed, and layers go
 
 Bodies are simulated while the script runs, all the way, since it may ask for their contacts. Cloth, particles and liquid
 wait until a frame shows them. Cloth and liquid then go on just as far as that frame needs, and from there for the next.
-What comes out is the same whichever frames are drawn, and in any order.
+What comes out is the same whichever frames are drawn, and in any order. A liquid with a `cloth` and that cloth are one
+simulation (`src/physics/soak.blood`): in each part of a step the drops feel the sheet as a wall that moves, and what it pushes them
+comes back to it.
+
+The skin of a liquid (`src/render/space/surface.blood`) is made anew for each moment. Each drop is an ellipsoid, flat in a film and long
+in a thread (`src/physics/grains.blood`), and only blocks of the grid that drops reach are there.
 
 What took more than 20 ms goes into a file in `~/.cache/meshframe/simulations` (or `$MESHFRAME_SIMULATION_CACHE`, where
 `off` keeps nothing): how things move, and for cloth and liquid also what they need to go on. The name of the file is made
 from all numbers of the world and the shapes of its bodies, so a script may change elsewhere. A file is written beside
-its place and then moved there, so several exports can share the folder. Beyond 512 MB, the files go that were not used
+its place and then moved there, so several exports can share the folder. Beyond 1 GB, the files go that were not used
 for the longest time. After a change of what comes out of a solver, raise `VERSION` in `src/physics/store.blood`, or the
 files from before are taken for it. The tests keep no files but in folders of their own.
 

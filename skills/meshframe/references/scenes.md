@@ -888,7 +888,7 @@ s:draw(function(g) g:circle(g.cx, g.cy, 200 + 120 * mf.level(song, g.t, 'low'), 
 ## Sounds
 
 `mf.sfx('impact', 3.2, {gain = -3, pan = 0})` in project time, or `s:sfx('impact', at)` in the scene's:
-`whoosh`, `swish`, `impact`, `boom`, `braam`, `riser`, `reverse`, `pop`, `click`, `tick`, `ticks`, `key`,
+`whoosh`, `swish`, `impact`, `boom`, `splash`, `braam`, `riser`, `reverse`, `pop`, `click`, `tick`, `ticks`, `key`,
 `typing`, `glitch`, `sparkle`, `chime`, `crash`, `kick`, `clap`, `knock` (soft wood). A `riser` lasts 2 seconds, so start it 2
 seconds before its hit. For recorded sound, import a file and place it with
 `mf.clip{media = 'voice.wav', start = 0, duration = 12}`. `denoise = true` cleans noisy speech.

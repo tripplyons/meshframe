@@ -1,198 +1,193 @@
-/// The skin of a liquid: how far each place of a grid is from the drops (after "Animating Sand as a Fluid", Zhu and
-/// Bridson, 2005), made smooth, and a surface where that is zero (surface nets).
+/// The skin of a liquid: how much of it there is at each place of a grid, and a surface where that is enough (surface
+/// nets). Only the blocks of the grid that drops reach are there, so that spray far away costs little, and the cells can
+/// be small.
 namespace mf.space
 
-/// Cells of the grid along each side of the liquid.
-priv const MOST_CELLS: i64 = 220
+/// Cells along each side of a block, and the places along each side for which it knows how much there is: also one before
+/// its first corner and one after its last, which tell the slope, and one more so that four fit in a row.
+priv const CELLS: u64 = 16
+priv const ROW: u64 = 20
+priv const SPOTS: u64 = 19
+/// The most blocks along each side of the liquid.
+priv const MOST_BLOCKS: i64 = 160
+/// From how much liquid on a place is in it.
+priv const ENOUGH: f32 = 0.25
+priv const NONE: u32 = 0xffffffff
 
-priv struct DropField {
-    /// The first place, and how many there are along each way.
+priv struct Blocks {
     lo: V3
     step: f32
     nx: u64
     ny: u64
     nz: u64
-    far: Vec<f32>
+    /// Which block is at each place of the coarse grid, or `NONE`, and where each is.
+    of: Vec<u32>
+    at: Vec<[u64; 3]>
+    /// The drops that reach each.
+    drops: Vec<Vec<u32>>
 }
 
-@inline
-priv fn DropField.at(f: DropField, i: u64, j: u64, k: u64) -> f32 { f.far[(k * f.ny + j) * f.nx + i] }
+/// The corners in one block, for each cell which is its own, and which edges the surface cuts.
+priv struct Corners { places: Vec<V3>, normals: Vec<V3>, of: Vec<u32>, cuts: Vec<Cut> }
+
+/// An edge from the corner `i, j, k` of a cell along axis `way`. `out` when the liquid is at its first end.
+@derive(Copy)
+priv struct Cut { i: u8, j: u8, k: u8, way: u8, out: bool }
 
 /// The skin around drops that are `apart` from each other. `walls` cut it: what is not behind them is gone.
 pub fn liquid_mesh(drops: Vec<mf.physics.P3>, apart: f64, walls: Vec<mf.physics.Plane>) -> Mesh needs { std.tasks.Tasks } {
     let m = Mesh.new()
     if drops.is_empty() { return m }
-    let reach = apart.to_f32() * 2.0
+    let grains = mf.physics.grains(drops, apart)
     let b = Box3.none()
-    for p in drops { b = b.with(narrow(p)) }
-    let size = b.size().top() + 2.0 * reach
-    let step = std.f32.max(apart.to_f32() * 0.5, size / MOST_CELLS.to_f32())
+    for g in grains {
+        b = b.with(v3(g.at[0] - g.reach[0], g.at[1] - g.reach[1], g.at[2] - g.reach[2]))
+        b = b.with(v3(g.at[0] + g.reach[0], g.at[1] + g.reach[1], g.at[2] + g.reach[2]))
+    }
+    let step = std.f32.max(apart.to_f32() * 0.5, b.size().top() / ((MOST_BLOCKS - 2) * CELLS.to_i64()).to_f32())
     // The grid stays where it is while the liquid moves, or the skin would tremble.
-    let pad = reach + step * 2.0
-    let lo = v3(((b.lo.x - pad) / step).floor() * step, ((b.lo.y - pad) / step).floor() * step, ((b.lo.z - pad) / step).floor() * step)
-    let f = DropField { lo, step, nx: ((b.hi.x + pad - lo.x) / step).ceil().to_u64() + 1, ny: ((b.hi.y + pad - lo.y) / step).ceil().to_u64() + 1, nz: ((b.hi.z + pad - lo.z) / step).ceil().to_u64() + 1, far: [] }
-    f.measure(drops, reach, apart.to_f32() * 0.78)
-    f.smooth([])
-    f.smooth([(narrow(w.n), w.out.to_f32()) for w in walls])
-    f.skin(mut m)
+    let long = step * CELLS.to_f32()
+    let lo = v3((b.lo.x / long - 0.2).floor() * long, (b.lo.y / long - 0.2).floor() * long, (b.lo.z / long - 0.2).floor() * long)
+    let f = Blocks { lo, step, nx: ((b.hi.x - lo.x) / long + 0.2).ceil().to_u64(), ny: ((b.hi.y - lo.y) / long + 0.2).ceil().to_u64(), nz: ((b.hi.z - lo.z) / long + 0.2).ceil().to_u64(), of: [], at: [], drops: [] }
+    f.sort(grains)
+    let cuts = [(narrow(w.n), w.out.to_f32()) for w in walls]
+    let number: Vec<u64> = Vec.from_fn(f.at.len(), |i| i)
+    let grid: view Blocks = f
+    let all = std.tasks.par_map(number, { i => grid.corners(i, grains, cuts, apart.to_f32() * 2.0) })
+    let first: Vec<u32> = []
+    for c in all {
+        first.push(m.places.len().to_u32())
+        m.places.append_copy(c.places)
+        m.normals.append_copy(c.normals)
+    }
+    m.uv = Vec.filled(m.places.len(), [0.5f32, 0.5])
+    let kept: view Vec<Corners> = all
+    let starts: view Vec<u32> = first
+    for s in std.tasks.par_map(number, { i => grid.squares(i, kept, starts) }) { m.index.append_copy(s.index) }
+    m.close(0)
     m
 }
 
-priv fn DropField.place(f: DropField, i: u64, j: u64, k: u64) -> V3 { v3(f.lo.x + i.to_f32() * f.step, f.lo.y + j.to_f32() * f.step, f.lo.z + k.to_f32() * f.step) }
-
-/// Fills the field, one sheet of the grid after another.
-priv fn DropField.measure(mut f: DropField, drops: Vec<mf.physics.P3>, reach: f32, r: f32) needs { std.tasks.Tasks } {
-    let sheet = f.nx * f.ny
-    let far: Vec<f32> = Vec.filled(sheet * f.nz, reach - r)
-    // The drops by the sheets that they are closest to.
-    let by: Vec<Vec<V3>> = Vec.filled(f.nz, [])
-    for p in drops {
-        let q = narrow(p)
-        by[((q.z - f.lo.z) / f.step).round().to_u64()].push(q)
+/// Finds which drops reach which block.
+priv fn Blocks.sort(mut f: Blocks, grains: Vec<mf.physics.Grain>) {
+    f.of = Vec.filled(f.nx * f.ny * f.nz, NONE)
+    let per = 1.0 / f.step
+    let long = CELLS.to_f32()
+    let lo: [f32; 3] = [f.lo.x, f.lo.y, f.lo.z]
+    let n: [u64; 3] = [f.nx, f.ny, f.nz]
+    for q in 0..grains.len() {
+        let g = grains[q]
+        let from: [u64; 3] = [0; 3]
+        let to: [u64; 3] = [0; 3]
+        for a in 0..3u64 {
+            // Two cells more, for the places around a block that tell the slope.
+            from[a] = std.f32.max(0.0, (((g.at[a] - g.reach[a] - lo[a]) * per - 2.0) / long).floor()).to_u64()
+            to[a] = std.num.min(n[a] - 1, std.f32.max(0.0, (((g.at[a] + g.reach[a] - lo[a]) * per + 2.0) / long).floor()).to_u64())
+        }
+        for z in from[2]..to[2] + 1 { for y in from[1]..to[1] + 1 { for x in from[0]..to[0] + 1 {
+            let at = (z * f.ny + y) * f.nx + x
+            if f.of[at] == NONE {
+                f.of[at] = f.at.len().to_u32()
+                f.at.push([x, y, z])
+                f.drops.push([])
+            }
+            f.drops[f.of[at].to_u64()].push(q.to_u32())
+        } } }
     }
-    let around = (reach / f.step).ceil().to_i64()
-    let g: view DropField = f
-    let sorted: view Vec<Vec<V3>> = by
-    std.tasks.par_for_chunks_mut(mut far, sheet, { k, mut out =>
-        // How much drops weigh at each place, and where they are from it. Four places are done at a time, also past the end
-        // of a row, where nothing weighs.
-        let sum: Vec<f32> = Vec.filled(sheet + 4, 0.0f32)
-        let sx = sum.clone()
-        let sy = sum.clone()
-        let sz = sum.clone()
-        let z = g.lo.z + k.to_f32() * g.step
-        let any = false
-        let none = std.simd.f32x4.splat(0.0)
-        let one = std.simd.f32x4.splat(1.0)
-        let full = std.simd.f32x4.splat(reach * reach)
-        for s in std.num.max(0, k.to_i64() - around - 1)..std.num.min(g.nz.to_i64(), k.to_i64() + around + 2) {
-            for p in sorted[s.to_u64()] {
-                let dz = p.z - z
-                let left = reach * reach - dz * dz
-                if left <= 0.0 { continue }
-                any = true
-                let wide = left.sqrt()
-                let j0 = ((p.y - wide - g.lo.y) / g.step).ceil().to_u64()
-                let j1 = ((p.y + wide - g.lo.y) / g.step).floor().to_u64()
-                let i0 = ((p.x - wide - g.lo.x) / g.step).ceil().to_u64()
-                let i1 = ((p.x + wide - g.lo.x) / g.step).floor().to_u64()
-                for j in j0..j1 + 1 {
-                    let dy = p.y - (g.lo.y + j.to_f32() * g.step)
-                    let i = i0
-                    while i <= i1 {
-                        let dx = std.simd.f32x4.splat(p.x) - g.along(i)
-                        let q = std.simd.f32x4.max(one - (dx * dx + std.simd.f32x4.splat(dy * dy) + std.simd.f32x4.splat(dz * dz)) / full, none)
-                        let w = q * q * q
-                        let at = j * g.nx + i
-                        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sum, at) + w, mut sum, at)
-                        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sx, at) + w * dx, mut sx, at)
-                        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sy, at) + w * std.simd.f32x4.splat(dy), mut sy, at)
-                        std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(sz, at) + w * std.simd.f32x4.splat(dz), mut sz, at)
-                        i += 4
+}
+
+/// How much is missing at each place in and around a block: below 0 inside the liquid. Empty when there is no skin in it.
+priv fn Blocks.measure(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, walls: Vec<(V3, f32)>, deep: f32) -> Vec<f32> {
+    let far: Vec<f32> = Vec.filled(ROW * SPOTS * SPOTS, ENOUGH)
+    let b = f.at[block]
+    // The number of its first place among those of all.
+    let (bx, by, bz) = ((b[0] * CELLS).to_f32() - 1.0, (b[1] * CELLS).to_f32() - 1.0, (b[2] * CELLS).to_f32() - 1.0)
+    let per = 1.0 / f.step
+    let one = std.simd.f32x4.splat(1.0)
+    let none = std.simd.f32x4.splat(0.0)
+    let most = (SPOTS - 1).to_f32()
+    for q in f.drops[block] {
+        let g = grains[q.to_u64()]
+        // Where it is in cells from the first place.
+        let (x, y, z) = ((g.at[0] - f.lo.x) * per - bx, (g.at[1] - f.lo.y) * per - by, (g.at[2] - f.lo.z) * per - bz)
+        let (rx, ry, rz) = (g.reach[0] * per, g.reach[1] * per, g.reach[2] * per)
+        if x + rx < 0.0 || y + ry < 0.0 || z + rz < 0.0 || x - rx > most || y - ry > most || z - rz > most { continue }
+        let i0 = std.f32.max(0.0, (x - rx).ceil()).to_u64() & 0xfffffffffffffffc
+        let i1 = std.f32.min(most, (x + rx).floor()).to_u64()
+        let j0 = std.f32.max(0.0, (y - ry).ceil()).to_u64()
+        let j1 = std.f32.min(most, (y + ry).floor()).to_u64()
+        let k0 = std.f32.max(0.0, (z - rz).ceil()).to_u64()
+        let k1 = std.f32.min(most, (z + rz).floor()).to_u64()
+        let s = f.step
+        let (xx, xy, xz) = (std.simd.f32x4.splat(g.to[0] * s), std.simd.f32x4.splat(g.to[3] * s), std.simd.f32x4.splat(g.to[4] * s))
+        let weight = std.simd.f32x4.splat(g.weight)
+        for k in k0..k1 + 1 {
+            let dz = (k.to_f32() - z) * s
+            for j in j0..j1 + 1 {
+                let dy = (j.to_f32() - y) * s
+                let u0 = std.simd.f32x4.splat(g.to[3] * dy + g.to[4] * dz)
+                let v0 = std.simd.f32x4.splat(g.to[1] * dy + g.to[5] * dz)
+                let w0 = std.simd.f32x4.splat(g.to[5] * dy + g.to[2] * dz)
+                let row = (k * SPOTS + j) * ROW
+                let i = i0
+                while i <= i1 {
+                    let dx = std.simd.f32x4.from_array([i.to_f32(), (i + 1).to_f32(), (i + 2).to_f32(), (i + 3).to_f32()]) - std.simd.f32x4.splat(x)
+                    let u = xx * dx + u0
+                    let v = xy * dx + v0
+                    let w = xz * dx + w0
+                    let r = std.simd.f32x4.max(one - (u * u + v * v + w * w), none)
+                    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(far, row + i) - r * r * r * weight, mut far, row + i)
+                    i += 4
+                }
+            }
+        }
+    }
+    for (n, out) in walls {
+        for k in 0..SPOTS { for j in 0..SPOTS { for i in 0..SPOTS {
+            let p = v3(f.lo.x + (bx + i.to_f32()) * f.step, f.lo.y + (by + j.to_f32()) * f.step, f.lo.z + (bz + k.to_f32()) * f.step)
+            let at = (k * SPOTS + j) * ROW + i
+            far[at] = std.f32.max(far[at], (n.dot(p) - out) / deep)
+        } } }
+    }
+    far
+}
+
+/// Puts one corner into each cell of a block that the surface passes.
+priv fn Blocks.corners(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, walls: Vec<(V3, f32)>, deep: f32) -> Corners {
+    let out = Corners { places: [], normals: [], of: [], cuts: [] }
+    let far = f.measure(block, grains, walls, deep)
+    let b = f.at[block]
+    let none = std.simd.f32x4.splat(0.0)
+    let sheet = ROW * SPOTS
+    for k in 0..CELLS { for j in 0..CELLS {
+        let row = ((k + 1) * SPOTS + j + 1) * ROW + 1
+        let i: u64 = 0
+        while i < CELLS {
+            if i % 4 == 0 {
+                // Four cells in a row whose corners are all on one side have nothing.
+                let some = false
+                let all = true
+                for r in [row + i, row + i + ROW, row + i + sheet, row + i + sheet + ROW] {
+                    for side in [r, r + 1] {
+                        let bits = (std.simd.f32x4.load_slice(far, side) < none).bitmask()
+                        some = some || bits != 0
+                        all = all && bits == 15
                     }
                 }
-            }
-        }
-        if any {
-            for i in 0..sheet {
-                let w = sum[i]
-                if w <= 1e-6 { continue }
-                out[i] = (sx[i] * sx[i] + sy[i] * sy[i] + sz[i] * sz[i]).sqrt() / w - r
-            }
-        }
-    })
-    f.far = far
-}
-
-/// Where four places in a row are along x.
-@inline
-priv fn DropField.along(f: DropField, i: u64) -> simd<f32, 4> {
-    std.simd.f32x4.splat(f.lo.x) + std.simd.f32x4.from_array([i.to_f32(), (i + 1).to_f32(), (i + 2).to_f32(), (i + 3).to_f32()]) * std.simd.f32x4.splat(f.step)
-}
-
-/// Mixes each place with those beside it. What is far away stays. After that, what is not behind the walls is gone.
-priv fn DropField.smooth(mut f: DropField, walls: Vec<(V3, f32)>) needs { std.tasks.Tasks } {
-    let sheet = f.nx * f.ny
-    let out: Vec<f32> = f.far.clone()
-    let g: view DropField = f
-    std.tasks.par_for_chunks_mut(mut out, sheet, { k, mut part =>
-        if k > 0 && k + 1 < g.nz {
-            let most = std.simd.f32x4.splat(0.4)
-            let some = std.simd.f32x4.splat(0.1)
-            for j in 1..g.ny - 1 {
-                let row = (k * g.ny + j) * g.nx
-                let i: u64 = 1
-                while i + 4 < g.nx {
-                    let at = row + i
-                    let beside = std.simd.f32x4.load_slice(g.far, at - 1) + std.simd.f32x4.load_slice(g.far, at + 1) + std.simd.f32x4.load_slice(g.far, at - g.nx)
-                        + std.simd.f32x4.load_slice(g.far, at + g.nx) + std.simd.f32x4.load_slice(g.far, at - sheet) + std.simd.f32x4.load_slice(g.far, at + sheet)
-                    std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(g.far, at) * most + beside * some, mut part, j * g.nx + i)
+                if !some || all {
                     i += 4
-                }
-                while i < g.nx - 1 {
-                    let at = row + i
-                    part[j * g.nx + i] = g.far[at] * 0.4 + (g.far[at - 1] + g.far[at + 1] + g.far[at - g.nx] + g.far[at + g.nx] + g.far[at - sheet] + g.far[at + sheet]) * 0.1
-                    i += 1
+                    continue
                 }
             }
-        }
-        for (n, out) in walls {
-            for j in 0..g.ny {
-                let y = std.simd.f32x4.splat(n.y * (g.lo.y + j.to_f32() * g.step))
-                let z = std.simd.f32x4.splat(n.z * (g.lo.z + k.to_f32() * g.step))
-                let i: u64 = 0
-                while i + 4 <= g.nx {
-                    let gone = std.simd.f32x4.splat(n.x) * g.along(i) + y + z - std.simd.f32x4.splat(out)
-                    std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.load_slice(part, j * g.nx + i), gone), mut part, j * g.nx + i)
-                    i += 4
-                }
-                while i < g.nx {
-                    part[j * g.nx + i] = std.f32.max(part[j * g.nx + i], n.dot(g.place(i, j, k)) - out)
-                    i += 1
-                }
-            }
-        }
-    })
-    f.far = out
-}
-
-/// The corners in one layer of cells, and for each cell which is its own.
-priv struct Corners { places: Vec<V3>, normals: Vec<V3>, of: Vec<u32> }
-
-/// Which of four cells in a row the surface may pass: those whose corners are not all on one side.
-@inline
-priv fn DropField.passes(f: DropField, at: u64) -> bool {
-    let sheet = f.nx * f.ny
-    let none = std.simd.f32x4.splat(0.0)
-    let some = false
-    let all = true
-    for row in [at, at + f.nx, at + sheet, at + sheet + f.nx] {
-        for side in [row, row + 1] {
-            let bits = (std.simd.f32x4.load_slice(f.far, side) < none).bitmask()
-            some = some || bits != 0
-            all = all && bits == 15
-        }
-    }
-    some && !all
-}
-
-/// Puts one corner into each cell that the surface passes.
-priv fn DropField.corners(f: DropField, k: u64) -> Corners {
-    let out = Corners { places: [], normals: [], of: Vec.filled(f.nx * f.ny, 0u32) }
-    let sheet = f.nx * f.ny
-    for j in 0..f.ny - 1 {
-        let i: u64 = 0
-        while i < f.nx - 1 {
-            let at = (k * f.ny + j) * f.nx + i
-            if i % 4 == 0 && i + 5 <= f.nx && !f.passes(at) {
-                i += 4
-                continue
-            }
-            let v: [f32; 8] = [f.far[at], f.far[at + 1], f.far[at + f.nx], f.far[at + f.nx + 1], f.far[at + sheet], f.far[at + sheet + 1], f.far[at + sheet + f.nx], f.far[at + sheet + f.nx + 1]]
+            let at = row + i
+            i += 1
+            let v: [f32; 8] = [far[at], far[at + 1], far[at + ROW], far[at + ROW + 1], far[at + sheet], far[at + sheet + 1], far[at + sheet + ROW], far[at + sheet + ROW + 1]]
             let inside: u64 = 0
             for c in 0..8u64 { if v[c] < 0.0 { inside += 1 } }
-            i += 1
             if inside == 0 || inside == 8 { continue }
+            if out.of.is_empty() { out.of = Vec.filled(CELLS * CELLS * CELLS, NONE) }
+            let here = v[0] < 0.0
+            for way in 0..3u64 { if here != (v[1u64 << way] < 0.0) { out.cuts.push(Cut { i: (i - 1).to_u8(), j: j.to_u8(), k: k.to_u8(), way: way.to_u8(), out: here }) } }
             // The middle of where it cuts the edges of the cell.
             let sum = v3(0.0, 0.0, 0.0)
             let n: f32 = 0.0
@@ -208,56 +203,62 @@ priv fn DropField.corners(f: DropField, k: u64) -> Corners {
                 }
             }
             let q = sum.mul(1.0 / n)
-            out.of[j * f.nx + i - 1] = out.places.len().to_u32()
-            out.places.push(f.place(i - 1, j, k).add(q.mul(f.step)))
-            out.normals.push(f.slope(i - 1, j, k, q))
+            out.of[(k * CELLS + j) * CELLS + i - 1] = out.places.len().to_u32()
+            let cell = v3((b[0] * CELLS + i - 1).to_f32(), (b[1] * CELLS + j).to_f32(), (b[2] * CELLS + k).to_f32())
+            out.places.push(f.lo.add(cell.add(q).mul(f.step)))
+            out.normals.push(steepest(far, at, q))
         }
-    }
+    } }
     out
 }
 
-/// Puts a square across each edge that the surface cuts, at the first corner of each cell of a layer.
-priv fn DropField.squares(f: DropField, k: u64, all: Vec<Corners>, first: Vec<u32>) -> Mesh {
-    let m = Mesh.new()
-    let here: view Vec<u32> = all[k].of
-    let below: view Vec<u32> = all[if k > 0 { k - 1 } else { 0 }].of
-    let sheet = f.nx * f.ny
-    // Their numbers among those of all layers.
-    let (h, b) = (first[k], first[if k > 0 { k - 1 } else { 0 }])
-    for j in 0..f.ny - 1 {
-        let i: u64 = 0
-        while i < f.nx - 1 {
-            let at = (k * f.ny + j) * f.nx + i
-            if i % 4 == 0 && i + 5 <= f.nx && !f.passes(at) {
-                i += 4
-                continue
-            }
-            let a = j * f.nx + i
-            let in_here = f.far[at] < 0.0
-            if in_here != (f.far[at + 1] < 0.0) && j > 0 && k > 0 { m.square(h + here[a], h + here[a - f.nx], b + below[a - f.nx], b + below[a], in_here) }
-            if in_here != (f.far[at + f.nx] < 0.0) && i > 0 && k > 0 { m.square(h + here[a], b + below[a], b + below[a - 1], h + here[a - 1], in_here) }
-            if in_here != (f.far[at + sheet] < 0.0) && i > 0 && j > 0 { m.square(h + here[a], h + here[a - 1], h + here[a - f.nx - 1], h + here[a - f.nx], in_here) }
-            i += 1
+/// The corner of the cell that lies so far from the first cell of a block, also one before it.
+priv fn Blocks.corner(f: Blocks, block: u64, i: i64, j: i64, k: i64, all: Vec<Corners>, first: Vec<u32>) -> u32 {
+    let side = CELLS.to_i64()
+    let own = block
+    let (x, y, z) = (i, j, k)
+    if i < 0 || j < 0 || k < 0 {
+        let b = f.at[block]
+        let at: [u64; 3] = [b[0], b[1], b[2]]
+        if i < 0 {
+            if at[0] == 0 { return NONE }
+            at[0] -= 1
+            x += side
         }
+        if j < 0 {
+            if at[1] == 0 { return NONE }
+            at[1] -= 1
+            y += side
+        }
+        if k < 0 {
+            if at[2] == 0 { return NONE }
+            at[2] -= 1
+            z += side
+        }
+        let o = f.of[(at[2] * f.ny + at[1]) * f.nx + at[0]]
+        if o == NONE { return NONE }
+        own = o.to_u64()
     }
-    m
+    if all[own].of.is_empty() { return NONE }
+    let c = all[own].of[((z * side + y) * side + x).to_u64()]
+    if c == NONE { NONE } else { first[own] + c }
 }
 
-/// Makes the surface, layer by layer.
-priv fn DropField.skin(f: DropField, mut m: Mesh) needs { std.tasks.Tasks } {
-    let layers: Vec<u64> = Vec.from_fn(f.nz - 1, |k| k)
-    let all = std.tasks.par_map(layers, { k => f.corners(k) })
-    let first: Vec<u32> = []
-    for c in all {
-        first.push(m.places.len().to_u32())
-        m.places.append_copy(c.places)
-        m.normals.append_copy(c.normals)
+/// Puts a square across each edge that the surface cuts, between the four cells around it.
+priv fn Blocks.squares(f: Blocks, block: u64, all: Vec<Corners>, first: Vec<u32>) -> Mesh {
+    let m = Mesh.new()
+    for c in all[block].cuts {
+        let (i, j, k) = (c.i.to_i64(), c.j.to_i64(), c.k.to_i64())
+        // One step back along each of the two other ways, in an order that turns around the edge.
+        let (u, v): ([i64; 3], [i64; 3]) = if c.way == 0 { ([0, 1, 0], [0, 0, 1]) } else if c.way == 1 { ([0, 0, 1], [1, 0, 0]) } else { ([1, 0, 0], [0, 1, 0]) }
+        let a = f.corner(block, i, j, k, all, first)
+        let b = f.corner(block, i - u[0], j - u[1], k - u[2], all, first)
+        let d = f.corner(block, i - u[0] - v[0], j - u[1] - v[1], k - u[2] - v[2], all, first)
+        let e = f.corner(block, i - v[0], j - v[1], k - v[2], all, first)
+        if a == NONE || b == NONE || d == NONE || e == NONE { continue }
+        m.square(a, b, d, e, c.out)
     }
-    m.uv = Vec.filled(m.places.len(), [0.5f32, 0.5])
-    let kept: view Vec<Corners> = all
-    let starts: view Vec<u32> = first
-    for s in std.tasks.par_map(layers, { k => f.squares(k, kept, starts) }) { m.index.append_copy(s.index) }
-    m.close(0)
+    m
 }
 
 priv fn Mesh.square(mut m: Mesh, a: u32, b: u32, c: u32, d: u32, out: bool) {
@@ -270,16 +271,14 @@ priv fn Mesh.square(mut m: Mesh, a: u32, b: u32, c: u32, d: u32, out: bool) {
     }
 }
 
-/// The way out of the liquid at a place `q` in a cell.
-priv fn DropField.slope(f: DropField, i: u64, j: u64, k: u64, q: V3) -> V3 {
+/// The way out of the liquid at a place `q` in the cell whose first corner is `at`.
+priv fn steepest(far: Vec<f32>, at: u64, q: V3) -> V3 {
+    let sheet = ROW * SPOTS
     let out = v3(0.0, 0.0, 0.0)
     for c in 0..8u64 {
-        let x = i + (c & 1)
-        let y = j + ((c >> 1) & 1)
-        let z = k + ((c >> 2) & 1)
-        if x == 0 || y == 0 || z == 0 || x + 1 >= f.nx || y + 1 >= f.ny || z + 1 >= f.nz { continue }
+        let p = at + (c & 1) + ((c >> 1) & 1) * ROW + ((c >> 2) & 1) * sheet
         let w = (if c & 1 == 0 { 1.0 - q.x } else { q.x }) * (if c & 2 == 0 { 1.0 - q.y } else { q.y }) * (if c & 4 == 0 { 1.0 - q.z } else { q.z })
-        out = out.add(v3(f.at(x + 1, y, z) - f.at(x - 1, y, z), f.at(x, y + 1, z) - f.at(x, y - 1, z), f.at(x, y, z + 1) - f.at(x, y, z - 1)).mul(w))
+        out = out.add(v3(far[p + 1] - far[p - 1], far[p + ROW] - far[p - ROW], far[p + sheet] - far[p - sheet]).mul(w))
     }
     out.unit(v3(0.0, 1.0, 0.0))
 }

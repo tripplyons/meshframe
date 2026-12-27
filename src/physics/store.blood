@@ -3,9 +3,9 @@ namespace mf.physics
 
 /// Says how simulations are made. Raise it with every change of what comes out of them, or files from before are taken
 /// for it.
-priv const VERSION: u64 = 1
+priv const VERSION: u64 = 2
 priv const ENDING: str = ".motion"
-priv const KEPT_BYTES: u64 = 512 << 20
+priv const KEPT_BYTES: u64 = 1024 << 20
 
 /// A number that tells inputs apart, made of two that are mixed in different ways.
 @derive(Copy, Eq)
@@ -212,6 +212,51 @@ pub fn Store.motion(s: Store, k: Key) -> Option<Motion> needs { std.sys.Fs } {
     .Some(m)
 }
 
+/// Writes down all of a liquid but where its drops were.
+priv fn LiquidRun.pack(r: LiquidRun, mut w: Vec<u64>) {
+    w.push(r.poured)
+    w.push(if r.blocked { 1 } else { 0 })
+    w.push(r.motion.counts.len())
+    for n in r.motion.counts { w.push(n) }
+    w.push(r.d.x.len())
+    for p in r.d.x { push_place(mut w, wide(p)) }
+    for p in r.d.v { push_place(mut w, wide(p)) }
+    w.push(r.d.free.len())
+    for f in r.d.free {
+        w.push(f.0)
+        push_number(mut w, f.1)
+        push_place(mut w, f.2)
+    }
+}
+
+/// Reads what `pack` wrote.
+priv fn Words.liquid(mut w: Words, world: WorldSpec, c: LiquidSpec, step: u64, move small: Vec<f32>) -> Option<LiquidRun> {
+    let r = LiquidRun.empty(world, c)
+    r.step = step
+    r.poured = w.next()
+    r.blocked = w.next() == 1
+    let first: u64 = 0
+    for _ in 0..w.count(1) {
+        let n = w.next()
+        r.motion.counts.push(n)
+        r.motion.first.push(first)
+        first += n * 3
+    }
+    if first != small.len() || r.motion.counts.len() != kept_after(step, steps_of(world.seconds), KEEP_DROPS) { return .None }
+    r.motion.points = small
+    let n = w.count(6)
+    for _ in 0..n { r.d.x.push(f4(w.place())) }
+    for _ in 0..n { r.d.v.push(f4(w.place())) }
+    r.d.was = r.d.x.clone()
+    for _ in 0..w.count(5) {
+        let i = w.next()
+        if i >= n { return .None }
+        let left = w.number()
+        r.d.free.push((i, left, w.place()))
+    }
+    .Some(r)
+}
+
 /// Keeps how far a soft thing got, unless there is a file that got as far.
 pub fn Store.keep_soft(s: Store, k: Key, world: WorldSpec, m: Soft) needs { std.sys.Fs } {
     if s.folder.is_empty() { return }
@@ -226,20 +271,19 @@ pub fn Store.keep_soft(s: Store, k: Key, world: WorldSpec, m: Soft) needs { std.
         }
         .Swarm(q) => q.points.clone()
         .Liquid(r) => {
-            w.push(r.poured)
-            w.push(if r.blocked { 1 } else { 0 })
-            w.push(r.motion.counts.len())
-            for n in r.motion.counts { w.push(n) }
-            w.push(r.d.x.len())
-            for p in r.d.x { push_place(mut w, wide(p)) }
-            for p in r.d.v { push_place(mut w, wide(p)) }
-            w.push(r.d.free.len())
-            for f in r.d.free {
-                w.push(f.0)
-                push_number(mut w, f.1)
-                push_place(mut w, f.2)
-            }
+            r.pack(mut w)
             r.motion.points.clone()
+        }
+        .Soak(r) => {
+            w.push(r.cloth.s.x.len())
+            for p in r.cloth.s.x { push_place(mut w, p) }
+            for p in r.cloth.s.v { push_place(mut w, p) }
+            for v in r.wet { push_number(mut w, v.to_f64()) }
+            r.liquid.pack(mut w)
+            let all = r.cloth.motion.points.clone()
+            all.append_copy(r.cloth.motion.wet)
+            all.append_copy(r.liquid.motion.points)
+            all
         }
     }
     s.write(k, Packed { words: w, small })
@@ -271,31 +315,24 @@ pub fn Store.soft(s: Store, k: Key, world: WorldSpec, spec: SoftSpec) -> Option<
             let most = most_alive(lives)
             .Swarm(SwarmMotion { lives, points: small, most })
         }
-        .Liquid(c) => {
-            let r = LiquidRun.empty(world, c)
+        .Liquid(c) => .Liquid(w.liquid(world, c, step, small)?)
+        .Soak(c, l) => {
+            let r = ClothRun.new(c)
+            let n = w.count(7)
+            if n != r.s.x.len() { return .None }
+            for i in 0..n { r.s.x[i] = w.place() }
+            for i in 0..n { r.s.v[i] = w.place() }
+            let wet: Vec<f32> = []
+            for _ in 0..n { wet.push(w.number().to_f32()) }
             r.step = step
-            r.poured = w.next()
-            r.blocked = w.next() == 1
-            let first: u64 = 0
-            for _ in 0..w.count(1) {
-                let n = w.next()
-                r.motion.counts.push(n)
-                r.motion.first.push(first)
-                first += n * 3
-            }
-            if first != small.len() || r.motion.counts.len() != kept_after(step, steps, KEEP_DROPS) { return .None }
-            r.motion.points = small
-            let n = w.count(6)
-            for _ in 0..n { r.d.x.push(f4(w.place())) }
-            for _ in 0..n { r.d.v.push(f4(w.place())) }
-            r.d.was = r.d.x.clone()
-            for _ in 0..w.count(5) {
-                let i = w.next()
-                if i >= n { return .None }
-                let left = w.number()
-                r.d.free.push((i, left, w.place()))
-            }
-            .Liquid(r)
+            r.motion.kept = kept_after(step, steps, KEEP)
+            let points = r.motion.kept * n * 3
+            let all = points + r.motion.kept * n
+            if small.len() < all { return .None }
+            r.motion.points = [small[i] for i in 0..points]
+            r.motion.wet = [small[i] for i in points..all]
+            let liquid = w.liquid(world, l, step, [small[i] for i in all..small.len()])?
+            .Soak(SoakRun { cloth: r, liquid, wet })
         }
     }
     if w.short || w.at != w.all.len() { return .None }
