@@ -6,14 +6,57 @@ pub struct KeptMotion {
     id: u64
     ops: Vec<f64>
     texts: str
+    /// The same numbers and shapes always have the same key, wherever they are in a script.
+    key: mf.physics.Key
+    world: mf.physics.WorldSpec
+    wind: mf.physics.Wind
     motion: mf.physics.Motion
-    soft: Vec<mf.physics.Soft>
+    /// What bodies do not feel, each as far as somebody looked.
+    soft: Vec<SoftRun>
     /// Whether the script used it since it ran last.
     used: bool
 }
 
+struct SoftRun {
+    spec: mf.physics.SoftSpec
+    made: Option<mf.physics.Soft> = .None
+    /// Nanoseconds of work that are in no file yet.
+    owed: u64 = 0
+}
+
+/// What takes less time than this, in nanoseconds, is not worth a file.
+priv const WORTH_A_FILE: u64 = 20000000
+
+/// Writes down what cloth, particles and liquid did since the last time, for other runs of the program.
+pub fn Evaluator.keep_simulations(mut e: Evaluator) needs { std.sys.Fs, std.sys.Clock } {
+    for i in 0..e.simulations.len() { for part in 0..e.simulations[i].soft.len() { e.keep_soft(i, part) } }
+}
+
+priv fn Evaluator.keep_soft(mut e: Evaluator, i: u64, part: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if e.simulations[i].soft[part].owed < WORTH_A_FILE { return }
+    if e.simulations[i].soft[part].made is .Some(m) { e.simulation_store.keep_soft(e.simulations[i].key.part(part), e.simulations[i].world, m) }
+    e.simulations[i].soft[part].owed = 0
+}
+
+/// Simulates a soft thing until a time can be looked at.
+fn Evaluator.reach(mut e: Evaluator, i: u64, part: u64, time: f64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
+    let was = std.mem.replace(mut e.simulations[i].soft[part].made, .None)
+    let s: view KeptMotion = e.simulations[i]
+    if was.is_none() { was = e.simulation_store.soft(s.key.part(part), s.world, s.soft[part].spec) }
+    let before = if was is .Some(m) { m.steps(s.world) } else { 0 }
+    let start = std.sys.Clock.now()
+    let made = mf.physics.reached(was, s.world, s.motion, s.wind, s.soft[part].spec, time)
+    let took = std.sys.Clock.now() - start
+    let after = made.steps(s.world)
+    e.simulations[i].soft[part].made = .Some(made)
+    if after == before { return }
+    e.simulations[i].soft[part].owed += took
+    if after == e.simulations[i].motion.steps { e.keep_soft(i, part) }
+}
+
 /// Lets go of what the script no longer used in its last run. What it asks for again is still there.
-fn Evaluator.forget_simulations(mut e: Evaluator) {
+fn Evaluator.forget_simulations(mut e: Evaluator) needs { std.sys.Fs, std.sys.Clock } {
+    e.keep_simulations()
     e.simulations.retain { s => s.used }
     for i in 0..e.simulations.len() { e.simulations[i].used = false }
 }
@@ -21,13 +64,13 @@ fn Evaluator.forget_simulations(mut e: Evaluator) {
 /// What another evaluator of the same project may start with, so that it need not simulate again when it only makes
 /// sound: cloth, particles and liquid take much memory, and are left out.
 pub fn Evaluator.known_simulations(e: Evaluator) -> Vec<KeptMotion> {
-    [KeptMotion { id: s.id, ops: s.ops.clone(), texts: s.texts.clone(), motion: s.motion.clone(), soft: [], used: s.used } for s in e.simulations]
+    [KeptMotion { id: s.id, ops: s.ops.clone(), texts: s.texts.clone(), key: s.key, world: s.world.clone(), wind: s.wind.clone(), motion: s.motion.clone(), soft: [], used: s.used } for s in e.simulations]
 }
 
 /// Starts with simulations that another evaluator has done.
 pub fn Evaluator.take_simulations(mut e: Evaluator, known: Vec<KeptMotion>) {
     for s in known {
-        e.simulated = std.num.max(e.simulated, s.id)
+        e.simulation_ids = std.num.max(e.simulation_ids, s.id)
         e.simulations.push(s.clone())
     }
 }
@@ -116,10 +159,25 @@ fn Evaluator.simulate(mut e: Evaluator, co: u64) -> i32 needs { mf.native.Machin
         match move world {
             .Ok(all) => {
                 let (w, wind, specs) = move all
-                e.simulated += 1
-                let motion = mf.physics.simulate(w)
-                let soft = mf.physics.simulate_soft(w, motion, wind, specs)
-                e.simulations.push(KeptMotion { id: e.simulated, ops, texts, motion, soft, used: true })
+                let key = mf.physics.Key.new()
+                key.add(ops.len())
+                for v in ops { key.number(v) }
+                for b in w.bodies { key.solid(b.solid) }
+                // Its texts also say where in the script it is, which may have moved.
+                for i in 0..e.simulations.len() { if e.simulations[i].key == key { found = i } }
+                if found < e.simulations.len() { e.simulations[found].texts = texts } else {
+                    let motion = e.simulation_store.motion(key) ?? {
+                        let start = std.sys.Clock.now()
+                        let new = mf.physics.simulate(w)
+                        e.simulated += 1
+                        if std.sys.Clock.now() - start >= WORTH_A_FILE { e.simulation_store.keep_motion(key, new) }
+                        new
+                    }
+                    e.simulation_ids += 1
+                    let soft: Vec<SoftRun> = []
+                    for s in move specs { soft.push(SoftRun { spec: s }) }
+                    e.simulations.push(KeptMotion { id: e.simulation_ids, ops, texts, key, world: w, wind, motion, soft, used: true })
+                }
             }
             .Err(why) => {
                 mf.native.Lua.settop(co, 0)

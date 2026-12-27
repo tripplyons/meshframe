@@ -7,7 +7,7 @@ priv const FLOWS: u64 = 2
 priv const EVENS: u64 = 3
 /// How often a block evens out before it starts.
 priv const SETTLES: u64 = 16
-priv const KEEP_DROPS: u64 = 2
+const KEEP_DROPS: u64 = 2
 /// The most neighbors of a drop, and surfaces that it touches.
 priv const NEIGHBORS: u64 = 48
 priv const TOUCHED: u64 = 4
@@ -109,40 +109,68 @@ priv struct Drops {
     free: Vec<(u64, f64, P3)>
 }
 
+/// A liquid on its way: how it is after `step` steps, and where it was until then.
+pub struct LiquidRun {
+    pub motion: LiquidMotion
+    step: u64
+    d: Drops
+    /// The layers of a jet that have left, and whether a block is there.
+    poured: u64
+    blocked: bool
+}
+
+/// The whole way of a liquid.
 pub fn flow(world: WorldSpec, motion: Motion, s: LiquidSpec) -> LiquidMotion needs { std.tasks.Tasks } {
-    let steps = std.f64.max(1.0, (world.seconds * RATE).ceil()).to_u64()
+    let r = LiquidRun.new(world, motion, s)
+    r.go_on(world, motion, s, steps_of(world.seconds))
+    r.motion
+}
+
+/// Before anything of it is there.
+fn LiquidRun.empty(world: WorldSpec, s: LiquidSpec) -> LiquidRun {
     let out = LiquidMotion { step: s.step, walls: [], counts: [], first: [], points: [] }
     if s.tank is .Some(t) {
         for (n, far) in [(p3(1.0, 0.0, 0.0), t.1.x / 2.0), (p3(-1.0, 0.0, 0.0), t.1.x / 2.0), (p3(0.0, 0.0, 1.0), t.1.z / 2.0), (p3(0.0, 0.0, -1.0), t.1.z / 2.0), (p3(0.0, -1.0, 0.0), 0.0)] { out.walls.push(Plane { n, out: n.dot(t.0) + far }) }
     }
     if world.floor is .Some(f) { out.walls.push(Plane { n: p3(0.0, -1.0, 0.0), out: -f.y }) }
     let d = Drops { x: [], v: [], was: [], near: [], count: [], walls: [], touched: [], free: [] }
+    LiquidRun { motion: out, step: 0, d, poured: 0, blocked: s.pour > 0.0 }
+}
+
+fn LiquidRun.new(world: WorldSpec, motion: Motion, s: LiquidSpec) -> LiquidRun needs { std.tasks.Tasks } {
+    let r = LiquidRun.empty(world, s)
+    if !r.blocked && s.start <= 0.0 {
+        // It is there from the first picture on.
+        r.blocked = true
+        r.d.fill(world, motion, 0, s, 1.0 / RATE / FLOWS.to_f64())
+    }
+    r.d.keep(mut r.motion)
+    r
+}
+
+/// Goes on until so many steps are done.
+fn LiquidRun.go_on(mut r: LiquidRun, world: WorldSpec, motion: Motion, s: LiquidSpec, until: u64) needs { std.tasks.Tasks } {
+    if r.step >= until { return }
+    let steps = steps_of(world.seconds)
     let layer = s.layer()
     let every = s.step / std.f64.max(s.velocity.length(), 1e-6)
-    let poured: u64 = 0
-    let blocked = s.pour > 0.0
     let h = 1.0 / RATE / FLOWS.to_f64()
-    if !blocked && s.start <= 0.0 {
-        // It is there from the first picture on.
-        blocked = true
-        d.fill(world, motion, 0, s, h)
-    }
-    d.keep(mut out)
-    for k in 0..steps {
+    let d = std.mem.replace(mut r.d, Drops { x: [], v: [], was: [], near: [], count: [], walls: [], touched: [], free: [] })
+    for k in r.step..until {
         for part in 0..FLOWS {
             let now = k.to_f64() / RATE + part.to_f64() * h
-            if !blocked && now + 1e-9 >= s.start {
-                blocked = true
+            if !r.blocked && now + 1e-9 >= s.start {
+                r.blocked = true
                 d.fill(world, motion, k, s, h)
             }
-            while s.pour > 0.0 && poured.to_f64() * every <= std.f64.min(now - s.start, s.pour) + 1e-9 {
+            while s.pour > 0.0 && r.poured.to_f64() * every <= std.f64.min(now - s.start, s.pour) + 1e-9 {
                 // A layer that should have left a little earlier is already on its way.
                 for (off, later) in layer {
-                    let left = s.start + (poured.to_f64() + later) * every
+                    let left = s.start + (r.poured.to_f64() + later) * every
                     d.free.push((d.x.len(), left, off))
                     d.drop(s.poured(world.gravity, off, now - left), s.velocity)
                 }
-                poured += 1
+                r.poured += 1
             }
             let free = std.mem.replace(mut d.free, [])
             for (i, left, off) in free {
@@ -152,9 +180,10 @@ pub fn flow(world: WorldSpec, motion: Motion, s: LiquidSpec) -> LiquidMotion nee
             }
             if !d.x.is_empty() { d.move_on(world, motion, k, s, h, world.gravity) }
         }
-        if (k + 1) % KEEP_DROPS == 0 || k + 1 == steps { d.keep(mut out) }
+        if (k + 1) % KEEP_DROPS == 0 || k + 1 == steps { d.keep(mut r.motion) }
     }
-    out
+    r.d = d
+    r.step = until
 }
 
 priv fn Drops.drop(mut d: Drops, at: P3, v: P3) {

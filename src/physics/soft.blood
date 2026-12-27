@@ -1,4 +1,5 @@
-/// What moves among the bodies of a world without moving them: simulated after them, each thing by itself.
+/// What moves among the bodies of a world without moving them: simulated after them, each thing by itself, and only as
+/// far as somebody looks.
 namespace mf.physics
 
 pub enum SoftSpec {
@@ -7,10 +8,11 @@ pub enum SoftSpec {
     Liquid(LiquidSpec)
 }
 
+/// Each with what it needs to go on. Particles are quick, so they go all the way at once.
 pub enum Soft {
-    Cloth(ClothMotion)
+    Cloth(ClothRun)
     Swarm(SwarmMotion)
-    Liquid(LiquidMotion)
+    Liquid(LiquidRun)
 }
 
 /// How many numbers one keeps. All of a world may keep `MAX_KEPT`.
@@ -22,10 +24,37 @@ pub fn SoftSpec.keeps(s: SoftSpec, seconds: f64) -> u64 {
     }
 }
 
-pub fn simulate_soft(world: WorldSpec, motion: Motion, wind: Wind, all: Vec<SoftSpec>) -> Vec<Soft> needs { std.tasks.Tasks } {
-    std.tasks.par_map(all, { s => match s {
-        .Cloth(c) => Soft.Cloth(drape(world, motion, wind, c))
-        .Swarm(c) => Soft.Swarm(swarm(world, motion, wind, c))
-        .Liquid(c) => Soft.Liquid(flow(world, motion, c))
-    } })
+/// How many steps are done.
+pub fn Soft.steps(s: Soft, world: WorldSpec) -> u64 {
+    match s {
+        .Cloth(r) => r.step
+        .Swarm(_) => steps_of(world.seconds)
+        .Liquid(r) => r.step
+    }
+}
+
+/// The step after which all is known that is seen at a time, when one in `keep` is kept.
+priv fn step_for(time: f64, seconds: f64, keep: u64) -> u64 {
+    let all = steps_of(seconds)
+    let t = std.f64.max(0.0, time) * RATE / keep.to_f64()
+    if t >= all.to_f64() { return all }
+    std.num.min(all, (t.floor().to_u64() + 1) * keep)
+}
+
+/// Goes on from where one was, or from the start, until a time can be looked at. What comes out does not depend on the
+/// times that were asked for.
+pub fn reached(move was: Option<Soft>, world: WorldSpec, motion: Motion, wind: Wind, spec: SoftSpec, time: f64) -> Soft needs { std.tasks.Tasks } {
+    match spec {
+        .Cloth(c) => {
+            let r = if move was is .Some(.Cloth(old)) { old } else { ClothRun.new(c) }
+            r.go_on(world, motion, wind, c, step_for(time, world.seconds, KEEP))
+            .Cloth(r)
+        }
+        .Swarm(c) => if move was is .Some(.Swarm(old)) { .Swarm(old) } else { .Swarm(swarm(world, motion, wind, c)) }
+        .Liquid(c) => {
+            let r = if move was is .Some(.Liquid(old)) { old } else { LiquidRun.new(world, motion, c) }
+            r.go_on(world, motion, c, step_for(time, world.seconds, KEEP_DROPS))
+            .Liquid(r)
+        }
+    }
 }
