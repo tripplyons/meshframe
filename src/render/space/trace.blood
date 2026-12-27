@@ -2,7 +2,7 @@
 /// does the other way round. The GPU does that, and this writes down for it what is where.
 namespace mf.space
 
-/// How glass bends light. A material that says so itself has its place in `Finish.traced`.
+/// How glass bends light that does not say so itself.
 priv const GLASS: f32 = 1.5
 
 priv const CLEAR: u32 = 1
@@ -16,6 +16,8 @@ priv const SHINES: u32 = 64
 priv const HOLES: u32 = 128
 /// Fades from the middle of its square to nothing at the edges, as smoke does.
 priv const SOFT: u32 = 256
+/// Bends light by its own `ior`, and gives it more color the longer the way inside.
+priv const BENDS: u32 = 512
 /// At the top of a triangle's material: it throws shadows.
 priv const CASTS: u32 = 1 << 31
 
@@ -146,10 +148,15 @@ priv fn SpaceStore.shining(store: SpaceStore, f: Finish, screens: Vec<Texture>, 
 }
 
 /// The words of a material. `pick` is how likely light is taken from a place on it.
-priv fn Finish.traced(f: Finish, shelf: Shelf, pick: f32, mut out: Vec<u32>) {
+priv fn Finish.traced(f: Finish, looks: Vec<Look>, shelf: Shelf, pick: f32, mut out: Vec<u32>) {
     let flags: u32 = 0
     if f.soft { flags |= SOFT } else if f.clear { flags |= if f.two_sided || f.blended { CLEAR | THIN } else { CLEAR } }
     if f.two_sided { flags |= TWO_SIDED }
+    let ior = GLASS
+    if f.look > 0 && looks[f.look - 1].bends() {
+        flags |= BENDS
+        ior = looks[f.look - 1].ior
+    }
     if f.unlit { flags |= UNLIT }
     if f.glows { flags |= GLOWS }
     if f.drawn { flags |= DRAWN }
@@ -157,12 +164,68 @@ priv fn Finish.traced(f: Finish, shelf: Shelf, pick: f32, mut out: Vec<u32>) {
     if f.cutoff.is_some() { flags |= HOLES }
     put4(mut out, f.color, f.opacity)
     put4(mut out, f.emission, f.metal)
-    put4(mut out, v3(f.roughness, f.coat, GLASS), f.normal_scale)
-    for x in [word(f.cutoff ?? 0.0), word(pick), flags, 0] { out.push(x) }
+    put4(mut out, v3(f.roughness, f.coat, ior), f.normal_scale)
+    for x in [word(f.cutoff ?? 0.0), word(pick), flags, f.look.to_u32()] { out.push(x) }
     shelf.map(f.color_map, mut out)
     shelf.map(f.metal_map, mut out)
     shelf.map(f.normal_map, mut out)
     shelf.map(f.emission_map, mut out)
+}
+
+/// What only some materials have, for the kernels' `Extra`, in its order.
+priv fn Look.traced(l: Look, mut out: Vec<u32>) {
+    let pattern: f32 = match l.pattern {
+        .None => 0.0
+        .Wood => 1.0
+        .Marble => 2.0
+        .Stone => 3.0
+        .Concrete => 4.0
+        .Brushed => 5.0
+        .Leather => 6.0
+        .Fabric => 7.0
+        .Glaze => 8.0
+        .Noise => 9.0
+    }
+    let along: f32 = match l.along {
+        .X => 0.0
+        .Y => 1.0
+        .Z => 2.0
+        .Round => 3.0
+    }
+    let line = match l.lines {
+        .X | .Round => l.map.x
+        .Y => l.map.y
+        .Z => l.map.z
+    }
+    put4(mut out, l.back.x, pattern)
+    put4(mut out, l.back.y, l.scale)
+    put4(mut out, l.back.z, l.seed)
+    put4(mut out, l.back.at, l.grow)
+    put4(mut out, l.other, l.bump)
+    put4(mut out, l.sheen_color, l.sheen)
+    put4(mut out, v3(l.sheet[0], l.sheet[1], l.film), l.film_nm)
+    put4(mut out, v3(l.density, l.dispersion, l.wet), along)
+    put4(mut out, line, l.stretch)
+    put4(mut out, l.map.z, if l.lines is .Round { 1.0 } else { 0.0 })
+}
+
+/// A picture of the sky as the kernels read it: the light from each of its parts, with the sum of how much of all light
+/// comes from there and the parts before, and then its pixels with all smaller copies.
+priv fn Panorama.traced(p: Panorama) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity<u32>(CALM * CALM * 8 + p.px.len())
+    let sums: Vec<f64> = []
+    let sum: f64 = 0.0
+    for y in 0..CALM {
+        let area = ((y.to_f64() + 0.5) / CALM.to_f64() * std.f64.PI).sin()
+        for x in 0..CALM * 2 {
+            // No part is left out, however dark it is.
+            sum += (brightness(p.calm[y * CALM * 2 + x]).to_f64() + 0.02) * area
+            sums.push(sum)
+        }
+    }
+    for i in 0..sums.len() { put4(mut out, p.calm[i], (sums[i] / sum).to_f32()) }
+    for x in p.px { out.push(word(x)) }
+    out
 }
 
 /// Mixes bits, so that spaces that differ a little have noise of their own.
@@ -236,6 +299,12 @@ priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, 
         put4(mut out, l.color, brightness(l.color))
         put4(mut out, v3(l.angle, l.edge, if l.shadow { 1.0 } else { 0.0 }), 0.0)
     }
+    put4(mut out, space.ground, 0.0)
+    let g = space.fog ?? Fog { color: v3(0.0, 0.0, 0.0), density: 0.0 }
+    put4(mut out, g.color, g.density)
+    put4(mut out, v3(g.start, g.y, g.fall), g.behind)
+    for x in [sky.picture.w.to_u32(), sky.picture.h.to_u32(), sky.picture.levels.to_u32(), 0] { out.push(x) }
+    put4(mut out, v3(sky.spin.x.x, sky.spin.x.z, sky.power), 0.0)
     out
 }
 
@@ -290,7 +359,7 @@ fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Sp
         }
     }
     let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
-    for i in 0..stage.finishes.len() { stage.finishes[i].traced(shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
+    for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
     let lights: Vec<u32> = []
     for g in glows {
         lights.push(g.0)
@@ -311,6 +380,15 @@ fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Sp
     let glow = if glows.is_empty() { (Ball { at: ball.at, r: 0.0 }, 0.0f32) } else { (Ball { at: around.middle(), r: around.size().length() / 2.0 }, sum.to_f32()) }
     let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, glow, glows.len(), passes, w, h)
     if !t.fill(mf.render.TRACE_CORNERS, corners) || !t.fill(mf.render.TRACE_MARKS, marks) || !t.fill(mf.render.TRACE_MATERIALS, materials) || !t.fill(mf.render.TRACE_GLOWS, lights) { fail full }
+    let looks: Vec<u32> = []
+    for l in stage.looks { l.traced(mut looks) }
+    if !t.fill(mf.render.TRACE_EXTRAS, looks) { fail full }
+    let sky_key = if sky.picture.levels > 0 { "${space.sky_path}|${store.read}" } else { "" }
+    if t.sky != sky_key || sky_key == "" {
+        t.sky = ""
+        if !t.fill(mf.render.TRACE_SKY, if sky_key == "" { [] } else { sky.picture.traced() }) { fail full }
+        t.sky = sky_key
+    }
     if !t.lay(places, std.mem.replace(mut stage.index, [])) { fail full }
     t.draw(frame, how.samples, how.denoise, w, h) ?? fail space_error("the GPU could not finish a traced space of $w x $h pixels with ${how.samples} samples; use fewer")
 }

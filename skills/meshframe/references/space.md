@@ -453,8 +453,12 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 | `denoise = false` | Leaves the noise in |
 
 - Things light each other and take each other's colors, shadows are as soft as the lights are large, and shiny things show what is beside them.
-- **Glass** bends what is behind it, in the space: put things there, as the scene behind the space shows through straight. Cards (`v:plane`) and clear parts of
-  a model do not bend it. Shadows of glass are pale, without the bright spots that real glass throws.
+- **Glass** bends what is behind it, in the space: put things there, as the scene behind the space shows through straight. All clear things do, as if with
+  `ior = 1.5`, but for cards (`v:plane`) and clear parts of a model. With `ior`, glass also shows in other glass, `tint` colors its shadow, and `dispersion`
+  parts colors more strongly. Shadows of glass are pale, without the bright spots that real glass throws.
+- Patterns, sheen, anisotropy, films, water, fog, and light from an `.hdr` picture are as without tracing. Fog lies only between the camera and what it sees: things in
+  mirrors have none.
+- **`subsurface` is not traced**: wax and skin are drawn as plain surfaces of their `color`. Draw a space without `traced` when the glow matters.
 - `emission` and screens light what is around them, without a light of their own. The larger they are, the less noise.
 - Lights with `shadow = false` and things with `shadow = false` work as before. Lights show in reflections as balls of the size of `soft`, not to the camera.
 - The floor still shows nothing but shadows. It does not take the color of things on it; for that, put a wide, flat `v:box` there.
@@ -463,7 +467,7 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 - A picture is the same each time it is drawn. Noise changes only when something moves, and a space where nothing does is traced once.
 - With `motionBlur`, the moments of a frame share the samples, so it takes hardly longer. What moves fast gets few for each moment: raise both together.
 - It needs a Mac whose GPU can trace rays: all with Apple silicon can, and those from M3 on are much faster. Others tell so, and leave the space out. A 1080p frame
-  with 64 samples takes an M3 Max 1 to 3 seconds. Half the samples take about half the time.
+  with 64 samples takes an M3 Max 1 to 3 seconds, and over 5 with much glass. Half the samples take about half the time.
 
 ## What to know
 

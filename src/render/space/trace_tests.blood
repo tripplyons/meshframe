@@ -226,3 +226,108 @@ test "a traced space is the same when faces of two things lie in one plane, howe
         s.close()
     }
 }
+
+/// How far two pictures are apart: the mean over all bytes, and the most where both are solid, for the mean of 4 x 4 pixels.
+priv fn apart(a: mf.render.Image, b: mf.render.Image) -> (f64, f64) {
+    let sum: f64 = 0.0
+    let most: f64 = 0.0
+    for y in 0..a.h / 4 { for x in 0..a.w / 4 { for k in 0..4u64 {
+        let off: i64 = 0
+        let solid = true
+        for i in 0..16i64 {
+            let p = dot_at(a, x * 4 + i % 4, y * 4 + i / 4)
+            let q = dot_at(b, x * 4 + i % 4, y * 4 + i / 4)
+            off += p[k] - q[k]
+            sum += (p[k] - q[k]).abs().to_f64()
+            if p[3] < 255 || q[3] < 255 { solid = false }
+        }
+        if solid { most = std.f64.max(most, off.abs().to_f64() / 16.0) }
+    } } }
+    (sum / a.px.len().to_f64(), most)
+}
+
+/// A picture for light, 64 x 32 pixels: blue above, brown below, and a bright window on the left.
+priv fn window_sky() -> Panorama fails { SpaceError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n")
+    for y in 0..32i64 { for x in 0..64i64 {
+        let c: [u8; 4] = if x > 14 && x < 22 && y > 6 && y < 14 { [200, 200, 200, 131] } else if y < 16 { [60, 90, 160, 129] } else { [90, 60, 40, 129] }
+        for v in c { bytes.push(v) }
+    } }
+    read_panorama(bytes[0..bytes.len()], "window.hdr")?
+}
+
+test "traced patterns, haze and light from a picture are nearly as without tracing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        s.store.skies.push(KeptPanorama { path: "window.hdr", light: window_sky()? })
+        for kind in [Pattern.Wood, .Marble, .Stone, .Concrete, .Leather, .Fabric, .Glaze, .Noise] {
+            let look = Look { pattern: kind, other: v3(0.1, 0.15, 0.3), bump: 0.5 }
+            let a = scene_of([stand(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.7, 0.5, 0.3), roughness: 0.95, look: .Some(look) }])
+            a.sky = .Soft
+            let off = apart(s.store.draw(a, mut s.fonts, [], TRACED, TRACED)?, s.shot(a, mf.render.Tracing {})?)
+            assert off.0 < 3.0 && off.1 < 20.0
+        }
+        let b = scene_of([stand(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 0)], [Material { color: v3(0.7, 0.7, 0.7), roughness: 0.95 }])
+        b.fog = .Some(Fog { color: v3(0.1, 0.2, 0.9), density: 0.4, y: -0.5, fall: 0.6, behind: 40.0 })
+        let misty = apart(s.store.draw(b, mut s.fonts, [], TRACED, TRACED)?, s.shot(b, mf.render.Tracing {})?)
+        assert misty.0 < 2.0 && misty.1 < 12.0
+        b.fog = .None
+        b.sky = .Picture
+        b.sky_path = "window.hdr"
+        for turn in [0.0f32, 1.3] {
+            b.sky_turn = turn
+            for mirror in [false, true] {
+                if mirror { b.materials[0] = Material { color: v3(0.9, 0.9, 0.9), metal: 1.0, roughness: 0.02 } } else { b.materials[0] = Material { color: v3(0.7, 0.7, 0.7), roughness: 0.95 } }
+                let off = apart(s.store.draw(b, mut s.fonts, [], TRACED, TRACED)?, s.shot(b, mf.render.Tracing {})?)
+                // Edges in the mirror are a little softer in one than in the other.
+                assert off.0 < 3.0 && (mirror || off.1 < 14.0)
+            }
+        }
+        s.close()
+    }
+}
+
+priv fn bending(l: Look, rough: f32) -> Material { Material { color: v3(0.5, 0.9, 0.9), opacity: 0.0, roughness: rough, look: .Some(l) } }
+
+test "traced glass takes on more color where it is thick, parts colors, and blurs when it is rough" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        let white = Material { color: v3(0.0, 0.0, 0.0), emission: v3(0.9, 0.9, 0.9) }
+        let dark = Material { color: v3(0.0, 0.0, 0.0), roughness: 1.0 }
+        let red = [0i64; 3]
+        for i in 0..3u64 {
+            let deep = [0.1f32, 0.8, 0.8][i]
+            let a = scene_of([stand(.Plane { w: 9.0, h: 9.0, corner: 0.0 }, 0.0, 0.0, -2.0, 0), stand(.Box { w: 1.6, h: 1.6, d: deep, round: 0.0, corner: 0.0 }, 0.0, 0.0, 0.0, 1)], [white, bending(Look { ior: 1.5, density: [1.0f32, 1.0, 3.0][i] }, 0.0)])
+            a.sky_strength = 0.0
+            let c = dot_at(s.shot(a, mf.render.Tracing {})?, 48, 48)
+            red[i] = c[0]
+            assert c[3] == 255 && c[1] > c[0]
+        }
+        assert red[0] > red[1] + 20 && red[1] > red[2] + 40
+        // A black board that ends in the middle, seen through a ball, a prism's one, and a rough sheet.
+        let tints: Vec<i64> = []
+        for m in [bending(Look { ior: 1.5, density: 0.0 }, 0.0), bending(Look { ior: 1.5, density: 0.0, dispersion: 1.0 }, 0.0)] {
+            let a = scene_of([stand(.Plane { w: 9.0, h: 9.0, corner: 0.0 }, 0.0, 0.0, -2.0, 0), stand(.Plane { w: 0.2, h: 5.0, corner: 0.0 }, 0.35, 0.0, -1.9, 1), stand(.Sphere { r: 1.0 }, 0.0, 0.0, 0.0, 2)], [white, dark, m])
+            a.sky_strength = 0.0
+            let got = s.shot(a, mf.render.Tracing { samples: 256 })?
+            let most: i64 = 0
+            for x in 24..72i64 { let c = dot_at(got, x, 48); most = std.num.max(most, (c[0] - c[2]).abs()) }
+            tints.push(most)
+        }
+        assert tints[0] < 12 && tints[1] > 40
+        let steps: Vec<i64> = []
+        for rough in [0.0f32, 0.4] {
+            let a = scene_of([stand(.Plane { w: 9.0, h: 9.0, corner: 0.0 }, 0.0, 0.0, -2.0, 0), stand(.Plane { w: 5.0, h: 5.0, corner: 0.0 }, 2.5, 0.0, -1.9, 1), stand(.Plane { w: 2.0, h: 2.0, corner: 0.0 }, 0.0, 0.0, 0.0, 2)], [white, dark, bending(Look { ior: 1.5, density: 0.0 }, rough)])
+            a.sky_strength = 0.0
+            let got = s.shot(a, mf.render.Tracing {})?
+            let most: i64 = 0
+            for x in 30..66i64 { most = std.num.max(most, (dot_at(got, x, 48)[1] - dot_at(got, x + 1, 48)[1]).abs()) }
+            steps.push(most)
+        }
+        assert steps[0] > 80 && steps[1] < steps[0] / 2
+        s.close()
+    }
+}
