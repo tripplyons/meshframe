@@ -156,6 +156,40 @@ test "faces get rounder with each round of subdivision" {
     }
 }
 
+priv fn part(kind: FieldKind, size: [f32; 4], x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, op: FieldOp = .Join, blend: f32 = 0.0) -> FieldPart { FieldPart { kind, op, blend, size, place: at_place(x, y, z) } }
+
+test "solids are joined, cut and intersected" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pi = std.f64.PI
+        let ball = part(.Ball, [1.0, 0.0, 0.0, 0.0])
+        let block = part(.Box, [2.0, 1.0, 1.0, 0.0])
+        for (one, want) in [
+            (ball, 4.0 / 3.0 * pi), (block, 2.0), (part(.Cylinder, [0.5, 0.5, 2.0, 0.0]), pi / 2.0), (part(.Cylinder, [1.0, 0.0, 1.0, 0.0]), pi / 3.0)
+            (part(.Torus, [1.0, 0.25, 0.0, 0.0]), pi * pi / 8.0), (part(.Capsule, [0.5, 2.0, 0.0, 0.0]), pi / 6.0 + pi * 0.25),
+        ] { assert near(holds_what(solid_mesh([one], 48)), want, want * 0.006) }
+        let hole = part(.Cylinder, [0.3, 0.3, 3.0, 0.0], 0.0, 0.0, 0.0, .Cut)
+        assert near(holds_what(solid_mesh([block, hole], 64)), 2.0 - 0.09 * pi, 0.01)
+        assert near(holds_what(solid_mesh([block, part(.Box, [1.0, 1.0, 1.0, 0.0], 1.0, 0.0, 0.0, .Keep)], 64)), 0.5, 0.005)
+        // A soft seam adds to what is joined, and takes more away from what is cut.
+        let two: Vec<FieldPart> = [ball, part(.Ball, [0.7, 0.0, 0.0, 0.0], 1.4)]
+        let hard = holds_what(solid_mesh(two, 48))
+        two[1].blend = 0.5
+        assert holds_what(solid_mesh(two, 48)) > hard + 0.05
+        hole.blend = 0.2
+        assert holds_what(solid_mesh([block, hole], 64)) < 2.0 - 0.09 * pi - 0.01
+        // A group is made on its own before it is cut away.
+        let group: Vec<FieldPart> = [block, part(.Open, [0.0; 4]), part(.Ball, [0.3, 0.0, 0.0, 0.0], -0.5), part(.Ball, [0.3, 0.0, 0.0, 0.0], 0.5), part(.Close, [0.0; 4], 0.0, 0.0, 0.0, .Cut)]
+        assert near(holds_what(solid_mesh(group, 64)), 2.0 - 8.0 / 3.0 * pi * 0.027, 0.01)
+        // Nothing is left, or was there.
+        assert solid_mesh([ball, part(.Ball, [2.0, 0.0, 0.0, 0.0], 0.0, 0.0, 0.0, .Cut)], 32).triangles() == 0 && solid_mesh([], 32).triangles() == 0
+        // Edges are sharp, and the sides between them flat.
+        let m = solid_mesh([part(.Box, [1.0, 1.0, 1.0, 0.0])], 24)
+        let b = m.bounds()
+        assert (b.hi.x - 0.5).abs() < 0.003 && (b.lo.y + 0.5).abs() < 0.003
+        for n in m.normals { assert std.f32.max(n.x.abs(), std.f32.max(n.y.abs(), n.z.abs())) > 0.999 }
+    }
+}
+
 test "modelled shapes weigh in physics about what they show" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let post: MadeShape = .Lathe { line: track([(0.5, -1.0), (0.2, 1.0)]), from: 0.0, angle: std.f32.TAU, sides: 48, ends: true }
@@ -164,6 +198,28 @@ test "modelled shapes weigh in physics about what they show" {
             let show = holds_what(made(shape)?)
             let weigh = mf.physics.solid(made_hulls(Made { id: "", shape: shape.clone() })?).volume
             assert near(show, weigh, show * 0.12)
+        }
+    }
+}
+
+test "a solid keeps a clean rim when it leans" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let lean = Map3 { x: v3(0.819, 0.148, 0.554), y: v3(0.0, 0.966, 0.0 - 0.259), z: v3(0.0 - 0.574, 0.212, 0.791), at: v3(0.0, 0.0, 0.0) }
+        let shapes: Vec<([f32; 4], u64)> = [([0.4, 0.0, 0.8, 0.0], 64), ([0.4, 0.0, 0.8, 0.0], 128), ([0.4, 0.4, 0.8, 0.0], 64), ([0.4, 0.3, 0.3, 0.0], 64)]
+        for (size, detail) in shapes {
+            let one = part(.Cylinder, size)
+            one.place = lean
+            let .Some(back) = lean.inverse() else { continue }
+            // How far the mesh stays from the rim, in cells, at 90 places around it.
+            let near_by: Vec<f32> = Vec.filled(90, 9.0)
+            for p in solid_mesh([one], detail).places {
+                let q = back.map(p)
+                let r = (q.x * q.x + q.z * q.z).sqrt() - 0.4
+                let y = q.y + size[2] / 2.0
+                let bin = ((q.z.atan2(q.x) / std.f32.TAU + 0.5) * 89.99).to_u64()
+                near_by[bin] = std.f32.min(near_by[bin], (r * r + y * y).sqrt() / 0.8 * detail.to_f32())
+            }
+            for d in near_by { assert d < 0.1 }
         }
     }
 }

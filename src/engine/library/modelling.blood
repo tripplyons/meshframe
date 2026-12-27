@@ -1,4 +1,4 @@
-/// Shapes that a script models, for the scene library: `v:lathe`, `v:tube`, `v:loft` and `v:mesh`.
+/// Shapes that a script models, for the scene library: `v:lathe`, `v:tube`, `v:loft`, `v:mesh` and `v:solid`.
 /// `made_ops.blood` reads what it writes.
 namespace mf.engine
 
@@ -10,7 +10,7 @@ local bad, set, check, number, above, vec, add, value, flag = S.bad, S.set, S.ch
 local V, item, materials, material = K.view, S.item, S.materials, S.material
 local pi, sin, cos, rad, floor, min, max = math.pi, math.sin, math.cos, math.rad, math.floor, math.min, math.max
 
-local KIND = {lathe = 1, tube = 2, loft = 3, mesh = 4}
+local KIND = {lathe = 1, tube = 2, loft = 3, mesh = 4, solid = 5}
 local MOST_POINTS = 20000
 
 -- A whole number from lo to hi.
@@ -91,7 +91,7 @@ local function put(v, kind, o, face, body, list)
 end
 local function thing(kind, own, fn)
   own = S.things(own)
-  if kind == 'mesh' then own.side = nil end
+  if kind == 'solid' or kind == 'mesh' then own.side = nil end
   V[kind] = function(v, o)
     if o == nil then o = {} end
     check(o, kind, own)
@@ -181,5 +181,70 @@ thing('mesh', 'points faces subdivide crease', function(v, o)
     end
   end
   put(v, 'mesh', o, face, face, list)
+end)
+
+---------------------------------------------------------------- solids
+
+local OPS = {join = 0, cut = 1, intersect = 2}
+local COMMON = 'at turn scale op blend'
+local PARTS = {
+  sphere = {2, 'r', function(o) return above(o.r, 0.5, 'r'), 0, 0, 0 end},
+  box = {3, 'w h d bevel', function(o)
+    local w, h, d = above(o.w, 1, 'w'), above(o.h, 1, 'h'), above(o.d, 1, 'd')
+    return w, h, d, min(max(0, number(o.bevel, 0, 'bevel')), w / 2, h / 2, d / 2)
+  end},
+  cylinder = {4, 'r top h bevel', function(o)
+    local r, h = above(o.r, 0.5, 'r'), above(o.h, 1, 'h')
+    local top = max(0, number(o.top, r, 'top'))
+    if top ~= r and o.bevel ~= nil then bad('a cylinder of a solid has a top or a bevel, not both') end
+    return r, top, h, min(max(0, number(o.bevel, 0, 'bevel')), r, h / 2)
+  end},
+  cone = {4, 'r h', function(o) return above(o.r, 0.5, 'r'), 0, above(o.h, 1, 'h'), 0 end},
+  torus = {5, 'r thick', function(o) return above(o.r, 0.5, 'r'), above(o.thick, 0.15, 'thick'), 0, 0 end},
+  capsule = {6, 'r h', function(o) return above(o.r, 0.25, 'r'), above(o.h, 1, 'h'), 0, 0 end},
+}
+for _, p in pairs(PARTS) do p[2] = set(p[2] .. ' ' .. COMMON); p[2][1] = true end
+local GROUP = set('parts ' .. COMMON)
+
+local function parts_of(list, parts, m, k, blend, depth)
+  parts = value(parts)
+  if parts == nil and S.is_dry() then return end
+  if not is_list(parts) then bad("parts must be a list: parts = {{'sphere', r = 0.5}, {'box', w = 0.4, op = 'cut'}}") end
+  for i, o in ipairs(parts) do
+    o = value(o)
+    if type(o) ~= 'table' then bad("a part of a solid is written {'sphere', r = 0.5}") end
+    local kind = PARTS[o[1]]
+    if o.parts ~= nil then check(o, 'a group of parts', GROUP)
+    elseif not kind then bad("no part '" .. tostring(o[1]) .. "' for a solid; use " .. S.names(PARTS) .. ', or {parts = {...}} for a group')
+    else check(o, o[1], kind[2]) end
+    local name = value(o.op) or 'join'
+    local op = OPS[name] or bad("no op '" .. tostring(name) .. "' for a part of a solid; use " .. S.names(OPS))
+    if i == 1 and op ~= 0 then bad('the first part of a solid is what the others are joined to, cut from or intersected with, so it has no op') end
+    if type(value(o.scale)) == 'table' then bad('scale of a part of a solid is one number') end
+    local own = max(0, number(o.scale, 1, 'scale'))
+    local seam = max(0, number(o.blend, blend, 'blend')) * k
+    local at = S.after(m, S.placed(o))
+    list.parts = list.parts + 1
+    if list.parts > 500 then bad('a solid can have 500 parts') end
+    if o.parts ~= nil then
+      if depth >= 8 then bad('groups of parts can be 8 deep') end
+      add(list, 0)
+      parts_of(list, o.parts, at, k * own, blend, depth + 1)
+      add(list, 1, op, seam)
+    else
+      add(list, kind[1], op, seam, kind[3](o))
+      for j = 1, 12 do add(list, at[j]) end
+    end
+  end
+end
+
+-- Simple solids put together: v:solid{blend = 0.1, parts = {{'sphere', r = 0.5}, {'box', w = 0.4, op = 'cut'}}}
+thing('solid', 'parts blend detail', function(v, o)
+  local face = material(v, o, 'a solid', 'accent')
+  local list = {n = 0, parts = 0}
+  add(list, whole(o.detail, 64, 8, 256, 'detail'))
+  parts_of(list, o.parts, false, 1, max(0, number(o.blend, 0, 'blend')), 0)
+  add(list, -1)
+  put(v, 'solid', o, face, face, list)
 end)
 "##

@@ -40,7 +40,7 @@ end)
 | `v:model(file, {})` | See [Models](#models) |
 | `v:phone{}` | 2 units tall. `screen` is 390 x 844. Also `color`, `metal`, `roughness` of its body |
 | `v:laptop{}` | 3 units wide, and stands on `y = 0`. `screen` is 1440 x 900, `open` (108) the angle of its lid |
-| `v:lathe{}`, `v:tube{}`, `v:loft{}`, `v:mesh{}` | Shapes of your own; see [Modelling](#modelling) |
+| `v:lathe{}`, `v:tube{}`, `v:loft{}`, `v:mesh{}`, `v:solid{}` | Shapes of your own; see [Modelling](#modelling) |
 | `v:group({at, turn, scale}, function() ... end)` | Things that move together |
 
 All take `at = {x, y, z}`, `turn = {x, y, z}` in degrees (one number turns around `y`), and `scale` (a number or three).
@@ -56,6 +56,7 @@ v:lathe{smooth = true, points = {{0, 0, sharp = true}, {0.45, 0, sharp = true}, 
   {0.36, 1.8, sharp = true}, {0.24, 1.4}, {0.6, 0.6}, {0, 0.1}}}                                                          -- and its inside
 v:tube{smooth = true, r = 0.08, caps = 'round', stop = function(u) return u / 2 end, points = {{-2, 0, 0}, {0, 1, 0.5}, {2, 0, 0}}}
 v:loft{smooth = true, outlines = {{w = 1, h = 1}, {r = 0.3, at = {0, 0, 1}}, {r = 0.7, sides = 6, at = {0, 0, 2}}}}
+v:solid{blend = 0.1, parts = {{'box', w = 1.6, h = 0.5}, {'cylinder', r = 0.4, h = 1.2}, {'sphere', r = 0.28, at = {0, 0.6, 0}, op = 'cut', blend = 0.03}}}
 ```
 
 | Call | Options, with what they are unless given |
@@ -64,6 +65,7 @@ v:loft{smooth = true, outlines = {{w = 1, h = 1}, {r = 0.3, at = {0, 0, 1}}, {r 
 | `v:tube{}` | Pulls a circle along `points` (`{x, y, z}`). `r` (0.1), `closed`, `twist` (0, in degrees over all of it), `start` (0) and `stop` (1), the part of the way that shows, `sides` (32). `outline` pulls another shape, and `r` is then how many times as large it is (1) |
 | `v:loft{}` | A skin over `outlines`, a list of at least two. Each has its own `at`, `turn`, and `scale`; it faces the viewer, so without `at` all lie in one place. `closed` goes on from the last to the first |
 | `v:mesh{}` | `points` and `faces`, which are lists of the numbers of their points, counterclockwise from outside: `faces = {{1, 2, 3, 4}}` |
+| `v:solid{}` | `parts` put together, `blend` (0) for how soft their seams are, `detail` (64, 8 to 256), the cells of the grid along the longest side |
 
 - `smooth = true` draws a curve through the points. One with `sharp = true` stays a corner.
 - `r` and `twist` of a tube can be lists, spread evenly along it: `r = {0.02, 0.15, 0}` swells and ends in a tip.
@@ -74,7 +76,17 @@ v:loft{smooth = true, outlines = {{w = 1, h = 1}, {r = 0.3, at = {0, 0, 1}}, {r 
 - Faces that meet at more than `crease` degrees (40) have an edge. A lathe with `sides = 6` is a prism, and `crease = 0` makes every face flat.
 - `subdivide` (0, up to 6) rounds a lathe, tube, loft, or mesh by Catmull and Clark's method, four times as many faces each round. Use it on
   shapes with few points: `v:mesh{subdivide = 3}` of a rough cage is a smooth thing. Lathes and tubes then have 8 sides.
-- A texture or screen needs its size here: `screen = {w = 800, h = 400, draw = fn}`. It goes around a lathe and along a tube.
+- A texture or screen needs its size here: `screen = {w = 800, h = 400, draw = fn}`. It goes around a lathe, along a tube, and onto a solid from the front.
+
+**Parts of a solid** are `sphere` (`r`), `box` (`w`, `h`, `d`, `bevel`), `cylinder` (`r`, `h`, and `top` or `bevel`), `cone` (`r`, `h`),
+`torus` (`r`, `thick`), and `capsule` (`r`, `h`), with the sizes that the things have. Each takes `at`, `turn`, `scale` (one number), a
+`blend` of its own, and `op`: `join` (unless given), `cut`, or `intersect`, with all parts before it. `{parts = {...}, op = 'cut'}` is a
+group that is made on its own first.
+
+- Edges of a solid are sharp without `blend`. What is thinner than a cell of the grid gets lost, so raise `detail` for fine parts
+  and for tight seams that look uneven.
+- Balls that move with `blend = 0.3` flow into each other like drops. A solid that changes is made again for each frame, which
+  takes a few ms at `detail = 64` and about 30 at 256.
 - A tube that bends more tightly than it is wide goes through itself. In a closed one, the `twist` has to bring the outline back onto itself.
 - In [physics](#physics), a lathe is full, without its hollow, a tube is made of straight pieces, and the others are the box around them.
 

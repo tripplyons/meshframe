@@ -1,0 +1,499 @@
+/// Solids that are put together from simple ones: joined, cut and intersected, with soft seams if asked. What they
+/// are is known as a distance: how far each place is from the surface, below zero inside. The surface is found on
+/// a grid, with one point in each cell that it passes through. Edges stay sharp, because that point is put where
+/// the surfaces around it meet.
+namespace mf.space
+
+@derive(Copy, Eq)
+pub enum FieldOp { Join, Cut, Keep }
+
+/// `Open` starts a group, and `Close` ends it and adds it as one part.
+@derive(Copy, Eq)
+pub enum FieldKind { Open, Close, Ball, Box, Cylinder, Torus, Capsule }
+
+@derive(Copy, Eq)
+pub struct FieldPart {
+    pub kind: FieldKind
+    pub op: FieldOp
+    /// How wide the soft seam is with what was there before.
+    pub blend: f32
+    /// Radius; width, height, depth and rounding; radius, top radius, height and rounding; radius and thickness;
+    /// or radius and height.
+    pub size: [f32; 4]
+    pub place: Map3
+}
+
+/// The most groups inside each other.
+pub const FIELD_DEPTH: u64 = 8
+/// Further away than anything.
+priv const FAR: f32 = 1.0e9
+/// Cells of a block along each side. Blocks without a surface are passed over.
+priv const SIDE: u64 = 8
+priv const LINE: u64 = 9
+
+/// A part ready to be measured: the way from the space to where it stands upright, and how much larger the space is.
+@derive(Copy)
+priv struct Probe { kind: FieldKind, op: FieldOp, blend: f32, size: [f32; 4], back: Map3, scale: f32 }
+
+@inline
+priv fn long2(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// The distance from a rectangle around the middle.
+@inline
+priv fn off_rect(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let a = x.abs() - w
+    let b = y.abs() - h
+    long2(std.f32.max(a, 0.0), std.f32.max(b, 0.0)) + std.f32.min(std.f32.max(a, b), 0.0)
+}
+
+priv fn Probe.distance(q: Probe, at: V3) -> f32 {
+    if !(q.scale > 0.0) { return FAR }
+    let p = q.back.map(at)
+    let s = q.size
+    let d = match q.kind {
+        .Ball => p.length() - s[0]
+        .Box => {
+            let x = p.x.abs() - s[0] / 2.0 + s[3]
+            let y = p.y.abs() - s[1] / 2.0 + s[3]
+            let z = p.z.abs() - s[2] / 2.0 + s[3]
+            v3(std.f32.max(x, 0.0), std.f32.max(y, 0.0), std.f32.max(z, 0.0)).length() + std.f32.min(std.f32.max(x, std.f32.max(y, z)), 0.0) - s[3]
+        }
+        .Cylinder => {
+            let r = long2(p.x, p.z)
+            let half = s[2] / 2.0
+            if s[0] == s[1] { off_rect(r, p.y, s[0] - s[3], half - s[3]) - s[3] } else {
+                // The nearer one of the end and the side, which leans.
+                let ax = r - std.f32.min(r, if p.y < 0.0 { s[0] } else { s[1] })
+                let ay = p.y.abs() - half
+                let kx = s[1] - s[0]
+                let ky = s[2]
+                let t = mf.core.clamp((((s[1] - r) * kx + (half - p.y) * ky) / (kx * kx + ky * ky)).to_f64(), 0.0, 1.0).to_f32()
+                let bx = r - s[1] + kx * t
+                let by = p.y - half + ky * t
+                let near = std.f32.min(ax * ax + ay * ay, bx * bx + by * by).sqrt()
+                if bx < 0.0 && ay < 0.0 { 0.0 - near } else { near }
+            }
+        }
+        .Torus => long2(long2(p.x, p.z) - s[0], p.y) - s[1]
+        .Capsule => {
+            let half = std.f32.max(0.0, s[1] / 2.0 - s[0])
+            v3(p.x, p.y - std.f32.max(0.0 - half, std.f32.min(half, p.y)), p.z).length() - s[0]
+        }
+        .Open | .Close => FAR
+    }
+    d * q.scale
+}
+
+/// The lower of two distances, with a seam `k` wide.
+@inline
+priv fn joined(a: f32, b: f32, k: f32) -> f32 {
+    let low = std.f32.min(a, b)
+    if !(k > 0.0) { return low }
+    let h = k - (a - b).abs()
+    if h > 0.0 { low - h * h / (4.0 * k) } else { low }
+}
+
+@inline
+priv fn combined(have: f32, d: f32, op: FieldOp, k: f32) -> f32 {
+    match op {
+        .Join => joined(have, d, k)
+        .Cut => 0.0 - joined(0.0 - have, d, k)
+        .Keep => 0.0 - joined(0.0 - have, 0.0 - d, k)
+    }
+}
+
+priv struct Field { probes: Vec<Probe> }
+
+/// The distance at a place, from the parts in `list`.
+priv fn Field.at(f: Field, list: Vec<u32>, p: V3) -> f32 {
+    let have: [f32; 10] = [FAR; 10]
+    let top: u64 = 0
+    for i in list {
+        let q = f.probes[i.to_u64()]
+        if q.kind is .Open {
+            top += 1
+            have[top] = FAR
+            continue
+        }
+        let d = if q.kind is .Close { have[top] } else { q.distance(p) }
+        if q.kind is .Close { top -= 1 }
+        have[top] = combined(have[top], d, q.op, q.blend)
+    }
+    have[0]
+}
+
+/// The distance at a place, and the parts that matter within `r` of it.
+priv fn Field.near(f: Field, p: V3, r: f32, mut list: Vec<u32>) -> f32 {
+    list.clear()
+    let have: [f32; 10] = [FAR; 10]
+    // Where the parts of each open group start in the list.
+    let from: [u64; 10] = [0; 10]
+    let top: u64 = 0
+    for i in 0..f.probes.len() {
+        let q = f.probes[i]
+        if q.kind is .Open {
+            top += 1
+            have[top] = FAR
+            from[top] = list.len()
+            list.push(i.to_u32())
+            continue
+        }
+        let group = q.kind is .Close
+        let d = if group { have[top] } else { q.distance(p) }
+        let start = if group { from[top] } else { list.len() }
+        if group { top -= 1 }
+        // Distances change by no more than the way to another place, so far ones stay far.
+        let clear = 2.0 * r + q.blend
+        let idle = match q.op {
+            .Join => d - have[top] >= clear
+            .Cut => have[top] + d >= clear
+            .Keep => have[top] - d >= clear
+        }
+        have[top] = combined(have[top], d, q.op, q.blend)
+        if idle {
+            list.truncate(start)
+            continue
+        }
+        list.push(i.to_u32())
+    }
+    have[0]
+}
+
+/// How the distance grows around a place: the way out of the surface, 1 long except in seams.
+priv fn Field.slope(f: Field, list: Vec<u32>, p: V3, step: f32) -> V3 {
+    let a = f.at(list, p.add(v3(step, 0.0 - step, 0.0 - step)))
+    let b = f.at(list, p.add(v3(0.0 - step, 0.0 - step, step)))
+    let c = f.at(list, p.add(v3(0.0 - step, step, 0.0 - step)))
+    let d = f.at(list, p.add(v3(step, step, step)))
+    v3(a - b - c + d, 0.0 - a - b + c + d, 0.0 - a + b - c + d).mul(0.25 / step)
+}
+
+priv fn Field.out(f: Field, list: Vec<u32>, p: V3, step: f32) -> V3 { f.slope(list, p, step).unit() }
+
+/// The box around what the parts make.
+priv fn box_of(parts: Vec<FieldPart>) -> Box3 {
+    let have: Vec<Box3> = [Box3.none()]
+    for q in parts {
+        if q.kind is .Open {
+            have.push(Box3.none())
+            continue
+        }
+        let b = Box3.none()
+        if q.kind is .Close {
+            b = have[have.len() - 1]
+            have.truncate(have.len() - 1)
+        } else {
+            let s = q.size
+            let half = match q.kind {
+                .Ball => v3(s[0], s[0], s[0])
+                .Box => v3(s[0] / 2.0, s[1] / 2.0, s[2] / 2.0)
+                .Cylinder => v3(std.f32.max(s[0], s[1]), s[2] / 2.0, std.f32.max(s[0], s[1]))
+                .Torus => v3(s[0] + s[1], s[1], s[0] + s[1])
+                .Capsule => v3(s[0], std.f32.max(s[1] / 2.0, s[0]), s[0])
+                .Open | .Close => v3(0.0, 0.0, 0.0)
+            }
+            for i in 0..8u64 { b = b.with(q.place.map(v3(if i & 1 == 0 { half.x } else { 0.0 - half.x }, if i & 2 == 0 { half.y } else { 0.0 - half.y }, if i & 4 == 0 { half.z } else { 0.0 - half.z }))) }
+        }
+        let i = have.len() - 1
+        let old = have[i]
+        match q.op {
+            .Cut => {}
+            .Keep => {
+                if old.is_none() || b.is_none() { have[i] = Box3.none() } else {
+                    let lo = v3(std.f32.max(old.lo.x, b.lo.x), std.f32.max(old.lo.y, b.lo.y), std.f32.max(old.lo.z, b.lo.z))
+                    let hi = v3(std.f32.min(old.hi.x, b.hi.x), std.f32.min(old.hi.y, b.hi.y), std.f32.min(old.hi.z, b.hi.z))
+                    have[i] = if lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z { Box3 { lo, hi } } else { Box3.none() }
+                }
+            }
+            .Join => {
+                if b.is_none() { continue }
+                if old.is_none() {
+                    have[i] = b
+                    continue
+                }
+                // A soft seam goes a little past both.
+                let k = q.blend / 4.0
+                let both = old.with(b.lo).with(b.hi)
+                have[i] = Box3 { lo: both.lo.sub(v3(k, k, k)), hi: both.hi.add(v3(k, k, k)) }
+            }
+        }
+    }
+    have[0]
+}
+
+/// The part of a surface in one block.
+priv struct Patch {
+    /// The first cell, and the parts that matter here.
+    cell: [i64; 3]
+    list: Vec<u32>
+    /// One point for each cell with a surface: where, which way is out, and whether an edge goes through.
+    places: Vec<V3>
+    normals: Vec<V3>
+    sharp: Vec<bool>
+    /// The point of each cell, from 1.
+    of: Vec<u16>
+    /// Sides of the grid that go through the surface, from the low corner of a cell: 6 x the cell + 2 x the axis,
+    /// and 1 more when they go in.
+    sides: Vec<u32>
+}
+
+/// The grid: how large a cell is. Its places do not move when the solid does, so a surface that moves stays calm.
+@derive(Copy)
+priv struct Lattice { cell: f32 }
+
+@inline
+priv fn Lattice.at(g: Lattice, x: i64, y: i64, z: i64) -> V3 { v3((x.to_f32() + 0.382) * g.cell, (y.to_f32() + 0.382) * g.cell, (z.to_f32() + 0.382) * g.cell) }
+
+/// Kept to a cell, or to `more` cells around it.
+@inline
+priv fn within(p: V3, lo: V3, size: f32, more: f32) -> V3 {
+    let a = 0.0 - size * more
+    let b = size + size * more
+    v3(std.f32.max(lo.x + a, std.f32.min(lo.x + b, p.x)), std.f32.max(lo.y + a, std.f32.min(lo.y + b, p.y)), std.f32.max(lo.z + a, std.f32.min(lo.z + b, p.z)))
+}
+
+priv fn Field.patch(f: Field, g: Lattice, cell: [i64; 3], list: Vec<u32>) -> Patch {
+    let out = Patch { cell, list: list.clone(), places: [], normals: [], sharp: [], of: [], sides: [] }
+    let d: Vec<f32> = Vec.filled(LINE * LINE * LINE, 0.0)
+    let inside = false
+    let outside = false
+    for z in 0..LINE { for y in 0..LINE { for x in 0..LINE {
+        let v = f.at(list, g.at(cell[0] + x.to_i64(), cell[1] + y.to_i64(), cell[2] + z.to_i64()))
+        d[(z * LINE + y) * LINE + x] = v
+        if v < 0.0 { inside = true } else { outside = true }
+    } } }
+    if !inside || !outside { return out }
+    out.of = Vec.filled(SIDE * SIDE * SIDE, 0)
+    let steps: [u64; 3] = [1, LINE, LINE * LINE]
+    let fine = g.cell * 0.006
+    // Where each side of the grid meets the surface, and the way out there.
+    let hit_of: Vec<u16> = Vec.filled(3 * LINE * LINE * LINE, 0)
+    let hits: Vec<(V3, V3)> = []
+    for z in 0..LINE { for y in 0..LINE { for x in 0..LINE {
+        let i = (z * LINE + y) * LINE + x
+        let at = [x, y, z]
+        for a in 0..3u64 {
+            if at[a] == SIDE { continue }
+            let low = d[i]
+            let high = d[i + steps[a]]
+            if (low < 0.0) == (high < 0.0) { continue }
+            let p = g.at(cell[0] + x.to_i64(), cell[1] + y.to_i64(), cell[2] + z.to_i64())
+            let way = v3(if a == 0 { g.cell } else { 0.0 }, if a == 1 { g.cell } else { 0.0 }, if a == 2 { g.cell } else { 0.0 })
+            let from: f32 = 0.0
+            let to: f32 = 1.0
+            let t: f32 = 0.5
+            for _ in 0..5u64 {
+                t = from + (to - from) * mf.core.clamp((low / (low - high)).to_f64(), 0.02, 0.98).to_f32()
+                let v = f.at(list, p.add(way.mul(t)))
+                if v.abs() < g.cell * 1e-3 { break }
+                if (v < 0.0) == (low < 0.0) {
+                    from = t
+                    low = v
+                } else {
+                    to = t
+                    high = v
+                }
+            }
+            let q = p.add(way.mul(t))
+            hits.push((q, f.out(list, q, fine)))
+            hit_of[i * 3 + a] = hits.len().to_u16()
+        }
+    } } }
+    for z in 0..SIDE { for y in 0..SIDE { for x in 0..SIDE {
+        let i = (z * LINE + y) * LINE + x
+        let mid = v3(0.0, 0.0, 0.0)
+        let whole = v3(0.0, 0.0, 0.0)
+        let found: [u64; 12] = [0; 12]
+        let n: u64 = 0
+        for a in 0..3u64 {
+            let b = steps[(a + 1) % 3]
+            let c = steps[(a + 2) % 3]
+            for k in [i, i + b, i + c, i + b + c] {
+                let h = hit_of[k * 3 + a].to_u64()
+                if h == 0 { continue }
+                found[n] = h - 1
+                n += 1
+                mid = mid.add(hits[h - 1].0)
+                whole = whole.add(hits[h - 1].1)
+            }
+        }
+        if n == 0 { continue }
+        mid = mid.mul(1.0 / n.to_f32())
+        whole = whole.unit()
+        // The place that is closest to all surfaces that go through the cell.
+        let k = 0.003 * n.to_f32()
+        let m = Map3 { x: v3(k, 0.0, 0.0), y: v3(0.0, k, 0.0), z: v3(0.0, 0.0, k), at: v3(0.0, 0.0, 0.0) }
+        let sum = v3(0.0, 0.0, 0.0)
+        let sharp = false
+        for j in 0..n {
+            let h = hits[found[j]]
+            let u = h.1
+            m.x = m.x.add(u.mul(u.x))
+            m.y = m.y.add(u.mul(u.y))
+            m.z = m.z.add(u.mul(u.z))
+            sum = sum.add(u.mul(u.dot(h.0.sub(mid))))
+            sharp = sharp || u.dot(whole) < 0.97
+        }
+        let spread = sharp
+        let p = mid
+        let normal = whole
+        let lo = g.at(cell[0] + x.to_i64(), cell[1] + y.to_i64(), cell[2] + z.to_i64())
+        if spread {
+            // At an edge that place lies on the surface. Where it is only tightly rounded, it lies outside, but close
+            // to the ridge.
+            if m.inverse() is .Some(back) { p = mid.add(back.turned(sum)) }
+            let off = f.at(list, p).abs()
+            let close = p.sub(mid).length() < g.cell * 1.5
+            sharp = close && off < g.cell * 0.06
+            if !close || off > g.cell * 0.5 { p = mid }
+        }
+        if !sharp {
+            for _ in 0..if spread { 4u64 } else { 2 } {
+                let way = f.slope(list, p, fine)
+                normal = way.unit()
+                p = p.sub(way.mul(f.at(list, p) / std.f32.max(way.dot(way), 0.05)))
+                p = within(p, lo, g.cell, 0.2)
+            }
+        }
+        if sharp { p = within(p, lo, g.cell, 0.5) }
+        out.places.push(p)
+        out.normals.push(normal)
+        out.sharp.push(sharp)
+        out.of[(z * SIDE + y) * SIDE + x] = out.places.len().to_u16()
+        for a in 0..3u64 { if hit_of[i * 3 + a] != 0 { out.sides.push((((z * SIDE + y) * SIDE + x) * 6 + a * 2 + if d[i] < 0.0 { 0 } else { 1 }).to_u32()) } }
+    } } }
+    out
+}
+
+fn solid_mesh(parts: Vec<FieldPart>, detail: u64) -> Mesh needs { std.tasks.Tasks } {
+    let m = Mesh.new()
+    let around = box_of(parts)
+    if around.is_none() || !around.lo.is_finite() || !around.hi.is_finite() { return m }
+    let long = around.size().top()
+    if !(long > 1e-6) { return m }
+    let f = Field { probes: [] }
+    for q in parts {
+        let size = q.place.size().abs().cbrt()
+        let probe = Probe { kind: q.kind, op: q.op, blend: q.blend, size: q.size, back: SAME, scale: 0.0 }
+        if q.place.inverse() is .Some(back) {
+            probe.back = back
+            probe.scale = size
+        }
+        f.probes.push(probe)
+    }
+    // Only a few sizes of cells, so that a solid that grows is not on a new grid in each frame.
+    let g = Lattice { cell: std.f32.exp2((std.f32.log2(long / detail.to_f32()) * 6.0).round() / 6.0) }
+    let lo: [i64; 3] = [0; 3]
+    let blocks: [u64; 3] = [0; 3]
+    let ends = [(around.lo.x, around.hi.x), (around.lo.y, around.hi.y), (around.lo.z, around.hi.z)]
+    for a in 0..3u64 {
+        lo[a] = (ends[a].0 / g.cell).floor().to_i64() - 2
+        blocks[a] = ((ends[a].1 / g.cell).ceil().to_i64() + 2 - lo[a]).to_u64() / SIDE + 1
+    }
+    let half = g.cell * SIDE.to_f32() * 0.8661
+    let patch_of: Vec<u32> = Vec.filled(blocks[0] * blocks[1] * blocks[2], 0)
+    let work: Vec<([i64; 3], Vec<u32>)> = []
+    let list: Vec<u32> = []
+    for z in 0..blocks[2] { for y in 0..blocks[1] { for x in 0..blocks[0] {
+        let cell = [lo[0] + (x * SIDE).to_i64(), lo[1] + (y * SIDE).to_i64(), lo[2] + (z * SIDE).to_i64()]
+        let mid = g.at(cell[0], cell[1], cell[2]).add(v3(half / 0.8661 / 2.0, half / 0.8661 / 2.0, half / 0.8661 / 2.0))
+        if f.near(mid, half + g.cell * 2.0, mut list).abs() > half + g.cell * 0.1 { continue }
+        work.push((cell, list.clone()))
+        patch_of[(z * blocks[1] + y) * blocks[0] + x] = work.len().to_u32()
+    } } }
+    let patches: Vec<Option<Patch>> = []
+    for _ in work { patches.push(.None) }
+    std.tasks.par_for_chunks_mut(mut patches, 4, { ci, mut part => for j in 0..part.len() { part[j] = .Some(f.patch(g, work[ci * 4 + j].0, work[ci * 4 + j].1)) } })
+    let base: Vec<u32> = []
+    let sharp: Vec<bool> = []
+    for one in patches {
+        base.push(m.places.len().to_u32())
+        if one is .Some(p) {
+            for i in 0..p.places.len() {
+                let _ = m.point(p.places[i], p.normals[i], 0.0, 0.0)
+                sharp.push(p.sharp[i])
+            }
+        }
+    }
+    // A point on an edge is there once for each side of the edge: from its first one on to the next.
+    let next: Vec<u32> = Vec.filled(m.places.len(), 0)
+    let used: Vec<bool> = Vec.filled(m.places.len(), false)
+    for w in 0..patches.len() {
+        let .Some(p) = patches[w] else { continue }
+        for s in p.sides {
+            let cell = (s / 6).to_u64()
+            let a = (s / 2 % 3).to_u64()
+            let inwards = s % 2 == 1
+            let at = [cell % SIDE, cell / SIDE % SIDE, cell / (SIDE * SIDE)]
+            let b = (a + 1) % 3
+            let c = (a + 2) % 3
+            // The four cells around the side, counterclockwise from where it goes.
+            let ring: [u32; 4] = [0; 4]
+            let whole = true
+            for k in 0..4u64 {
+                let q: [i64; 3] = [0; 3]
+                for e in 0..3u64 { q[e] = p.cell[e] - lo[e] + at[e].to_i64() }
+                if k == 0 || k == 3 { q[b] -= 1 }
+                if k < 2 { q[c] -= 1 }
+                if q[0] < 0 || q[1] < 0 || q[2] < 0 {
+                    whole = false
+                    break
+                }
+                let u = [q[0].to_u64(), q[1].to_u64(), q[2].to_u64()]
+                let o = patch_of[(u[2] / SIDE * blocks[1] + u[1] / SIDE) * blocks[0] + u[0] / SIDE].to_u64()
+                if o == 0 {
+                    whole = false
+                    break
+                }
+                let .Some(other) = patches[o - 1] else { continue }
+                let v: u16 = if other.of.is_empty() { 0 } else { other.of[(u[2] % SIDE * SIDE + u[1] % SIDE) * SIDE + u[0] % SIDE] }
+                if v == 0 {
+                    whole = false
+                    break
+                }
+                ring[if inwards { 3 - k } else { k }] = base[o - 1] + v.to_u32() - 1
+            }
+            if !whole { continue }
+            let edge: [bool; 4] = [false; 4]
+            for k in 0..4u64 { edge[k] = sharp[ring[k].to_u64()] }
+            // The short way across, or along an edge.
+            let across = m.places[ring[0].to_u64()].sub(m.places[ring[2].to_u64()]).length() <= m.places[ring[1].to_u64()].sub(m.places[ring[3].to_u64()]).length()
+            if (edge[0] && edge[2]) != (edge[1] && edge[3]) { across = edge[0] && edge[2] }
+            let halves: [u64; 6] = if across { [0, 1, 2, 0, 2, 3] } else { [1, 2, 3, 1, 3, 0] }
+            for h in 0..2u64 {
+                let three = [ring[halves[h * 3]], ring[halves[h * 3 + 1]], ring[halves[h * 3 + 2]]]
+                let p0 = m.places[three[0].to_u64()]
+                let p1 = m.places[three[1].to_u64()]
+                let p2 = m.places[three[2].to_u64()]
+                let mid = p0.add(p1).add(p2).mul(1.0 / 3.0)
+                let face = p1.sub(p0).cross(p2.sub(p0)).unit(v3(0.0, 0.0, 0.0))
+                let flat = face.dot(face) > 0.5
+                for k in 0..3u64 {
+                    if !edge[halves[h * 3 + k]] { continue }
+                    let i = three[k].to_u64()
+                    let n = f.out(p.list, m.places[i].mix(mid, 0.6), g.cell * 0.02)
+                    // Beside an edge the place may be on the wrong side of it.
+                    if flat && n.dot(face) < 0.9 { n = face }
+                    if !used[i] {
+                        used[i] = true
+                        m.normals[i] = n
+                        continue
+                    }
+                    let v = i
+                    while m.normals[v].dot(n) < 0.97 {
+                        if next[v] == 0 {
+                            next[v] = m.point(m.places[i], n, 0.0, 0.0)
+                            next.push(0)
+                        }
+                        v = next[v].to_u64()
+                    }
+                    three[k] = v.to_u32()
+                }
+                m.triangle(three[0], three[1], three[2])
+            }
+        }
+    }
+    m.close(0)
+    m.spread()
+    m
+}
