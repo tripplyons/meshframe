@@ -2,7 +2,7 @@
 /// skies go to the GPU once and stay there, and so do the maps of shadows while neither lights nor things move. So a camera
 /// that moves costs the CPU little more than a few numbers.
 ///
-/// What bends light is drawn on the CPU, a whole space at a time.
+/// Glass that bends light needs a GPU that finds triangles on a line, and is otherwise drawn on the CPU, a whole space at a time.
 namespace mf.space
 
 /// What the GPU keeps of spaces between pictures.
@@ -19,6 +19,7 @@ pub struct OnGpu {
     /// Counts pictures.
     clock: u64
     lights: Vec<HeldLight>
+    grown: Option<Tree>
     sky: Option<(SkyLook, Sky)>
 }
 
@@ -56,6 +57,17 @@ priv struct HeldLight {
     eyes: Vec<u32>
     used: u64
 }
+
+/// What finds the triangles on a line, for a space with glass that bends light.
+priv struct Tree {
+    /// Its things and where they are, and which of them are clear.
+    key: Vec<u32>
+    tree: (mf.native.Obj, u64)
+    sides: Option<mf.render.Surface>
+    /// Around all that is not clear.
+    box: Box3
+}
+
 /// Lights that are kept.
 priv const LIGHTS: u64 = 2
 /// The sets of a space: of each light, of the sun of the sky, and of the light around.
@@ -64,19 +76,24 @@ priv const SETS: u64 = 10
 priv const PATIENCE: u64 = 64
 priv const SHELF_WORDS: u64 = 1 << 18
 
-pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], sky: .None } }
+pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], grown: .None, sky: .None } }
 
-/// Forgets the lights, which may never have been drawn, and gives back what held them.
+/// Forgets the lights and the tree, which may never have been drawn, and gives back what held them.
 pub fn OnGpu.unlight(mut o: OnGpu) -> Vec<mf.render.Surface> {
     let out: Vec<mf.render.Surface> = [l.maps for l in o.lights]
     o.lights = []
+    // The tree itself serves again.
+    if o.grown is .Some(t) {
+        if t.sides is .Some(s) { out.push(s) }
+        o.grown = .Some(Tree { key: [], tree: t.tree, sides: .None, box: t.box })
+    }
     out
 }
 
-/// Whether the GPU draws all that is in a space.
-pub fn Space.fits_gpu(s: Space) -> bool {
+/// Whether the GPU draws all that is in a space. `finds` says whether it can find triangles on a line.
+pub fn Space.fits_gpu(s: Space, finds: bool) -> bool {
     if s.traced.is_some() { return false }
-    for m in s.materials { if m.look is .Some(l) { if l.bends() { return false } } }
+    for m in s.materials { if m.look is .Some(l) { if l.bends() && !finds { return false } } }
     true
 }
 
@@ -420,7 +437,9 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         for s in g.spaces.unlight() { g.retire(s) }
         if g.spaces.shelf is .Some(s) { g.retire(s) }
         let clock = g.spaces.clock
+        let grown = std.mem.replace(mut g.spaces.grown, .None)
         g.spaces = OnGpu.new()
+        g.spaces.grown = grown
         g.spaces.clock = clock
         g.spaces.mark = store.mark
         g.spaces.read = store.read
@@ -452,7 +471,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
             if (try g.spaces.lights.remove(old)).ok() is .Some(l) { g.retire(l.maps) }
         }
         let size: u64 = 0
-        let l = HeldLight { key, given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], used: 0 }
+        let l = HeldLight { key: key.clone(), given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], used: 0 }
         let many = space.lights.len() + 1 > 2
         for v in space.lights { l.add(if casts && v.shadow { eyes_of(v, ball, many) } else { ShadowSet.none() }, mut size, mut work) }
         let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
@@ -523,10 +542,11 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         let l = found.clone()
         lens = if l.reaches(if most > 0.0 { std.f32.max(l.radius(least), l.radius(most)) } else { 0.0 }) { .Some(l) } else { .None }
     }
-    // What is drawn around the picture, because it reaches into it. With a lens, all sides can be halved five times.
+    // What is drawn around the picture, because it reaches into it. With a lens or for glass, all sides can be halved five times.
     let pad = if lens is .Some(l) { l.pad } else { 0 }
-    let wide = if lens.is_some() { (w + pad * 2 + 31) / 32 * 32 } else { w }
-    let high = if lens.is_some() { (h + pad * 2 + 31) / 32 * 32 } else { h }
+    let bends = !stage.solids.is_empty()
+    let wide = if lens.is_some() || bends { (w + pad * 2 + 31) / 32 * 32 } else { w }
+    let high = if lens.is_some() || bends { (h + pad * 2 + 31) / 32 * 32 } else { h }
 
     // The tables.
     let t = Tables { words: [], at: [0; 7] }
@@ -573,7 +593,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         for i in 0..24u64 { t.words.push(if i == 13 { FLOOR_FINISH } else { 0 }) }
     }
     t.next(3)
-    for l in stage.looks { l.write(mut t.words) }
+    for l in stage.looks { l.write(stage.solids, mut t.words) }
     t.next(4)
     for v in uses { t.words.push(v) }
     t.next(5)
@@ -653,6 +673,43 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         for i in 0..32u64 { f.push(word(if i < l.limits.len() { l.limits[i] } else { std.f32.INFINITY })) }
     } else { for _ in 0..36u64 { f.push(0) } }
 
+    // What is behind glass that bends light: where its copies start, and all triangles in a tree.
+    let copies: Vec<u32> = []
+    let pixels: i64 = 0
+    let grown = false
+    if bends {
+        while copies.len() < 9 && wide >> copies.len().to_i64() > 1 && high >> copies.len().to_i64() > 1 {
+            let l = copies.len().to_i64()
+            copies.push(pixels.to_u32())
+            pixels += (wide >> l) * (high >> l)
+        }
+        for p in stage.placed { for b in p.batches { key.push(if finishes[stage.batches[b.batch].finish].clear { 1 } else { 0 }) } }
+        for q in stage.solids { key.push(q.first.to_u32()) }
+        let old: Option<(mf.native.Obj, u64)> = .None
+        if g.spaces.grown is .Some(t) {
+            grown = t.key == key
+            old = .Some(t.tree)
+            if !grown { if t.sides is .Some(s) { g.retire(s) } }
+        }
+        if !grown {
+            // Until it is built, there is none.
+            g.spaces.grown = .None
+            let sides = g.scratch(stage.triangles.to_i64() * 10, 1)
+            let boxes = g.scratch(stage.triangles.to_i64() * 6, 1)
+            if sides is .Some(a) { if boxes is .Some(b) {
+                g.run_space(mf.render.SPACE_SIDES, 0, f, [tables, shelf, made, a, b], [], (stage.triangles.to_i64(), 1, 1), .Threads)
+                if g.build_tree(b, stage.triangles, old) is .Some(tree) { g.spaces.grown = .Some(Tree { key: key.clone(), tree, sides: .Some(a), box: store.solid_box(stage) }) }
+                g.retire(b)
+            } }
+        }
+        let t: view Tree = g.spaces.grown ?? return .None
+        put4(mut f, t.box.lo, copies.len().to_f32())
+        put4(mut f, t.box.hi, 0.0)
+        put4(mut f, space.ground, 0.0)
+        for i in 0..11u64 { f.push(if i < copies.len() { copies[i] } else { 0 }) }
+        f.push(pixels.to_u32())
+    } else { for _ in 0..24u64 { f.push(0) } }
+
     // From here on, the GPU works.
     if fresh {
         for m in work { if !draw_maps(mut g, m, maps, f, [tables, shelf, made], ball, stage.triangles) { return .None } }
@@ -684,13 +741,41 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     g.run_space(mf.render.SPACE_SET_UP, 0, f, [tables, shelf, made, tris, begin, cell], [], (n, 1, 1), .Threads)
     g.run_space(mf.render.SPACE_SCAN, 0, [], [begin], [[(cells + 1).to_u32()]], (1, 1, 1), .Groups(0, 1, [0, 0]))
     g.run_space(mf.render.SPACE_FILL, 0, [], [begin, cell, list], [], (n, 1, 1), .Threads)
-    let scene: [mf.render.Surface; 10] = [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf]
+    // Everything that the kernel reads, and in the last two places the triangles and the picture behind glass.
+    let scene: Vec<mf.render.Surface> = [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out, tables, tables, tables, tables]
+    let tree: Option<mf.native.Obj> = .None
+    if bends {
+        let t: view Tree = g.spaces.grown ?? return .None
+        let sides = t.sides?
+        tree = .Some(t.tree.0)
+        scene[13] = sides
+        scene[14] = g.scratch(pixels * 3 + wide * high, 1)?
+        g.run_space(mf.render.SPACE_DRAW, has | mf.render.HAS_BEHIND, f, scene, [], ((wide + 7) / 8, (high + 7) / 8, 1), SQUARES)
+        for l in 1..copies.len().to_i64() { g.run_space(mf.render.SPACE_BEHIND_HALF, 0, f, [scene[14]], [[l.to_u32(), 0, 0, 0]], (wide >> l, high >> l, 1), .Threads) }
+        has |= mf.render.HAS_GLASS
+    }
     if lens is .Some(l) {
         let slices = if floor_y.is_some() { (0u64, l.limits.len()) } else { (l.slice(least * 0.9999), l.slice(most * 1.0001)) }
-        if !draw_through(mut g, l, slices, scene, f, has, (w, h), (wide, high), out) { return .None }
-    } else { g.run_space(mf.render.SPACE_DRAW, has, f, [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out], [], ((w + 7) / 8, (h + 7) / 8, 1), SQUARES) }
+        if !draw_through(mut g, l, slices, scene, tree, f, has, (w, h), (wide, high)) { return .None }
+    } else { g.run_space(mf.render.SPACE_DRAW, has, f, scene, [], ((w + 7) / 8, (h + 7) / 8, 1), SQUARES, tree) }
+    if bends { g.retire(scene[14]) }
     for s in [made, tables, faces, tris, cell, list, begin] { g.retire(s) }
     .Some(out)
+}
+
+/// The box around all that is not clear, or one far away when all is.
+priv fn SpaceStore.solid_box(s: SpaceStore, stage: Stage) -> Box3 {
+    let b = Box3.none()
+    for p in stage.placed {
+        let m = s.mesh_of(p.shape)
+        let places: view Vec<V3> = if p.shape is .Bent { places: q, .. } { q } else { m.places }
+        for k in p.batches {
+            let own = stage.batches[k.batch]
+            if stage.finishes[own.finish].clear { continue }
+            for i in k.first * 3..(k.first + own.count) * 3 { b = b.with(p.map.map(places[m.index[i].to_u64()])) }
+        }
+    }
+    if b.is_none() { Box3 { lo: v3(1e9, 1e9, 1e9), hi: v3(1e9, 1e9, 1e9) } } else { b }
 }
 
 /// Squares of 8 x 8 pixels, with room for the triangles in each.
@@ -698,7 +783,7 @@ priv const SQUARES: mf.render.Shares = .Groups(8, 8, [12288, 16])
 
 /// Draws the slices of a lens from the nearest on, each onto those before. `slices` has the first and the last that can have
 /// something. Returns false when there is no memory.
-priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: [mf.render.Surface; 10], frame: Vec<u32>, has: u64, inner: (i64, i64), size: (i64, i64), out: mf.render.Surface) -> bool needs { mf.native.Metal, mf.native.Mem } {
+priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: Vec<mf.render.Surface>, tree: Option<mf.native.Obj>, frame: Vec<u32>, has: u64, inner: (i64, i64), size: (i64, i64)) -> bool needs { mf.native.Metal, mf.native.Mem } {
     let first: u64 = if g.spaces.find(Name { kind: DISCS, a: 0 }) is .Some(i) { g.spaces.held[i].first } else { return false }
     let w = size.0
     let h = size.1
@@ -712,7 +797,11 @@ priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: [m
     let .Some(some) = g.scratch(squares.0 * squares.1, 1) else { return false }
     let .Some(laid) = g.scratch(inner.0 * inner.1 * 6, 1) else { return false }
     let kinds = has | mf.render.HAS_LENS
-    g.run_space(mf.render.SPACE_FRONT, kinds, frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[7], s[8], front, masks], [], squares, SQUARES)
+    let whole = s.clone()
+    whole[10] = slice
+    whole[11] = front
+    whole[12] = masks
+    g.run_space(mf.render.SPACE_FRONT, mf.render.HAS_LENS | has & mf.render.HAS_MAPS, frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[7], s[8], front, masks], [], squares, SQUARES)
     g.run_space(mf.render.SPACE_WHOLE, 0, frame, [front], [], (w, h, 1), .Threads)
     for level in 1..6i64 { g.run_space(mf.render.SPACE_FRONT_HALF, 0, frame, [front], [[level.to_u32(), 0, 0, 0]], (w >> level, h >> level, 3), .Threads) }
     g.run_space(mf.render.SPACE_ZERO, 0, [], [laid], [], (inner.0 * inner.1 * 6, 1, 1), .Threads)
@@ -721,7 +810,7 @@ priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: [m
         let n = slices.1 - i
         let level = lens.level(n)
         let part: Vec<u32> = [n.to_u32(), level, lens.disc(n).to_u32(), first.to_u32()]
-        g.run_space(mf.render.SPACE_DRAW, kinds, frame, [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], slice, front, masks], [part.clone()], squares, SQUARES)
+        g.run_space(mf.render.SPACE_DRAW, kinds, frame, whole, [part.clone()], squares, SQUARES, tree)
         if level > 0 {
             let lw = w >> level.to_i64()
             let lh = h >> level.to_i64()
@@ -730,7 +819,7 @@ priv fn draw_through(mut g: mf.render.Gpu, lens: Lens, slices: (u64, u64), s: [m
         }
         g.run_space(mf.render.SPACE_LAY, clear, frame, [if level > 0 { spread } else { slice }, laid, front, masks, some, s[1]], [part], (inner.0, inner.1, 1), .Threads)
     }
-    g.run_space(mf.render.SPACE_DEVELOP, 0, frame, [laid, front, out], [], (inner.0, inner.1, 1), .Threads)
+    g.run_space(mf.render.SPACE_DEVELOP, 0, frame, [laid, front, s[10]], [], (inner.0, inner.1, 1), .Threads)
     for b in [front, masks, slice, small, spread, some, laid] { g.retire(b) }
     true
 }
@@ -777,10 +866,10 @@ fn Finish.maps(f: Finish) -> [Option<MapRef>; 5] { [f.color_map, f.metal_map, f.
 // The kinds of a finish, as the kernels know them. The floor is clear, too.
 priv const FLOOR_FINISH: u32 = 65
 
-priv fn Finish.flags(f: Finish, mapped: bool) -> u32 {
+priv fn Finish.flags(f: Finish, mapped: bool, bends: bool) -> u32 {
     let out: u32 = 0
     let bit: u32 = 1
-    for on in [f.clear, f.two_sided, f.unlit, f.glows, f.drawn, f.soft, f.floor, f.cutoff.is_some(), mapped] {
+    for on in [f.clear, f.two_sided, f.unlit, f.glows, f.drawn, f.soft, f.floor, f.cutoff.is_some(), mapped, bends] {
         if on { out |= bit }
         bit <<= 1
     }
@@ -793,7 +882,7 @@ priv fn Finish.write(f: Finish, mut g: mf.render.Gpu, mut out: Vec<u32>, store: 
     for v in [f.roughness, f.coat, f.normal_scale, f.occlusion, f.cutoff ?? 0.0] { out.push(word(v)) }
     let mapped = f.look > 0 && looks[f.look - 1].sheet[0] > 0.0
     for m in f.maps() { mapped = mapped || m.is_some() }
-    out.push(f.flags(mapped))
+    out.push(f.flags(mapped, f.look > 0 && looks[f.look - 1].bends()))
     out.push(f.look.to_u32())
     out.push(0)
     for r in f.maps() {
@@ -825,10 +914,14 @@ priv fn Finish.write(f: Finish, mut g: mf.render.Gpu, mut out: Vec<u32>, store: 
     for _ in 0..3u64 { out.push(0) }
 }
 
-priv fn Look.write(l: Look, mut out: Vec<u32>) {
+priv fn Look.write(l: Look, solids: Vec<Solid>, mut out: Vec<u32>) {
     l.traced(mut out)
     put4(mut out, l.under, l.depth)
-    put4(mut out, v3(l.subsurface, l.ior, l.solid.to_f32()), 0.0)
+    out.push(word(l.subsurface))
+    out.push(word(l.ior))
+    let s = if l.bends() && l.solid < solids.len() { solids[l.solid] } else { Solid { first: 0, count: 0 } }
+    out.push(s.first.to_u32())
+    out.push(s.count.to_u32())
 }
 
 /// Squares of large triangles that wait for a run of their own, as the kernels know them.

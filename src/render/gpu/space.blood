@@ -23,8 +23,11 @@ pub const SPACE_SLICE_HALF: u64 = 16
 pub const SPACE_SPREAD: u64 = 17
 pub const SPACE_LAY: u64 = 18
 pub const SPACE_DEVELOP: u64 = 19
-const SPACE_KERNELS: [str; 20] = ["space_set_up", "space_zero", "space_scan", "space_fill", "space_moments", "space_shrink", "space_sharp", "space_floor", "space_half", "space_copy", "space_draw", "space_shadow", "space_shadow_large",
-    "space_front", "space_whole", "space_front_half", "space_slice_half", "space_spread", "space_lay", "space_develop"]
+pub const SPACE_SIDES: u64 = 20
+pub const SPACE_BEHIND_HALF: u64 = 21
+const SPACE_KERNELS: [str; 22] = ["space_set_up", "space_zero", "space_scan", "space_fill", "space_moments", "space_shrink", "space_sharp", "space_floor", "space_half", "space_copy", "space_draw", "space_shadow", "space_shadow_large",
+    "space_front", "space_whole", "space_front_half", "space_slice_half", "space_spread", "space_lay", "space_develop",
+    "space_sides", "space_behind_half"]
 
 /// What a picture has, which its kernel is made for.
 pub const HAS_LOOKS: u64 = 1
@@ -32,7 +35,9 @@ pub const HAS_MAPS: u64 = 2
 pub const HAS_PICTURE: u64 = 4
 pub const HAS_CLEAR: u64 = 8
 pub const HAS_LENS: u64 = 16
-priv const HAS_COUNT: u64 = 5
+pub const HAS_GLASS: u64 = 32
+pub const HAS_BEHIND: u64 = 64
+priv const HAS_COUNT: u64 = 7
 /// Kernels that are made for it.
 priv const MADE_FOR: [u64; 4] = [SPACE_DRAW, SPACE_FRONT, SPACE_SPREAD, SPACE_LAY]
 
@@ -111,7 +116,7 @@ fn Gpu.space_kernel(mut g: Gpu, kernel: u64, has: u64) -> Option<Pipeline> needs
 }
 
 /// Runs a kernel over `grid`. The words of the space bind first, if it takes them, then buffers and the parameter blocks.
-pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers: [Surface], blocks: [Vec<u32>], grid: (i64, i64, i64), spread: Shares) needs { mf.native.Metal, mf.native.Mem } {
+pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers: [Surface], blocks: [Vec<u32>], grid: (i64, i64, i64), spread: Shares, tree: Option<mf.native.Obj> = .None) needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return }
     let got = g.space_kernel(kernel, has)
     let fits = if got is .Some(p) { if spread is .Groups(w, h, _) { p.threads >= w * h } else { true } } else { false }
@@ -139,6 +144,7 @@ pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers
         mf.native.Metal.set_words(e, b, b.len() * 4, at)
         at += 1
     }
+    if tree is .Some(t) { mf.native.Metal.set_accel(e, t, TREE_AT) }
     let size = mf.native.Size3 { w: grid.0.to_u64(), h: grid.1.to_u64(), d: grid.2.to_u64() }
     match spread {
         .Threads => mf.native.Metal.dispatch_threads(e, size, if size.h == 1 && size.d == 1 { mf.native.Size3 { w: p.threads, h: 1, d: 1 } } else { mf.native.Size3 { w: p.lanes, h: std.num.min(8, p.threads / p.lanes), d: 1 } })
@@ -148,6 +154,56 @@ pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers
             mf.native.Metal.dispatch_groups(e, size, mf.native.Size3 { w: if w == 0 { p.lanes } else { w }, h, d: 1 })
         }
     }
+}
+
+/// Where a kernel finds the tree of triangles.
+priv const TREE_AT: u64 = 17
+
+/// Whether it can find triangles on a line.
+pub fn Gpu.finds(g: Gpu) -> bool needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return false }
+    if g.device is .Some(d) { mf.native.Metal.can_trace(d.object) } else { false }
+}
+
+/// Records how Metal sorts `count` boxes into a tree, in place of one that is no longer used if that is large enough.
+/// `old` has its bytes, too. None when there is no memory.
+pub fn Gpu.build_tree(mut g: Gpu, boxes: Surface, count: u64, old: Option<(mf.native.Obj, u64)>) -> Option<(mf.native.Obj, u64)> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let pool = mf.native.Metal.pool_push()
+    let out = g.plant(boxes, count, old)
+    mf.native.Metal.pool_pop(pool)
+    if out.is_none() { g.failed = true }
+    // The commands before keep the old one as long as they need it.
+    if old is .Some(o) { if if out is .Some(t) { t.0 != o.0 } else { true } { mf.native.Metal.release(o.0) } }
+    out
+}
+
+priv fn Gpu.plant(mut g: Gpu, boxes: Surface, count: u64, old: Option<(mf.native.Obj, u64)>) -> Option<(mf.native.Obj, u64)> needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let d = g.device?
+    let shape = mf.native.Metal.descriptor(mf.native.Metal.boxes_class())
+    mf.native.Metal.set_boxes(shape, boxes.buffer)
+    mf.native.Metal.set_box_count(shape, count)
+    let plan = mf.native.Metal.descriptor(mf.native.Metal.accel_class())
+    mf.native.Metal.set_geometry(plan, mf.native.Metal.array_of(mf.native.Metal.array_class(), shape))
+    let sizes = mf.native.Metal.accel_sizes(d.object, plan)
+    let scratch = g.scratch((sizes.build / 4 + 1).to_i64(), 1)?
+    let r = g.recording?
+    let tree = old
+    let fits = if old is .Some(o) { o.1 >= sizes.whole && o.1 <= sizes.whole * 4 + (1 << 20) } else { false }
+    if !fits { tree = .Some((mf.native.Metal.new_accel(d.object, sizes.whole)?, sizes.whole)) }
+    let t = tree?
+    mf.native.Metal.end_encoding(r.encoder)
+    mf.native.Metal.release(r.encoder)
+    let built = false
+    if mf.native.Metal.accel_encoder(r.commands) is .Some(e) {
+        mf.native.Metal.build_accel(e, t.0, plan, scratch.buffer, 0)
+        mf.native.Metal.end_encoding(e)
+        built = true
+    }
+    g.recording = if mf.native.Metal.encoder(r.commands) is .Some(e) { .Some(Recording { commands: r.commands, encoder: mf.native.Metal.retain(e) }) } else { .None }
+    g.retire(scratch)
+    if built && g.recording.is_some() { .Some(t) } else { .None }
 }
 
 /// A buffer of `words` numbers that the CPU writes.

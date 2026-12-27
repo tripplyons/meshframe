@@ -73,8 +73,8 @@ test "spaces look the same on the CPU and the GPU, and in any order of frames" {
 /// What is wrong with a picture from the GPU, or nothing. Both add up the same light in another order and with other
 /// rounding, so nearly all of it is the same to a level or two. Where the edges of two triangles meet a sample almost
 /// exactly, each may give it to another one, which changes a pixel by up to an eighth, and seldom by more, so a few
-/// pixels in a thousand may differ more.
-priv fn unlike(cpu: mf.render.Image, gpu: mf.render.Image) -> str {
+/// pixels in a thousand may differ more, and `slack` times as many.
+priv fn unlike(cpu: mf.render.Image, gpu: mf.render.Image, slack: u64 = 1) -> str {
     if cpu.w != gpu.w || cpu.h != gpu.h { return "another size" }
     let sum: f64 = 0.0
     let some: u64 = 0
@@ -91,7 +91,7 @@ priv fn unlike(cpu: mf.render.Image, gpu: mf.render.Image) -> str {
     }
     let n = cpu.px.len() / 4
     let mean = (sum / cpu.px.len().to_f64()).sqrt()
-    if mean > 0.4 || some * 200 > n || much * 5000 > n { "$mean on average, $some and $much of $n pixels" } else { "" }
+    if mean > 0.4 * slack.to_f64() || some * 200 > n * slack || much * 5000 > n * slack { "$mean on average, $some and $much of $n pixels" } else { "" }
 }
 
 /// Everything that the GPU draws: one space for each second.
@@ -149,7 +149,7 @@ end)
 "#
 
 /// Draws every space of a script on the CPU and on the GPU, and says which look different.
-priv fn compared(script: str, count: u64) -> str needs { mf.native.Machine } {
+priv fn compared(script: str, count: u64, slack: u64 = 1) -> str needs { mf.native.Machine } {
     let p = mf.model.Project.make_default()
     p.settings.width = 480
     p.settings.height = 270
@@ -164,12 +164,12 @@ priv fn compared(script: str, count: u64) -> str needs { mf.native.Machine } {
         let t = i.to_f64() + 0.5
         let want = cpu.render(mut e, mut cache, t, 480, 270)
         let frame = gpu.begin(mut e, mut cache, [t], 480, 270)
-        let off = unlike(want, gpu.finish(mut e, mut cache, frame))
+        let off = unlike(want, gpu.finish(mut e, mut cache, frame), slack)
         if !off.is_empty() { wrong.push("$i: $off; ") }
     }
     for m in e.runtime_messages { wrong.push("$m; ") }
     // Where there is a GPU, it was that.
-    if gpu.gpu.device.is_some() && gpu.gpu.spaces.clock != count { wrong.push("drawn on the CPU; ") }
+    if gpu.gpu.finds() && gpu.gpu.spaces.clock != count { wrong.push("drawn on the CPU; ") }
     cache.clear()
     e.close()
     wrong
@@ -190,6 +190,33 @@ test "the GPU blurs what a lens has out of focus as the CPU does" {
             let script = VARIED.replace("distance = 6,", "distance = 6, $lens,").replace("distance = 7,", "distance = 7, $lens,").replace("distance = 1.8,", "distance = 1.8, aperture = 0.2, focus = 1.4,")
             assert compared(script, 11) == ""
         }
+    }
+}
+
+/// Glass that bends light, one space for each second.
+priv const GLASS: str = r#"
+mf.project{width = 480, height = 270}
+local C = {distance = 6, orbit = {-25, 14}}
+local L = {distance = 6, orbit = {-25, 14}, aperture = 0.5, focus = 5}
+local function scene(name, options, draw)
+  mf.scene({name = name, duration = 1, color = '#e8dcc8', camera = false}, function(s) s:space(options, draw) end)
+end
+local function back(v) for i = 0, 3 do v:box{at = {i * 1.2 - 1.8, 0, -2}, w = 0.7, h = 2, d = 0.7, color = ({'#e33', '#3a6', '#38f', '#fb3'})[i + 1]} end end
+scene('crystal', {camera = C, floor = 0.5}, function(v) back(v) v:sphere{at = {-1, 0, 0.5}, r = 0.7, material = 'crystal'} v:box{at = {1, 0, 0.5}, radius = 0.1, material = 'crystal', color = '#8fd'} end)
+scene('frosted', {camera = C, floor = 0.5, lights = {{at = {-2, 3, 3}, strength = 6}}}, function(v) back(v) v:cylinder{at = {-1, 0, 0.5}, r = 0.6, material = 'frosted'} v:plane{at = {1, 0, 0.6}, w = 1.5, h = 1.5, material = 'frosted'} end)
+scene('letters', {camera = C, floor = 0.5}, function(v) back(v) v:text('Tide', {size = 1.6, depth = 0.4, bevel = 0.06, at = {0, 0, 0.6}, material = 'crystal'}) end)
+scene('torus', {camera = {distance = 5, orbit = {30, 30}}, light = 'sunset', floor = 0.5, fog = {density = 0.05}}, function(v) back(v) v:torus{at = {0, 0, 0.6}, r = 0.8, thick = 0.3, material = 'crystal', color = '#fb8'} v:sphere{r = 0.3, material = 'chrome'} end)
+scene('screen', {camera = C, floor = 0.5}, function(v) v:phone{at = {0, 0, -1}, screen = function(g) g:clear('panel') g:text('Hello', g.cx, 300, 80, 'ink') g:circle(g.cx, 600, 90, '#e33') end} v:sphere{r = 0.7, at = {0.2, 0.2, 0.8}, material = 'crystal'} v:sphere{r = 0.4, at = {-1.4, 0, 0.8}, material = 'glass'} end)
+scene('lens', {camera = L, floor = 0.5}, function(v) back(v) v:sphere{at = {-1, 0, 0.5}, r = 0.7, material = 'crystal'} v:box{at = {1, 0, 0.5}, radius = 0.1, material = 'frosted', color = '#8fd'} end)
+scene('nothing', {camera = C}, function(v) v:sphere{material = 'crystal'} end)
+scene('split', {camera = C, floor = 0.4}, function(v) back(v) v:sphere{at = {0, 0, 0.6}, r = 0.9, material = 'crystal', dispersion = 1} end)
+"#
+
+@tag("slow")
+test "the GPU bends light in glass as the CPU does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        // At narrow edges, light turns several times inside, and the smallest rounding sends it another way.
+        assert compared(GLASS, 8, 5) == ""
     }
 }
 

@@ -198,19 +198,22 @@ first, so that a pixel looks only at the edges near it. In measurements this too
 filling the shapes there, from one label to 20000 dots, so there is no limit above which the CPU takes over.
 
 Where a frame is made on the GPU, it also draws the spaces in it. `src/render/space/on_gpu.blood` writes down what is in
-a space and `src/render/gpu/space_shaders.blood` draws it, all in compute kernels: triangles are set up and put in cells of
-16 pixels and more, each square of 8 x 8 pixels lists those that may touch it, and each pixel finds what its eight samples
-show and shades that. Shapes, textures and skies are copied to the GPU once and stay, and so do the shadow maps while
-neither lights nor things move. A moment of motion blur then costs the CPU just a few numbers. A render pass of Metal would
-take 235 MB for the driver alone, so shadow maps are drawn by a kernel, too. A lens is drawn in slices by how blurred things are
-(`src/render/space/lens.blood`), one after another from the nearest on, so that only one is in memory. A space that has glass
-that bends light is drawn on the CPU as a whole, as spaces in `frame` and `sheet` are. Both give the same picture but for
-rounding and a few pixels on edges.
+a space and `src/render/gpu/space_shaders.blood` draws it, all in compute kernels: triangles are set up and put in cells
+of 16 pixels and more, each square of 8 x 8 pixels lists those that may touch it, and each pixel finds what its eight
+samples show and shades that. Shapes, textures and skies are copied to the GPU once and stay, and so do the shadow maps
+while neither lights nor things move. A moment of motion blur then costs the CPU just a few numbers. A render pass of
+Metal would take 235 MB for the driver alone, so shadow maps are drawn by a kernel, too. A lens is drawn in slices by
+how blurred things are (`src/render/space/lens.blood`), one after another from the nearest on, so that only one is in
+memory. For glass that bends light, the GPU first draws all but the glass, and Metal sorts the triangles into a tree,
+which stays while nothing moves; without Metal's ray tracing, such a space is drawn on the CPU as a whole, as all spaces
+in `frame` and `sheet` are. Both give the same picture but for rounding, a few pixels on edges, and some more at narrow
+edges of glass.
 
-Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which are read back. `src/render/space/trace.blood` writes down what is in the space,
-`src/render/gpu/trace.blood` builds the structure that Metal finds triangles with, and `trace_shaders.blood` follows
-the light. The structure holds a box for each triangle, and the kernels test the triangles themselves. Metal's own test
-takes half as long, but on edges its answers change with the way the structure was built, which differs each time.
+Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels, which
+are read back. `src/render/space/trace.blood` writes down what is in the space, `src/render/gpu/trace.blood` builds the
+structure that Metal finds triangles with, and `trace_shaders.blood` follows the light. The structure holds a box for
+each triangle, and the kernels test the triangles themselves. Metal's own test takes half as long, but on edges its
+answers change with the way the structure was built, which differs each time.
 
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.

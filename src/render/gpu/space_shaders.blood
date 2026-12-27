@@ -4,6 +4,8 @@
 namespace mf.render
 
 const SPACE_SHADERS: str = r##"
+#include <metal_raytracing>
+using namespace raytracing;
 
 // What a space has, so that each picture pays only for that.
 constant bool HAS_LOOKS [[function_constant(0)]];
@@ -11,7 +13,9 @@ constant bool HAS_MAPS [[function_constant(1)]];
 constant bool HAS_PICTURE [[function_constant(2)]];
 constant bool HAS_CLEAR [[function_constant(3)]];
 constant bool HAS_LENS [[function_constant(4)]];
-constant bool HAS_NO_LENS = !HAS_LENS;
+constant bool HAS_GLASS [[function_constant(5)]];     // glass that bends light, for which there is a picture of all else
+constant bool HAS_BEHIND [[function_constant(6)]];    // it is that picture which is drawn
+constant bool HAS_PIXELS = !HAS_LENS && !HAS_BEHIND;
 
 struct Lamp { float4 at, toward, color, more; };      // kind, softness; then angle and edge
 struct ShadowSet { uint4 eyes; float4 how; };         // first eye, count, side, where its maps start; step, spread, whether it is a lamp, words of a map
@@ -36,6 +40,9 @@ struct Frame {
     uint4 sky_copies[3];
     float4 lens;                                      // pixels of radius for each unit of nearness from the focus, the focus, the most, how many slices
     float4 limits[8];                                 // nearness where slices end, the furthest first
+    float4 solid_lo, solid_hi;                        // around all that is not clear; how many copies the picture behind glass has
+    float4 ground;                                    // the scene behind the space
+    uint4 behind[3];                                  // where each copy starts, and last how many pixels all have
 };
 struct Piece {
     float4 x, y, z, move;                             // columns
@@ -51,13 +58,15 @@ struct Finish {
 };
 struct MapUse { uint picture, bits; float a, b, c, d, e, f; }; // 1: second places, then how it goes on
 struct Picture { uint w, h, levels, bits, first; };   // 1: multiplied by alpha, 2: a screen
-struct Look { Extra e; float4 under, more; };          // color inside and how far light goes; how much goes in, how much it bends light, which solid
+struct Look { Extra e; float4 under; float into, ior; uint first, count; }; // color inside and how far light goes; how much goes in, how much it bends light, the triangles of its solid
 struct Eye { float4 u, v, w, toward; };               // how much comes from it in toward.w
 struct Tri { packed_float3 a, b, c, near; ushort4 box; uint batch, unused; }; // near: with a way from the eye, how near the triangle is there
 
-constant uint CLEAR = 1, TWO_SIDED = 2, UNLIT = 4, GLOWS = 8, DRAWN = 16, SOFT = 32, FLOOR = 64, HOLES = 128, MAPPED = 256;
-constant uint BACK = 1u << 30, SEEN_CLEAR = 1u << 31, HOLED = 1u << 29, BATCH_BITS = (1u << 24) - 1;
+constant uint CLEAR = 1, TWO_SIDED = 2, UNLIT = 4, GLOWS = 8, DRAWN = 16, SOFT = 32, FLOOR = 64, HOLES = 128, MAPPED = 256, BENDS = 512;
+constant uint BACK = 1u << 30, SEEN_CLEAR = 1u << 31, HOLED = 1u << 29, BENT = 1u << 28, BATCH_BITS = (1u << 24) - 1;
 constant uint NONE = 0xffffffff;
+
+struct Side { packed_float3 at, one, two; uint solid; }; // a corner, the ways to the other two, and what it is: clear, not clear, or not to be met
 
 struct World {
     constant Frame &f;
@@ -68,6 +77,10 @@ struct World {
     const device uchar4 *own;
     const device uchar4 *screens;
     const device float4 *sky;
+    // For glass: all triangles where they are, in a structure to find them, and the picture of what is not such glass.
+    const device Side *sides;
+    const device uint *behind;
+    primitive_acceleration_structure things;
 };
 static const device Piece &piece_at(thread const World &w, uint i) { return ((const device Piece *)(w.tables + w.f.at.x))[i]; }
 static const device Batch &batch_at(thread const World &w, uint i) { return ((const device Batch *)(w.tables + w.f.at.y))[i]; }
@@ -371,6 +384,255 @@ static Shaded shade_floor(thread const World &w, float3 at) {
     return {f.floor_color.xyz, saturate(dark * k * f.floor.x * f.floor_color.w), false};
 }
 
+// ---- Glass that bends what is behind it, as in `glass.blood`.
+
+struct Placed { float2 at; float near, depth; };
+static Placed place(constant Frame &f, float3 p) {
+    float3 d = p - f.eye.xyz;
+    float depth = -dot(d, f.back.xyz);
+    if (!(depth * f.eye.w > 1)) return {float2(0), 0, depth};
+    return {float2(f.up.w, f.back.w) + float2(dot(d, f.right.xyz), -dot(d, f.up.xyz)) * (f.right.w / depth), 1 / depth, depth};
+}
+struct Met { bool some; float far; float3 face, normal; uint id; float u, v; };
+static uint batch_of(thread const World &w, uint id);
+static uint3 corners_of(thread const World &w, const device Piece &p, uint triangle);
+// The first triangle on a line, from `least` to `most` units away: of `count` from `first` on, or of all that is not clear.
+static Met meet(thread const World &w, uint first, uint count, float3 at, float3 d, float least, float most) {
+    Met m = {false, most, float3(0), float3(0), 0, 0, 0};
+    intersection_params how;
+    how.assume_geometry_type(geometry_type::bounding_box);
+    intersection_query<> all;
+    all.reset(ray(at, d, least, most), w.things, how);
+    while (all.next()) {
+        uint id = all.get_candidate_primitive_id();
+        const device Side &s = w.sides[id];
+        if (count > 0 ? id - first >= count || s.solid == 2 : s.solid != 1) continue;
+        float3 e = s.one, f = s.two, p = cross(d, f), q = at - float3(s.at);
+        float det = dot(e, p);
+        if (abs(det) < 1e-14) continue;
+        float x = dot(q, p) / det;
+        // With a little room, so that nothing slips through between two triangles.
+        if (x < -1e-4 || x > 1.0001) continue;
+        float3 r = cross(q, e);
+        float y = dot(d, r) / det;
+        if (y < -1e-4 || x + y > 1.0001) continue;
+        float z = dot(f, r) / det;
+        if (z <= least || z > m.far || (m.some && z == m.far && id > m.id)) continue;
+        m.some = true; m.far = z; m.id = id; m.u = x; m.v = y;
+        all.commit_bounding_box_intersection(z);
+    }
+    if (!m.some) return m;
+    const device Batch &b = batch_at(w, batch_of(w, m.id));
+    const device Piece &p = piece_at(w, b.piece);
+    uint3 k = corners_of(w, p, b.from + m.id - b.first);
+    const device packed_float3 *normals = (const device packed_float3 *)numbers(w, p.normals);
+    float share[3] = {1 - m.u - m.v, m.u, m.v};
+    for (uint i = 0; i < 3; i++) { float3 n = normals[k[i]]; m.normal += unit(p.nx.xyz * n.x + p.ny.xyz * n.y + p.nz.xyz * n.z) * share[i]; }
+    m.face = unit(cross(float3(w.sides[m.id].one), float3(w.sides[m.id].two)));
+    m.normal = unit(m.normal, m.face);
+    return m;
+}
+// The way of light past a surface with normal `n` on its side. False when all of it is sent back.
+static bool bent(float3 d, float3 n, float k, thread float3 &out) {
+    float c = -dot(d, n), q = 1 - k * k * (1 - c * c);
+    if (q <= 0) return false;
+    out = unit(d * k + n * (k * c - sqrt(q)), d);
+    return true;
+}
+// Where light that comes from the eye leaves a thing for good: the place, the way it goes on, and how far it went inside.
+static float follow(thread const World &w, const device Look &l, thread float3 &p, float3 n, thread float3 &way, float ior) {
+    float step = max(w.f.ball.w * 2e-5, length(p - w.f.eye.xyz) * 1e-5), far = 0;
+    float3 at = p, d = way;
+    bent(d, n, 1 / ior, way);
+    bool inside = true;
+    for (uint turn = 0; turn < 8; turn++) {
+        Met h = meet(w, l.first, l.count, p, way, step, 1e9);
+        if (!h.some) {
+            // A sheet has no other side, and light goes on as it came.
+            if (turn == 0) { p = at; way = d; return 0; }
+            break;
+        }
+        p += way * h.far;
+        bool out = dot(h.face, way) > 0;
+        if (inside) far += h.far;
+        // Where things of glass overlap, there is nothing between them.
+        if (out != inside) continue;
+        float3 m = (dot(h.normal, way) > 0) == out ? h.normal : h.face;
+        if (inside) {
+            if (bent(way, -m, ior, way)) inside = false;
+            else {
+                way = unit(way - m * (2 * dot(way, m)));
+                float past_ = dot(way, h.face);
+                if (past_ > 0) way = unit(way - h.face * (past_ * 1.01));
+            }
+        } else { bent(way, m, 1 / ior, way); inside = true; }
+    }
+    return far;
+}
+// A copy of the picture of all but the glass, or of how near things are there times how much they cover, and that share.
+static float4 behind_level(thread const World &w, bool deep, uint level, float2 at) {
+    int2 size = max(int2(w.f.whole.xy) >> level, 1);
+    float2 q = clamp(at / float(1 << level) - 0.5, 0.0f, float2(size - 1)), k = fract(q);
+    int2 a = int2(q), b = min(a + 1, size - 1);
+    uint first = w.f.behind[level / 4][level % 4];
+    uint4 i = uint4(a.y * size.x + a.x, a.y * size.x + b.x, b.y * size.x + a.x, b.y * size.x + b.x) + first;
+    if (deep) {
+        const device half2 *px = (const device half2 *)(w.behind + 2 * w.f.behind[2].w);
+        return float4(mix(mix(float2(px[i.x]), float2(px[i.y]), k.x), mix(float2(px[i.z]), float2(px[i.w]), k.x), k.y), 0, 0);
+    }
+    const device half4 *px = (const device half4 *)w.behind;
+    return mix(mix(float4(px[i.x]), float4(px[i.y]), k.x), mix(float4(px[i.z]), float4(px[i.w]), k.x), k.y);
+}
+static float4 behind_at(thread const World &w, bool deep, float2 at, float r) {
+    if (r < 0.75) return behind_level(w, deep, 0, at);
+    // Nine places on a disc, each read from a copy whose pixels fill the gaps between them.
+    float level = clamp(log2(r * 0.7), 0.0f, w.f.solid_lo.w - 1);
+    uint low = uint(level);
+    float4 sum = 0;
+    for (uint i = 0; i < 9; i++) {
+        float q = sqrt(i / 9.0) * r * 1.1, a = i * 2.3999632;
+        float2 p = at + q * float2(cos(a), sin(a));
+        float4 one = behind_level(w, deep, low, p);
+        sum += low + 1 < uint(w.f.solid_lo.w) ? mix(one, behind_level(w, deep, low + 1, p), level - low) : one;
+    }
+    return sum / 9;
+}
+// What a place that is not in the picture looks like, about.
+static float3 plainly(thread const World &w, thread const Met &h, float3 at, float3 d) {
+    constant Frame &s = w.f;
+    const device Batch &b = batch_at(w, batch_of(w, h.id));
+    const device Finish &f = finish_at(w, b.finish);
+    float3 color = f.color.xyz, shown = 0;
+    if (f.look > 0) { const device Extra &l = look_at(w, f.look - 1).e; if (l.x.w > 0) color = mix(color, l.other.xyz, 0.35); }
+    if (HAS_MAPS && f.maps[0]) {
+        const device Piece &p = piece_at(w, b.piece);
+        uint3 k = corners_of(w, p, b.from + h.id - b.first);
+        const device packed_float2 *uv = (const device packed_float2 *)numbers(w, p.uv);
+        Spot q;
+        q.uv = float2(uv[k.x]) * (1 - h.u - h.v) + float2(uv[k.y]) * h.u + float2(uv[k.z]) * h.v; q.uv2 = 0;
+        if (p.uv2 != NONE) { uv = (const device packed_float2 *)numbers(w, p.uv2); q.uv2 = float2(uv[k.x]) * (1 - h.u - h.v) + float2(uv[k.y]) * h.u + float2(uv[k.z]) * h.v; }
+        q.foot = q.foot2 = float4(0.004, 0, 0, 0.004);
+        float4 t = read(w, f.maps[0], q);
+        float3 on = to_light(t.xyz);
+        if (!(f.flags & DRAWN)) color *= on;
+        else if (f.flags & GLOWS) { shown = on * t.w; color *= 1 - t.w; }
+        else color = mix(color, on, t.w);
+    }
+    float3 n = dot(h.normal, d) > 0 ? -h.normal : h.normal, sum = sky_falling(s, n);
+    for (uint i = 0; i < s.count.y + (s.sky_down.w > 0 ? 1 : 0); i++) { float3 to, c = arrives(s, i, at, to); sum += c * max(dot(n, to), 0.0f); }
+    float3 c = tone((color * sum + f.emission.xyz) * s.view.w) + shown;
+    return s.fog_color.w > 0 ? mix(c, s.fog_color.xyz, hazed(s.eye.xyz, at, s.fog_color, s.fog)) : c;
+}
+// What light that leaves glass at `at` comes from, multiplied by alpha: a thing, a shadow on the floor, or nothing. It spreads
+// by `spread` units with each unit, and `glass` is how near the glass is.
+static float4 meets(thread const World &w, float3 at, float3 d, float spread, float glass) {
+    constant Frame &f = w.f;
+    float t = 0, size = length(f.solid_hi.xyz - f.solid_lo.xyz);
+    Met h; h.some = false;
+    // Light that spreads wide meets something also when its middle just misses it, so it takes what is around that place.
+    if (spread > 0.01) {
+        float mid = dot((f.solid_lo.xyz + f.solid_hi.xyz) * 0.5 - at, d);
+        if (!(mid < 1e8)) return 0;
+        t = max(mid, 0.05 * size);
+        // How far away things are there says how much they are blurred.
+        for (uint i = 0; i < 2; i++) {
+            Placed q = place(f, at + d * t);
+            if (q.near <= 0) return 0;
+            float2 m = behind_at(w, true, q.at, min(spread * t * f.right.w * q.near, f.whole.y * 0.2f) + 2).xy;
+            if (m.y <= 0) break;
+            float found = max((m.y / m.x - 1 / glass) / max(-dot(d, f.back.xyz), 0.2f), 0.0f);
+            // Where only little of it is near, that says less and less.
+            t += (found - t) * saturate(m.y * 12);
+        }
+    } else {
+        h = meet(w, 0, 0, at, d, f.ball.w * 2e-5, 1e9);
+        if (!h.some) {
+            // The floor shows its shadows, which are known at every place.
+            if (f.floor.w == 0 || !(d.y < 0) || f.floor.z >= at.y) return 0;
+            Shaded c = shade_floor(w, at + d * ((f.floor.z - at.y) / d.y));
+            return float4(c.color, 1) * c.alpha;
+        }
+        t = h.far;
+    }
+    Placed q = place(f, at + d * t);
+    bool there = q.near > 0 && all(q.at >= 0) && all(q.at <= float2(f.whole.xy));
+    if (h.some) {
+        // The picture does not have what is outside of it, behind something else, or turned away.
+        uint2 p = min(uint2(q.at), f.whole.xy - 1);
+        float near = there ? ((const device float *)(w.behind + 3 * f.behind[2].w))[p.y * f.whole.x + p.x] : 0;
+        if (near <= 0 || abs(q.depth - 1 / near) > size * 0.01 + q.depth * 0.004) return float4(plainly(w, h, at + d * t, d), 1);
+    } else if (!there) return 0;
+    float r = spread * t * f.right.w * q.near;
+    if (f.lens.x > 0) {
+        // The lens blurs what is behind the glass more than the glass.
+        float far = f.lens.x * (q.near - f.lens.y), own = f.lens.x * (glass - f.lens.y);
+        r += sqrt(max(far * far - own * own, 0.0f));
+    }
+    return behind_at(w, false, q.at, min(r, f.whole.y * 0.2f));
+}
+// Where in a pixel the ways through glass begin. More than two are taken only where the first ones see different things.
+constant float2 WAYS[8] = {float2(-0.125, -0.375), float2(0.125, 0.375), float2(0.375, -0.125), float2(-0.375, 0.125), float2(-0.3125, -0.1875), float2(0.1875, -0.3125), float2(0.3125, 0.1875), float2(-0.1875, 0.3125)};
+static float4 seen_through(thread const World &w, const device Look &l, float3 color, float rough, float3 at, float3 n, float3 flat, float size) {
+    constant Frame &f = w.f;
+    float3 ahead = unit(at - f.eye.xyz), dark = log(max(color, 1e-4)) * l.e.more.x;
+    float glass = place(f, at).near;
+    // The rougher it is, the wider light spreads, and the more so the more it is bent.
+    float spread = rough * rough * 1.5 * min(l.ior - 0.8f, 1.0f), low = 9, high = -9;
+    float4 sum = 0;
+    uint bands = l.e.more.y > 0 ? 3 : 1, count = bands == 1 ? 2 : 4;
+    for (uint i = 0; i < count; i++) {
+        float before = power(sum.xyz) - sum.w;
+        float3 p = at, m = n, d = ahead, off = f.right.xyz * (WAYS[i].x * size) + f.up.xyz * (WAYS[i].y * size), to = unit(at + off - f.eye.xyz);
+        float back = size * 6;
+        float3 start = at + off - to * back;
+        Met h = meet(w, l.first, l.count, start, to, 0, back * 2);
+        if (h.some && dot(h.face, to) < 0) {
+            p = start + to * h.far;
+            d = to;
+            m = unit(h.normal + n - flat, n);
+            if (dot(m, d) > -0.02) m = n;
+        }
+        for (uint band = 0; band < bands; band++) {
+            // Each of the four takes another part of its band, so that the colors run into each other.
+            float ior = l.ior;
+            if (bands == 3) ior = max(1.01f, ior + l.e.more.y * 0.14f * (ior - 1) * (float(band) - 1 + (float(i * 3 % 4) - 1.5f + (i > 3 ? 0.5f : 0.0f)) * 0.25f));
+            float3 out = p, way = d;
+            float inside = follow(w, l, out, m, way, ior);
+            float4 c = meets(w, out, way, spread, glass);
+            // What goes on ahead ends in the scene behind the space, and all else in the sky around.
+            float side = 1 - smoothstep(0.25, 0.7, dot(way, ahead));
+            if (side > 0) c += float4(tone(sky_seen(w, way, 0.02 + spread) * (f.sky_side.w * f.view.w)), 1) * ((1 - c.w) * side);
+            // The scene behind shows through, and its color is known to give it the tint.
+            float3 tint = exp(dark * inside);
+            float least = min(tint.x, min(tint.y, tint.z)), clear = 1 - c.w;
+            if (f.lens.x > 0) {
+                // With a lens, what is behind cannot be taken away, only covered.
+                Placed q = place(f, p);
+                float far = place(f, (f.solid_lo.xyz + f.solid_hi.xyz) * 0.5).near;
+                least *= 1 - saturate(behind_at(w, false, q.at, min(f.lens.x * abs(far - f.lens.y) * 1.5f, f.whole.y * 0.1f) + 1).w * 4);
+            }
+            float3 r = c.xyz * tint + clear * (tint - least) * f.ground.xyz;
+            if (bands == 1) sum.xyz += r; else sum[band] += r[band];
+            sum.w += (1 - clear * least) / bands;
+        }
+        float one = power(sum.xyz) - sum.w - before;
+        low = min(low, one);
+        high = max(high, one);
+        if (i == 1 && high - low > 0.02) count = 4;
+        if (i == 3 && high - low > 0.08) count = 8;
+    }
+    return sum / count;
+}
+static Shaded glass(thread const World &w, const device Look &l, float3 color, float milk, float rough, float3 p, float3 n, float3 flat, float size, float3 body, float3 gloss, float kept) {
+    constant Frame &f = w.f;
+    float4 c = seen_through(w, l, color, rough, p, n, flat, size);
+    float fog = f.fog_color.w > 0 ? hazed(f.eye.xyz, p, f.fog_color, f.fog) : 0, through = (1 - milk) * (1 - kept);
+    float3 out = c.xyz * through + tone(body * f.view.w) * (milk * (1 - kept)) + tone(gloss * f.view.w) * (1 - fog);
+    float alpha = saturate(max(1 - (1 - c.w) * through, top(out)));
+    if (alpha < 1e-4) return {float3(0), 0, true};
+    return {out / alpha, alpha, true};
+}
+
 static float soaked(float nl, float w) { return max(nl + w, 0.0f) / ((1 + w) * (1 + w)); }
 
 static Shaded surface(thread const World &w, const device Finish &f, thread const Spot &p, float size) {
@@ -431,8 +693,9 @@ static Shaded surface(thread const World &w, const device Finish &f, thread cons
     rough = clamp(rough, 0.045f, 1.0f);
     float3 f0 = mix(float3(0.04), color, metal), matte = color * (1 - metal), deep = 0;
     if (looked) {
+        if (HAS_GLASS && (f.flags & BENDS)) { float r = (wax.ior - 1) / (wax.ior + 1); f0 = r * r; }
         if (l.sheet.z > 0) f0 = filmed(l, f0, nv);
-        deep = matte * wax.more.x;
+        deep = matte * wax.into;
         matte -= deep;
     }
     float open = s.sky_down.w > 0 ? shadow_open(w, p.at, flat) : 1;
@@ -470,8 +733,8 @@ static Shaded surface(thread const World &w, const device Finish &f, thread cons
         if (stretched) gloss += glint_across(l, own, n, v, to, rough, wide * 0.5, f0) * c * M_PI_F;
         else gloss += glint(n, v, to, clamp(sqrt(rough * rough + wide * 0.5), 0.09f, 1.0f), f0) * c * M_PI_F;
     }
-    if (looked && (wax.more.x > 0 || l.sheen.w > 0)) {
-        float k = wax.more.x, sheen = l.sheen.w;
+    if (looked && (wax.into > 0 || l.sheen.w > 0)) {
+        float k = wax.into, sheen = l.sheen.w;
         float3 hair = 0, inner = 0, wrap = wax.under.xyz * (0.55 * k), far = (0.15 + wax.under.xyz) * wax.under.w;
         if (k > 0) inner = mix(sky_falling(s, flat), s.falls[0].xyz * 0.282095, 0.5 * k) * (open + (1 - open) * 0.35 * k);
         if (sheen > 0) hair = sky_falling(s, n) * (haired(nv) * open * 1.15);
@@ -493,6 +756,7 @@ static Shaded surface(thread const World &w, const device Finish &f, thread cons
         }
         soft_light = (soft_light + inner * deep * (1 - kept)) * (1 - sheen * haired(nv) * 0.7) + hair * l.sheen.xyz * sheen;
     }
+    if (HAS_GLASS && (f.flags & BENDS)) return glass(w, wax, color, f.color.w, rough, p.at, n, flat, size, soft_light + emission, gloss, saturate(power(kept)));
     if (coat > 0) {
         float k = fresnel(float3(0.04), max(dot(flat, v), 0.0f)).x * coat;
         soft_light *= 1 - k;
@@ -540,7 +804,7 @@ static uint cells_across(uint size, uint level) { return (size + (16u << level) 
 
 kernel void space_set_up(uint id [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]],
     const device uint *made [[buffer(3)]], device Tri *tris [[buffer(4)]], device atomic_uint *starts [[buffer(5)]], device uint *cell [[buffer(6)]]) {
-    World w = {f, tables, kept, made, 0, 0, 0, 0};
+    World w = {f, tables, kept, made, 0, 0, 0, 0, 0, 0, {}};
     uint low = batch_of(w, id);
     cell[id] = NONE;
     const device Batch &b = batch_at(w, low);
@@ -576,7 +840,7 @@ kernel void space_set_up(uint id [[thread_position_in_grid]], constant Frame &f 
     t.a = na; t.b = nb; t.c = nc;
     t.near = nn / whole;
     t.box = box;
-    t.batch = low | (back ? BACK : 0) | (flags & CLEAR ? SEEN_CLEAR : 0) | (flags & HOLES ? HOLED : 0);
+    t.batch = low | (back ? BACK : 0) | (flags & CLEAR ? SEEN_CLEAR : 0) | (flags & HOLES ? HOLED : 0) | (flags & BENDS ? BENT : 0);
     // Each goes into the cell of its upper left corner, among cells that are at least as large as it.
     uint wide = max(box.z - box.x, box.w - box.y), level = 0, base = 0;
     while ((16u << level) <= wide && level + 1 < f.size.w) { base += cells_across(f.whole.x, level) * cells_across(f.whole.y, level); level++; }
@@ -599,6 +863,35 @@ kernel void space_scan(uint lane [[thread_index_in_simdgroup]], uint lanes [[thr
 // Fills the lists from their ends, after which each number says where its cell's starts.
 kernel void space_fill(uint id [[thread_position_in_grid]], device atomic_uint *starts [[buffer(0)]], const device uint *cell [[buffer(1)]], device uint *list [[buffer(2)]]) {
     if (cell[id] != NONE) list[atomic_fetch_sub_explicit(&starts[cell[id]], 1, memory_order_relaxed) - 1] = id;
+}
+
+// ---- For glass: all triangles where they are, and boxes around them, with a little room, so that no rounding leaves out a line
+// that touches one. Those that are less than `fine` high show nothing, and where a line meets them cannot be told.
+kernel void space_sides(uint id [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]],
+    device Side *sides [[buffer(4)]], device packed_float3 *boxes [[buffer(5)]]) {
+    World w = {f, tables, kept, made, 0, 0, 0, 0, 0, 0, {}};
+    const device Batch &b = batch_at(w, batch_of(w, id));
+    const device Piece &p = piece_at(w, b.piece);
+    uint3 k = corners_of(w, p, b.from + id - b.first);
+    uint flags = finish_at(w, b.finish).flags;
+    float3 a = place_of(w, p, k.x), c = place_of(w, p, k.y), d = place_of(w, p, k.z), e = c - a, g = d - a;
+    float height = length(cross(e, g)) / max(max(length(e), max(length(g), length(g - e))), 1e-20f);
+    bool none = !(height > f.ball.w * 1e-5) || ((flags & CLEAR) && !(flags & BENDS));
+    sides[id] = {a, e, g, none ? 2u : flags & CLEAR ? 0u : 1u};
+    float3 lo = min(a, min(c, d)), hi = max(a, max(c, d)), room = max(abs(lo), abs(hi)) * 4e-6 + 1e-6;
+    // A box of no size is nearly never met. Far away from the others, it would make all of them less exact.
+    if (none) { lo = hi = a; room = 0; }
+    boxes[id * 2] = lo - room;
+    boxes[id * 2 + 1] = hi + room;
+}
+// The next smaller copy of the picture behind glass.
+kernel void space_behind_half(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], device uint *behind [[buffer(1)]], constant uint4 &part [[buffer(2)]]) {
+    uint level = part.x, across = f.whole.x >> level, wide = f.whole.x >> (level - 1);
+    uint from = f.behind[(level - 1) / 4][(level - 1) % 4] + g.y * 2 * wide + g.x * 2, to = f.behind[level / 4][level % 4] + g.y * across + g.x;
+    device half4 *px = (device half4 *)behind;
+    device half2 *deep = (device half2 *)(behind + 2 * f.behind[2].w);
+    px[to] = (px[from] + px[from + 1] + px[from + wide] + px[from + wide + 1]) * 0.25h;
+    deep[to] = (deep[from] + deep[from + 1] + deep[from + wide] + deep[from + wide + 1]) * 0.25h;
 }
 
 // ---- Shadow maps.
@@ -649,7 +942,7 @@ static void draw_on(device atomic_uint *map, uint side, thread const float3 *m, 
 }
 kernel void space_shadow(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]],
     device atomic_uint *map [[buffer(4)]], device atomic_uint *count [[buffer(5)]], device uint2 *jobs [[buffer(6)]], constant ShadowPass &how [[buffer(7)]]) {
-    World w = {f, tables, kept, made, 0, 0, 0, 0};
+    World w = {f, tables, kept, made, 0, 0, 0, 0, 0, 0, {}};
     float3 m[3]; int4 box;
     if (!on_map(w, how, g.x, g.y, m, box)) return;
     map += g.y * how.side * how.side;
@@ -665,7 +958,7 @@ kernel void space_shadow(uint2 g [[thread_position_in_grid]], constant Frame &f 
 kernel void space_shadow_large(uint id [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]],
     device atomic_uint *map [[buffer(4)]], const device uint *count [[buffer(5)]], const device uint2 *jobs [[buffer(6)]], constant ShadowPass &how [[buffer(7)]]) {
     if (id >= *count) return;
-    World w = {f, tables, kept, made, 0, 0, 0, 0};
+    World w = {f, tables, kept, made, 0, 0, 0, 0, 0, 0, {}};
     float3 m[3]; int4 box;
     uint2 job = jobs[id];
     if (!on_map(w, how, job.x & 0xffffff, job.x >> 24, m, box)) return;
@@ -716,7 +1009,7 @@ kernel void space_sharp(uint2 g [[thread_position_in_grid]], const device float 
 }
 // The share of light that does not get to places on the floor.
 kernel void space_floor(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], device uint *light [[buffer(2)]], constant uint4 &part [[buffer(3)]]) {
-    World w = {f, tables, 0, 0, light, 0, 0, 0};
+    World w = {f, tables, 0, 0, light, 0, 0, 0, 0, 0, {}};
     float reach = part.y ? FLOOR_REACH : NEAR_REACH;
     int side = part.y ? FAR_SIDE : NEAR_SIDE;
     float2 q = (float2(g) / float(side - 1) * 2 - 1) * reach * f.ball.w;
@@ -846,7 +1139,7 @@ static Walk walk(const device uint *starts, const device uint *list, const threa
 static uint mask_of(bool4 h) { uint4 q = select(uint4(0), uint4(1, 2, 4, 8), h); return q.x | q.y | q.z | q.w; }
 struct Pane { float near; uint id, mask; };
 constant uint PANES = 12;                             // clear things that a pixel sorts at a time
-static bool behind(float z, uint id, float z2, uint id2) { return z != z2 ? z < z2 : id < id2; }
+static bool further(float z, uint id, float z2, uint id2) { return z != z2 ? z < z2 : id < id2; }
 
 // Which samples a triangle covers, and how near it is there.
 #define COVERS(t) \
@@ -950,17 +1243,21 @@ static bool shows(constant Frame &f, const device float *front, const device Tri
 kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[thread_position_in_threadgroup]], uint li [[thread_index_in_threadgroup]],
     constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
     const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uint *light [[buffer(7)]], const device uchar4 *own [[buffer(8)]], const device uchar4 *screens [[buffer(9)]],
-    const device float4 *sky [[buffer(10)]], device uchar4 *out [[buffer(11), function_constant(HAS_NO_LENS)]], device Sliced *slices [[buffer(11), function_constant(HAS_LENS)]],
-    const device float *front [[buffer(12), function_constant(HAS_LENS)]], const device uint2 *masks [[buffer(13), function_constant(HAS_LENS)]], constant uint4 &part [[buffer(14), function_constant(HAS_LENS)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
-    World w = {f, tables, kept, made, light, own, screens, sky};
+    const device float4 *sky [[buffer(10)]], device uchar4 *out [[buffer(11), function_constant(HAS_PIXELS)]], device Sliced *slices [[buffer(11), function_constant(HAS_LENS)]],
+    const device float *front [[buffer(12), function_constant(HAS_LENS)]], const device uint2 *masks [[buffer(13), function_constant(HAS_LENS)]], const device Side *sides [[buffer(14), function_constant(HAS_GLASS)]],
+    const device uint *beyond [[buffer(15), function_constant(HAS_GLASS)]], device uint *drawn [[buffer(15), function_constant(HAS_BEHIND)]], constant uint4 &part [[buffer(16), function_constant(HAS_LENS)]],
+    primitive_acceleration_structure things [[buffer(17), function_constant(HAS_GLASS)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
+    World w = {f, tables, kept, made, light, own, screens, sky, 0, 0, {}};
+    if (HAS_GLASS) { w.sides = sides; w.behind = beyond; w.things = things; }
     uint2 corner = group * 8;
     uint slice = HAS_LENS ? part.x : 0;
     if (HAS_LENS && !((masks[group.y * ((f.whole.x + 7) / 8) + group.x].x | masks[group.y * ((f.whole.x + 7) / 8) + group.x].y) >> slice & 1)) return;
     float lo = HAS_LENS && slice > 0 ? limit_at(f, slice - 1) : 0, hi = HAS_LENS && slice + 1 < uint(f.lens.w) ? limit_at(f, slice) : INFINITY;
     uint count = list_near(f, tris, starts, list, near, listed, corner, li);
     uint2 g = corner + lid;
-    if (g.x >= f.whole.x || g.y >= f.whole.y) return;
+    if (any(g >= (HAS_PIXELS ? f.size.xy : f.whole.xy))) return;
     Sliced here = {half4(0), half4(0), 0, 0, 0, 0};
+    float nearest = 0;
     float2 at = float2(g) + 0.5;
     float3 d = way_at(f, at);
     float4 sum = 0;
@@ -975,6 +1272,7 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         while (next(k, f, id)) {
             const device Tri &t = tris[id];
             if (any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
+            if (HAS_BEHIND && (t.batch & BENT)) continue;
             if (HAS_CLEAR && (t.batch & SEEN_CLEAR)) { any_clear = true; continue; }
             COVERS(t)
             // Where two are as near, the first shows, whatever the order here.
@@ -988,6 +1286,7 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
             z0 = select(z0, n0, h0); z1 = select(z1, n1, h1);
             show0 = select(show0, uint4(id), h0); show1 = select(show1, uint4(id), h1);
         }
+        if (HAS_BEHIND) { float4 most = max(z0, z1); nearest = max(max(most.x, most.y), max(most.z, most.w)); }
         uint left = 0;
         for (uint i = 0; i < 4; i++) { if (show0[i] != NONE) left |= 1u << i; if (show1[i] != NONE) left |= 16u << i; }
         // Colors multiplied by alpha, in linear light, for each sample.
@@ -1015,17 +1314,17 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
                     k = walk(starts, list, near, g >> 4, count);
                     while (next(k, f, id)) {
                         const device Tri &t = tris[id];
-                        if (!(t.batch & SEEN_CLEAR) || any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
+                        if (!(t.batch & SEEN_CLEAR) || (HAS_BEHIND && (t.batch & BENT)) || any(g < uint2(t.box.xy)) || any(g > uint2(t.box.zw))) continue;
                         COVERS(t)
                         float z = n;
-                        if (last_z >= 0 && !behind(last_z, last_id, z, id)) continue;
+                        if (last_z >= 0 && !further(last_z, last_id, z, id)) continue;
                         h0 = h0 && n0 > z0; h1 = h1 && n1 > z1;
                         if (!any(h0) && !any(h1)) continue;
                         uint m = mask_of(h0) | mask_of(h1) << 4;
                         z = max(z, 0.0f);
-                        if (some == PANES) { more = true; if (!behind(z, id, panes[some - 1].near, panes[some - 1].id)) continue; some--; }
+                        if (some == PANES) { more = true; if (!further(z, id, panes[some - 1].near, panes[some - 1].id)) continue; some--; }
                         uint i = some++;
-                        while (i > 0 && behind(z, id, panes[i - 1].near, panes[i - 1].id)) { panes[i] = panes[i - 1]; i--; }
+                        while (i > 0 && further(z, id, panes[i - 1].near, panes[i - 1].id)) { panes[i] = panes[i - 1]; i--; }
                         panes[i] = {z, id, m};
                     }
                     if (some == 0) break;
@@ -1081,6 +1380,13 @@ kernel void space_draw(uint2 group [[threadgroup_position_in_grid]], uint2 lid [
         }
         sum /= 8;
     }
+    if (HAS_BEHIND) {
+        uint n = g.y * f.whole.x + g.x, all = f.behind[2].w;
+        ((device half4 *)drawn)[n] = sum.w > 0 ? half4(float4(to_light(sum.xyz / sum.w) * sum.w, sum.w)) : half4(0);
+        ((device half2 *)(drawn + 2 * all))[n] = half2(nearest, nearest > 0 ? 1 : 0);
+        ((device float *)(drawn + 3 * all))[n] = nearest;
+        return;
+    }
     if (HAS_LENS) { slices[g.y * f.whole.x + g.x] = here; return; }
     out[g.y * f.size.x + g.x] = uchar4(clamp(hazy(f, sum, d) * 255 + 0.5, 0.0f, 255.0f));
 }
@@ -1093,7 +1399,7 @@ kernel void space_front(uint2 group [[threadgroup_position_in_grid]], uint2 lid 
     constant Frame &f [[buffer(0)]], const device uint *tables [[buffer(1)]], const device uint *kept [[buffer(2)]], const device uint *made [[buffer(3)]], const device Tri *tris [[buffer(4)]],
     const device uint *starts [[buffer(5)]], const device uint *list [[buffer(6)]], const device uchar4 *own [[buffer(7)]], const device uchar4 *screens [[buffer(8)]],
     device float *front [[buffer(9)]], device atomic_uint *masks [[buffer(10)]], threadgroup uint *near [[threadgroup(0)]], threadgroup atomic_uint &listed [[threadgroup(1)]]) {
-    World w = {f, tables, kept, made, 0, own, screens, 0};
+    World w = {f, tables, kept, made, 0, own, screens, 0, 0, 0, {}};
     uint2 corner = group * 8, g = corner + lid;
     device atomic_uint *mask = masks + (group.y * ((f.whole.x + 7) / 8) + group.x) * 2;
     if (li == 0) { atomic_store_explicit(mask, 0, memory_order_relaxed); atomic_store_explicit(mask + 1, 0, memory_order_relaxed); }
