@@ -284,13 +284,33 @@ w:particles{at = {0, 5, 0}, area = {6, 0, 3}, form = 'flake', rate = 80, life = 
 
 `at` and `turn` may be functions, so an emitter can fly and leave a trail. Particles do not feel each other: a heap of them is flat.
 
+### Liquid
+
+`w:liquid` is a block of liquid that falls and splashes, in a tank or onto the floor, or with `pour` a jet:
+
+```lua
+w:liquid{w = 1, h = 1.5, d = 1, at = {-1, 0.75, 0}, tank = {w = 3, d = 1.05}, material = 'gloss'}
+w:liquid{pour = 3, r = 0.13, at = {0, 2.8, 0}, viscosity = 0.8, color = '#d98a1e', material = 'gloss'}
+```
+
+| Option | Meaning |
+| --- | --- |
+| `w`, `h`, `d`, `at` | The block (1, 1, 1) and its middle |
+| `pour`, `r` | For how many seconds it pours, out of a round mouth at `at` (0.12) along `velocity` (`{0, -2, 0}`) |
+| `detail` | How many drops lie across the longest side (20) or the mouth (6). Twice as many are eight times the work |
+| `tank` | Walls and a bottom that nobody sees: `{w = 3, d = 1, at = {0, 0, 0}}`, with the middle of the bottom. Draw a `v:box` around it for the glass |
+| `viscosity` | 0 for water to 1 for honey |
+| `velocity`, `start` | How it moves at first, and when it is there |
+
+It is drawn as one surface with a plain [material](#materials). A color like `'#1f7fd1'` with `'gloss'` looks more like
+water than a clear one does, as nothing in it is bent.
 
 ### Limits
 
-Cloth and particles feel the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel them,
-and they do not feel each other. A world can have 20 of them; a sheet 100 squares a side, and an emitter 20,000 particles at a time and
-200,000 in all. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, and 1 for cloth
-(8 with `detail = 100`), once for each change of the world.
+Cloth, particles, and liquid feel the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel them,
+and they do not feel each other. A world can have 20 of them; a sheet 100 squares a side, an emitter 20,000 particles at a time and
+200,000 in all, and a liquid 12,000 drops. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, 1 for cloth
+(8 with `detail = 100`), and 1.5 for 4,000 drops (3 for 10,000), once for each change of the world.
 
 ## Light
 

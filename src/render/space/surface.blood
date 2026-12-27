@@ -1,0 +1,190 @@
+/// The skin of a liquid: how far each place of a grid is from the drops (after "Animating Sand as a Fluid", Zhu and
+/// Bridson, 2005), made smooth, and a surface where that is zero (surface nets).
+namespace mf.space
+
+/// Cells of the grid along each side of the liquid.
+priv const MOST_CELLS: i64 = 220
+
+priv struct DropField {
+    /// The first place, and how many there are along each way.
+    lo: V3
+    step: f32
+    nx: u64
+    ny: u64
+    nz: u64
+    far: Vec<f32>
+}
+
+@inline
+priv fn DropField.at(f: DropField, i: u64, j: u64, k: u64) -> f32 { f.far[(k * f.ny + j) * f.nx + i] }
+
+/// The skin around drops that are `apart` from each other. `walls` cut it: what is not behind them is gone.
+pub fn liquid_mesh(drops: Vec<mf.physics.P3>, apart: f64, walls: Vec<mf.physics.Plane>) -> Mesh needs { std.tasks.Tasks } {
+    let m = Mesh.new()
+    if drops.is_empty() { return m }
+    let reach = apart.to_f32() * 2.0
+    let b = Box3.none()
+    for p in drops { b = b.with(narrow(p)) }
+    let size = b.size().top() + 2.0 * reach
+    let step = std.f32.max(apart.to_f32() * 0.5, size / MOST_CELLS.to_f32())
+    // The grid stays where it is while the liquid moves, or the skin would tremble.
+    let pad = reach + step * 2.0
+    let lo = v3(((b.lo.x - pad) / step).floor() * step, ((b.lo.y - pad) / step).floor() * step, ((b.lo.z - pad) / step).floor() * step)
+    let f = DropField { lo, step, nx: ((b.hi.x + pad - lo.x) / step).ceil().to_u64() + 1, ny: ((b.hi.y + pad - lo.y) / step).ceil().to_u64() + 1, nz: ((b.hi.z + pad - lo.z) / step).ceil().to_u64() + 1, far: [] }
+    f.measure(drops, reach, apart.to_f32() * 0.78)
+    f.smooth()
+    f.smooth()
+    for w in walls {
+        let n = narrow(w.n)
+        let out = w.out.to_f32()
+        let sheet = f.nx * f.ny
+        let g: DropField = DropField { lo: f.lo, step: f.step, nx: f.nx, ny: f.ny, nz: f.nz, far: [] }
+        std.tasks.par_for_chunks_mut(mut f.far, sheet, { k, mut part =>
+            for i in 0..part.len() { part[i] = std.f32.max(part[i], n.dot(g.place(i % g.nx, i / g.nx, k)) - out) }
+        })
+    }
+    f.skin(mut m)
+    m
+}
+
+priv fn DropField.place(f: DropField, i: u64, j: u64, k: u64) -> V3 { v3(f.lo.x + i.to_f32() * f.step, f.lo.y + j.to_f32() * f.step, f.lo.z + k.to_f32() * f.step) }
+
+/// Fills the field, one sheet of the grid after another.
+priv fn DropField.measure(mut f: DropField, drops: Vec<mf.physics.P3>, reach: f32, r: f32) needs { std.tasks.Tasks } {
+    let sheet = f.nx * f.ny
+    let far: Vec<f32> = Vec.filled(sheet * f.nz, reach - r)
+    // The drops by the sheets that they are closest to.
+    let by: Vec<Vec<V3>> = Vec.filled(f.nz, [])
+    for p in drops {
+        let q = narrow(p)
+        by[((q.z - f.lo.z) / f.step).round().to_u64()].push(q)
+    }
+    let around = (reach / f.step).ceil().to_i64()
+    let g: view DropField = f
+    let sorted: view Vec<Vec<V3>> = by
+    std.tasks.par_for_chunks_mut(mut far, sheet, { k, mut out =>
+        let sum: Vec<[f32; 4]> = Vec.filled(sheet, [0.0f32; 4])
+        let z = g.lo.z + k.to_f32() * g.step
+        let any = false
+        for s in std.num.max(0, k.to_i64() - around - 1)..std.num.min(g.nz.to_i64(), k.to_i64() + around + 2) {
+            for p in sorted[s.to_u64()] {
+                let dz = p.z - z
+                let left = reach * reach - dz * dz
+                if left <= 0.0 { continue }
+                any = true
+                let wide = left.sqrt()
+                let j0 = ((p.y - wide - g.lo.y) / g.step).ceil().to_u64()
+                let j1 = ((p.y + wide - g.lo.y) / g.step).floor().to_u64()
+                let i0 = ((p.x - wide - g.lo.x) / g.step).ceil().to_u64()
+                let i1 = ((p.x + wide - g.lo.x) / g.step).floor().to_u64()
+                for j in j0..j1 + 1 {
+                    let dy = p.y - (g.lo.y + j.to_f32() * g.step)
+                    for i in i0..i1 + 1 {
+                        let dx = p.x - (g.lo.x + i.to_f32() * g.step)
+                        let q = 1.0 - (dx * dx + dy * dy + dz * dz) / (reach * reach)
+                        if q <= 0.0 { continue }
+                        let w = q * q * q
+                        let at = j * g.nx + i
+                        sum[at][0] += w
+                        sum[at][1] += w * dx
+                        sum[at][2] += w * dy
+                        sum[at][3] += w * dz
+                    }
+                }
+            }
+        }
+        if any {
+            for i in 0..sheet {
+                let w = sum[i][0]
+                if w <= 1e-6 { continue }
+                out[i] = (sum[i][1] * sum[i][1] + sum[i][2] * sum[i][2] + sum[i][3] * sum[i][3]).sqrt() / w - r
+            }
+        }
+    })
+    f.far = far
+}
+
+/// Mixes each place with those beside it. What is far away stays.
+priv fn DropField.smooth(mut f: DropField) needs { std.tasks.Tasks } {
+    let sheet = f.nx * f.ny
+    let out: Vec<f32> = f.far.clone()
+    let g: view DropField = f
+    std.tasks.par_for_chunks_mut(mut out, sheet, { k, mut part =>
+        if k > 0 && k + 1 < g.nz {
+            for j in 1..g.ny - 1 {
+                for i in 1..g.nx - 1 {
+                    let at = (k * g.ny + j) * g.nx + i
+                    part[j * g.nx + i] = g.far[at] * 0.4 + (g.far[at - 1] + g.far[at + 1] + g.far[at - g.nx] + g.far[at + g.nx] + g.far[at - sheet] + g.far[at + sheet]) * 0.1
+                }
+            }
+        }
+    })
+    f.far = out
+}
+
+/// Puts one corner into each cell that the surface passes, and a square across each edge that it cuts.
+priv fn DropField.skin(f: DropField, mut m: Mesh) {
+    let below: Vec<u32> = Vec.filled(f.nx * f.ny, 0u32)
+    let here: Vec<u32> = Vec.filled(f.nx * f.ny, 0u32)
+    let sheet = f.nx * f.ny
+    for k in 0..f.nz - 1 {
+        for j in 0..f.ny - 1 {
+            for i in 0..f.nx - 1 {
+                let at = (k * f.ny + j) * f.nx + i
+                let v: [f32; 8] = [f.far[at], f.far[at + 1], f.far[at + f.nx], f.far[at + f.nx + 1], f.far[at + sheet], f.far[at + sheet + 1], f.far[at + sheet + f.nx], f.far[at + sheet + f.nx + 1]]
+                let inside: u64 = 0
+                for c in 0..8u64 { if v[c] < 0.0 { inside += 1 } }
+                if inside == 0 || inside == 8 { continue }
+                // The middle of where it cuts the edges of the cell.
+                let sum = v3(0.0, 0.0, 0.0)
+                let n: f32 = 0.0
+                for c in 0..8u64 {
+                    for bit in 0..3u64 {
+                        if (c >> bit) & 1 != 0 { continue }
+                        let e = c | (1u64 << bit)
+                        if (v[c] < 0.0) == (v[e] < 0.0) { continue }
+                        let share = v[c] / (v[c] - v[e])
+                        let p = v3((c & 1).to_f32(), ((c >> 1) & 1).to_f32(), ((c >> 2) & 1).to_f32())
+                        sum = sum.add(if bit == 0 { v3(share, p.y, p.z) } else if bit == 1 { v3(p.x, share, p.z) } else { v3(p.x, p.y, share) })
+                        n += 1.0
+                    }
+                }
+                let q = sum.mul(1.0 / n)
+                here[j * f.nx + i] = m.point(f.place(i, j, k).add(q.mul(f.step)), f.slope(i, j, k, q), 0.5, 0.5)
+                // Squares across the edges at the cell's first corner. Those of the cells before are there already.
+                let in_here = v[0] < 0.0
+                let a = j * f.nx + i
+                if in_here != (v[1] < 0.0) && j > 0 && k > 0 { m.square(here[a], here[a - f.nx], below[a - f.nx], below[a], in_here) }
+                if in_here != (v[2] < 0.0) && i > 0 && k > 0 { m.square(here[a], below[a], below[a - 1], here[a - 1], in_here) }
+                if in_here != (v[4] < 0.0) && i > 0 && j > 0 { m.square(here[a], here[a - 1], here[a - f.nx - 1], here[a - f.nx], in_here) }
+            }
+        }
+        let was = std.mem.replace(mut below, here)
+        here = was
+    }
+    m.close(0)
+}
+
+priv fn Mesh.square(mut m: Mesh, a: u32, b: u32, c: u32, d: u32, out: bool) {
+    if out {
+        m.triangle(a, b, c)
+        m.triangle(a, c, d)
+    } else {
+        m.triangle(a, c, b)
+        m.triangle(a, d, c)
+    }
+}
+
+/// The way out of the liquid at a place `q` in a cell.
+priv fn DropField.slope(f: DropField, i: u64, j: u64, k: u64, q: V3) -> V3 {
+    let out = v3(0.0, 0.0, 0.0)
+    for c in 0..8u64 {
+        let x = i + (c & 1)
+        let y = j + ((c >> 1) & 1)
+        let z = k + ((c >> 2) & 1)
+        if x == 0 || y == 0 || z == 0 || x + 1 >= f.nx || y + 1 >= f.ny || z + 1 >= f.nz { continue }
+        let w = (if c & 1 == 0 { 1.0 - q.x } else { q.x }) * (if c & 2 == 0 { 1.0 - q.y } else { q.y }) * (if c & 4 == 0 { 1.0 - q.z } else { q.z })
+        out = out.add(v3(f.at(x + 1, y, z) - f.at(x - 1, y, z), f.at(x, y + 1, z) - f.at(x, y - 1, z), f.at(x, y, z + 1) - f.at(x, y, z - 1)).mul(w))
+    }
+    out.unit(v3(0.0, 1.0, 0.0))
+}
