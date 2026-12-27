@@ -253,14 +253,18 @@ static double now(void) {
     return (double)t.tv_sec + t.tv_usec / 1e6;
 }
 
-// When and what was last looked at. The first look is when the program starts.
+// When and what was last looked at.
 static double looked, seen_busy;
+#endif
 
-__attribute__((constructor)) static void look(void) {
+// Remembers how busy the cores were until now, for `mf_cores_free`. A program that starts calls it, so that there
+// is nothing to wait for later. Not a constructor, since Blood remembers no test results of a package that has one.
+void mf_cores_look(void) {
+#ifdef __APPLE__
     looked = now();
     seen_busy = others_busy();
-}
 #endif
+}
 
 // How many cores other programs leave free, in tenths of a fast one. A slow core does about 0.4 of the work
 // of a fast one. Takes 20 ms when the last look was long ago. Not for more than one thread at a time.
@@ -270,11 +274,11 @@ int64_t mf_cores_free(void) {
     if (!fast) fast = (int)sysconf(_SC_NPROCESSORS_ONLN);
     double past = now() - looked;
     if (past < 0.015 || past > 1) {
-        look();
+        mf_cores_look();
         usleep(20000);
     }
     double from = looked, before = seen_busy;
-    look();
+    mf_cores_look();
     double busy = (seen_busy - before) / (looked - from);
     double left = fast + 0.4 * slow - (busy > 0 ? busy : 0);
     return left > 0 ? (int64_t)(left * 10) : 0;
