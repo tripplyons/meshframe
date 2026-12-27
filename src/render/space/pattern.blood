@@ -1,0 +1,227 @@
+/// Patterns that are made from the place on a thing, so that they need no texture, go on around corners, and stay as fine
+/// as the picture at every size. What is finer than a pixel fades to its mean, which keeps moving pictures still.
+namespace mf.space
+
+/// What a pattern makes of a place: the share of its second color, how much rougher it is, and its height, in units of
+/// the pattern.
+@derive(Copy)
+struct Grain { mix: f32, rough: f32, height: f32 }
+
+@inline
+@overflow(wrap)
+priv fn hash(x: i32, y: i32, z: i32) -> u32 {
+    let h = (x.to_u32() * 0x8da6b343) ^ (y.to_u32() * 0xd8163841) ^ (z.to_u32() * 0xcb1ab31f)
+    h = (h ^ (h >> 13)) * 0x5bd1e995
+    h ^ (h >> 15)
+}
+
+/// The slope at a corner of the grid, towards one of the twelve edges of a cube (after Perlin).
+@inline
+priv fn slant(h: u32, x: f32, y: f32, z: f32) -> f32 {
+    let k = h & 15
+    let u = if k < 8 { x } else { y }
+    let v = if k < 4 { y } else if k == 12 || k == 14 { x } else { z }
+    (if k & 1 == 0 { u } else { 0.0 - u }) + if k & 2 == 0 { v } else { 0.0 - v }
+}
+
+@inline
+priv fn ease5(t: f32) -> f32 { t * t * t * (t * (t * 6.0 - 15.0) + 10.0) }
+@inline
+priv fn between(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+@inline
+fn step_up(from: f32, to: f32, x: f32) -> f32 {
+    let k = clampf((x - from) / (to - from), 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+/// Smooth noise from about -1 to 1, with bumps about 1 unit large.
+@overflow(wrap)
+fn noise(p: V3) -> f32 {
+    let fx = p.x.floor()
+    let fy = p.y.floor()
+    let fz = p.z.floor()
+    let x = p.x - fx
+    let y = p.y - fy
+    let z = p.z - fz
+    let i = fx.to_i32()
+    let j = fy.to_i32()
+    let k = fz.to_i32()
+    let u = ease5(x)
+    let v = ease5(y)
+    let w = ease5(z)
+    let a = between(slant(hash(i, j, k), x, y, z), slant(hash(i + 1, j, k), x - 1.0, y, z), u)
+    let b = between(slant(hash(i, j + 1, k), x, y - 1.0, z), slant(hash(i + 1, j + 1, k), x - 1.0, y - 1.0, z), u)
+    let c = between(slant(hash(i, j, k + 1), x, y, z - 1.0), slant(hash(i + 1, j, k + 1), x - 1.0, y, z - 1.0), u)
+    let d = between(slant(hash(i, j + 1, k + 1), x, y - 1.0, z - 1.0), slant(hash(i + 1, j + 1, k + 1), x - 1.0, y - 1.0, z - 1.0), u)
+    between(between(a, b, v), between(c, d, v), w)
+}
+
+/// How much of something that repeats `often` times in a unit still shows when a pixel is `foot` units wide.
+@inline
+priv fn shows(often: f32, foot: f32) -> f32 { clampf(1.6 - often * foot * 2.4, 0.0, 1.0) }
+
+/// Noise of several sizes, each half as large and as strong as the one before.
+fn layers(p: V3, count: u64, foot: f32) -> f32 {
+    let sum: f32 = 0.0
+    let k: f32 = 1.0
+    let size: f32 = 1.0
+    let q = p
+    for _ in 0..count {
+        let there = shows(size, foot)
+        if there <= 0.0 { break }
+        sum += noise(q) * k * there
+        // Moved, so that the grids of all sizes do not meet at one place.
+        q = v3(q.x * 2.03 + 17.3, q.y * 2.03 - 9.1, q.z * 2.03 + 4.7)
+        size *= 2.03
+        k *= 0.5
+    }
+    sum
+}
+
+/// How far the nearest of points scattered over space is, how far the next one, and a number of the nearest.
+@overflow(wrap)
+priv fn cells(p: V3) -> (f32, f32, f32) {
+    let ix = p.x.floor().to_i32()
+    let iy = p.y.floor().to_i32()
+    let iz = p.z.floor().to_i32()
+    let first: f32 = 9.0
+    let next: f32 = 9.0
+    let who: u32 = 0
+    for k in -1i32..2 { for j in -1i32..2 { for i in -1i32..2 {
+        let h = hash(ix + i, iy + j, iz + k)
+        let x = (ix + i).to_f32() + (h & 1023).to_f32() / 1023.0 - p.x
+        let y = (iy + j).to_f32() + (h >> 10 & 1023).to_f32() / 1023.0 - p.y
+        let z = (iz + k).to_f32() + (h >> 20 & 1023).to_f32() / 1023.0 - p.z
+        let d = x * x + y * y + z * z
+        if d < first {
+            next = first
+            first = d
+            who = h
+        } else if d < next { next = d }
+    } } }
+    (first.sqrt(), next.sqrt(), (who >> 4 & 255).to_f32() / 255.0)
+}
+
+/// A place on the thing as the pattern has it: x runs along its lines.
+@inline
+priv fn Look.along_lines(l: Look, p: V3) -> V3 {
+    let q = match l.along {
+        .X => p
+        .Y => v3(p.y, p.z, p.x)
+        .Z => v3(p.z, p.x, p.y)
+        .Round => if l.pattern is .Brushed { v3(0.0, (p.x * p.x + p.z * p.z).sqrt(), p.y) } else { v3(p.y, p.z, p.x) }
+    }
+    let k = 1.0 / l.scale
+    v3(q.x * k + l.seed * 7.13, q.y * k + l.seed * 3.71, q.z * k - l.seed * 5.39)
+}
+
+/// The pattern at a place on the thing, whose surface faces `n` there. A pixel is `foot` units wide.
+fn Look.grain(l: Look, p: V3, n: V3, foot: f32) -> Grain {
+    let f = foot / l.scale
+    let q = l.along_lines(p)
+    match l.pattern {
+        .None => Grain { mix: 0.0, rough: 1.0, height: 0.0 }
+        .Wood => {
+            // Rings around the heart of a tree that lies beside the thing, and does not grow quite straight.
+            let bent = layers(v3(q.x * 0.55, q.y * 1.3, q.z * 1.3), 3, f)
+            let y = q.y - l.seed * 3.71 + 0.55 + bent * 0.1
+            let z = q.z + l.seed * 5.39 + 0.35 + bent * 0.06
+            let ring = (y * y + z * z).sqrt() * 11.0 + bent * 0.5
+            let t = ring - ring.floor()
+            // Late wood gets darker slowly and ends at once.
+            let late = between(0.36, step_up(0.15, 0.92, t) * (1.0 - step_up(0.93, 1.0, t)), shows(24.0, f))
+            let fiber = noise(v3(q.x * 3.0, q.y * 70.0, q.z * 70.0)) * shows(70.0, f)
+            let pore = step_up(0.42, 0.75, noise(v3(q.x * 7.0 + 31.0, q.y * 120.0, q.z * 120.0))) * shows(120.0, f)
+            let tone = layers(v3(q.x * 0.8 + 5.0, q.y * 3.0, q.z * 3.0), 2, f)
+            Grain { mix: clampf(late * 0.62 + fiber * 0.24 + pore * 0.42 + tone * 0.16 + 0.04, 0.0, 1.0), rough: 1.0 + pore * 0.4 - late * 0.2, height: late * 0.0012 + fiber * 0.0007 - pore * 0.0016 }
+        }
+        .Marble => {
+            let a = layers(v3(q.x * 1.1, q.y * 1.1, q.z * 1.1), 3, f)
+            let b = layers(v3(q.x * 1.1 + 11.0, q.y * 1.1 + 3.0, q.z * 1.1 - 7.0), 3, f)
+            let r = v3(q.x * 1.5 + q.y * 0.7 + a * 0.75, q.y * 1.1 - q.x * 0.5 + b * 0.75, q.z * 1.5 + (a - b) * 0.5)
+            // Veins are where noise crosses zero, wide in some places and fine in others.
+            let wide = 0.05 + 0.12 * step_up(-0.1, 0.5, noise(v3(r.x * 0.7 + 9.0, r.y * 0.7, r.z * 0.7)))
+            let off = noise(r).abs()
+            // A thin dark line in a wide and faint shade.
+            let vein = (1.0 - step_up(0.0, wide * 0.3 + f, off)) * 0.6 + (1.0 - step_up(0.0, wide * 2.2 + f, off)) * 0.4
+            let fine = 1.0 - step_up(0.0, 0.07 + f * 2.7, noise(v3(r.x * 2.7 + 4.0, r.y * 2.7, r.z * 2.7)).abs())
+            let cloud = step_up(-0.5, 0.9, a)
+            Grain { mix: clampf(vein * 0.75 * (0.4 + cloud) + fine * 0.22 * cloud + cloud * 0.16, 0.0, 1.0), rough: 1.0 + vein * 0.3, height: 0.0 }
+        }
+        .Stone => {
+            let big = layers(v3(q.x * 2.2, q.y * 2.2, q.z * 2.2), 6, f)
+            let speck = noise(v3(q.x * 38.0, q.y * 38.0, q.z * 38.0)) * shows(38.0, f)
+            let tone = layers(v3(q.x * 5.0 + 8.0, q.y * 5.0, q.z * 5.0), 3, f)
+            // Flat where it was worn, and broken deeper down.
+            let face = std.f32.min(big, 0.12 + big * 0.2)
+            Grain { mix: clampf(0.42 + tone * 0.55 - face * 0.5 + step_up(0.25, 0.6, speck) * 0.4 - step_up(0.3, 0.6, 0.0 - speck) * 0.35, 0.0, 1.0), rough: 1.0, height: face * 0.075 + speck * 0.0016 }
+        }
+        .Concrete => {
+            let tone = layers(v3(q.x * 1.7, q.y * 1.7, q.z * 1.7), 5, f)
+            let sand = layers(v3(q.x * 45.0, q.y * 45.0, q.z * 45.0), 2, f * 45.0)
+            // Bubbles of air left holes, in some places more than in others.
+            let c = cells(v3(q.x * 9.0, q.y * 9.0, q.z * 9.0))
+            let size = 0.24 * step_up(0.55, 1.0, c.2)
+            let hole = if size > 0.02 { (1.0 - step_up(size * 0.6, size, c.0)) * shows(9.0, f) } else { 0.0 }
+            Grain { mix: clampf(0.4 + tone * 0.6 + sand * 0.16 + hole * 0.6, 0.0, 1.0), rough: 1.0, height: tone * 0.004 + sand * 0.0007 - hole * 0.012 }
+        }
+        .Brushed => {
+            let a = noise(v3(q.x * 1.5, q.y * 60.0, q.z * 60.0)) * shows(60.0, f)
+            let b = noise(v3(q.x * 3.0 + 7.0, q.y * 170.0, q.z * 170.0)) * shows(170.0, f)
+            Grain { mix: clampf(0.35 + a * 0.45 + b * 0.5, 0.0, 1.0), rough: 1.0 + a * 0.25 + b * 0.25, height: a * 0.0004 + b * 0.0002 }
+        }
+        .Leather => {
+            let warp = noise(v3(q.x * 5.0, q.y * 5.0, q.z * 5.0)) * 0.5
+            let c = cells(v3(q.x * 24.0 + warp, q.y * 24.0 - warp, q.z * 24.0 + warp))
+            let there = shows(24.0, f)
+            let pebble = between(0.75, step_up(-0.12, 0.5, c.1 - c.0), there)
+            let fine = noise(v3(q.x * 60.0, q.y * 60.0, q.z * 60.0)) * shows(60.0, f)
+            let tone = layers(v3(q.x * 1.6, q.y * 1.6, q.z * 1.6), 3, f)
+            Grain { mix: clampf((1.0 - pebble) * 0.8 + tone * 0.4 + 0.12, 0.0, 1.0), rough: 1.35 - pebble * 0.35 + fine * 0.1, height: pebble * 0.0045 + c.2 * 0.0008 * there + fine * 0.0006 }
+        }
+        .Fabric => {
+            // Threads lie in the plane that the surface faces most.
+            let u = p.x
+            let v = p.y
+            if n.x.abs() > n.y.abs() && n.x.abs() > n.z.abs() { u = p.z } else if n.y.abs() > n.z.abs() { v = p.z }
+            let k = 44.0 / l.scale
+            u = u * k + l.seed
+            v = v * k + l.seed
+            let there = shows(44.0, f)
+            let slub = layers(v3(u * 0.09, v * 0.09, l.seed), 2, foot * k * 0.09)
+            if there <= 0.0 { return Grain { mix: clampf(0.5 + slub * 0.2, 0.0, 1.0), rough: 1.0, height: 0.0 } }
+            let a = u - u.floor() - 0.5
+            let b = v - v.floor() - 0.5
+            let over = (u.floor() + v.floor()).to_i64() & 1 == 0
+            // The thread on top arches over the one below, which shows at its sides.
+            let across = if over { a } else { b }
+            let on = if over { b } else { a }
+            let round = (1.0 - across * across * 3.6) * (1.0 - on * on * 1.6)
+            let twist = ((across * 2.0 + on) * 25.0).sin() * 0.05 * shows(176.0, f)
+            Grain { mix: clampf(between(0.5, (if over { 0.12 } else { 0.88 }) + (1.0 - round) * 0.25, there) + slub * 0.2, 0.0, 1.0), rough: 1.0, height: (round + twist) * 0.0095 * there }
+        }
+        .Glaze => {
+            // It ran down before it was hard, and is thin and light where it left the clay.
+            let run = layers(v3(p.x * 3.2 / l.scale + l.seed, p.y * 0.9 / l.scale, p.z * 3.2 / l.scale), 4, f * 3.2)
+            let pool = layers(v3(q.x * 1.4 + 3.0, q.y * 1.4, q.z * 1.4), 3, f)
+            let speck = step_up(0.5, 0.72, noise(v3(q.x * 26.0, q.y * 26.0, q.z * 26.0))) * shows(26.0, f)
+            Grain { mix: clampf(step_up(-0.45, 0.6, run * 0.8 + pool * 0.7) * 0.85 + speck * 0.5, 0.0, 1.0), rough: 1.0 - speck * 0.3, height: pool * 0.004 }
+        }
+        .Noise => {
+            let a = layers(v3(q.x * 3.0, q.y * 3.0, q.z * 3.0), 5, f * 3.0)
+            Grain { mix: step_up(-0.6, 0.6, a), rough: 1.0, height: a * 0.03 }
+        }
+    }
+}
+
+/// The normal of a surface with the heights of the pattern on it. `at` and `n` are in the space, and `here` is the
+/// pattern at `at`, where a pixel is `foot` units of the thing wide.
+fn Look.bumped(l: Look, at: V3, n: V3, own: V3, foot: f32, here: Grain) -> V3 {
+    if l.bump == 0.0 || l.pattern is .Marble || l.pattern is .None { return n }
+    let t = n.frame()
+    let e = std.f32.max(foot, l.scale * 0.0004)
+    let a = l.grain(l.back.map(at.add(t.0.mul(e * l.grow))), own, foot).height - here.height
+    let b = l.grain(l.back.map(at.add(t.1.mul(e * l.grow))), own, foot).height - here.height
+    let k = l.bump * l.scale / e
+    n.sub(t.0.mul(a * k)).sub(t.1.mul(b * k)).unit(n)
+}

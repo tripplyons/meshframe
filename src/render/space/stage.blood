@@ -56,17 +56,12 @@ struct Finish {
 @derive(Copy)
 struct Batch { first: u64, count: u64, finish: u64 }
 
-/// The triangles of a thing that bends light.
-@derive(Copy)
-struct Solid { first: u64, count: u64 }
-
 struct Stage {
     corners: Vec<Corner>
     index: Vec<u32>
     batches: Vec<Batch>
     finishes: Vec<Finish>
     looks: Vec<Look> = []
-    solids: Vec<Solid> = []
     /// The places alone and the triangles that throw shadows.
     places: Vec<V3>
     casts: Vec<u32>
@@ -272,29 +267,16 @@ fn Stage.finish(mut s: Stage, f: Finish) -> u64 {
     s.finishes.len() - 1
 }
 
-/// A finish with a look on a thing that `map` puts in its place. What bends light is clear, and belongs to the solid
-/// that is added next.
+/// A finish with a look on a thing that `map` puts in its place.
 fn Stage.finish_with(mut s: Stage, f: Finish, look: Option<Look>, map: Map3) -> u64 {
     let .Some(l) = look else { return s.finish(f) }
     l.map = map
     l.back = map.inverse() ?? SAME
-    l.solid = s.solids.len()
+    l.grow = map.growth()
     let own = f
-    if l.bends() { own.clear = true }
     s.looks.push(l)
     own.look = s.looks.len()
     s.finish(own)
-}
-
-/// Keeps the triangles from `first` on together, if any of them bend light.
-priv fn Stage.close(mut s: Stage, first: u64, finishes: Vec<u64>) {
-    for i in finishes {
-        let f = s.finishes[i]
-        if f.look > 0 && s.looks[f.look - 1].bends() {
-            s.solids.push(Solid { first, count: s.index.len() / 3 - first })
-            return
-        }
-    }
 }
 
 /// The finishes of a part of a model that moves by itself: its patterns lie where they do when nothing moves.
@@ -309,6 +291,7 @@ priv fn Stage.moved(mut s: Stage, finishes: Vec<u64>, looks: Vec<Option<Look>>, 
         let l = s.looks[f.look - 1]
         l.map = map
         l.back = back
+        l.grow = map.growth()
         s.looks.push(l)
         f.look = s.looks.len()
         out[i] = s.finish(f)
@@ -381,14 +364,10 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
                     s.add(m.meshes[k].mesh, places, normals, map, finishes, item.shadow)?
                 }
             }
-            s.close(first, finishes)
             continue
         }
         if item.form is .Simulated { id, part, time, look } {
-            let first = s.index.len() / 3
-            let finish = s.finishes.len()
             for m in store.made { if m.is(id, part, time, look) { s.add_made(m, item, face, body)? } }
-            s.close(first, [i for i in finish..s.finishes.len()])
             continue
         }
         let .Some(k) = store.shape(item.form, item.painted, mut fonts)? else { continue }
@@ -420,7 +399,6 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
         if finishes.is_empty() { continue }
         let first = s.index.len() / 3
         s.add(m, m.places, m.normals, item.place, finishes, item.shadow)?
-        s.close(first, finishes)
     }
     store.trim(since)
     s

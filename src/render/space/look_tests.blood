@@ -1,0 +1,82 @@
+/// Patterns, glass, light inside of things, haze, and light from a picture.
+namespace mf.space
+
+/// A space of 64 x 64 pixels, looked at from the front in an even light.
+priv fn front(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
+    Space {
+        at: mf.render.Picture { media: 0, x: 32.0, y: 32.0, w: 64.0, h: 64.0 }
+        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
+        sky: .Soft, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .None, screens: []
+    }
+}
+priv fn put(form: Form, x: f32, y: f32, z: f32, material: u64) -> Item {
+    Item { form: form.clone(), place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face: material, body: material }
+}
+priv fn colored(r: f32, g: f32, b: f32) -> Material { Material { color: v3(r, g, b), roughness: 0.9 } }
+priv fn with_look(m: Material, l: Look) -> Material {
+    let out = m
+    out.look = .Some(l)
+    out
+}
+priv fn at_pixel(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
+    let at = ((y * i.w + x) * 4).to_u64()
+    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
+}
+priv fn picture(space: Space) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let fonts = mf.render.Fonts.new()
+    let store = SpaceStore.new()
+    let out = store.draw(space, mut fonts, [], 64, 64)?
+    fonts.close()
+    out
+}
+
+priv const ALL: [Pattern; 9] = [.Wood, .Marble, .Stone, .Concrete, .Brushed, .Leather, .Fabric, .Glaze, .Noise]
+
+test "patterns stay in their range, change with the seed, and fade to one color far away" {
+    for kind in ALL {
+        let l = Look { pattern: kind }
+        let other = l
+        other.seed = 3.0
+        let least: f32 = 9.0
+        let most: f32 = -9.0
+        let far_least: f32 = 9.0
+        let far_most: f32 = -9.0
+        let moved = false
+        for i in 0..2000u64 {
+            let p = v3((i % 40).to_f32() * 0.0371 - 0.7, (i / 40).to_f32() * 0.0273 - 0.6, (i % 7).to_f32() * 0.11)
+            let g = l.grain(p, v3(0.0, 0.0, 1.0), 0.0)
+            assert g.mix >= 0.0 && g.mix <= 1.0 && g.rough > 0.0 && g.height.abs() < 0.2
+            least = std.f32.min(least, g.mix)
+            most = std.f32.max(most, g.mix)
+            if (other.grain(p, v3(0.0, 0.0, 1.0), 0.0).mix - g.mix).abs() > 0.05 { moved = true }
+            let far = l.grain(p, v3(0.0, 0.0, 1.0), 40.0)
+            far_least = std.f32.min(far_least, far.mix)
+            far_most = std.f32.max(far_most, far.mix)
+        }
+        assert most - least > 0.25 && moved
+        // Only the shades of marble and rings of wood are left when a pixel is larger than the thing.
+        assert far_most - far_least <= (most - least) * 0.8
+    }
+}
+
+test "a pattern goes with its thing, and its bumps change the light" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let stone = with_look(colored(0.6, 0.6, 0.6), Look { pattern: .Stone, other: v3(0.1, 0.1, 0.1) })
+        let s = front([put(.Box { w: 1.4, h: 1.4, d: 0.4, round: 0.0, corner: 0.0 }, 0.0, 0.0, 0.0, 0)], [stone])
+        let a = picture(s)?
+        // The camera goes along with it.
+        s.items[0].place.at = v3(3.0, 1.0, -2.0)
+        s.camera.eye = v3(3.0, 1.0, 3.0)
+        s.camera.target = v3(3.0, 1.0, -2.0)
+        let b = picture(s)?
+        let off: i64 = 0
+        for i in 0..a.px.len() { off += (a.px[i].to_i64() - b.px[i].to_i64()).abs() }
+        assert off < a.px.len().to_i64()
+        let flat = Look { pattern: .Stone, other: v3(0.1, 0.1, 0.1), bump: 0.0 }
+        s.materials[0].look = .Some(flat)
+        let c = picture(s)?
+        let more: i64 = 0
+        for i in 0..a.px.len() { more += (b.px[i].to_i64() - c.px[i].to_i64()).abs() }
+        assert more > off * 4 + 2000
+    }
+}

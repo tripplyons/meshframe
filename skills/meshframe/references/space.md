@@ -98,7 +98,9 @@ spaces show at that time, `space=2` chooses one.
 
 ## Materials
 
-`material` is where to start: `matte`, `plastic`, `gloss` (lacquer), `metal`, `chrome`, `gold`, `glass`. These change it:
+`material` is where to start: `matte`, `plastic`, `gloss` (lacquer), `metal`, `chrome`, `gold`, `glass`,
+`wood`, `marble`, `stone`, `concrete`, `brushed`, `leather`, `fabric`, `ceramic`
+([patterns](#patterns)). These change it:
 
 | Option | Meaning |
 | --- | --- |
@@ -106,7 +108,7 @@ spaces show at that time, `space=2` chooses one.
 | `metal`, `roughness` | 0 to 1. Roughness near 0 is a mirror, 0.4 (the default) satin, 1 chalk |
 | `coat` | 0 to 1, a clear lacquer on top |
 | `emission` | Light of its own: a number, a color, or `{color = 'accent', strength = 2}`. It does not light other things; add a light for that |
-| `opacity` | Below 1 it is clear, and still reflects |
+| `opacity` | Below 1 it is clear, and still reflects. |
 | `texture` | An imported picture or video, cut to the shape of the face. A video plays |
 | `screen` | A drawing on the face; see below |
 | `side` | The material of the edges, for a box, cylinder, cone, or text: `side = 'accent2'` or `side = {material = 'gold'}` |
@@ -123,6 +125,29 @@ end}}
 With only a function, it is 1000 wide or high, in the shape of the face. A screen shines with its colors as they are;
 `glow = false` makes it a print that takes light and shadow. Draw a ground first, or the material shows through.
 On a box it is on the front, and it goes around a cylinder or a sphere.
+
+### Patterns
+
+A pattern goes all through a thing, so it needs no picture and no places for one: a box of wood has rings on its ends. It brings
+color, roughness, and bumps, and moves with its thing.
+
+```lua
+v:box{material = 'marble'}
+v:text('Oak', {material = 'wood', color = '#6e4a2f'})
+v:sphere{material = 'gloss', pattern = {'noise', scale = 2, colors = {'#ffcf40', '#b2214f'}}}
+```
+
+`pattern` is `wood`, `marble`, `stone`, `concrete`, `brushed`, `leather`, `fabric`, `glaze`, or `noise`, or a table with the name and:
+
+| Option | Meaning |
+| --- | --- |
+| `scale` | How large it is (1, right for things about 1 unit large) |
+| `colors` | Two of them: `{'#eee', '#333'}`. Without, it is the `color` and a darker shade of it |
+| `bump` | How deep it is (1, and 0 for a smooth surface) |
+| `seed` | Any number, for another piece of the same |
+| `along` | Where grain and lines run: `'x'`, `'y'`, `'z'`, or `'round'` the upright axis. `'y'` for wood, otherwise `'x'` |
+
+What is finer than a pixel fades, so nothing flickers when it moves away.
 
 ## Models
 
@@ -371,3 +396,4 @@ discs. Put things far apart in `z`, or little changes. It makes a frame take two
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
   roughly 20 to 60 ms, times the samples of `motionBlur`.
+- Where they cover much of the frame, patterns take up to about three times as long.

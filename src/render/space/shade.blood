@@ -139,12 +139,36 @@ fn tone(c: V3) -> V3 {
 
 /// `known` is what a pixel close by found out about the light.
 fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached) -> Shaded {
+    if f.look > 0 { s.looked(models, f, p, size, mut known) } else { s.plain(models, f, p, size, mut known) }
+}
+
+// Twice, so that most surfaces do not pay for what only some have.
+@inline(never)
+priv fn Scene.plain(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached) -> Shaded { s.surface(models, f, p, size, mut known, false) }
+@inline(never)
+priv fn Scene.looked(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached) -> Shaded { s.surface(models, f, p, size, mut known, true) }
+
+@inline(always)
+priv fn Scene.surface(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, mut known: Reached, look: bool) -> Shaded {
     let v = s.eye.sub(p.at).unit()
     let n = p.normal.unit()
     if p.back { n = n.mul(-1.0) }
     if f.floor { return s.shade_floor(p.at) }
     let color = f.color.times(v3(p.color[0], p.color[1], p.color[2]))
     let alpha = f.opacity * p.color[3]
+    let own = v3(0.0, 0.0, 0.0)
+    let grain = Grain { mix: 0.0, rough: 1.0, height: 0.0 }
+    let foot: f32 = 0.0
+    if look {
+        let l = s.stage.looks[f.look - 1]
+        own = l.back.map(p.at)
+        if !(l.pattern is .None) {
+            // From the side, a pixel covers more of a surface.
+            foot = size / l.grow / clampf(n.dot(v).abs(), 0.25, 1.0)
+            grain = l.grain(own, l.back.turned(n), foot)
+            color = color.mix(l.other, grain.mix)
+        }
+    }
     let shown = v3(0.0, 0.0, 0.0)
     if f.color_map is .Some(m) {
         let t = s.read(models, m, p)
@@ -183,6 +207,11 @@ fn Scene.shade(s: Scene, models: Vec<KeptModel>, f: Finish, p: Spot, size: f32, 
         let x = (t[0] * 2.0 - 1.0) * f.normal_scale
         let y = (t[1] * 2.0 - 1.0) * f.normal_scale
         n = across.mul(x).add(up.mul(y)).add(n.mul(std.f32.max(t[2] * 2.0 - 1.0, 0.05))).unit(n)
+    }
+    if look {
+        let l = s.stage.looks[f.look - 1]
+        rough *= grain.rough
+        n = l.bumped(p.at, n, l.back.turned(flat), foot, grain)
     }
     // Between points, a normal can lean away from the viewer.
     let facing = n.dot(v)
