@@ -2,13 +2,10 @@
 namespace mf.render
 
 const TRACE_SHADERS: str = r##"
-#include <metal_stdlib>
 #include <metal_raytracing>
-using namespace metal;
 using namespace raytracing;
 
 // Everything about the picture. The CPU writes it word by word, in this order.
-struct SoftBox { float4 to, u, v, color; };           // half its width and height in to.w and u.w, its power in v.w
 struct Lamp { float4 at, way, color, more; };         // radius, kind, power; then angle, edge, shadow
 struct Frame {
     float4 eye, right, up, back;                      // radius of the lens, middle x, middle y, pixels to a unit
@@ -49,7 +46,6 @@ constant uint NO_MAP = 0xffffffff;
 // Smoother than this, a reflection is a mirror's.
 constant float MIRROR = 0.006;
 
-struct Extra;
 struct World {
     primitive_acceleration_structure things;
     constant Frame &f;
@@ -87,15 +83,7 @@ static float2 roll(thread Dice &r) {
 
 // ---- Small things.
 
-static float power(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
-static float top(float3 c) { return max(c.x, max(c.y, c.z)); }
 static bool sound(float3 c) { return all((as_type<uint3>(c) & 0x7f800000u) != 0x7f800000u); }
-static float light1(float x) { return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4); }
-static float3 light(float3 c) { return float3(light1(c.x), light1(c.y), light1(c.z)); }
-static float3 to_frame(float3 c) {
-    c = saturate(c);
-    return select(1.055 * pow(c, 1.0 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
-}
 static float3 unit(float3 v, float3 other) { float n = dot(v, v); return n > 1e-24 ? v / sqrt(n) : other; }
 static void frame_of(float3 n, thread float3 &u, thread float3 &v) {
     float s = n.z >= 0 ? 1.0 : -1.0, a = -1 / (s + n.z), b = n.x * n.y * a;
@@ -129,180 +117,9 @@ static float3 in_cone(float2 u, float3 to, float s2) {
 }
 static float cone_chance(float s2) { return (1 + sqrt(1 - s2)) / (2 * M_PI_F * s2); }
 
-// ---- What only some materials have: patterns, films, hairs, fine lines, water. `pattern.blood` and `sheen.blood` say why
-// all is as it is, and have the same numbers.
-
-struct Extra {
-    float4 x, y, z, at;                               // from the space to the thing; pattern, scale, seed, how much larger it is
-    float4 other, sheen;                              // second color and bumps; color and strength of the hairs
-    float4 sheet;                                     // width and height of cloth; film, and its nanometers
-    float4 more;                                      // density and dispersion of glass, water, which way the pattern runs
-    float4 line, turn;                                // where fine lines run, and how strong they are; for lines around, the other half and 1
-};
-struct Grain { float mix, rough, height; };
-
-static uint hash(int3 p) {
-    uint h = (uint(p.x) * 0x8da6b343u) ^ (uint(p.y) * 0xd8163841u) ^ (uint(p.z) * 0xcb1ab31fu);
-    h = (h ^ (h >> 13)) * 0x5bd1e995u;
-    return h ^ (h >> 15);
-}
-static float slant(uint h, float3 p) {
-    uint k = h & 15;
-    float u = k < 8 ? p.x : p.y, v = k < 4 ? p.y : k == 12 || k == 14 ? p.x : p.z;
-    return (k & 1 ? -u : u) + (k & 2 ? -v : v);
-}
-static float noise(float3 p) {
-    float3 f = floor(p), q = p - f, e = q * q * q * (q * (q * 6 - 15) + 10);
-    int3 i = int3(f);
-    float c[4];
-    for (int k = 0; k < 4; k++) {
-        int3 o = int3(0, k & 1, k >> 1);
-        c[k] = mix(slant(hash(i + o), q - float3(o)), slant(hash(i + o + int3(1, 0, 0)), q - float3(o) - float3(1, 0, 0)), e.x);
-    }
-    return mix(mix(c[0], c[1], e.y), mix(c[2], c[3], e.y), e.z);
-}
-static float shows(float often, float foot) { return saturate(1.6 - often * foot * 2.4); }
-static float layers(float3 q, int count, float foot) {
-    float sum = 0, k = 1, size = 1;
-    for (int i = 0; i < count; i++) {
-        float there = shows(size, foot);
-        if (there <= 0) break;
-        sum += noise(q) * k * there;
-        q = q * 2.03 + float3(17.3, -9.1, 4.7);
-        size *= 2.03;
-        k *= 0.5;
-    }
-    return sum;
-}
-static float3 cells(float3 p) {
-    int3 i = int3(floor(p));
-    float first = 9, next = 9;
-    uint who = 0;
-    for (int z = -1; z < 2; z++) for (int y = -1; y < 2; y++) for (int x = -1; x < 2; x++) {
-        int3 o = i + int3(x, y, z);
-        uint h = hash(o);
-        float3 e = float3(o) + float3(h & 1023, h >> 10 & 1023, h >> 20 & 1023) / 1023.0 - p;
-        float d = dot(e, e);
-        if (d < first) { next = first; first = d; who = h; } else if (d < next) next = d;
-    }
-    return float3(sqrt(first), sqrt(next), float(who >> 4 & 255) / 255.0);
-}
-static Grain grain(const device Extra &l, float3 p, float3 n, float foot) {
-    int kind = int(l.x.w), along = int(l.more.w);
-    float scale = l.y.w, seed = l.z.w, f = foot / scale;
-    float3 q = along == 0 ? p : along == 1 ? p.yzx : along == 2 ? p.zxy : kind == 5 ? float3(0, length(p.xz), p.y) : p.yzx;
-    q = q / scale + float3(seed * 7.13, seed * 3.71, -seed * 5.39);
-    switch (kind) {
-    case 1: {
-        float bent = layers(q * float3(0.55, 1.3, 1.3), 3, f);
-        float y = q.y - seed * 3.71 + 0.55 + bent * 0.1, z = q.z + seed * 5.39 + 0.35 + bent * 0.06;
-        float ring = sqrt(y * y + z * z) * 11 + bent * 0.5, t = ring - floor(ring);
-        float late = mix(0.36f, smoothstep(0.15f, 0.92f, t) * (1 - smoothstep(0.93f, 1.0f, t)), shows(24, f));
-        float fiber = noise(q * float3(3, 70, 70)) * shows(70, f);
-        float pore = smoothstep(0.42f, 0.75f, noise(q * float3(7, 120, 120) + float3(31, 0, 0))) * shows(120, f);
-        float tone = layers(q * float3(0.8, 3, 3) + float3(5, 0, 0), 2, f);
-        return {saturate(late * 0.62f + fiber * 0.24f + pore * 0.42f + tone * 0.16f + 0.04f), 1 + pore * 0.4f - late * 0.2f, late * 0.0012f + fiber * 0.0007f - pore * 0.0016f};
-    }
-    case 2: {
-        float a = layers(q * 1.1, 3, f), b = layers(q * 1.1 + float3(11, 3, -7), 3, f);
-        float3 r = float3(q.x * 1.5 + q.y * 0.7 + a * 0.75, q.y * 1.1 - q.x * 0.5 + b * 0.75, q.z * 1.5 + (a - b) * 0.5);
-        float wide = 0.05 + 0.12 * smoothstep(-0.1f, 0.5f, noise(r * 0.7 + float3(9, 0, 0))), off = abs(noise(r));
-        float vein = (1 - smoothstep(0.0f, wide * 0.3f + f, off)) * 0.6 + (1 - smoothstep(0.0f, wide * 2.2f + f, off)) * 0.4;
-        float fine = 1 - smoothstep(0.0f, 0.07f + f * 2.7f, abs(noise(r * 2.7 + float3(4, 0, 0)))), cloud = smoothstep(-0.5f, 0.9f, a);
-        return {saturate(vein * 0.75f * (0.4f + cloud) + fine * 0.22f * cloud + cloud * 0.16f), 1 + vein * 0.3f, 0};
-    }
-    case 3: {
-        float big = layers(q * 2.2, 6, f), speck = noise(q * 38) * shows(38, f), tone = layers(q * 5 + float3(8, 0, 0), 3, f);
-        float face = min(big, 0.12f + big * 0.2f);
-        return {saturate(0.42f + tone * 0.55f - face * 0.5f + smoothstep(0.25f, 0.6f, speck) * 0.4f - smoothstep(0.3f, 0.6f, -speck) * 0.35f), 1, face * 0.075f + speck * 0.0016f};
-    }
-    case 4: {
-        float tone = layers(q * 1.7, 5, f), sand = layers(q * 45, 2, f * 45);
-        float3 c = cells(q * 9);
-        float size = 0.24 * smoothstep(0.55f, 1.0f, c.z), hole = size > 0.02 ? (1 - smoothstep(size * 0.6f, size, c.x)) * shows(9, f) : 0;
-        return {saturate(0.4f + tone * 0.6f + sand * 0.16f + hole * 0.6f), 1, tone * 0.004f + sand * 0.0007f - hole * 0.012f};
-    }
-    case 5: {
-        float a = noise(q * float3(1.5, 60, 60)) * shows(60, f), b = noise(q * float3(3, 170, 170) + float3(7, 0, 0)) * shows(170, f);
-        return {saturate(0.35f + a * 0.45f + b * 0.5f), 1 + a * 0.25f + b * 0.25f, a * 0.0004f + b * 0.0002f};
-    }
-    case 6: {
-        float warp = noise(q * 5) * 0.5, there = shows(24, f);
-        float3 c = cells(q * 24 + float3(warp, -warp, warp));
-        float pebble = mix(0.75f, smoothstep(-0.12f, 0.5f, c.y - c.x), there), fine = noise(q * 60) * shows(60, f), tone = layers(q * 1.6, 3, f);
-        return {saturate((1 - pebble) * 0.8f + tone * 0.4f + 0.12f), 1.35f - pebble * 0.35f + fine * 0.1f, pebble * 0.0045f + c.z * 0.0008f * there + fine * 0.0006f};
-    }
-    case 7: {
-        float u = p.x, v = p.y, k = 44 / scale;
-        float3 a = abs(n);
-        if (a.x > a.y && a.x > a.z) u = p.z; else if (a.y > a.z) v = p.z;
-        u = u * k + seed; v = v * k + seed;
-        float there = shows(44, f), slub = layers(float3(u * 0.09, v * 0.09, seed), 2, foot * k * 0.09);
-        if (there <= 0) return {saturate(0.5f + slub * 0.2f), 1, 0};
-        float x = u - floor(u) - 0.5, y = v - floor(v) - 0.5;
-        bool over = (int(floor(u)) + int(floor(v)) & 1) == 0;
-        float across = over ? x : y, on = over ? y : x, round = (1 - across * across * 3.6) * (1 - on * on * 1.6);
-        float twist = sin((across * 2 + on) * 25) * 0.05 * shows(176, f);
-        return {saturate(mix(0.5f, (over ? 0.12f : 0.88f) + (1 - round) * 0.25f, there) + slub * 0.2f), 1, (round + twist) * 0.0095f * there};
-    }
-    case 8: {
-        float run = layers(float3(p.x * 3.2 / scale + seed, p.y * 0.9 / scale, p.z * 3.2 / scale), 4, f * 3.2);
-        float pool = layers(q * 1.4 + float3(3, 0, 0), 3, f), speck = smoothstep(0.5f, 0.72f, noise(q * 26)) * shows(26, f);
-        return {saturate(smoothstep(-0.45f, 0.6f, run * 0.8f + pool * 0.7f) * 0.85f + speck * 0.5f), 1 - speck * 0.3f, pool * 0.004f};
-    }
-    case 9: { float a = layers(q * 3, 5, f * 3); return {smoothstep(-0.6f, 0.6f, a), 1, a * 0.03f}; }
-    }
-    return {0, 1, 0};
-}
-static float3 turned(const device Extra &l, float3 d) { return l.x.xyz * d.x + l.y.xyz * d.y + l.z.xyz * d.z; }
-static float3 facing_of(const device Extra &l, float3 n) { return l.sheet.x > 0 ? float3(0, 0, 1) : turned(l, n); }
-static float3 bumped(const device Extra &l, float3 p, float3 n, float3 own, float3 across, float foot, thread const Grain &here) {
-    if (l.other.w == 0 || l.x.w == 0 || l.x.w == 2) return n;
-    float3 u, v; frame_of(n, u, v);
-    float e = max(foot, l.y.w * 0.0004f);
-    float3 x = float3(e, 0, 0), y = float3(0, e, 0);
-    if (l.sheet.x > 0) { u = unit(across - n * dot(n, across), u); v = cross(n, u); }
-    else { x = turned(l, u * (e * l.at.w)); y = turned(l, v * (e * l.at.w)); }
-    float a = grain(l, p + x, own, foot).height - here.height, b = grain(l, p + y, own, foot).height - here.height, k = l.other.w * l.y.w / e;
-    return unit(n - u * (a * k) - v * (b * k), n);
-}
-static float puddle(const device Extra &l, float3 own, float foot) {
-    float wet = l.more.z;
-    if (wet >= 1) return 1;
-    float3 q = own * (2.1 / l.y.w);
-    float h = layers(q + float3(l.z.w + 40, 0, 0), 4, foot * 2.1 / l.y.w) * 0.75 + 0.5;
-    return smoothstep(1 - wet * 1.15f, 1.1f - wet * 1.1f, h);
-}
-// What comes straight back from a film as thin as light is long.
-static float3 filmed(const device Extra &l, float3 f0, float nv) {
-    float way = 2 * 1.38 * l.sheet.w * sqrt(1 - (1 - nv * nv) / (1.38 * 1.38));
-    float3 c = cos(2 * M_PI_F * way / float3(612, 549, 464)) * exp(-way * way / 7.0e6);
-    return mix(f0, (0.5 - 0.5 * c) * max(top(f0), 0.42f), l.sheet.z);
-}
-static float haired(float nv) { float k = 1 - nv; return 0.06 + 0.94 * k * k * k; }
-
-// How much of the light haze takes away between the viewer and a place, as in `fog.blood`.
-static float haze_of(constant Frame &f, float3 at) {
-    float3 way = at - f.eye.xyz;
-    float far = length(way), start = f.fog_at.x, fall = f.fog_at.z;
-    if (far <= start || f.fog.w <= 0) return 0;
-    float along = far - start;
-    if (fall <= 0) return 1 - exp(-f.fog.w * along);
-    float from = f.eye.y + way.y * (start / far), k = abs((at.y - from) / fall);
-    float low = exp(-clamp((min(from, at.y) - f.fog_at.y) / fall, -6.0f, 60.0f)), mean = k < 1e-3 ? 1 : (1 - exp(-k)) / k;
-    return 1 - exp(-f.fog.w * along * low * mean);
-}
-
 // ---- Pictures on things.
 
-static int wrapped(int i, int n, uint how) {
-    if (i >= 0 && i < n) return i;
-    if (how == 2) return i < 0 ? 0 : n - 1;
-    if (how == 0) { int k = i % n; return k < 0 ? k + n : k; }
-    int k = i % (2 * n);
-    if (k < 0) k += 2 * n;
-    return k < n ? k : 2 * n - 1 - k;
-}
+static float haze_of(constant Frame &f, float3 at) { return hazed(f.eye.xyz, at, f.fog, f.fog_at); }
 // `wide` is how much of the picture a ray covers, for a texture of one pixel, and `u` picks between two sizes.
 static float4 read(thread const World &w, uint texture, uint bits, float2 at, float wide, float u) {
     Picture p = w.pictures[texture];
@@ -311,10 +128,7 @@ static float4 read(thread const World &w, uint texture, uint bits, float2 at, fl
     uint first = p.first, tw = p.w, th = p.h;
     for (int i = 0; i < k; i++) { first += tw * th; tw = max(1u, tw / 2); th = max(1u, th / 2); }
     const device uchar4 *px = (p.bits & 2 ? w.screens : w.own) + first;
-    float2 q = clamp(at, -1e4, 1e4) * float2(tw, th) - 0.5, base = floor(q), m = q - base;
-    int x0 = wrapped(int(base.x), tw, bits >> 1 & 3), x1 = wrapped(int(base.x) + 1, tw, bits >> 1 & 3);
-    int y0 = wrapped(int(base.y), th, bits >> 3 & 3), y1 = wrapped(int(base.y) + 1, th, bits >> 3 & 3);
-    float4 c = mix(mix(float4(px[y0 * tw + x0]), float4(px[y0 * tw + x1]), m.x), mix(float4(px[y1 * tw + x0]), float4(px[y1 * tw + x1]), m.x), m.y) / 255.0;
+    float4 c = texels(px, tw, th, clamp(at, -1e4, 1e4), bits) / 255.0;
     if ((p.bits & 1) && c.w > 0 && c.w < 0.999) c.xyz = min(c.xyz / c.w, 1.0);
     return c;
 }
@@ -422,7 +236,6 @@ static Look look(thread const World &w, const device Material &m, thread const S
 
 // ---- Light from all around: `sky.blood` says why it is as it is.
 
-static float soft_step(float x, float s) { return 0.5 + 0.5 * x / sqrt(x * x + s * s); }
 // Which part of a picture of the sky a direction is in, and the direction of a place on it.
 static float2 on_picture(constant Frame &f, float3 d) {
     d = float3(f.spin.x * d.x - f.spin.y * d.z, d.y, f.spin.y * d.x + f.spin.x * d.z);
@@ -450,24 +263,9 @@ static float3 sky(constant Frame &f, const device float4 *around, float3 d, bool
     if (f.sky_side.w == 0) return 0;
     // Its sun is a light of its own for what is matte.
     if (f.picture.z > 0) return matte ? around[part_of(on_picture(f, d))].xyz * f.spin.z : pictured(f, around, d, chance);
-    const float blur = 0.004;
-    float k = soft_step(d.y, 0.35 + blur);
-    float3 out = mix(mix(f.sky_down.xyz, f.sky_side.xyz, saturate(k * 1.5)), f.sky_up.xyz, saturate(d.y * 1.2) * (1 - 0.6 * blur));
-    for (uint i = 0; i < f.count.x; i++) {
-        constant SoftBox &b = f.boxes[i];
-        float z = dot(d, b.to.xyz);
-        if (z < 0.05) continue;
-        float x = dot(d, b.u.xyz) / z, y = dot(d, b.v.xyz) / z, e = 0.035 + blur;
-        out += b.color.xyz * ((soft_step(x + b.to.w, e) - soft_step(x - b.to.w, e)) * (soft_step(y + b.u.w, e) - soft_step(y - b.u.w, e)) * saturate((z - 0.05) * 4));
-    }
-    return out;
+    return boxed(f.sky_up.xyz, f.sky_side.xyz, f.sky_down.xyz, f.boxes, f.count.x, d, 0.004);
 }
-static float3 falling(constant Frame &f, float3 d) {
-    float3 c = f.falls[0].xyz * 0.282095 + f.falls[1].xyz * (0.488603 * d.y) + f.falls[2].xyz * (0.488603 * d.z) + f.falls[3].xyz * (0.488603 * d.x)
-        + f.falls[4].xyz * (1.092548 * d.x * d.y) + f.falls[5].xyz * (1.092548 * d.y * d.z) + f.falls[6].xyz * (0.315392 * (3 * d.z * d.z - 1))
-        + f.falls[7].xyz * (1.092548 * d.x * d.z) + f.falls[8].xyz * (0.546274 * (d.x * d.x - d.y * d.y));
-    return max(c, 0.0);
-}
+static float3 falling(constant Frame &f, float3 d) { return fallen(f.falls, d); }
 
 // Places in the sky are taken from its boxes, and some from everywhere.
 constant float EVERYWHERE = 0.3, BOX_EDGE = 0.05;

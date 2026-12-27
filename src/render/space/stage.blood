@@ -62,6 +62,24 @@ struct Batch { first: u64, count: u64, finish: u64, casts: bool = true }
 @derive(Copy)
 struct Solid { first: u64, count: u64 }
 
+/// Where the triangles of a part of a stage come from.
+enum Shape {
+    /// A shape that the store keeps, by its place there.
+    Kept(u64)
+    /// A mesh of a model, also by its place.
+    Model { model: u64, mesh: u64 }
+    /// What a simulation made, by its place in the store.
+    Made(u64)
+    /// A mesh of a model that bends. `key` says how: its node, the animation from 1, and the time.
+    Bent { model: u64, mesh: u64, places: Vec<V3>, normals: Vec<V3>, key: [u32; 3] }
+}
+
+/// A mesh that is put somewhere, for the GPU, which moves its points by itself.
+struct Placed { shape: Shape, map: Map3, turned: bool, batches: Vec<PlacedPart> }
+/// The triangles of a mesh from `first` on are those of `batch`.
+@derive(Copy)
+struct PlacedPart { first: u64, batch: u64, casts: bool }
+
 struct Stage {
     corners: Vec<Corner>
     index: Vec<u32>
@@ -74,6 +92,10 @@ struct Stage {
     casts: Vec<u32>
     /// The first batch of each thing.
     items: Vec<u64> = []
+    /// Without corners, only `placed` says where things are, and the lists of corners stay empty.
+    whole: bool = true
+    placed: Vec<Placed> = []
+    triangles: u64 = 0
 }
 
 /// What is kept between frames: shapes and models that are read.
@@ -88,9 +110,13 @@ pub struct SpaceStore {
     /// Counts the times that files were let go, which may come back changed.
     read: u64 = 0
     lit: Lit
+    ids: u64 = 0
+    /// Tells it apart from others for a GPU that keeps some of what it has, or 0.
+    mark: u64 = 0
 }
 
-struct KeptMesh { key: str, mesh: Mesh, colors: Vec<mf.core.Color>, used: u64 }
+/// No two meshes ever have the same `id`.
+struct KeptMesh { key: str, mesh: Mesh, colors: Vec<mf.core.Color>, used: u64, id: u64 }
 pub struct KeptModel { pub path: str, pub model: Model }
 
 pub fn SpaceStore.new() -> SpaceStore { SpaceStore { meshes: [], models: [], made: [], skies: [], clock: 0, lit: Lit.none() } }
@@ -112,6 +138,11 @@ pub fn SpaceStore.has_sky(s: SpaceStore, path: str) -> bool {
 fn SpaceStore.sky_of(s: SpaceStore, space: Space) -> Sky {
     if space.sky is .Picture { for k in s.skies { if k.path == space.sky_path { return Sky.of_picture(k.light, space.sky_strength, space.sky_turn) } } }
     Sky.new(space.sky, space.sky_strength, space.sky_turn)
+}
+
+fn SpaceStore.new_id(mut s: SpaceStore) -> u64 {
+    s.ids += 1
+    s.ids
 }
 
 pub fn SpaceStore.forget(mut s: SpaceStore, path: str) {
@@ -169,7 +200,8 @@ fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.re
         .Model { .. } => Mesh.new()
         .Simulated { .. } => Mesh.new()
     }
-    s.meshes.push(KeptMesh { key, mesh, colors, used: s.clock })
+    let id = s.new_id()
+    s.meshes.push(KeptMesh { key, mesh, colors, used: s.clock, id })
     .Some(s.meshes.len() - 1)
 }
 
@@ -246,10 +278,23 @@ priv fn model_finish(m: ModelMaterial, model: u64) -> Finish {
     }
 }
 
-/// Adds a mesh whose places and normals are given, moved by `map`.
-fn Stage.add(mut s: Stage, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3, finishes: Vec<u64>, shadow: bool) needs { std.tasks.Tasks } fails { SpaceError } {
+/// Adds a mesh whose places and normals are given, moved by `map`. `shape` says where it is from.
+fn Stage.add(mut s: Stage, move shape: Shape, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3, finishes: Vec<u64>, shadow: bool, mirrored: bool = false) needs { std.tasks.Tasks } fails { SpaceError } {
     let base = s.corners.len()
-    if (s.index.len() + m.index.len()) / 3 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this one has more") }
+    if s.triangles + m.index.len() / 3 > MAX_TRIANGLES { fail space_error("a space can have $MAX_TRIANGLES triangles, and this one has more") }
+    // A mirror image turns its triangles round.
+    let flip = (map.size() < 0.0) != mirrored
+    if !s.whole {
+        let own = Placed { shape, map, turned: flip, batches: [] }
+        for p in m.parts {
+            let finish = finishes[std.num.min(p.slot, finishes.len() - 1)]
+            own.batches.push(PlacedPart { first: p.first, batch: s.batches.len(), casts: shadow && s.finishes[finish].casts() })
+            s.batches.push(Batch { first: s.triangles, count: p.count, finish, casts: shadow })
+            s.triangles += p.count
+        }
+        s.placed.push(own)
+        return
+    }
     let turn = map.for_normals()
     let blank = Corner { at: v3(0.0, 0.0, 0.0), normal: v3(0.0, 0.0, 1.0), uv: [0.0; 2], uv2: [0.0; 2], tangent: [0.0; 4], color: [1.0; 4] }
     let more: Vec<Corner> = Vec.filled(places.len(), blank)
@@ -273,12 +318,11 @@ fn Stage.add(mut s: Stage, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3
         s.corners.push(c)
         s.places.push(c.at)
     }
-    // A mirror image turns its triangles round.
-    let flip = map.size() < 0.0
     for p in m.parts {
         let finish = finishes[std.num.min(p.slot, finishes.len() - 1)]
         s.batches.push(Batch { first: s.index.len() / 3, count: p.count, finish, casts: shadow })
-        let casts = shadow && !(s.finishes[finish].clear && s.finishes[finish].opacity < 0.6)
+        s.triangles += p.count
+        let casts = shadow && s.finishes[finish].casts()
         for t in p.first..p.first + p.count {
             let a = base.to_u32() + m.index[t * 3]
             let b = base.to_u32() + m.index[t * 3 + if flip { 2 } else { 1 }]
@@ -290,6 +334,9 @@ fn Stage.add(mut s: Stage, m: Mesh, places: Vec<V3>, normals: Vec<V3>, map: Map3
         }
     }
 }
+
+/// Whether it throws shadows: clear things do not.
+priv fn Finish.casts(f: Finish) -> bool { !(f.clear && f.opacity < 0.6) }
 
 fn Stage.finish(mut s: Stage, f: Finish) -> u64 {
     s.finishes.push(f)
@@ -316,7 +363,7 @@ priv fn Stage.close(mut s: Stage, first: u64, finishes: Vec<u64>) {
     for i in finishes {
         let f = s.finishes[i]
         if f.look > 0 && s.looks[f.look - 1].bends() {
-            s.solids.push(Solid { first, count: s.index.len() / 3 - first })
+            s.solids.push(Solid { first, count: s.triangles - first })
             return
         }
     }
@@ -342,9 +389,9 @@ priv fn Stage.moved(mut s: Stage, finishes: Vec<u64>, looks: Vec<Option<Look>>, 
     out
 }
 
-/// Puts everything in a space in its place. Models have to be in the store already.
-fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts) -> Stage needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
-    let s = Stage { corners: [], index: [], batches: [], finishes: [], places: [], casts: [] }
+/// Puts everything in a space in its place. Models have to be in the store already. For the GPU it is not `whole`.
+fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, whole: bool = true) -> Stage needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+    let s = Stage { corners: [], index: [], batches: [], finishes: [], places: [], casts: [], whole }
     let since = store.clock
     for item in space.items {
         s.items.push(s.batches.len())
@@ -372,7 +419,7 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
                 looks.push(look)
                 finishes.push(s.finish_with(f, look, item.place))
             }
-            let first = s.index.len() / 3
+            let first = s.triangles
             let map = item.place
             if size > 0.0 {
                 let b = m.bounds
@@ -388,32 +435,28 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
             let normals: Vec<V3> = []
             for i in m.order {
                 let .Some(k) = m.nodes[i].mesh else { continue }
-                m.posed(pose, i, mut places, mut normals)
                 let finishes = finishes.clone()
                 if still is .Some(rest) {
                     if m.nodes[i].skin.is_none() { finishes = s.moved(finishes, looks, map.after(pose.maps[i]), rest.maps[i], map, item.place) }
                 }
-                // A node that mirrors shows its triangles from behind.
-                if m.nodes[i].skin.is_none() && pose.maps[i].size() < 0.0 {
-                    let mesh = m.meshes[k].mesh
-                    let own = Mesh { places: [], normals: [], uv: mesh.uv.clone(), uv2: mesh.uv2.clone(), tangents: mesh.tangents.clone(), colors: mesh.colors.clone(), index: mesh.index.clone(), parts: mesh.parts.clone() }
-                    for t in 0..own.index.len() / 3 {
-                        let b = own.index[t * 3 + 1]
-                        own.index[t * 3 + 1] = own.index[t * 3 + 2]
-                        own.index[t * 3 + 2] = b
-                    }
-                    s.add(own, places, normals, map, finishes, item.shadow)?
-                } else {
-                    s.add(m.meshes[k].mesh, places, normals, map, finishes, item.shadow)?
+                if !m.bends(pose, i) {
+                    // One that mirrors shows its triangles from behind, as any map that does.
+                    s.add(.Model { model: at, mesh: k }, m.meshes[k].mesh, m.meshes[k].mesh.places, m.meshes[k].mesh.normals, map.after(pose.maps[i]), finishes, item.shadow)?
+                    continue
                 }
+                m.posed(pose, i, mut places, mut normals)
+                let mirrored = m.nodes[i].skin.is_none() && pose.maps[i].size() < 0.0
+                let key: [u32; 3] = [i.to_u32(), if animation is .Some(a) { a.to_u32() + 1 } else { 0 }, std.f32.to_bits(time)]
+                let shape: Shape = if whole { .Model { model: at, mesh: k } } else { .Bent { model: at, mesh: k, places: places.clone(), normals: normals.clone(), key } }
+                s.add(shape, m.meshes[k].mesh, places, normals, map, finishes, item.shadow, mirrored)?
             }
             s.close(first, finishes)
             continue
         }
         if item.form is .Simulated { id, part, time, look } {
-            let first = s.index.len() / 3
+            let first = s.triangles
             let finish = s.finishes.len()
-            for m in store.made { if m.is(id, part, time, look) { s.add_made(m, item, face, body)? } }
+            for i in 0..store.made.len() { if store.made[i].is(id, part, time, look) { s.add_made(i, store.made[i], item, face, body)? } }
             s.close(first, [i for i in finish..s.finishes.len()])
             continue
         }
@@ -444,8 +487,8 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
         }
         let m = store.meshes[k].mesh
         if finishes.is_empty() { continue }
-        let first = s.index.len() / 3
-        s.add(m, m.places, m.normals, item.place, finishes, item.shadow)?
+        let first = s.triangles
+        s.add(.Kept(k), m, m.places, m.normals, item.place, finishes, item.shadow)?
         s.close(first, finishes)
     }
     store.trim(since)

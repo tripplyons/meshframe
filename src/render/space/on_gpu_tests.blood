@@ -1,0 +1,169 @@
+/// What the GPU keeps of spaces, and what scripts alone do not reach: models that bend, holes, and light from a picture.
+/// `engine/space_tests.blood` compares all kinds of things. These pass without checking anything where there is no GPU.
+namespace mf.space
+
+/// Both ways to draw, and what each keeps from one picture to the next.
+priv struct Both { gpu: mf.render.Gpu, there: SpaceStore, here: SpaceStore, fonts: mf.render.Fonts, off: str }
+
+priv fn Both.new() -> Both needs { mf.render.FontFiles } { Both { gpu: mf.render.Gpu.new(), there: SpaceStore.new(), here: SpaceStore.new(), fonts: mf.render.Fonts.new(), off: "" } }
+
+/// The picture from the GPU. It is told in `off` when the one from the CPU is another.
+priv fn Both.shot(mut b: Both, space: Space, name: str) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem, mf.native.Shaders } fails { SpaceError } {
+    let out = mf.render.Image.new(160, 100)
+    if !b.gpu.begin() { return out }
+    if !b.gpu.has_spaces() { b.off.push("$name: ${b.gpu.space.problem}; ") }
+    let s = draw_on_gpu(mut b.gpu, mut b.there, space, mut b.fonts, [], 160, 100)?
+    let .Some(f) = b.gpu.submit(s) else {
+        b.off.push("$name: not drawn; ")
+        return out
+    }
+    if !b.gpu.finish(f, mut out.px) { b.off.push("$name: not done; ") }
+    let want = b.here.draw(space, mut b.fonts, [], 160, 100)?
+    let sum: i64 = 0
+    let much: u64 = 0
+    for i in 0..out.px.len() {
+        let d = (out.px[i].to_i64() - want.px[i].to_i64()).abs()
+        sum += d
+        if d > 24 { much += 1 }
+    }
+    // Rounding, and a few samples on edges that go to the other of two triangles.
+    if sum.to_f64() > out.px.len().to_f64() * 0.1 || much > 24 { b.off.push("$name: $sum in all, $much much; ") }
+    out
+}
+
+priv fn at_home(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
+    Space {
+        at: mf.render.Picture { media: 0, x: 80.0, y: 50.0, w: 160.0, h: 100.0 }
+        camera: Camera { eye: v3(1.0, 1.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
+        sky: .Studio, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .Some(Floor { y: .None, strength: 0.6, color: mf.core.Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }), screens: []
+    }
+}
+priv fn lay(form: Form, x: f32, y: f32, z: f32) -> Item {
+    Item { form: form.clone(), place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face: 0, body: 0 }
+}
+priv fn red() -> Material { Material { color: v3(0.8, 0.2, 0.1) } }
+
+test "what the GPU keeps of spaces is what they have" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let b = Both.new()
+        let a = at_home([lay(.Sphere { r: 0.6 }, -0.6, 0.0, 0.0), lay(.Torus { r: 0.6, thick: 0.2 }, 0.8, 0.2, 0.0)], [red()])
+        let first = b.shot(a, "first")?
+        if b.gpu.device.is_none() { return }
+        let used = b.gpu.spaces.used
+        assert used > 0 && b.gpu.spaces.lights.len() == 1
+        // The camera moves, and everything stays where it is on the GPU.
+        let c = a.clone()
+        c.camera.eye = v3(-2.0, 0.5, 4.0)
+        assert b.shot(c, "camera")? != first
+        assert b.gpu.spaces.used == used && b.gpu.spaces.lights.len() == 1
+        // A thing moves, which takes other shadows, but no other shapes.
+        let d = a.clone()
+        d.items[0].place.at.y = 0.5
+        assert b.shot(d, "thing")? != first
+        assert b.gpu.spaces.used == used && b.gpu.spaces.lights.len() == 2
+        // More lights than are kept, and then the first ones again.
+        for i in 0..4u64 {
+            let e = a.clone()
+            e.lights = [Light { kind: .Point, at: v3(i.to_f32() - 2.0, 2.0, 2.0), to: v3(0.0, 0.0, 0.0), color: v3(9.0, 8.0, 7.0), soft: 0.1 }]
+            let _ = b.shot(e, "light $i")?
+        }
+        assert b.gpu.spaces.lights.len() == 2
+        assert b.shot(a, "again")? == first
+        // A shape too many for the room there, after which the others are still what they were.
+        let room = if b.gpu.spaces.shelf is .Some(s) { s.words() } else { 0 }
+        for i in 0..8u64 {
+            let e = a.clone()
+            for k in 0..5u64 { e.items.push(lay(.Torus { r: 0.3 + (i * 5 + k).to_f32() * 0.01, thick: 0.1 }, k.to_f32() * 0.5 - 1.0, -0.8, 0.5)) }
+            let _ = b.shot(e, "many $i")?
+        }
+        assert if b.gpu.spaces.shelf is .Some(s) { s.words() > room } else { false }
+        assert b.shot(a, "after many")? == first
+        // A frame that is thrown away may have had the only shadows of a new light.
+        let e = a.clone()
+        e.items[0].place.at.y = -0.2
+        assert b.gpu.begin()
+        let lost = draw_on_gpu(mut b.gpu, mut b.there, e, mut b.fonts, [], 160, 100)?
+        if lost is .Some(s) { b.gpu.retire(s) }
+        assert b.gpu.submit(.None).is_none()
+        let _ = b.shot(e, "after one that is lost")?
+        // A store that knows nothing brings its own.
+        b.there = SpaceStore.new()
+        assert b.shot(a, "another store")? == first
+        assert b.off == ""
+        b.fonts.close()
+    }
+}
+
+/// A plate of 8 x 8 squares with a texture that has holes, which a morph target bends within a second, and which has colors.
+priv fn plate() -> Model needs { std.tasks.Tasks } {
+    let mesh = Mesh.new()
+    let out: Vec<V3> = []
+    for j in 0..9u64 { for i in 0..9u64 {
+        let x = i.to_f32() / 8.0
+        let y = j.to_f32() / 8.0
+        let _ = mesh.point(v3(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0), v3(0.0, 0.0, 1.0), x, y)
+        mesh.colors.push([1.0, y, 1.0, 1.0])
+        out.push(v3(0.0, 0.0, 0.0 - (x - 0.5) * (x - 0.5) * 3.0))
+    } }
+    for j in 0..8u32 { for i in 0..8u32 {
+        let k = j * 9 + i
+        mesh.triangle(k, k + 9, k + 10)
+        mesh.triangle(k, k + 10, k + 1)
+    } }
+    mesh.close(0)
+    mesh.add_tangents(false)
+    let px: Vec<u8> = []
+    let bumps: Vec<u8> = []
+    for i in 0..256u64 {
+        let on = (i / 16 / 4 + i % 16 / 4) % 2 == 0
+        for v in [if on { 230u8 } else { 90 }, 200, 60, if on { 255u8 } else { 0 }] { px.push(v) }
+        for v in [if on { 150u8 } else { 106 }, 128, 240, 255] { bumps.push(v) }
+    }
+    let m = Model {
+        nodes: [ModelNode { mesh: .Some(0) }], order: [0]
+        meshes: [ModelMesh { mesh, targets: [MorphTarget { places: out, normals: [] }], weights: [0.0] }]
+        materials: [ModelMaterial { name: "plate", metal: 0.0, roughness: 0.4, color_map: .Some(MapUse { texture: 0 }), normal_map: .Some(MapUse { texture: 1 }), cutoff: .Some(0.5), two_sided: true }]
+        textures: [Texture.new(px, 16, 16, false), Texture.new(bumps, 16, 16, false)], skins: []
+        animations: [ModelAnimation { name: "bend", length: 1.0, channels: [ModelChannel { node: 0, kind: .Weights, mode: .Line, times: [0.0, 1.0], values: [0.0, 1.0], width: 1 }] }]
+    }
+    m.measure()
+    m
+}
+
+test "the GPU draws models that bend, with their textures and holes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let b = Both.new()
+        b.there.models.push(KeptModel { path: "plate.glb", model: plate() })
+        b.here.models.push(KeptModel { path: "plate.glb", model: plate() })
+        let shots: Vec<mf.render.Image> = []
+        for time in [0.0f32, 0.5, 1.0] {
+            let s = at_home([lay(.Model { path: "plate.glb", size: 0.0, animation: .Some(0), time }, 0.0, 0.0, 0.0), lay(.Sphere { r: 0.4 }, 0.3, 0.0, -1.2)], [red()])
+            s.lights = [Light { kind: .Sun, at: v3(1.0, 2.0, 2.0), to: v3(0.0, 0.0, 0.0), color: v3(1.0, 1.0, 1.0), soft: 0.0 }]
+            shots.push(b.shot(s, "at $time")?)
+        }
+        if b.gpu.device.is_none() { return }
+        assert shots[0] != shots[1] && shots[1] != shots[2]
+        assert b.off == ""
+        b.fonts.close()
+    }
+}
+
+test "the GPU lights a space with a picture as the CPU does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let b = Both.new()
+        let bytes = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 32 +X 64\n")
+        for y in 0..32u64 { for x in 0..64u64 { for v in [128u8, 100 + (x * 2).to_u8(), 128, if x > 40 && x < 50 && y < 14 && y > 6 { 132u8 } else { 127 }] { bytes.push(v) } } }
+        let light = read_panorama(bytes[0..bytes.len()], "window.hdr")?
+        b.there.skies.push(KeptPanorama { path: "window.hdr", light: light.clone() })
+        b.here.skies.push(KeptPanorama { path: "window.hdr", light })
+        for m in [red(), Material { color: v3(0.9, 0.9, 0.9), metal: 1.0, roughness: 0.05 }, Material { color: v3(0.9, 0.7, 0.3), metal: 1.0, roughness: 0.4 }] {
+            let s = at_home([lay(.Sphere { r: 0.8 }, 0.0, 0.0, 0.0)], [m])
+            s.sky = .Picture
+            s.sky_path = "window.hdr"
+            s.sky_turn = 1.0
+            let _ = b.shot(s, "roughness ${m.roughness}")?
+        }
+        assert b.off == ""
+        b.fonts.close()
+    }
+}

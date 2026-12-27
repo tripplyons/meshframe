@@ -304,13 +304,23 @@ fn tell_media(mut e: Evaluator, cache: mf.media.MediaCache, m: mf.model.MediaSou
 }
 
 /// Decodes the images that a generator's commands show, once each. `known` holds the media, size and
-/// time of each.
-fn find_pictures(mut e: Evaluator, mut cache: mf.media.MediaCache, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
+/// time of each. With `on_gpu`, spaces that it can draw are drawn there, into the frame that is being recorded.
+fn find_pictures(mut e: Evaluator, mut cache: mf.media.MediaCache, mut gpu: mf.render.Gpu, on_gpu: bool, cmds: Vec<mf.render.DrawCmd>, mut out: mf.render.Pictures, mut known: Vec<(u64, i64, i64, f64)>, zoom: f64) needs { mf.native.Machine } {
     for cmd in cmds {
-        if cmd is .Group { cmds: inner, .. } { find_pictures(mut e, mut cache, inner, mut out, mut known, zoom) }
-        if cmd is .Treated(t) { find_pictures(mut e, mut cache, t.cmds, mut out, mut known, zoom) }
+        if cmd is .Group { cmds: inner, .. } { find_pictures(mut e, mut cache, mut gpu, on_gpu, inner, mut out, mut known, zoom) }
+        if cmd is .Treated(t) { find_pictures(mut e, mut cache, mut gpu, on_gpu, t.cmds, mut out, mut known, zoom) }
         if cmd is .Space(v) {
             while out.of.len() <= v.at.order { out.of.push(.None) }
+            if on_gpu && v.fits_gpu() && gpu.has_spaces() {
+                if draw_space_there(mut e, mut cache, mut gpu, v, zoom) is .Some(s) {
+                    while out.surfaces.len() < out.images.len() { out.surfaces.push(.None) }
+                    out.surfaces.push(.Some(s))
+                    out.images.push(mf.render.Image.new(0, 0))
+                    known.push((std.u64.MAX, 0, 0, 0.0))
+                    out.of[v.at.order] = .Some(known.len() - 1)
+                }
+                continue
+            }
             if draw_space(mut e, mut cache, v, zoom) is .Some(image) {
                 out.images.push(image)
                 known.push((std.u64.MAX, 0, 0, 0.0))
@@ -381,11 +391,24 @@ fn FrameRenderer.draw_content(mut r: FrameRenderer, mut e: Evaluator, mut cache:
             let zoom = (unit * layer.w.to_f64() / layer.display_w).to_f32()
             let pictures = mf.render.Pictures.new()
             let known: Vec<(u64, i64, i64, f64)> = []
-            find_pictures(mut e, mut cache, cmds, mut pictures, mut known, zoom.to_f64())
+            find_pictures(mut e, mut cache, mut r.gpu, supported, cmds, mut pictures, mut known, zoom.to_f64())
             let shapes: Vec<mf.render.GpuShape> = if supported { mf.render.gpu_shapes(mut e.fonts, cmds, pictures, zoom, layer.w, layer.h) } else { [] }
             if supported && r.gpu.takes(shapes) {
-                made = r.gpu.rasterize(mut e.fonts, shapes, pictures.images, layer.w, layer.h)
+                made = r.gpu.rasterize(mut e.fonts, shapes, pictures.images, layer.w, layer.h, pictures.surfaces)
             } else {
+                // What it has drawn of spaces is of no use then.
+                let drawn = false
+                for s in pictures.surfaces {
+                    if s is .Some(x) {
+                        r.gpu.retire(x)
+                        drawn = true
+                    }
+                }
+                if drawn {
+                    pictures = mf.render.Pictures.new()
+                    known = []
+                    find_pictures(mut e, mut cache, mut r.gpu, false, cmds, mut pictures, mut known, zoom.to_f64())
+                }
                 layer.image = mf.render.Image.new(layer.w, layer.h)
                 mf.render.draw_list(mut layer.image, mut e.fonts, cmds, pictures, zoom)
             }

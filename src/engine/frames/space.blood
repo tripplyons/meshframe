@@ -19,18 +19,27 @@ priv fn read_models(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.spac
     }
 }
 
+/// How large the drawing on a screen is: its pixels to one of its own units, and its size.
+priv fn screen_size(v: mf.space.Space, face: mf.space.Screen, zoom: f64) -> (f64, i64, i64) {
+    let widest = std.f64.max(v.at.w.to_f64(), v.at.h.to_f64()) * zoom
+    let long = std.f64.max(face.w.to_f64(), face.h.to_f64())
+    let size = mf.core.clamp((widest / SCREEN_STEP).ceil() * SCREEN_STEP, SCREEN_LEAST, SCREEN_MOST)
+    let k = size / std.f64.max(long, 1e-6)
+    (k, std.num.max(1, (face.w.to_f64() * k).round().to_i64()), std.num.max(1, (face.h.to_f64() * k).round().to_i64()))
+}
+
 /// The drawings on the screens of a space.
 priv fn draw_screens(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Vec<mf.space.Texture> needs { mf.native.Machine } {
     let screens: Vec<mf.space.Texture> = []
-    let widest = std.f64.max(v.at.w.to_f64(), v.at.h.to_f64()) * zoom
+    // Nothing here is on the GPU.
+    let gpu = mf.render.Gpu.new()
     for face in v.screens {
-        let long = std.f64.max(face.w.to_f64(), face.h.to_f64())
-        let size = mf.core.clamp((widest / SCREEN_STEP).ceil() * SCREEN_STEP, SCREEN_LEAST, SCREEN_MOST)
-        let k = size / std.f64.max(long, 1e-6)
-        let image = mf.render.Image.new(std.num.max(1, (face.w.to_f64() * k).round().to_i64()), std.num.max(1, (face.h.to_f64() * k).round().to_i64()))
+        let size = screen_size(v, face, zoom)
+        let k = size.0
+        let image = mf.render.Image.new(size.1, size.2)
         let pictures = mf.render.Pictures.new()
         let known: Vec<(u64, i64, i64, f64)> = []
-        find_pictures(mut e, mut cache, face.cmds, mut pictures, mut known, k)
+        find_pictures(mut e, mut cache, mut gpu, false, face.cmds, mut pictures, mut known, k)
         mf.render.draw_list(mut image, mut e.fonts, face.cmds, pictures, k.to_f32())
         screens.push(mf.space.Texture.new(image.px, image.w, image.h, true))
     }
@@ -57,6 +66,45 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
         .Ok(image) => .Some(image)
         .Err(why) => {
             // It is the same for every frame, until the script changes.
+            e.report_runtime_error("media:space:${why.message}", why.message)
+            .None
+        }
+    }
+}
+
+/// Draws a space on the GPU, screens and all, into the frame that is being recorded. None when there is nothing to show,
+/// or no memory, after which the frame is not finished.
+fn draw_space_there(mut e: Evaluator, mut cache: mf.media.MediaCache, mut gpu: mf.render.Gpu, v: mf.space.Space, zoom: f64) -> Option<mf.render.Surface> needs { mf.native.Machine } {
+    if !(v.at.w > 0.0) || !(v.at.h > 0.0) || !(v.at.opacity > 0.0) { return .None }
+    read_models(mut e, mut cache, v)
+    let screens: Vec<mf.render.Surface> = []
+    for face in v.screens {
+        let size = screen_size(v, face, zoom)
+        let k = size.0.to_f32()
+        let pictures = mf.render.Pictures.new()
+        let known: Vec<(u64, i64, i64, f64)> = []
+        find_pictures(mut e, mut cache, mut gpu, true, face.cmds, mut pictures, mut known, size.0)
+        let shapes = mf.render.gpu_shapes(mut e.fonts, face.cmds, pictures, k, size.1, size.2)
+        if gpu.takes(shapes) {
+            screens.push(gpu.rasterize(mut e.fonts, shapes, pictures.images, size.1, size.2, pictures.surfaces)?)
+            continue
+        }
+        for s in pictures.surfaces { if s is .Some(x) { gpu.retire(x) } }
+        pictures = mf.render.Pictures.new()
+        known = []
+        find_pictures(mut e, mut cache, mut gpu, false, face.cmds, mut pictures, mut known, size.0)
+        let image = mf.render.Image.new(size.1, size.2)
+        mf.render.draw_list(mut image, mut e.fonts, face.cmds, pictures, k)
+        screens.push(gpu.upload(image)?)
+    }
+    let w = std.num.max(1, (v.at.w.to_f64() * zoom).round().to_i64())
+    let h = std.num.max(1, (v.at.h.to_f64() * zoom).round().to_i64())
+    e.make_simulated(mut cache.space, v)
+    let drawn = try mf.space.draw_on_gpu(mut gpu, mut cache.space, v, mut e.fonts, screens, w, h)
+    for s in screens { gpu.retire(s) }
+    match move drawn {
+        .Ok(s) => s
+        .Err(why) => {
             e.report_runtime_error("media:space:${why.message}", why.message)
             .None
         }

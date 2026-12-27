@@ -1,0 +1,151 @@
+/// Runs the kernels that draw spaces, `space_shaders.blood`.
+/// `space/on_gpu.blood` says what to draw. All work goes into the frame that is being recorded, so the finished picture
+/// stays on the GPU.
+namespace mf.render
+
+pub const SPACE_SET_UP: u64 = 0
+pub const SPACE_ZERO: u64 = 1
+pub const SPACE_SCAN: u64 = 2
+pub const SPACE_FILL: u64 = 3
+pub const SPACE_MOMENTS: u64 = 4
+pub const SPACE_SHRINK: u64 = 5
+pub const SPACE_SHARP: u64 = 6
+pub const SPACE_FLOOR: u64 = 7
+pub const SPACE_HALF: u64 = 8
+pub const SPACE_COPY: u64 = 9
+pub const SPACE_DRAW: u64 = 10
+pub const SPACE_SHADOW: u64 = 11
+pub const SPACE_SHADOW_LARGE: u64 = 12
+const SPACE_KERNELS: [str; 13] = ["space_set_up", "space_zero", "space_scan", "space_fill", "space_moments", "space_shrink", "space_sharp", "space_floor", "space_half", "space_copy", "space_draw", "space_shadow", "space_shadow_large"]
+
+/// What a picture has, which its kernel is made for.
+pub const HAS_LOOKS: u64 = 1
+pub const HAS_MAPS: u64 = 2
+pub const HAS_PICTURE: u64 = 4
+pub const HAS_CLEAR: u64 = 8
+priv const HAS_COUNT: u64 = 4
+
+// The number of Metal for what a constant is.
+priv const KIND_BOOL: u64 = 53
+
+pub struct SpaceKit {
+    opened: bool = false
+    library: Option<mf.native.Obj> = .None
+    kernels: Vec<(u64, Pipeline)> = []
+    /// Why the kernels did not compile, if they did not.
+    pub problem: str = ""
+}
+
+/// The errors among what the compiler says, without its warnings.
+priv fn errors_in(text: str) -> str {
+    let out = ""
+    for line in text.split("\n") { if line.contains("error:") { out.push("${if out.is_empty() { "" } else { "; " }}$line") } }
+    if out.is_empty() { text.clone() } else { out }
+}
+
+/// How a kernel is spread: over single threads, or in groups of so many threads with so many bytes in each of two places.
+pub enum Shares { Threads, Groups(u64, u64, [u64; 2]) }
+
+/// Whether this machine draws spaces.
+pub fn Gpu.has_spaces(mut g: Gpu) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !g.space.opened {
+        g.space.opened = true
+        let pool = mf.native.Metal.pool_push()
+        g.open_spaces()
+        mf.native.Metal.pool_pop(pool)
+    }
+    g.space.library.is_some()
+}
+
+priv fn Gpu.open_spaces(mut g: Gpu) needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return }
+    let .Some(d) = g.device else { return }
+    let strings = mf.native.Metal.string_class()
+    let error: [u64; 1] = [0]
+    g.space.library = mf.native.Metal.new_library(d.object, mf.native.Metal.string(strings, mf.native.c_text("$SPACE_PARTS$SPACE_SHADERS")), .None, mut error)
+    if g.space.library.is_none() { g.space.problem = errors_in(error_text(error[0])) }
+}
+
+fn Gpu.space_kernel(mut g: Gpu, kernel: u64, has: u64) -> Option<Pipeline> needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let key = kernel << 8 | has
+    for k in g.space.kernels { if k.0 == key { return .Some(k.1) } }
+    let d = g.device?
+    let library = g.space.library?
+    let pool = mf.native.Metal.pool_push()
+    let name = mf.native.Metal.string(mf.native.Metal.string_class(), mf.native.c_text(SPACE_KERNELS[kernel]))
+    let error: [u64; 1] = [0]
+    let function: Option<mf.native.Obj> = .None
+    if kernel == SPACE_DRAW {
+        if mf.native.Metal.new_object(mf.native.Metal.constants_class()) is .Some(values) {
+            for i in 0..HAS_COUNT {
+                let on: [u8; 1] = [(has >> i & 1).to_u8()]
+                mf.native.Metal.set_constant(values, on, KIND_BOOL, i)
+            }
+            function = mf.native.Metal.new_function_with(library, name, values, mut error)
+            mf.native.Metal.release(values)
+        }
+    } else { function = mf.native.Metal.new_function(library, name) }
+    let found: Option<Pipeline> = .None
+    if function is .Some(f) {
+        if mf.native.Metal.new_pipeline(d.object, f, mut error) is .Some(object) { found = .Some(Pipeline { object, lanes: mf.native.Metal.lanes(object), threads: mf.native.Metal.max_threads(object) }) }
+        mf.native.Metal.release(f)
+    }
+    if found is .Some(p) { g.space.kernels.push((key, p)) } else { g.space.problem = errors_in(error_text(error[0])) }
+    mf.native.Metal.pool_pop(pool)
+    found
+}
+
+/// Runs a kernel over `grid`. The words of the space bind first, if it takes them, then buffers and the parameter blocks.
+pub fn Gpu.run_space(mut g: Gpu, kernel: u64, has: u64, frame: Vec<u32>, buffers: [Surface], blocks: [Vec<u32>], grid: (i64, i64, i64), spread: Shares) needs { mf.native.Metal, mf.native.Mem } {
+    if !(std.os.target() is .MacOs) { return }
+    let got = g.space_kernel(kernel, has)
+    let fits = if got is .Some(p) { if spread is .Groups(w, h, _) { p.threads >= w * h } else { true } } else { false }
+    if !fits {
+        // The next frames do without it, and so does what is drawn instead of this one.
+        g.space.library = .None
+        g.failed = true
+        return
+    }
+    let .Some(p) = got else { return }
+    let .Some(r) = g.recording else { return }
+    if g.failed || grid.0 <= 0 || grid.1 <= 0 || grid.2 <= 0 { return }
+    let e = r.encoder
+    mf.native.Metal.set_pipeline(e, p.object)
+    let at: u64 = 0
+    if !frame.is_empty() {
+        mf.native.Metal.set_words(e, frame, frame.len() * 4, 0)
+        at = 1
+    }
+    for b in buffers {
+        mf.native.Metal.set_buffer(e, b.buffer, 0, at)
+        at += 1
+    }
+    for b in blocks {
+        mf.native.Metal.set_words(e, b, b.len() * 4, at)
+        at += 1
+    }
+    let size = mf.native.Size3 { w: grid.0.to_u64(), h: grid.1.to_u64(), d: grid.2.to_u64() }
+    match spread {
+        .Threads => mf.native.Metal.dispatch_threads(e, size, if size.h == 1 && size.d == 1 { mf.native.Size3 { w: p.threads, h: 1, d: 1 } } else { mf.native.Size3 { w: p.lanes, h: std.num.min(8, p.threads / p.lanes), d: 1 } })
+        .Groups(w, h, bytes) => {
+            for i in 0..2u64 { if bytes[i] > 0 { mf.native.Metal.set_group_memory(e, bytes[i], i) } }
+            // One line of lanes, when the kernel asks for no size.
+            mf.native.Metal.dispatch_groups(e, size, mf.native.Size3 { w: if w == 0 { p.lanes } else { w }, h, d: 1 })
+        }
+    }
+}
+
+/// A buffer of `words` numbers that the CPU writes.
+pub fn Gpu.room(mut g: Gpu, words: u64) -> Option<Surface> needs { mf.native.Metal } {
+    let s = g.allocate(std.num.max(words, 1).to_i64(), 1)
+    if s is .Some(x) { g.brought += x.bytes() }
+    s
+}
+
+/// Where the CPU writes to a surface.
+pub fn Surface.contents(s: Surface) -> u64 needs { mf.native.Metal } { if std.os.target() is .MacOs { mf.native.Metal.contents(s.buffer) } else { 0 } }
+
+/// How many words fit into it.
+pub fn Surface.words(s: Surface) -> u64 { s.cap / 4 }

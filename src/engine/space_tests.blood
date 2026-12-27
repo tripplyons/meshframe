@@ -54,16 +54,123 @@ test "spaces look the same on the CPU and the GPU, and in any order of frames" {
             assert fresh.render(mut e, mut cache, t, 640, 360) == whole
             let frame = gpu.begin(mut e, mut cache, [t], 640, 360)
             let drawn = gpu.finish(mut e, mut cache, frame)
+            assert unlike(whole, drawn) == ""
             // How much differs from the ground in the corner at the bottom right, which nothing covers.
             let ground = whole.px.len() - 4
             let seen: i64 = 0
-            for i in 0..whole.px.len() {
-                assert (whole.px[i].to_i64() - drawn.px[i].to_i64()).abs() <= 2
-                if (whole.px[i].to_i64() - whole.px[ground + i % 4].to_i64()).abs() > 40 { seen += 1 }
-            }
+            for i in 0..whole.px.len() { if (whole.px[i].to_i64() - whole.px[ground + i % 4].to_i64()).abs() > 40 { seen += 1 } }
             assert seen > 10000
         }
         assert e.runtime_messages.is_empty()
+        cache.clear()
+        e.close()
+    }
+}
+
+/// What is wrong with a picture from the GPU, or nothing. Both add up the same light in another order and with other
+/// rounding, so nearly all of it is the same to a level or two. Where the edges of two triangles meet a sample almost
+/// exactly, each may give it to another one, which changes a pixel by up to an eighth, and seldom by more, so a few
+/// pixels in a thousand may differ more.
+priv fn unlike(cpu: mf.render.Image, gpu: mf.render.Image) -> str {
+    if cpu.w != gpu.w || cpu.h != gpu.h { return "another size" }
+    let sum: f64 = 0.0
+    let some: u64 = 0
+    let much: u64 = 0
+    for i in 0..cpu.px.len() / 4 {
+        let most: i64 = 0
+        for k in 0..4u64 {
+            let d = (cpu.px[i * 4 + k].to_i64() - gpu.px[i * 4 + k].to_i64()).abs()
+            sum += (d * d).to_f64()
+            most = std.num.max(most, d)
+        }
+        if most > 3 { some += 1 }
+        if most > 24 { much += 1 }
+    }
+    let n = cpu.px.len() / 4
+    let mean = (sum / cpu.px.len().to_f64()).sqrt()
+    if mean > 0.4 || some * 200 > n || much * 5000 > n { "$mean on average, $some and $much of $n pixels" } else { "" }
+}
+
+/// Everything that the GPU draws: one space for each second.
+priv const VARIED: str = r#"
+mf.project{width = 480, height = 270}
+local C = {distance = 6, orbit = {-25, 14}}
+local function scene(name, options, draw)
+  mf.scene({name = name, duration = 1, color = '#e8dcc8', camera = false}, function(s) s:space(options, draw) end)
+end
+scene('materials', {camera = C, floor = 0.5}, function(v)
+  v:box{at = {-1.6, 0, 0}, radius = 0.1} v:sphere{material = 'chrome'} v:cylinder{at = {1.5, 0, 0}, material = 'gold'}
+  v:torus{at = {0, 1.1, 0}, material = 'gloss', color = '#48f'}
+end)
+scene('lights', {camera = C, floor = {y = -0.6, shadow = 0.6}, light = false, lights = {{at = {-2, 2, 3}, color = '#f86', strength = 6}, {kind = 'spot', at = {2, 4, 1}, to = {0, 0, 0}, strength = 30, soft = 0}, {kind = 'sun', from = {3, 4, 2}, soft = 0.05}}}, function(v)
+  v:box{at = {-1.2, 0, 0}} v:sphere{at = {0.4, 0, 0.5}, color = '#eee'} v:cone{at = {1.5, 0, -0.5}}
+end)
+scene('screens', {camera = C, floor = 0.5}, function(v)
+  v:phone{at = {-1.2, 0, 0}, turn = {0, 30, 0}, screen = function(g) g:clear('panel') g:text('Hello', g.cx, 300, 80, 'ink') g:circle(g.cx, 600, 90, '#e33') end}
+  v:laptop{at = {1, -0.8, 0}, turn = {0, -20, 0}, screen = function(g) g:rect(0, 0, g.w, g.h, '#123') g:text('Tide', g.cx, g.cy, 300, '#fff') end}
+end)
+scene('letters', {camera = C, light = 'sunset', floor = 0.6}, function(v)
+  v:text('Tide', {size = 1.6, depth = 0.4, bevel = 0.04, side = 'accent2'}) v:text('small letters', {size = 0.4, at = {0, -1, 1}})
+end)
+scene('clear', {camera = C, light = 'soft', floor = 0.5}, function(v)
+  for i = 1, 20 do v:sphere{r = 0.4, at = {math.sin(i) * 0.8, math.cos(i * 2) * 0.5, math.sin(i * 3)}, material = 'glass', color = '#7bf', opacity = 0.4} end
+  v:box{}
+end)
+scene('patterns', {camera = C, floor = 0.5}, function(v)
+  for i, m in ipairs{'wood', 'marble', 'stone', 'concrete', 'brushed', 'leather', 'fabric', 'ceramic'} do
+    v:box{material = m, w = 0.9, h = 0.9, d = 0.9, bevel = 0.05, at = {((i - 1) % 4 - 1.5) * 1.1, i > 4 and -0.6 or 0.6, 0}}
+  end
+end)
+scene('films', {camera = C, floor = 0.5, lights = {{at = {2, 1, -2}, strength = 8}}}, function(v)
+  for i, m in ipairs{'velvet', 'wax', 'skin', 'pearl'} do v:sphere{material = m, at = {(i - 2.5) * 1.1, 0.5, 0}} end
+  v:sphere{at = {-1, -0.7, 0}, color = '#844', wet = 0.5} v:cylinder{at = {1, -0.7, 0}, material = 'metal', anisotropy = {strength = 0.9, along = 'round'}}
+end)
+scene('fog', {camera = C, floor = {y = -0.5}, fog = {density = 0.12, fall = 1.5, color = '#abc'}}, function(v)
+  for i = 0, 6 do v:box{at = {i - 3, 0, -i * 2}} end
+end)
+local p = mf.physics({seconds = 2, wind = {3, 0, 1}}, function(w)
+  w:cloth{w = 2.4, h = 1.6, at = {-1, 2, 0}, pins = 'left', screen = function(g) g:clear('accent') g:text('TIDE', g.cx, g.cy, 260, 'panel') end}
+  w:particles{at = {1.5, 0.1, 0}, rate = 100, life = {1, 2}, velocity = {0, 5, 0}, spread = 15, size = {0.08, 0.03}, color = {'accent2', 'accent'}}
+  w:particles{at = {2, 0, 1}, form = 'soft', rate = 30, life = 3, velocity = {0, 1, 0}, size = {0.3, 1}, opacity = {0, 0.35, 0}, color = '#567'}
+  w:box{at = {0, 3, 0}, w = 0.5, h = 0.5, d = 0.5}
+end)
+scene('simulated', {camera = {distance = 7, target = {0, 1, 0}}, floor = {y = 0}}, function(v) v:physics(p, {time = function(u) return u + 0.9 end}) end)
+scene('modelled', {camera = C, floor = 0.5}, function(v)
+  v:lathe{smooth = true, points = {{0, 0, sharp = true}, {0.45, 0, sharp = true}, {0.7, 0.6}, {0.3, 1.4}, {0.42, 1.8, sharp = true}, {0.36, 1.8, sharp = true}, {0.24, 1.4}, {0.6, 0.6}, {0, 0.1}}, at = {-1.5, -0.8, 0}}
+  v:solid{blend = 0.1, parts = {{'box', w = 1.6, h = 0.5}, {'cylinder', r = 0.4, h = 1.2}, {'sphere', r = 0.28, at = {0, 0.6, 0}, op = 'cut'}}, at = {0.4, 0, 0}, material = 'metal'}
+  v:tube{smooth = true, r = 0.08, points = {{-2, 0, -1}, {0, 1, -0.5}, {2, 0, -1}}} v:plane{at = {2, 0, 0}, turn = {0, 40, 0}}
+end)
+scene('inside', {camera = {distance = 1.8, orbit = {20, 30}}, light = 'night', floor = 0.7}, function(v)
+  v:box{} v:torus{r = 1.4, thick = 0.1, material = 'chrome'} v:plane{w = 20, h = 20, turn = {-90, 0, 0}, at = {0, -0.6, 0}, color = '#888'}
+end)
+"#
+
+@tag("slow")
+test "the GPU draws all kinds of things in a space as the CPU does" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 480
+        p.settings.height = 270
+        p.script = "$VARIED"
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        assert e.script.error.is_none()
+        let gpu = FrameRenderer.new()
+        let cpu = FrameRenderer.new()
+        let wrong = ""
+        for i in 0..11u64 {
+            let t = i.to_f64() + 0.5
+            let want = cpu.render(mut e, mut cache, t, 480, 270)
+            let frame = gpu.begin(mut e, mut cache, [t], 480, 270)
+            let got = gpu.finish(mut e, mut cache, frame)
+            let off = unlike(want, got)
+            if !off.is_empty() { wrong.push("$i: $off; ") }
+        }
+        assert wrong == ""
+        assert e.runtime_messages.is_empty()
+        // Where there is a GPU, it was that.
+        assert gpu.gpu.device.is_none() || gpu.gpu.spaces.clock == 11
         cache.clear()
         e.close()
     }

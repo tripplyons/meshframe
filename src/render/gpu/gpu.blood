@@ -99,9 +99,12 @@ pub struct Gpu {
     /// The script's shaders that this frame runs.
     programs: Vec<mf.native.Program>
     letters: Letters
+    pub space: SpaceKit
+    /// What it keeps of the spaces that it draws.
+    pub spaces: mf.space.OnGpu
 }
 
-pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], flights: [], parts: [], brought: 0, free: [], done: 0, programs: [], letters: Letters.new() } }
+pub fn Gpu.new() -> Gpu { Gpu { opened: false, device: .None, pipelines: [], recording: .None, failed: false, retired: [], flights: [], parts: [], brought: 0, free: [], done: 0, programs: [], letters: Letters.new(), space: SpaceKit {}, spaces: mf.space.OnGpu.new() } }
 
 /// The most that is kept for later frames, and how many frames it is kept without use.
 priv const FREE_BYTES: u64 = 256 << 20
@@ -342,16 +345,21 @@ pub fn Gpu.submit(mut g: Gpu, target: Option<Surface>) -> Option<GpuFrame> needs
     if g.failed || target.is_none() { for p in parts { mf.native.Metal.release(p) } }
     let .Some(canvas) = target else {
         mf.native.Metal.release(r.commands)
+        g.unlight()
         return .None
     }
     if g.failed {
         mf.native.Metal.release(r.commands)
+        g.unlight()
         g.retire(canvas)
         return .None
     }
     g.send(mf.native.Metal.retain(r.commands))
     .Some(GpuFrame { commands: r.commands, canvas, parts, programs: std.mem.replace(mut g.programs, []) })
 }
+
+/// Forgets the light of spaces, whose maps may never have been drawn.
+priv fn Gpu.unlight(mut g: Gpu) { for s in g.spaces.unlight() { g.retire(s) } }
 
 /// Waits for a frame and frees what it used. Copies as many of its bytes to `out` as fit there.
 /// Returns false when the GPU could not finish it.
@@ -364,6 +372,7 @@ pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { m
     // The GPU still writes to what a frame has that will not end.
     if mf.native.Metal.status(f.commands) < 4 {
         g.flights.retain { x => x.commands != f.commands }
+        g.unlight()
         return false
     }
     mf.native.Metal.release(f.commands)
@@ -372,6 +381,7 @@ pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { m
         ok = ok && mf.native.Metal.status(p) == 4
         mf.native.Metal.release(p)
     }
+    if !ok { g.unlight() }
     if ok && !out.is_empty() { mf.native.Mem.copy_out(mut out, mf.native.Metal.contents(f.canvas.buffer), std.num.min(out.len(), f.canvas.bytes())) }
     g.done += 1
     g.land()

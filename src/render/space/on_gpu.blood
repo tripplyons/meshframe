@@ -1,0 +1,756 @@
+/// Draws spaces on the GPU: writes down what is in them for the kernels of `gpu/space_shaders.blood`. Shapes, textures and
+/// skies go to the GPU once and stay there, and so do the maps of shadows while neither lights nor things move. So a camera
+/// that moves costs the CPU little more than a few numbers.
+///
+/// What looks through a lens or bends light is drawn on the CPU, a whole space at a time.
+namespace mf.space
+
+/// What the GPU keeps of spaces between pictures.
+pub struct OnGpu {
+    /// The store that it is from, and how often that forgot files.
+    mark: u64
+    read: u64
+    /// Meshes, textures and skies, one after another, and how many numbers of it are taken.
+    shelf: Option<mf.render.Surface>
+    used: u64
+    held: Vec<Held>
+    /// Where the next search among them starts, as most pictures ask for the same ones in the same order.
+    next: u64
+    /// Counts pictures.
+    clock: u64
+    lights: Vec<HeldLight>
+    sky: Option<(SkyLook, Sky)>
+}
+
+/// What something on the shelf is: its kind, and its numbers in the store.
+@derive(Copy, Eq)
+priv struct Name { kind: u64, a: u64, b: u64 = 0 }
+priv const SHAPE: u64 = 0
+priv const MODEL: u64 = 1
+priv const PIXELS: u64 = 2
+priv const SKY: u64 = 3
+priv const GROUND: u64 = 4
+
+@derive(Copy)
+priv struct Held { name: Name, at: Streams, first: u64, words: u64, used: u64 }
+
+/// Where the numbers of a mesh start. Those that are written for one picture have the highest bit set.
+@derive(Copy)
+priv struct Streams { places: u32, normals: u32, uv: u32, uv2: u32, tangents: u32, colors: u32, index: u32 }
+priv const NOT_THERE: u32 = 0xffffffff
+priv const MADE: u32 = 0x80000000
+
+/// The light of a space, as `Lit` has it for the CPU.
+priv struct HeldLight {
+    /// Its things and where they are.
+    key: Vec<u32>
+    given: Vec<Light>
+    look: SkyLook
+    maps: mf.render.Surface
+    ball: Ball
+    floor_y: Option<f32>
+    /// Where the maps of the floor start.
+    ground: u32
+    sets: Vec<u32>
+    eyes: Vec<u32>
+    used: u64
+}
+/// Lights that are kept.
+priv const LIGHTS: u64 = 2
+/// The sets of a space: of each light, of the sun of the sky, and of the light around.
+priv const SETS: u64 = 10
+/// How many pictures something stays on the shelf unused when there is no more room.
+priv const PATIENCE: u64 = 64
+priv const SHELF_WORDS: u64 = 1 << 18
+
+pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], sky: .None } }
+
+/// Forgets the lights, which may never have been drawn, and gives back what held them.
+pub fn OnGpu.unlight(mut o: OnGpu) -> Vec<mf.render.Surface> {
+    let out: Vec<mf.render.Surface> = [l.maps for l in o.lights]
+    o.lights = []
+    out
+}
+
+/// Whether the GPU draws all that is in a space.
+pub fn Space.fits_gpu(s: Space) -> bool {
+    if s.traced.is_some() || s.camera.aperture > 0.0 && s.camera.focus > 0.0 { return false }
+    for m in s.materials { if m.look is .Some(l) { if l.bends() { return false } } }
+    true
+}
+
+fn OnGpu.find(mut o: OnGpu, name: Name) -> Option<u64> {
+    for i in 0..o.held.len() {
+        let k = (o.next + i) % o.held.len()
+        if o.held[k].name == name {
+            o.next = k + 1
+            o.held[k].used = o.clock
+            return .Some(k)
+        }
+    }
+    .None
+}
+
+priv fn mesh_words(m: Mesh) -> u64 {
+    let n = m.places.len() * 8 + m.index.len() + (m.uv2.len() * 2) + (m.tangents.len() + m.colors.len()) * 4
+    (n + 3) / 4 * 4
+}
+
+/// Writes a mesh to memory at `base`, from its number `first` on.
+priv fn write_mesh(base: u64, first: u64, m: Mesh, places: Vec<V3>, normals: Vec<V3>, bit: u32) -> Streams needs { mf.native.Mem } {
+    let at = first
+    let s = Streams { places: at.to_u32() | bit, normals: 0, uv: 0, uv2: NOT_THERE, tangents: NOT_THERE, colors: NOT_THERE, index: 0 }
+    let _ = mf.native.Mem.copy_places(base + at * 4, places, places.len() * 12)
+    at += places.len() * 3
+    s.normals = at.to_u32() | bit
+    let _ = mf.native.Mem.copy_places(base + at * 4, normals, normals.len() * 12)
+    at += normals.len() * 3
+    s.uv = at.to_u32() | bit
+    let _ = mf.native.Mem.copy_pairs(base + at * 4, m.uv, m.uv.len() * 8)
+    at += m.uv.len() * 2
+    s.index = at.to_u32() | bit
+    let _ = mf.native.Mem.copy_words(base + at * 4, m.index, m.index.len() * 4)
+    at += m.index.len()
+    if !m.uv2.is_empty() {
+        s.uv2 = at.to_u32() | bit
+        let _ = mf.native.Mem.copy_pairs(base + at * 4, m.uv2, m.uv2.len() * 8)
+        at += m.uv2.len() * 2
+    }
+    if !m.tangents.is_empty() {
+        s.tangents = at.to_u32() | bit
+        let _ = mf.native.Mem.copy_fours(base + at * 4, m.tangents, m.tangents.len() * 16)
+        at += m.tangents.len() * 4
+    }
+    if !m.colors.is_empty() {
+        s.colors = at.to_u32() | bit
+        let _ = mf.native.Mem.copy_fours(base + at * 4, m.colors, m.colors.len() * 16)
+    }
+    s
+}
+
+/// The same streams after their mesh went from number `from` to `to`.
+priv fn Streams.moved(s: Streams, from: u64, to: u64) -> Streams {
+    let all: [u32; 7] = [s.places, s.normals, s.uv, s.uv2, s.tangents, s.colors, s.index]
+    for i in 0..7u64 { if all[i] != NOT_THERE { all[i] = (all[i].to_u64() - from + to).to_u32() } }
+    Streams { places: all[0], normals: all[1], uv: all[2], uv2: all[3], tangents: all[4], colors: all[5], index: all[6] }
+}
+
+/// Counts the numbers of what is not on the shelf yet. `asked` has the names that were counted.
+priv fn OnGpu.want(mut o: OnGpu, name: Name, words: u64, mut asked: Vec<Name>) -> u64 {
+    if o.find(name).is_some() || asked.contains(name) { return 0 }
+    asked.push(name)
+    words
+}
+
+/// Makes room for more on the shelf. This may move all that is there, but the GPU still has what it reads.
+priv fn make_room(mut g: mf.render.Gpu, words: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let cap: u64 = if g.spaces.shelf is .Some(s) { s.words() } else { 0 }
+    if g.spaces.used + words > cap {
+        let now = g.spaces.clock
+        g.spaces.held.retain { h => h.used + PATIENCE >= now }
+        g.spaces.next = 0
+        let sum = words
+        for h in g.spaces.held { sum += h.words }
+        let .Some(bigger) = g.room(std.num.max(sum + sum / 16, SHELF_WORDS)) else { return false }
+        let to: u64 = 0
+        if g.spaces.shelf is .Some(old) {
+            for i in 0..g.spaces.held.len() {
+                let h = g.spaces.held[i]
+                let _ = mf.native.Mem.copy_over(bigger.contents() + to * 4, old.contents() + h.first * 4, h.words * 4)
+                g.spaces.held[i].at = if h.name.kind == PIXELS || h.name.kind == SKY { h.at } else { h.at.moved(h.first, to) }
+                g.spaces.held[i].first = to
+                to += h.words
+            }
+            g.retire(old)
+        }
+        g.spaces.shelf = .Some(bigger)
+        g.spaces.used = to
+    }
+    true
+}
+
+/// Takes the next numbers of the shelf, which has room for them.
+priv fn OnGpu.place(mut o: OnGpu, name: Name, words: u64) -> u64 {
+    let first = o.used
+    o.used += words
+    o.held.push(Held { name, at: Streams { places: 0, normals: 0, uv: 0, uv2: 0, tangents: 0, colors: 0, index: 0 }, first, words, used: o.clock })
+    first
+}
+
+priv fn shelf_at(g: mf.render.Gpu) -> u64 needs { mf.native.Metal } { if g.spaces.shelf is .Some(s) { s.contents() } else { 0 } }
+
+priv fn hold_mesh(mut g: mf.render.Gpu, name: Name, m: Mesh) needs { mf.native.Metal, mf.native.Mem } {
+    if g.spaces.find(name).is_some() { return }
+    let first = g.spaces.place(name, mesh_words(m))
+    let at = write_mesh(shelf_at(g), first, m, m.places, m.normals, 0)
+    g.spaces.held[g.spaces.held.len() - 1].at = at
+}
+
+/// The numbers of a texture with its smaller copies.
+priv fn texture_words(t: Texture) -> u64 {
+    let words: u64 = 0
+    for l in t.levels { words += l.px.len() / 4 }
+    (words + 3) / 4 * 4
+}
+
+priv fn hold_texture(mut g: mf.render.Gpu, name: Name, t: Texture) needs { mf.native.Metal, mf.native.Mem } {
+    if g.spaces.find(name).is_some() { return }
+    let to = shelf_at(g) + g.spaces.place(name, texture_words(t)) * 4
+    for l in t.levels {
+        let _ = mf.native.Mem.copy_in(to, l.px, l.px.len())
+        to += l.px.len()
+    }
+}
+
+priv fn hold_sky(mut g: mf.render.Gpu, name: Name, p: Panorama) needs { mf.native.Metal, mf.native.Mem } {
+    if g.spaces.find(name).is_some() { return }
+    let _ = mf.native.Mem.copy_floats(shelf_at(g) + g.spaces.place(name, p.px.len()) * 4, p.px, p.px.len() * 4)
+}
+
+/// Puts all that stays of a space on the shelf. Returns false when there is no memory.
+priv fn stock(mut g: mf.render.Gpu, store: SpaceStore, stage: Stage, picture: Option<Name>, floor: bool) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let asked: Vec<Name> = []
+    let words: u64 = 0
+    let ground = Name { kind: GROUND, a: 0 }
+    for p in stage.placed { if store.name_of(p.shape) is .Some(name) { words += g.spaces.want(name, mesh_words(store.mesh_of(p.shape)), mut asked) } }
+    if floor { words += g.spaces.want(ground, mesh_words(ground_mesh()), mut asked) }
+    for f in stage.finishes { for r in f.maps() { if r is .Some(m) { if m.model is .Some(k) {
+        words += g.spaces.want(Name { kind: PIXELS, a: k, b: m.use.texture }, texture_words(store.models[k].model.textures[m.use.texture]), mut asked)
+    } } } }
+    if picture is .Some(name) { words += g.spaces.want(name, store.skies[name.a].light.px.len(), mut asked) }
+    if words == 0 { return true }
+    if !make_room(mut g, words) { return false }
+    for p in stage.placed { if store.name_of(p.shape) is .Some(name) { hold_mesh(mut g, name, store.mesh_of(p.shape)) } }
+    if floor { hold_mesh(mut g, ground, ground_mesh()) }
+    for f in stage.finishes { for r in f.maps() { if r is .Some(m) { if m.model is .Some(k) {
+        hold_texture(mut g, Name { kind: PIXELS, a: k, b: m.use.texture }, store.models[k].model.textures[m.use.texture])
+    } } } }
+    if picture is .Some(name) { hold_sky(mut g, name, store.skies[name.a].light) }
+    true
+}
+
+priv fn SpaceStore.mesh_of(s: SpaceStore, shape: Shape) -> view Mesh {
+    match shape {
+        .Kept(i) => s.meshes[i].mesh
+        .Model { model, mesh } => s.models[model].model.meshes[mesh].mesh
+        .Made(i) => s.made[i].mesh
+        .Bent { model, mesh, .. } => s.models[model].model.meshes[mesh].mesh
+    }
+}
+
+/// The name on the shelf of a shape that stays as it is.
+priv fn SpaceStore.name_of(s: SpaceStore, shape: Shape) -> Option<Name> {
+    match shape {
+        .Kept(i) => .Some(Name { kind: SHAPE, a: s.meshes[i].id })
+        .Model { model, mesh } => .Some(Name { kind: MODEL, a: model, b: mesh })
+        _ => .None
+    }
+}
+
+priv fn whole(mut out: Vec<u32>, a: u64, b: u64, c: u64, d: u64) { for v in [a, b, c, d] { out.push(v.to_u32()) } }
+priv fn half(mut out: Vec<u32>, v: u64) {
+    out.push((v & 0xffffffff).to_u32())
+    out.push((v >> 32).to_u32())
+}
+
+/// All that the light depends on besides the lights and the sky.
+priv fn SpaceStore.light_key(s: SpaceStore, stage: Stage, floor: Option<Floor>) -> Vec<u32> {
+    let out: Vec<u32> = [if floor.is_some() { 1 } else { 0 }]
+    if floor is .Some(f) { if f.y is .Some(y) { out.push(word(y)) } }
+    for p in stage.placed {
+        match p.shape {
+            .Kept(i) => {
+                out.push(0)
+                half(mut out, s.meshes[i].id)
+            }
+            .Model { model, mesh } => {
+                out.push(1)
+                half(mut out, model << 32 | mesh)
+            }
+            .Made(i) => {
+                let m = s.made[i]
+                out.push(2)
+                half(mut out, m.id)
+                half(mut out, m.part)
+                half(mut out, std.f64.to_bits(m.time))
+                out.push(m.look.len().to_u32())
+                for v in m.look { out.push(word(v)) }
+            }
+            .Bent { model, mesh, key, .. } => {
+                out.push(3)
+                half(mut out, model << 32 | mesh)
+                for v in key { out.push(v) }
+            }
+        }
+        for v in [p.map.x, p.map.y, p.map.z, p.map.at] { for c in [v.x, v.y, v.z] { out.push(word(c)) } }
+        for b in p.batches { out.push(if b.casts { 1 } else { 0 }) }
+    }
+    out
+}
+
+/// The ball around what throws shadows, or around everything when nothing does, and the lowest place. None when a place is
+/// not finite.
+priv fn SpaceStore.around(s: SpaceStore, stage: Stage) -> Option<(Ball, f32)> {
+    let all = Box3.none()
+    let b = Box3.none()
+    let casts: Vec<u8> = []
+    for p in stage.placed {
+        let m = s.mesh_of(p.shape)
+        let some = false
+        let every = true
+        for k in p.batches {
+            some = some || k.casts
+            every = every && k.casts
+        }
+        casts.push(if !some { 0 } else if every { 2 } else { 1 })
+        let own = Box3.none()
+        let places: view Vec<V3> = if p.shape is .Bent { places: q, .. } { q } else { m.places }
+        for q in places { own = own.with(p.map.map(q)) }
+        if own.is_none() { continue }
+        all = all.with(own.lo).with(own.hi)
+        if some && every { b = b.with(own.lo).with(own.hi) }
+        if some && !every { for k in 0..p.batches.len() { if p.batches[k].casts { for i in m.parts[k].first * 3..(m.parts[k].first + m.parts[k].count) * 3 { b = b.with(p.map.map(places[m.index[i].to_u64()])) } } } }
+    }
+    let none = b.is_none()
+    if none { b = all }
+    if b.is_none() || !b.lo.is_finite() || !b.hi.is_finite() { return .None }
+    let mid = b.middle()
+    let far: f32 = 0.0
+    for j in 0..stage.placed.len() {
+        if casts[j] == 0 { continue }
+        let p = stage.placed[j]
+        let m = s.mesh_of(p.shape)
+        let places: view Vec<V3> = if p.shape is .Bent { places: q, .. } { q } else { m.places }
+        if casts[j] == 2 {
+            for q in places {
+                let d = p.map.map(q).sub(mid)
+                far = std.f32.max(far, d.dot(d))
+            }
+            continue
+        }
+        for k in 0..p.batches.len() {
+            if !p.batches[k].casts { continue }
+            for i in m.parts[k].first * 3..(m.parts[k].first + m.parts[k].count) * 3 {
+                let d = p.map.map(places[m.index[i].to_u64()]).sub(mid)
+                far = std.f32.max(far, d.dot(d))
+            }
+        }
+    }
+    .Some((Ball { at: mid, r: std.f32.max(far.sqrt() * 1.01, 1e-4) }, all.lo.y))
+}
+
+/// Numbers in the maps of a light for each place on it, or 0 for one that is not soft.
+priv fn soft_words(side: i64) -> u64 {
+    let a = if side > 128 { side / 2 } else { side }
+    let n = side >> 6
+    ((a * a - n * n) / 3 * 8).to_u64()
+}
+
+/// Which maps to draw for a light that is new.
+@derive(Copy)
+priv struct MapWork { side: i64, count: u64, soft: bool, lamp: bool, first_eye: u64, first: u64, words: u64 }
+
+/// Adds a set of maps to a light, after what it has.
+priv fn HeldLight.add(mut l: HeldLight, s: ShadowSet, mut size: u64, mut work: Vec<MapWork>) {
+    if s.eyes.is_empty() {
+        for _ in 0..8u64 { l.sets.push(0) }
+        return
+    }
+    let e = s.eyes[0]
+    let soft = s.spread > 0.0
+    let words = if soft { soft_words(e.side) } else { (e.side * e.side).to_u64() }
+    let first_eye = l.eyes.len() / 16
+    whole(mut l.sets, first_eye, s.eyes.len(), e.side.to_u64(), size)
+    for v in [s.step, s.spread, if e.lamp { 1.0f32 } else { 0.0 }, words.to_f32()] { l.sets.push(word(v)) }
+    work.push(MapWork { side: e.side, count: s.eyes.len(), soft, lamp: e.lamp, first_eye, first: size, words })
+    size += words * s.eyes.len()
+    for i in 0..s.eyes.len() {
+        let q = s.eyes[i]
+        put4(mut l.eyes, q.u, q.pu)
+        put4(mut l.eyes, q.v, q.pv)
+        put4(mut l.eyes, q.w, q.pw)
+        put4(mut l.eyes, if s.toward.is_empty() { v3(0.0, 0.0, 0.0) } else { s.toward[i] }, if s.share.is_empty() { 0.0 } else { s.share[i] })
+    }
+}
+
+/// Numbers that the picture's kernels read, in one buffer.
+priv struct Tables { words: Vec<u32>, at: [u64; 7] }
+
+/// Draws a space `w` x `h` pixels large, as `SpaceStore.draw` does on the CPU. `screens` has its drawings. None when nothing
+/// can be drawn, after which the frame is not to be used if there was too little memory.
+pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, screens: Vec<mf.render.Surface>, w: i64, h: i64) -> Option<mf.render.Surface> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    if w <= 0 || h <= 0 { return .None }
+    if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
+    let stage = store.stage(space, mut fonts, false)?
+    if stage.triangles == 0 { return g.clear(w, h) }
+    if store.mark == 0 {
+        g.spaces.mark += 1
+        store.mark = g.spaces.mark
+    }
+    if store.mark != g.spaces.mark || store.read != g.spaces.read {
+        for s in g.spaces.unlight() { g.retire(s) }
+        if g.spaces.shelf is .Some(s) { g.retire(s) }
+        let clock = g.spaces.clock
+        g.spaces = OnGpu.new()
+        g.spaces.clock = clock
+        g.spaces.mark = store.mark
+        g.spaces.read = store.read
+    }
+    g.spaces.clock += 1
+
+    // The light.
+    let look = look_of(space)
+    if g.spaces.sky is .Some(s) { if s.0 != look { g.spaces.sky = .None } }
+    if g.spaces.sky.is_none() { g.spaces.sky = .Some((look_of(space), store.sky_of(space))) }
+    let .Some(found) = g.spaces.sky else { return .None }
+    let sky = found.1.clone()
+    let kept = space.sky_strength > 0.0
+    let key = store.light_key(stage, space.floor)
+    let lit: Option<u64> = .None
+    for i in 0..g.spaces.lights.len() { if g.spaces.lights[i].look == look && g.spaces.lights[i].given == space.lights && g.spaces.lights[i].key == key { lit = .Some(i) } }
+    let work: Vec<MapWork> = []
+    let fresh = lit.is_none()
+    if fresh {
+        let .Some(around) = store.around(stage) else { return g.clear(w, h) }
+        let ball = around.0
+        let floor_y: Option<f32> = if space.floor is .Some(f) { .Some(f.y ?? (around.1 - ball.r * 0.0005)) } else { .None }
+        let casts = false
+        for p in stage.placed { for b in p.batches { casts = casts || b.casts } }
+        // The oldest makes room, and what held its maps can be used again.
+        if g.spaces.lights.len() >= LIGHTS {
+            let old: u64 = 0
+            for i in 0..g.spaces.lights.len() { if g.spaces.lights[i].used < g.spaces.lights[old].used { old = i } }
+            if (try g.spaces.lights.remove(old)).ok() is .Some(l) { g.retire(l.maps) }
+        }
+        let size: u64 = 0
+        let l = HeldLight { key, given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], used: 0 }
+        let many = space.lights.len() + 1 > 2
+        for v in space.lights { l.add(if casts && v.shadow { eyes_of(v, ball, many) } else { ShadowSet.none() }, mut size, mut work) }
+        let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
+        l.add(if casts && kept { eyes_of(sun, ball, many) } else { ShadowSet.none() }, mut size, mut work)
+        while l.sets.len() < (SETS - 1) * 8 { l.add(ShadowSet.none(), mut size, mut work) }
+        l.add(if casts && kept { eyes_around(sky, ball, floor_y.is_some()) } else { ShadowSet.none() }, mut size, mut work)
+        l.ground = size.to_u32()
+        if floor_y.is_some() { size += (NEAR_SIDE * NEAR_SIDE + FAR_SIDE * FAR_SIDE).to_u64() }
+        g.retire(l.maps)
+        l.maps = g.scratch(std.num.max(size, 4).to_i64(), 1)?
+        g.spaces.lights.push(l)
+        lit = .Some(g.spaces.lights.len() - 1)
+    }
+    let lamp = lit ?? 0
+    g.spaces.lights[lamp].used = g.spaces.clock
+
+    // All that stays goes on the shelf before anything asks where it is there, as things may move.
+    let has: u64 = 0
+    let extra: u64 = 0
+    for p in stage.placed { if store.name_of(p.shape).is_none() { extra += mesh_words(store.mesh_of(p.shape)) } }
+    for f in stage.finishes {
+        if f.cutoff.is_some() { has |= mf.render.HAS_MAPS }
+        for r in f.maps() { if r.is_some() { has |= mf.render.HAS_MAPS } }
+    }
+    let picture: Option<Name> = .None
+    if sky.picture.levels > 0 {
+        has |= mf.render.HAS_PICTURE
+        for i in 0..store.skies.len() { if store.skies[i].path == space.sky_path { picture = .Some(Name { kind: SKY, a: i }) } }
+    }
+    if !stage.looks.is_empty() { has |= mf.render.HAS_LOOKS }
+    if !stock(mut g, store, stage, picture, space.floor.is_some()) { return .None }
+
+    // The shapes of this picture alone.
+    let made = g.room(std.num.max(extra, 4))?
+    let used: u64 = 0
+    let light: view HeldLight = g.spaces.lights[lamp]
+    let ball = light.ball
+    let floor_y = light.floor_y
+    let ground = light.ground
+    let maps = light.maps
+    let sets = light.sets.clone()
+    let eyes = light.eyes.clone()
+    let where_: Vec<Streams> = []
+    for p in stage.placed {
+        let m = store.mesh_of(p.shape)
+        if store.name_of(p.shape) is .Some(name) {
+            let .Some(i) = g.spaces.find(name) else { return .None }
+            where_.push(g.spaces.held[i].at)
+            continue
+        }
+        where_.push(if p.shape is .Bent { places, normals, .. } { write_mesh(made.contents(), used, m, places, normals, MADE) } else { write_mesh(made.contents(), used, m, m.places, m.normals, MADE) })
+        used += mesh_words(m)
+    }
+    let shelf = g.spaces.shelf ?? made
+
+    // The tables.
+    let t = Tables { words: [], at: [0; 7] }
+    let batches: Vec<u32> = []
+    for i in 0..stage.placed.len() {
+        let p = stage.placed[i]
+        let s = where_[i]
+        put_piece(mut t.words, p.map, s, p.turned)
+        for b in p.batches {
+            let q = stage.batches[b.batch]
+            whole(mut batches, q.first, i, q.finish, b.first)
+            batches.push(if b.casts { 1 } else { 0 })
+            if stage.finishes[q.finish].clear { has |= mf.render.HAS_CLEAR }
+        }
+    }
+    let triangles = stage.triangles
+    let finishes: view Vec<Finish> = stage.finishes
+    if floor_y is .Some(y) {
+        let .Some(i) = g.spaces.find(Name { kind: GROUND, a: 0 }) else { return .None }
+        let r = ball.r * FLOOR_REACH
+        put_piece(mut t.words, Map3 { x: v3(r, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, r), at: v3(ball.at.x, y, ball.at.z) }, g.spaces.held[i].at, false)
+        whole(mut batches, triangles, stage.placed.len(), finishes.len(), 0)
+        batches.push(0)
+        triangles += 2
+        has |= mf.render.HAS_CLEAR
+    }
+    let count = batches.len() / 5
+    t.next(1)
+    for v in batches { t.words.push(v) }
+    t.next(2)
+    let uses: Vec<u32> = []
+    let pictures: Vec<u32> = []
+    let shown: Vec<(u64, u64)> = []
+    // Where each screen starts among them, with its smaller copies.
+    let screen_words: u64 = 0
+    let starts: Vec<u64> = []
+    for s in screens {
+        starts.push(screen_words)
+        for l in levels_of(s.w, s.h) { screen_words += (l.0 * l.1).to_u64() }
+    }
+    for f in finishes { f.write(mut g, mut t.words, store, stage.looks, screens, starts, mut uses, mut pictures, mut shown) }
+    if floor_y.is_some() {
+        // All of the floor but its kind is in the words of the space.
+        for i in 0..24u64 { t.words.push(if i == 13 { FLOOR_FINISH } else { 0 }) }
+    }
+    t.next(3)
+    for l in stage.looks { l.write(mut t.words) }
+    t.next(4)
+    for v in uses { t.words.push(v) }
+    t.next(5)
+    for v in pictures { t.words.push(v) }
+    t.next(6)
+    for v in eyes { t.words.push(v) }
+    let tables = g.room(t.words.len())?
+    let _ = mf.native.Mem.copy_words(tables.contents(), t.words, t.words.len() * 4)
+
+    // The numbers of the whole space.
+    let view = View.new(space.camera, w, h, ball.r)
+    let levels: u64 = 1
+    while (16i64 << levels.to_i64() >> 1) < std.num.max(w, h) { levels += 1 }
+    let cells: i64 = 0
+    for l in 0..levels.to_i64() { cells += ((w + (16i64 << l) - 1) >> (4 + l)) * ((h + (16i64 << l) - 1) >> (4 + l)) }
+    let f: Vec<u32> = []
+    put4(mut f, view.right, view.k.to_f32())
+    put4(mut f, view.up, view.cx.to_f32())
+    put4(mut f, view.back, view.cy.to_f32())
+    put4(mut f, view.eye, 1.0 / view.near)
+    for v in [view.cx, view.cy, 1.0 / view.k, space.exposure.to_f64()] { f.push(word(v.to_f32())) }
+    put4(mut f, ball.at, ball.r)
+    let floor = space.floor ?? Floor { y: .None, strength: 0.0, color: mf.core.Color {} }
+    put4(mut f, v3(linear(floor.color.r), linear(floor.color.g), linear(floor.color.b)), floor.color.a)
+    for v in [floor.strength, if floor.fades { 1.0f32 } else { 0.0 }, floor_y ?? 0.0, if floor_y.is_some() { 1.0f32 } else { 0.0 }] { f.push(word(v)) }
+    let fog = space.fog ?? Fog { color: v3(0.0, 0.0, 0.0), density: 0.0 }
+    put4(mut f, fog.color, fog.density)
+    for v in [fog.start, fog.y, fog.fall, fog.behind] { f.push(word(v)) }
+    put4(mut f, sky.up, sky.power)
+    put4(mut f, sky.side, sky.shine)
+    put4(mut f, sky.down, if kept { 1.0 } else { 0.0 })
+    put4(mut f, sky.sun, 0.0)
+    put4(mut f, sky.sun_to, 0.0)
+    for v in sky.falls { put4(mut f, v, 0.0) }
+    put4(mut f, sky.spin.x, 0.0)
+    put4(mut f, sky.spin.y, 0.0)
+    put4(mut f, sky.spin.z, 0.0)
+    let none = v3(0.0, 0.0, 0.0)
+    for i in 0..5u64 {
+        if i >= sky.boxes.len() {
+            for _ in 0..4u64 { put4(mut f, none, 0.0) }
+            continue
+        }
+        let b = sky.boxes[i]
+        put4(mut f, b.to, b.w)
+        put4(mut f, b.u, b.h)
+        put4(mut f, b.v, 0.0)
+        put4(mut f, b.color, 0.0)
+    }
+    for i in 0..9u64 {
+        if i >= space.lights.len() {
+            for _ in 0..4u64 { put4(mut f, none, 0.0) }
+            continue
+        }
+        let l = space.lights[i]
+        put4(mut f, l.at, match l.kind {
+            .Sun => 0.0f32
+            .Point => 1.0
+            .Spot => 2.0
+        })
+        put4(mut f, l.at.sub(l.to).unit(v3(0.0, 1.0, 0.0)), l.soft)
+        put4(mut f, l.color, 0.0)
+        put4(mut f, v3(l.angle, l.edge, 0.0), 0.0)
+    }
+    for v in sets { f.push(v) }
+    whole(mut f, sky.boxes.len(), space.lights.len(), count, triangles)
+    whole(mut f, w.to_u64(), h.to_u64(), 0, levels)
+    whole(mut f, w.to_u64(), h.to_u64(), ground.to_u64(), 0)
+    whole(mut f, t.at[0], t.at[1], t.at[2], t.at[3])
+    whole(mut f, t.at[4], t.at[5], t.at[6], 0)
+    whole(mut f, sky.picture.w.to_u64(), sky.picture.h.to_u64(), sky.picture.levels, 0)
+    let sky_first: u64 = 0
+    if picture is .Some(name) { if g.spaces.find(name) is .Some(i) { sky_first = g.spaces.held[i].first } }
+    for c in sky.picture.copies { f.push(((sky_first + c) / 4).to_u32()) }
+
+    // From here on, the GPU works.
+    if fresh {
+        for m in work { if !draw_maps(mut g, m, maps, f, [tables, shelf, made], ball, stage.triangles) { return .None } }
+        if floor_y.is_some() {
+            g.run_space(mf.render.SPACE_FLOOR, 0, f, [tables, maps], [[0, 0, 0, 0]], (NEAR_SIDE, NEAR_SIDE, 1), .Threads)
+            g.run_space(mf.render.SPACE_FLOOR, 0, f, [tables, maps], [[0, 1, 0, 0]], (FAR_SIDE, FAR_SIDE, 1), .Threads)
+        }
+    }
+    let faces = g.scratch(std.num.max(screen_words, 4).to_i64(), 1)?
+    for i in 0..screens.len() {
+        let s = screens[i]
+        g.run_space(mf.render.SPACE_COPY, 0, [], [s, faces], [[starts[i].to_u32(), 0, 0, 0]], (s.w * s.h, 1, 1), .Threads)
+        let at = starts[i]
+        let sizes = levels_of(s.w, s.h)
+        for k in 1..sizes.len() {
+            let from = sizes[k - 1]
+            let next = at + (from.0 * from.1).to_u64()
+            g.run_space(mf.render.SPACE_HALF, 0, [], [faces], [[at.to_u32(), next.to_u32(), from.0.to_u32(), from.1.to_u32()]], (sizes[k].0, sizes[k].1, 1), .Threads)
+            at = next
+        }
+    }
+    let n = triangles.to_i64()
+    let tris = g.scratch(n * 16, 1)?
+    let cell = g.scratch(n, 1)?
+    let list = g.scratch(n, 1)?
+    let begin = g.scratch(cells + 1, 1)?
+    let out = g.scratch(w, h)?
+    g.run_space(mf.render.SPACE_ZERO, 0, [], [begin], [], (cells + 1, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_SET_UP, 0, f, [tables, shelf, made, tris, begin, cell], [], (n, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_SCAN, 0, [], [begin], [[(cells + 1).to_u32()]], (1, 1, 1), .Groups(0, 1, [0, 0]))
+    g.run_space(mf.render.SPACE_FILL, 0, [], [begin, cell, list], [], (n, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_DRAW, has, f, [tables, shelf, made, tris, begin, list, maps, shelf, faces, shelf, out], [], ((w + 7) / 8, (h + 7) / 8, 1), .Groups(8, 8, [12288, 16]))
+    for s in [made, tables, faces, tris, cell, list, begin] { g.retire(s) }
+    .Some(out)
+}
+
+/// The words of a mesh that `map` puts in its place.
+priv fn put_piece(mut out: Vec<u32>, map: Map3, s: Streams, turned: bool) {
+    let n = map.for_normals()
+    for v in [map.x, map.y, map.z, map.at, n.x, n.y, n.z] { put4(mut out, v, 0.0) }
+    for v in [s.places, s.normals, s.uv, s.uv2, s.tangents, s.colors, s.index, if turned { 2 } else { 0 }] { out.push(v) }
+}
+
+/// Ends a table, so that the next one starts where the GPU can read four numbers at once.
+priv fn Tables.next(mut t: Tables, k: u64) {
+    while t.words.len() % 4 != 0 { t.words.push(0) }
+    t.at[k] = t.words.len()
+}
+
+/// The sizes of an image and of its smaller copies.
+priv fn levels_of(w: i64, h: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = [(w, h)]
+    let a = w
+    let b = h
+    while a > 1 || b > 1 {
+        a = std.num.max(1, a / 2)
+        b = std.num.max(1, b / 2)
+        out.push((a, b))
+    }
+    out
+}
+
+/// A square on the ground, from -1 to 1.
+priv fn ground_mesh() -> Mesh {
+    let m = Mesh.new()
+    let up = v3(0.0, 1.0, 0.0)
+    for q in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] { let _ = m.point(v3(q.0, 0.0, q.1), up, 0.0, 0.0) }
+    m.triangle(0, 1, 2)
+    m.triangle(0, 2, 3)
+    m.close(0)
+    m
+}
+
+fn Finish.maps(f: Finish) -> [Option<MapRef>; 5] { [f.color_map, f.metal_map, f.normal_map, f.occlusion_map, f.emission_map] }
+
+// The kinds of a finish, as the kernels know them. The floor is clear, too.
+priv const FLOOR_FINISH: u32 = 65
+
+priv fn Finish.flags(f: Finish, mapped: bool) -> u32 {
+    let out: u32 = 0
+    let bit: u32 = 1
+    for on in [f.clear, f.two_sided, f.unlit, f.glows, f.drawn, f.soft, f.floor, f.cutoff.is_some(), mapped] {
+        if on { out |= bit }
+        bit <<= 1
+    }
+    out
+}
+
+priv fn Finish.write(f: Finish, mut g: mf.render.Gpu, mut out: Vec<u32>, store: SpaceStore, looks: Vec<Look>, screens: Vec<mf.render.Surface>, starts: Vec<u64>, mut uses: Vec<u32>, mut pictures: Vec<u32>, mut shown: Vec<(u64, u64)>) {
+    put4(mut out, f.color, f.opacity)
+    put4(mut out, f.emission, f.metal)
+    for v in [f.roughness, f.coat, f.normal_scale, f.occlusion, f.cutoff ?? 0.0] { out.push(word(v)) }
+    let mapped = f.look > 0 && looks[f.look - 1].sheet[0] > 0.0
+    for m in f.maps() { mapped = mapped || m.is_some() }
+    out.push(f.flags(mapped))
+    out.push(f.look.to_u32())
+    out.push(0)
+    for r in f.maps() {
+        let .Some(m) = r else {
+            out.push(0)
+            continue
+        }
+        let name = (if m.model is .Some(k) { k + 1 } else { 0 }, m.use.texture)
+        let at = shown.len()
+        for i in 0..shown.len() { if shown[i] == name { at = i } }
+        if at == shown.len() {
+            shown.push(name)
+            if m.model is .Some(k) {
+                let t = store.models[k].model.textures[m.use.texture]
+                let first: u64 = 0
+                if g.spaces.find(Name { kind: PIXELS, a: k, b: m.use.texture }) is .Some(i) { first = g.spaces.held[i].first }
+                for v in [t.width().to_u64(), t.height().to_u64(), t.levels.len(), if t.premultiplied { 1 } else { 0 }, first] { pictures.push(v.to_u32()) }
+            } else {
+                let s = screens[m.use.texture]
+                for v in [s.w.to_u64(), s.h.to_u64(), levels_of(s.w, s.h).len(), 3, starts[m.use.texture]] { pictures.push(v.to_u32()) }
+            }
+        }
+        let u = m.use
+        uses.push(at.to_u32())
+        uses.push((if u.second { 1u32 } else { 0 }) | wrap_bits(u.wrap_u) << 1 | wrap_bits(u.wrap_v) << 3)
+        for v in [u.a, u.b, u.c, u.d, u.e, u.f] { uses.push(word(v)) }
+        out.push((uses.len() / 8).to_u32())
+    }
+    for _ in 0..3u64 { out.push(0) }
+}
+
+priv fn Look.write(l: Look, mut out: Vec<u32>) {
+    l.traced(mut out)
+    put4(mut out, l.under, l.depth)
+    put4(mut out, v3(l.subsurface, l.ior, l.solid.to_f32()), 0.0)
+}
+
+/// Squares of large triangles that wait for a run of their own, as the kernels know them.
+priv const JOBS: i64 = 1 << 17
+
+/// Draws the shadow maps of one light, and what is made from them. Returns false when there is no memory.
+priv fn draw_maps(mut g: mf.render.Gpu, m: MapWork, maps: mf.render.Surface, frame: Vec<u32>, from: [mf.render.Surface; 3], ball: Ball, triangles: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    let n = m.count.to_i64()
+    let how: Vec<u32> = [m.first_eye.to_u32(), m.side.to_u32(), word(ball.r), if m.lamp { 1 } else { 0 }]
+    let .Some(near) = g.scratch(m.side * m.side * n, 1) else { return false }
+    let .Some(count) = g.scratch(1, 1) else { return false }
+    let .Some(jobs) = g.scratch(JOBS * 2, 1) else { return false }
+    g.run_space(mf.render.SPACE_ZERO, 0, [], [near], [], (m.side * m.side * n, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_ZERO, 0, [], [count], [], (1, 1, 1), .Threads)
+    g.run_space(mf.render.SPACE_SHADOW, 0, frame, [from[0], from[1], from[2], near, count, jobs], [how.clone()], (triangles.to_i64(), n, 1), .Threads)
+    g.run_space(mf.render.SPACE_SHADOW_LARGE, 0, frame, [from[0], from[1], from[2], near, count, jobs], [how.clone()], (JOBS, 1, 1), .Threads)
+    let to: Vec<u32> = [m.first.to_u32(), m.words.to_u32(), m.side.to_u32(), 0]
+    let first: i64 = if m.side > 128 { 1 } else { 0 }
+    if m.soft { g.run_space(mf.render.SPACE_MOMENTS, 0, [], [near, maps], [how, to], (m.side >> first, m.side >> first, n), .Threads) } else { g.run_space(mf.render.SPACE_SHARP, 0, [], [near, maps], [how, to], (m.side, m.side, 1), .Threads) }
+    for s in [near, count, jobs] { g.retire(s) }
+    if !m.soft { return true }
+    for l in first + 1..6 { g.run_space(mf.render.SPACE_SHRINK, 0, [], [maps], [[m.first.to_u32(), m.words.to_u32(), m.side.to_u32(), l.to_u32()]], (m.side >> l, m.side >> l, n), .Threads) }
+    true
+}
