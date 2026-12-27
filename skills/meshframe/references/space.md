@@ -200,7 +200,7 @@ s:model(shoe, {size = 2.4, animation = 'Spin', materials = {Sole = {color = 'acc
 
 ## Physics
 
-`mf.physics` lets things fall, collide, bounce, and pile up. It simulates the whole world once, while the script runs, and
+`mf.physics` lets things fall, collide, bounce, and pile up. It simulates all bodies once, while the script runs, and
 `v:physics` shows it: any frame looks the same in any order, also with `motionBlur`. Because it is done before the scenes are
 made, the script knows when things hit, and can put a sound or anything else there.
 
@@ -365,8 +365,10 @@ water than a clear one does, as nothing in it is bent.
 
 Cloth, particles, and liquid feel the bodies, the pieces, and the floor of their world, also those that move. Bodies do not feel them,
 and they do not feel each other. A world can have 20 of them; a sheet 100 squares a side, an emitter 20,000 particles at a time and
-200,000 in all, and a liquid 12,000 drops. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, 1 for cloth
-(8 with `detail = 100`), and 1.5 for 4,000 drops (3 for 10,000), once for each change of the world.
+200,000 in all, and a liquid 12,000 drops. To simulate 5 seconds takes about 0.1 seconds for a box in 100 pieces or 6,000 particles, 0.3 for cloth
+(2 with `detail = 100`), and 1 for 4,000 drops (1.5 for 10,000), once for each change of the world. Cloth, particles, and liquid
+are only simulated when a frame shows them, cloth and liquid only up to that frame. What was simulated is kept on disk, so the next export
+or `frame` need not do it again.
 
 ## Light
 

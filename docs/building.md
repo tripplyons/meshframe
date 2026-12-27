@@ -229,11 +229,25 @@ Without `traced`, the moments of a frame take turns with the places that a soft 
 surface is shaded once for each pixel, however many of its triangles meet there.
 
 An export has up to three frames under way: another thread encodes one
-while the GPU draws the next and the CPU prepares the one after.
+while the GPU draws the next and the CPU prepares the one after. In scenes with depth the GPU takes several times as long
+as the CPU and the encoder, so more frames under way would only take memory.
 
 What an export keeps in memory follows what it uses. Buffers of the GPU serve again as soon as it is done with them; with
 motion blur it gets a frame in parts for that. Decoded frames have a quarter of their 256 MB until one is asked for that was
 dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
+
+## Simulations
+
+Bodies are simulated while the script runs, all the way, since it may ask for their contacts. Cloth, particles and liquid
+wait until a frame shows them. Cloth and liquid then go on just as far as that frame needs, and from there for the next.
+What comes out is the same whichever frames are drawn, and in any order.
+
+What took more than 20 ms goes into a file in `~/.cache/meshframe/simulations` (or `$MESHFRAME_SIMULATION_CACHE`, where
+`off` keeps nothing): how things move, and for cloth and liquid also what they need to go on. The name of the file is made
+from all numbers of the world and the shapes of its bodies, so a script may change elsewhere. A file is written beside
+its place and then moved there, so several exports can share the folder. Beyond 512 MB, the files go that were not used
+for the longest time. After a change of what comes out of a solver, raise `VERSION` in `src/physics/store.blood`, or the
+files from before are taken for it. The tests keep no files but in folders of their own.
 
 ## Limits of scripts
 
