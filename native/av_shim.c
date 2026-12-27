@@ -568,8 +568,9 @@ typedef struct {
     enum AVPixelFormat pixels;
 } VideoChoice;
 
-// In the order they are tried. H.264 is not among them: src/h264 makes that.
+// In the order they are tried. "h264" is not among them: src/h264 makes that.
 static const VideoChoice video_choices[] = {
+    {"h264-hardware", "h264_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
     {"hevc", "hevc_videotoolbox", OPAQUE, AV_PIX_FMT_YUV420P},
     {"hevc", "libx265", OPAQUE, AV_PIX_FMT_YUV420P},
     // VideoToolbox takes HEVC's colors as premultiplied, and says so in the file.
@@ -583,6 +584,16 @@ static const VideoChoice video_choices[] = {
     {"vp9", "libvpx-vp9", OPAQUE, AV_PIX_FMT_YUV420P},
     {"vp9", "libvpx-vp9", STRAIGHT, AV_PIX_FMT_YUVA420P},
 };
+
+// The least level for the size and rate (table A-1). Left to itself, VideoToolbox does not look at the rate.
+// 0 lets it choose.
+static int h264_level(int w, int h, double fps) {
+    static const int levels[][3] = {{31, 3600, 108000}, {40, 8192, 245760}, {42, 8704, 522240}, {51, 36864, 983040}, {52, 36864, 2073600}};
+    int blocks = ((w + 15) / 16) * ((h + 15) / 16);
+    for (size_t i = 0; i < sizeof levels / sizeof *levels; ++i)
+        if (blocks <= levels[i][1] && blocks * fps <= levels[i][2]) return levels[i][0];
+    return 0;
+}
 
 static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, int w, int h, AVRational rate, int crf) {
     AVCodecContext *c = m->venc = avcodec_alloc_context3(vc);
@@ -601,12 +612,17 @@ static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, 
         av_opt_set(c->priv_data, "preset", "medium", 0);
         av_opt_set_double(c->priv_data, "crf", crf, 0);
         av_opt_set(c->priv_data, "x265-params", "log-level=error", 0);
-    } else if (!strcmp(vc->name, "hevc_videotoolbox")) {
+    } else if (!strcmp(vc->name, "hevc_videotoolbox") || !strcmp(vc->name, "h264_videotoolbox")) {
         // Its B-frames come out with DTS after PTS, which the mp4 muxer rejects. Constant quality
-        // 116 - 2 * crf is about what crf means for the others.
+        // 116 - 2 * crf is about what crf means for the others, and for H.264 100 - 2 * crf is as good, and as
+        // large, as what src/h264 makes.
         c->max_b_frames = 0;
         c->flags |= AV_CODEC_FLAG_QSCALE;
-        c->global_quality = av_clip(116 - 2 * crf, 1, 100) * FF_QP2LAMBDA;
+        c->global_quality = av_clip((c->codec_id == AV_CODEC_ID_H264 ? 100 : 116) - 2 * crf, 1, 100) * FF_QP2LAMBDA;
+        if (c->codec_id == AV_CODEC_ID_H264) {
+            av_opt_set(c->priv_data, "profile", "high", 0);
+            av_opt_set_int(c->priv_data, "level", h264_level(w, h, av_q2d(rate)), 0);
+        }
         // As good as the picture gets: edges of text live in the alpha.
         if (choice->alpha) av_opt_set_double(c->priv_data, "alpha_quality", 1, 0);
     } else if (!strcmp(vc->name, "prores_videotoolbox") || !strcmp(vc->name, "prores_ks")) {
@@ -632,7 +648,11 @@ static int open_video(Encoder *m, const VideoChoice *choice, const AVCodec *vc, 
     }
     if (c->codec_id == AV_CODEC_ID_HEVC) c->codec_tag = MKTAG('h', 'v', 'c', '1'); // Apple's players take no other
     if (m->oc->oformat->flags & AVFMT_GLOBALHEADER) c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
-    if (avcodec_open2(c, vc, NULL) >= 0) return 1;
+    // Software takes over where H.264's hardware will not start, so that is nothing to print.
+    if (c->codec_id == AV_CODEC_ID_H264) av_log_set_level(AV_LOG_QUIET);
+    int opened = avcodec_open2(c, vc, NULL) >= 0;
+    av_log_set_level(AV_LOG_ERROR);
+    if (opened) return 1;
     avcodec_free_context(&m->venc);
     return 0;
 }
@@ -708,7 +728,7 @@ static void open_h264(Encoder *m, const uint8_t *head, size_t size) {
 }
 
 // `head` is what a file says of H.264 before its first frame (avcC), and empty for others.
-// `muxer` is mp4, mov or webm, and `codec` h264, hevc, prores, prores4444 or vp9.
+// `muxer` is mp4, mov or webm, and `codec` h264, h264-hardware, hevc, prores, prores4444 or vp9.
 Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int32_t alpha, int32_t w, int32_t h, double fps, int32_t rate, int32_t crf, int32_t bitrate, const uint8_t *head, size_t head_size, char *err, size_t n) {
     Encoder *m = av_mallocz(sizeof *m);
     char missing[128] = "", refused[128] = "";
@@ -733,7 +753,7 @@ Encoder *mf_enc_open(const char *path, const char *muxer, const char *codec, int
         else add_name(missing, sizeof missing, choice->name);
     }
     if (!own && !m->venc) {
-        const char *what = !strcmp(codec, "vp9") ? "VP9" : strcmp(codec, "hevc") ? "ProRes" : alpha ? "HEVC with alpha" : "HEVC";
+        const char *what = !strcmp(codec, "vp9") ? "VP9" : !strcmp(codec, "h264-hardware") ? "H.264 with encoder=hardware" : strcmp(codec, "hevc") ? "ProRes" : alpha ? "HEVC with alpha" : "HEVC";
         no_encoder(err, n, what, missing, refused);
         goto fail;
     }

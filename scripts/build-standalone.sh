@@ -152,9 +152,9 @@ ffmpeg_demuxers=(
   image_png_pipe image_ppm_pipe image_psd_pipe image_qoi_pipe image_sgi_pipe image_tiff_pipe image_webp_pipe
 )
 
-# What exports are written with. meshframe writes H.264, PNG and GIF itself.
+# What exports are written with. meshframe writes PNG, GIF and most H.264 itself.
 ffmpeg_encoders=(
-  hevc_videotoolbox prores_videotoolbox prores_ks libvpx_vp9
+  h264_videotoolbox hevc_videotoolbox prores_videotoolbox prores_ks libvpx_vp9
   aac aac_at libopus pcm_s24le
 )
 ffmpeg_muxers=(mp4 mov webm)

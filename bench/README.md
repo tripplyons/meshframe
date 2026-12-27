@@ -27,6 +27,10 @@ bench/run.sh bin/standalone/meshframe-cli ../other/bin/standalone/meshframe-cli
 `run.sh` waits until no other command under `scripts/heavy.py` runs, and holds
 the rest back until it is done.
 
-H.264 encoding runs on all cores of the CPU. On an M3 Max it handles about 320 to
+Exports take the hardware encoder for H.264 from about 640x360 up, where it is done first. In exports of 2 to 4
+seconds on an M3 Max it cut the time by 1.2 to 2 times and the CPU time by 2 to 13 times, against
+`encoder=software`.
+
+The software encoder runs on all cores of the CPU. On an M3 Max it handles about 320 to
 400 1080p frames per second, and about 70 in 4K, where an export mostly waits for the GPU
 to draw. A whole export takes about 750 MB of memory at 1080p and 1.3 GB in 4K.

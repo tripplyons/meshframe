@@ -53,9 +53,9 @@ FFmpeg has only these parts, which the lists in the script name one by one:
 | Sound | AAC, MP3, Opus, Vorbis, FLAC, ALAC, PCM, AC-3, E-AC-3, DTS, TrueHD, WMA, WavPack, APE, TTA, AMR, GSM, Speex, ADPCM |
 | Files | MP4, MOV, MKV, WebM, AVI, MXF, MPEG-TS and PS, ASF, FLV, WAV, AIFF, CAF, MP3, OGG, FLAC, numbered images |
 
-It writes HEVC and HEVC with alpha (VideoToolbox), ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with
-and without alpha (libvpx), AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. H.264, PNG and GIF are written by
-meshframe itself.
+It writes H.264, HEVC and HEVC with alpha (VideoToolbox), ProRes 422 HQ and 4444 (VideoToolbox, or FFmpeg's own), VP9 with
+and without alpha (libvpx), AAC, Opus (libopus) and PCM, into MP4, MOV and WebM. PNG and GIF are
+written by meshframe itself, and so is H.264 for small videos, with `encoder=software`, and where the hardware will not start.
 
 Files of other kinds, mostly from old games and devices, need the ordinary
 program. So do AVS, VVC, and RealVideo.
@@ -133,8 +133,8 @@ through the Objective-C runtime.
 
 ## H.264
 
-`src/h264` is an encoder of its own, written from the text of the standard. All H.264 exports use it, at any size
-and on any computer; FFmpeg only puts its frames into the file, next to the sound.
+`src/h264` is an encoder of its own, written from the text of the standard. It makes H.264 at any size
+and on any computer, when it is quicker than the hardware or `encoder=software` asks for it (`src/media/movie.blood` chooses); FFmpeg only puts its frames into the file, next to the sound.
 
 - It writes High profile: 8 bits, 4:2:0, CABAC, both transforms, vectors in quarter pixels, two frames to predict from,
   and up to three frames in a row that are predicted from both sides. Frames that stand alone come every two seconds and

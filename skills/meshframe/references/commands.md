@@ -360,7 +360,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -526,6 +526,10 @@ meshframe-cli --project lower.mfproj export lower.gif width=480 fps=12 wait=true
   expect. HEVC holds premultiplied alpha and says so: Apple's programs read it right. In
   FFmpeg put `format=rgba,unpremultiply=inplace=1` before `overlay`.
 - FFmpeg shows the alpha of a `.webm` only with `-c:v libvpx-vp9` before `-i`.
+- H.264 comes from the computer's media engine or from meshframe's own encoder, whichever is done first at
+  the size: `encoder=fastest`, the default. That is the media engine from about 640x360 up, and it leaves the cores
+  to the drawing. `encoder=hardware` and `encoder=software` choose one. The same `crf` gives about the same quality and size with both.
+  `encoder` in the reply says which it was. Hardware may write slightly different files on another computer; software always writes the same.
 - ProRes has one quality, so it takes no `crf`, and its files are large: about 10 MB a second at 720p.
   For HEVC with `codec=hevc`, players from Apple and most new ones work.
 - A GIF is at most 640 pixels on its longer side and 15 frames a second unless `width=`, `height=` or `fps=`

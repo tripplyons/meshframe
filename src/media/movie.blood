@@ -1,6 +1,20 @@
-/// Writes movies: H.264 from `mf.h264`, the other codecs and the sound from FFmpeg, which puts all of them
+/// Writes movies: H.264 from `mf.h264` or the hardware, the other codecs and the sound from FFmpeg, which puts all of them
 /// into the file.
 namespace mf.media
+
+/// What makes H.264. The others have one encoder each.
+@derive(Copy, Eq)
+pub enum Coder {
+    /// `mf.h264`, whose files are smaller.
+    Software
+    /// The media engine, which leaves the cores to the drawing.
+    Hardware
+    /// The one that is done first at this size. Software where the hardware will not start.
+    Fastest
+}
+
+/// From this many pixels on the hardware is done first. It takes a while for each frame however small.
+priv const HARDWARE_FROM: i64 = 640 * 360
 
 /// What a movie is to be.
 pub struct MovieOptions {
@@ -18,13 +32,14 @@ pub struct MovieOptions {
     /// Quality: lower is better.
     pub crf: i64
     pub audio_bitrate: i64
+    pub coder: Coder = .Fastest
 }
 
 /// A file that is being written. `begin` comes before frames and sound, and `close` after everything.
 pub struct Movie {
     handle: u64
     path: str
-    /// For H.264.
+    /// For H.264 from `mf.h264`.
     coder: Option<mf.h264.Encoder>
     /// Frames of H.264 in the file.
     wrote: i64 = 0
@@ -32,12 +47,21 @@ pub struct Movie {
     size: u64
     /// Whether `picture` takes the planes that the GPU makes.
     pub planes: bool
+    /// Whether the hardware makes H.264.
+    pub hardware: bool
 }
 
 pub fn Movie.open(o: MovieOptions) -> Movie needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
+    if o.codec != "h264" || o.coder is .Software { return Movie.open_with(o, false)? }
+    if o.coder is .Hardware { return Movie.open_with(o, true)? }
+    if o.width * o.height >= HARDWARE_FROM && (try Movie.open_with(o, true)) is .Ok(m) { return m }
+    Movie.open_with(o, false)?
+}
+
+priv fn Movie.open_with(o: MovieOptions, hardware: bool) -> Movie needs { mf.native.Av, mf.h264.Cores } fails { MediaError } {
     let coder: Option<mf.h264.Encoder> = .None
     let head: Vec<u8> = []
-    if o.codec == "h264" {
+    if o.codec == "h264" && !hardware {
         if !mf.h264.fits(o.width, o.height) { fail MediaError { message: "H.264 pictures have sides of 2 to ${mf.h264.LONGEST} pixels, not ${o.width}x${o.height}" } }
         let rate = [0u32, 0u32]
         mf.native.Av.enc_rate(o.fps, mut rate)
@@ -47,7 +71,7 @@ pub fn Movie.open(o: MovieOptions) -> Movie needs { mf.native.Av, mf.h264.Cores 
     }
     let err = Vec.zeroed_u8(512)
     let handle = mf.native.Av.enc_open(
-        mf.native.c_text(o.path), mf.native.c_text(o.container), mf.native.c_text(o.codec), if o.alpha { 1 } else { 0 }, o.width.to_i32(), o.height.to_i32()
+        mf.native.c_text(o.path), mf.native.c_text(o.container), mf.native.c_text(if hardware { "h264-hardware" } else { o.codec }), if o.alpha { 1 } else { 0 }, o.width.to_i32(), o.height.to_i32()
         o.fps, o.sample_rate.to_i32(), o.crf.to_i32(), o.audio_bitrate.to_i32(), head, mut err
     )
     if handle == 0 {
@@ -55,7 +79,7 @@ pub fn Movie.open(o: MovieOptions) -> Movie needs { mf.native.Av, mf.h264.Cores 
         fail MediaError { message: mf.native.from_c(err) }
     }
     let planes = mf.native.Av.enc_planes(handle) == 1
-    Movie { handle, path: o.path.clone(), coder, size: (o.width * o.height * 3 / 2).to_u64(), planes }
+    Movie { handle, path: o.path.clone(), coder, size: (o.width * o.height * 3 / 2).to_u64(), planes, hardware }
 }
 
 /// Adds a chapter, before `begin`. Times are in seconds.
