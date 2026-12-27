@@ -88,3 +88,37 @@ test "a space that does not change is drawn once" {
         e.close()
     }
 }
+
+test "traced spaces look the same for a frame and an export, and moments share their samples" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 160
+        p.settings.height = 90
+        // It moves in its first second, and then stands still.
+        p.script = "mf.scene({duration = 2, camera = false, color = '#e8d8c0'}, function(s) s:space({traced = {samples = 32, bounces = 2}, floor = 0.5}, function(v) v:box{at = {function(u) return 2 * math.max(0, 1 - u) end, 0, 0}} v:sphere{at = {-1, 0, 0}, material = 'glass'} end) end)"
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        e.set_project(p)
+        assert e.script.error.is_none()
+        if !e.tracer.ready() { return }
+        let frames = FrameRenderer.new()
+        let gpu = FrameRenderer.new()
+        let runs: Vec<Vec<f64>> = [[0.5], [0.5, 0.51, 0.52, 0.53], [0.98, 0.99, 1.0, 1.01], [1.5, 1.51, 1.52, 1.53], [1.7], [0.98, 0.99, 1.0, 1.01]]
+        for moments in runs {
+            let a = frames.average(mut e, mut cache, moments, 160, 90)
+            let begun = gpu.begin(mut e, mut cache, moments.clone(), 160, 90)
+            let b = gpu.finish(mut e, mut cache, begun)
+            for i in 0..a.px.len() { assert (a.px[i].to_i64() - b.px[i].to_i64()).abs() <= 2 }
+            let fresh = FrameRenderer.new()
+            assert fresh.average(mut e, mut cache, moments, 160, 90) == a
+            // What stands still has all samples in each moment, so blur changes nothing.
+            if moments[0] >= 1.0 { assert frames.render(mut e, mut cache, 1.9, 160, 90) == a }
+        }
+        // Two moments in which nothing moves take one drawing, which looks for two meshes.
+        let drawn = cache.space.clock
+        let _ = frames.average(mut e, mut cache, [1.6, 1.61], 160, 90)
+        assert cache.space.clock == drawn + 2 && e.runtime_messages.is_empty()
+        cache.clear()
+        e.close()
+    }
+}

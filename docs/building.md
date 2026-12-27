@@ -197,6 +197,12 @@ each tile of 16 pixels finds in its square's list what touches it. Large polygon
 first, so that a pixel looks only at the edges near it. In measurements this took fewer instructions of the CPU than
 filling the shapes there, from one label to 20000 dots, so there is no limit above which the CPU takes over.
 
+Spaces are drawn on the CPU, but those with `traced` are drawn by the GPU, for `frame` and `export` with the same
+kernels and so the same pixels, which are read back. `src/render/space/trace.blood` writes down what is in the space,
+`src/render/gpu/trace.blood` builds the structure that Metal finds triangles with, and `trace_shaders.blood` follows
+the light. The structure holds a box for each triangle, and the kernels test the triangles themselves. Metal's own test
+takes half as long, but on edges its answers change with the way the structure was built, which differs each time.
+
 An export has up to three frames under way: another thread encodes one
 while the GPU draws the next and the CPU prepares the one after.
 

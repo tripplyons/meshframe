@@ -40,7 +40,7 @@ struct Corner { uint normal; packed_float2 uv, uv2; uint tangent; uint color[2];
 struct Picture { uint w, h, levels, bits, first; };
 struct Glow { uint triangle; float sum; };
 
-constant uint CLEAR = 1, THIN = 2, TWO_SIDED = 4, UNLIT = 8, GLOWS = 16, DRAWN = 32, SHINES = 64, HOLES = 128;
+constant uint CLEAR = 1, THIN = 2, TWO_SIDED = 4, UNLIT = 8, GLOWS = 16, DRAWN = 32, SHINES = 64, HOLES = 128, SOFT = 256;
 constant uint NO_MAP = 0xffffffff;
 // Smoother than this, a reflection is a mirror's.
 constant float MIRROR = 0.006;
@@ -221,6 +221,7 @@ static Look look(thread const World &w, const device Material &m, thread const S
         else if (m.flags & GLOWS) { l.shown = c * t.w; l.color *= 1 - t.w; }
         else l.color = mix(l.color, c, t.w);
     }
+    if (m.flags & SOFT) { float2 p = s.uv * 2 - 1; float k = max(1 - dot(p, p), 0.0f); l.opacity *= k * k; }
     l.hole = (m.flags & HOLES) && l.opacity < m.cutoff;
     if (m.maps[1].texture != NO_MAP) { float4 t = map(w, m, 1, s, wide, u); l.rough *= t.y; l.metal *= t.z; }
     if (m.maps[3].texture != NO_MAP) l.emission *= light(map(w, m, 3, s, wide, u).xyz);
@@ -375,7 +376,7 @@ static bool take(thread const World &w, thread const Choice &c, float3 p, float3
         s.front = true;
         Look l = look(w, m, s, 0, 0.5);
         if (l.hole) return false;
-        t.matte = l.emission + l.shown / f.more.y;
+        t.matte = (l.emission + l.shown / f.more.y) * (m.flags & (CLEAR | SOFT) ? saturate(l.opacity) : 1);
         t.gloss = t.matte;
         t.chance = m.pick * far2 / lean;
         t.far *= 0.9995;
@@ -598,7 +599,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
         float floor_k = 0, floor_got = 0, floor_all = 0;
         uint bounce = 0;
 
-        for (uint step = 0; step < f.size.w + 32; step++) {
+        for (uint step = 0; step < f.size.w + 256; step++) {
             Met hit = meet(w, o, d, INFINITY);
             bool none = hit.none;
             float far = hit.far;
@@ -665,6 +666,9 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             if (straight && !s.front && !(m.flags & (TWO_SIDED | CLEAR))) { o = off(s.at, -out); continue; }
             Look l = look(w, m, s, wide, straight ? min(pick.x, 0.75f) * 0.99f : pick.x);
             if (l.hole) { o = off(s.at, -out); continue; }
+            // Smoke is there for some of the rays. What glows is there for all, a little.
+            bool haze = (m.flags & SOFT) && (m.flags & UNLIT);
+            if ((m.flags & SOFT) && !haze && pick.y >= l.opacity) { o = off(s.at, -out); if (counted) lost = true; continue; }
             if (straight && floor_k > 0) {
                 float a = saturate(floor_k * f.floor.y * (1 - floor_got / max(floor_all, 1e-6f)));
                 left *= 1 - a;
@@ -672,10 +676,10 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
             }
             if (!met) { met = true; hits += 1; deep += dot(start - s.at, f.back.xyz); }
             bool clear = m.flags & CLEAR, thin = m.flags & THIN;
-            float opacity = clear ? saturate(l.opacity) : 1;
+            float opacity = clear || haze ? saturate(l.opacity) : 1;
 
             // Its own light.
-            if (s.front || (m.flags & TWO_SIDED)) {
+            if (s.front || (m.flags & (TWO_SIDED | SOFT))) {
                 float3 glow = l.emission * opacity;
                 if (straight) { shown.xyz += left * l.shown * opacity; sum += left * min(glow, bright); }
                 else {
@@ -688,6 +692,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     }
                 }
             }
+            if (haze) { left *= 1 - opacity; o = off(s.at, -out); if (counted) lost = true; continue; }
             if ((m.flags & UNLIT) && !clear) { if (!told) { told = true; paint.xyz += 1; facing += out; } break; }
             if (bounce > f.size.w) break;
 

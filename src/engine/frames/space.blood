@@ -45,7 +45,14 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
     let w = std.num.max(1, (v.at.w.to_f64() * zoom).round().to_i64())
     let h = std.num.max(1, (v.at.h.to_f64() * zoom).round().to_i64())
     e.make_simulated(mut cache.space, v)
-    let drawn = try cache.space.draw(v, mut e.fonts, screens, w, h)
+    let drawn = if v.traced is .Some(how) {
+        if !e.tracer.ready() {
+            let why = "a traced space needs a Mac whose GPU can trace rays, which this one cannot; take `traced` out of its options${if e.tracer.problem.is_empty() { "" } else { ": ${e.tracer.problem}" }}"
+            e.report_runtime_error("media:space:$why", why)
+            return .None
+        }
+        try cache.space.trace(mut e.tracer, v, how, mut e.fonts, screens, w, h)
+    } else { try cache.space.draw(v, mut e.fonts, screens, w, h) }
     match move drawn {
         .Ok(image) => .Some(image)
         .Err(why) => {
@@ -90,4 +97,60 @@ pub fn space_glb(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.S
     let screens = draw_screens(mut e, mut cache, v, 1.0)
     e.make_simulated(mut cache.space, v)
     cache.space.glb(v, mut e.fonts, screens)?
+}
+
+/// Whether a space among these commands is traced.
+fn traces(cmds: Vec<mf.render.DrawCmd>) -> bool {
+    for cmd in cmds {
+        if cmd is .Space(v) { if v.traced.is_some() { return true } }
+        if cmd is .Group { cmds: inner, .. } { if traces(inner) { return true } }
+        if cmd is .Treated(t) { if traces(t.cmds) { return true } }
+    }
+    false
+}
+
+/// Lets the moments of a frame share the samples of its traced spaces, whose noise then averages out. What stands still
+/// from the first to the last is drawn once, with all of them. Only the frame's own moments tell, so that frames look the
+/// same in any order.
+fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
+    let now = e.time
+    let n = e.moments.len()
+    // A trail shows other times.
+    if e.moments[e.moment] != now { return cmds }
+    let moves = false
+    for t in [e.moments[0], e.moments[n - 1]] {
+        if t == now || moves { continue }
+        e.set_time(t)
+        let other = try e.draw_generator(clip)
+        moves = if other is .Ok(list) { list != cmds } else { true }
+    }
+    e.set_time(now)
+    // Drawing a list leaves notes that belong to it.
+    let again = (try e.draw_generator(clip)).ok() ?? cmds
+    if moves { split_samples(again, n.to_u32(), e.moment.to_u32()) } else { again }
+}
+
+priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32) -> Vec<mf.render.DrawCmd> {
+    let out: Vec<mf.render.DrawCmd> = []
+    for cmd in move cmds {
+        match move cmd {
+            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, n, part), opacity, clip })
+            .Treated(t) => {
+                let inner = std.mem.replace(mut t.cmds, [])
+                t.cmds = split_samples(inner, n, part)
+                out.push(.Treated(t))
+            }
+            .Space(v) => {
+                if v.traced is .Some(how) {
+                    let own = how
+                    own.samples = (how.samples + n - 1) / n
+                    own.part = part
+                    v.traced = .Some(own)
+                }
+                out.push(.Space(v))
+            }
+            other => out.push(other)
+        }
+    }
+    out
 }

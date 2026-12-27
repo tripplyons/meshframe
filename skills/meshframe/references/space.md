@@ -108,7 +108,7 @@ the program that reads them knows those. A [pattern](#patterns) becomes one colo
 | `color` | A theme color by name or any other. `accent` unless given, and `ink` for text |
 | `metal`, `roughness` | 0 to 1. Roughness near 0 is a mirror, 0.4 (the default) satin, 1 chalk |
 | `coat` | 0 to 1, a clear lacquer on top |
-| `emission` | Light of its own: a number, a color, or `{color = 'accent', strength = 2}`. It does not light other things; add a light for that |
+| `emission` | Light of its own: a number, a color, or `{color = 'accent', strength = 2}`. It lights other things only when [traced](#traced-light); add a light otherwise |
 | `opacity` | Below 1 it is clear, and still reflects. What is behind it stays where it is; for real glass see [Glass](#glass) |
 | `texture` | An imported picture or video, cut to the shape of the face. A video plays |
 | `screen` | A drawing on the face; see below |
@@ -437,13 +437,41 @@ end}
 What is blurred in front spreads over sharp things behind it, and sharp things in front keep their edges. Bright things become
 discs. Put things far apart in `z`, or little changes. It makes a frame take two to three times as long.
 
+## Traced light
+
+`traced = true` follows light through the space instead of drawing it the quick way:
+
+```lua
+s:space({traced = true, camera = {distance = 6}, floor = 0.5}, function(v) ... end)
+s:model(shoe, {traced = {samples = 128, bounces = 6}})
+```
+
+| Option | Meaning |
+| --- | --- |
+| `samples` | Paths for each pixel, 1 to 4096 (64). Four times as many leave half the noise. 16 is enough to try things out |
+| `bounces` | How often light goes from one thing to the next, 0 to 32 (4). More for rooms and things that hold light; passing through glass does not count |
+| `denoise = false` | Leaves the noise in |
+
+- Things light each other and take each other's colors, shadows are as soft as the lights are large, and shiny things show what is beside them.
+- **Glass** bends what is behind it, in the space: put things there, as the scene behind the space shows through straight. Cards (`v:plane`) and clear parts of
+  a model do not bend it. Shadows of glass are pale, without the bright spots that real glass throws.
+- `emission` and screens light what is around them, without a light of their own. The larger they are, the less noise.
+- Lights with `shadow = false` and things with `shadow = false` work as before. Lights show in reflections as balls of the size of `soft`, not to the camera.
+- The floor still shows nothing but shadows. It does not take the color of things on it; for that, put a wide, flat `v:box` there.
+- Materials, lights, the sky, the lens and the clear background are the same, so a space can change over with little to adjust. Corners and insides get darker or
+  take on color, as they do.
+- A picture is the same each time it is drawn. Noise changes only when something moves, and a space where nothing does is traced once.
+- With `motionBlur`, the moments of a frame share the samples, so it takes hardly longer. What moves fast gets few for each moment: raise both together.
+- It needs a Mac whose GPU can trace rays: all with Apple silicon can, and those from M3 on are much faster. Others tell so, and leave the space out. A 1080p frame
+  with 64 samples takes an M3 Max 1 to 3 seconds. Half the samples take about half the time.
+
 ## What to know
 
 - Aim for one large thing, one clear light from the side, and a slow turn of 10 to 15 degrees a second. The rest is material:
   mix rough and shiny parts, and give edges a `bevel`, which is what catches light.
 - Plain materials keep the theme's colors under `soft` and `studio`. Full white and very light colors lose their shape, so
   take them slightly darker.
-- Metal and glass reflect the light around, not the things beside them.
+- Metal and glass reflect the light around, not the things beside them, unless the space is [traced](#traced-light).
 - An SVG keeps fills, strokes, and gradients. Clip paths and masks in it are not applied.
 - A space can have 2,000 things, 2 million triangles, and 16 screens and textures, and a text 400 letters.
 - It is drawn the same for `frame` and `export`. A space where nothing changes is drawn once; a 1080p frame that moves takes
