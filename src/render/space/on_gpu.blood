@@ -254,6 +254,21 @@ priv fn View.depths(v: View, b: Box3, map: Map3) -> Option<(f32, f32)> {
     .Some((least, if behind { 1.0 / v.near } else { most }))
 }
 
+/// Inverse depth on a plane is affine in image coordinates. Bound the floor
+/// over the padded image, including roll and the extra pixels for halving.
+/// Its mesh can reach behind the camera even when no near slice sees it.
+fn View.floor_depths(v: View, y: f32, pad: i64, w: i64, h: i64) -> (f32, f32) {
+    let height = v.eye.y - y
+    if height.abs() <= v.near { return (0.0, std.f32.INFINITY) }
+    let cx = v.cx + pad.to_f64()
+    let cy = v.cy + pad.to_f64()
+    let x = std.f64.max(cx, w.to_f64() - cx) + 1.0
+    let t = std.f64.max(cy, h.to_f64() - cy) + 1.0
+    let span = ((v.right.y.abs().to_f64() * x + v.up.y.abs().to_f64() * t) / v.k).to_f32() / height.abs()
+    let middle = v.back.y / height
+    (std.f32.max(0.0, middle - span), std.f32.max(0.0, middle + span))
+}
+
 /// The numbers of a texture with its smaller copies.
 priv fn texture_words(t: Texture) -> u64 {
     let words: u64 = 0
@@ -840,7 +855,12 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         has |= mf.render.HAS_GLASS
     }
     if lens is .Some(l) {
-        let slices = if floor_y.is_some() { (0u64, l.limits.len()) } else { (l.slice(least * 0.9999), l.slice(most * 1.0001)) }
+        if floor_y is .Some(y) {
+            let ground = view.floor_depths(y, pad, wide, high)
+            least = std.f32.min(least, ground.0)
+            most = std.f32.max(most, ground.1)
+        }
+        let slices = (l.slice(least * 0.9999), l.slice(most * 1.0001))
         if !draw_through(mut g, l, slices, scene, tree, f, has, (w, h), (wide, high)) { return .None }
     } else if space.parts > 1 && !bends { 
         let things: Vec<u32> = []
