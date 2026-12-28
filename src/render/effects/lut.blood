@@ -41,6 +41,7 @@ priv fn read_lut(path: str, file: str, folder: str) -> mf.core.Cube needs { std.
     if bytes.len() > MAX_FILE { fail FileError { message: "lut: $file: file exceeds 16 MiB" } }
     let table = mf.core.read_cube(std.text.from_utf8_lossy(bytes)) catch { mf.core.BadCube { message } => fail FileError { message: "lut: $file: $message" } }
     compact_curves(mut table)
+    compact_grid(mut table)
     table
 }
 
@@ -63,6 +64,42 @@ priv fn compact_curves(mut table: mf.core.Cube) {
     for k in 0..n { for byte in 0..8u64 { row.push(table.points[k * stride + byte]) } }
     table.curves = true
     table.points = row
+}
+
+/// Halve the number of cells only while the total interpolation error
+/// stays within 64/65535, less than a quarter of an 8-bit level. A fine
+/// tetrahedron lies within one coarse tetrahedron: halving sorts the axes
+/// first by the cell's parity, then by the original fractional order.
+/// The difference is thus affine there and largest at a vertex. Each
+/// discarded vertex is the midpoint of two retained ones, even on a
+/// face or a body diagonal. Checking them all bounds every input color.
+@overflow(wrap)
+priv fn compact_grid(mut table: mf.core.Cube) {
+    let room = 64.0f32
+    while !table.curves && table.size >= 17 && table.size % 2 == 1 {
+        let n = table.size.to_u64()
+        let error = 0.0f32
+        for z in 0..n { for y in 0..n { for x in 0..n {
+            let d = ((z % 2 * n + y % 2) * n + x % 2) * 8
+            if d == 0 { continue }
+            let i = ((z * n + y) * n + x) * 8
+            for c in 0..3u64 {
+                let at = i + c * 2
+                let mid = (channel_at(table.points, at - d) + channel_at(table.points, at + d)) * 0.5
+                error = std.f32.max(error, (channel_at(table.points, at) - mid).abs())
+                if error > room { return }
+            }
+        } } }
+        let side = (n + 1) / 2
+        let points: Vec<u8> = []
+        for z in 0..side { for y in 0..side { for x in 0..side {
+            let at = ((z * n + y) * n + x) * 16
+            for c in 0..8u64 { points.push(table.points[at + c]) }
+        } } }
+        table.points = points
+        table.size = side.to_i64()
+        room -= error
+    }
 }
 
 /// A table to put colors through, `amount` of the way.
@@ -140,4 +177,33 @@ test "grids of independent color curves keep their native spacing and reject cha
     grid.points[52] ^= 1
     compact_curves(mut grid)
     assert !grid.curves && grid.points.len() == 64
+}
+
+test "grid simplification bounds mixed channels and keeps a lone high-curvature point" {
+    let table = mf.core.Cube { size: 33, low: [0.0; 3], scale: [1.0; 3], points: [] }
+    // A smooth grade with cross terms. The error grows fourfold with
+    // doubled spacing, so the second reduction must be rejected.
+    for z in 0..33u64 { for y in 0..33u64 { for x in 0..33u64 {
+        for value in [256 * (2 * x + y + z) + 19 * x * y + 10 * x * x, y * 1400 + z * 240, 1700 * z, 0] {
+            table.points.push((value & 255).to_u8())
+            table.points.push((value >> 8).to_u8())
+        }
+    } } }
+    let smaller = table.clone()
+    compact_grid(mut smaller)
+    assert smaller.size == 17 && smaller.points.len() == 17 * 17 * 17 * 8
+    let a: Vec<u8> = []
+    for i in 0..4096u64 {
+        let alpha = i % 256
+        for k in [7u64, 11, 23] { a.push(((i * k + i / 256) % (1 + alpha)).to_u8()) }
+        a.push(alpha.to_u8())
+    }
+    let b = a.clone()
+    lut_rows(mut a, Lookup { cube: table.clone(), amount: 1.0 })
+    lut_rows(mut b, Lookup { cube: smaller, amount: 1.0 })
+    for i in 0..a.len() { assert (a[i].to_i64() - b[i].to_i64()).abs() <= 1 }
+    table.points[8 * (31 * 33 * 33 + 31 * 33 + 31) + 5] ^= 1
+    let original = table.clone()
+    compact_grid(mut table)
+    assert table == original
 }

@@ -41,7 +41,9 @@ script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `f
 `lut = 'film.cube'`, or `{file = 'film.cube', amount = 0.8}`, grades with the color table of a `.cube` file
 beside the script. For independent red, green and blue curves, a `LUT_1D_SIZE` file keeps the table
 small. Use `LUT_3D_SIZE` when the channels affect one another. If a 3D table contains only independent
-curves, meshframe automatically stores one row at the original sample spacing. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
+curves, meshframe automatically stores one row at the original sample spacing. Smooth 3D tables can
+also use a smaller grid when the error over the whole grade is below a quarter of an 8-bit level per
+channel before rounding. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
 
 ### Overrides
 
