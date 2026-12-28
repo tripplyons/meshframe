@@ -346,21 +346,56 @@ pub fn chain_reach(steps: Vec<EffectStep>) -> ChainReach {
     r
 }
 
+/// There are only 256 possible shadow colors for a given tint. Make
+/// the mask in parallel, then read it at the offset when compositing.
+/// Moving it before blurring would lose light at the edge of the frame.
 priv fn drop_shadow(mut img: Image, s: Shadow) needs { std.tasks.Tasks } {
+    if img.is_empty() || s.dx >= img.w || s.dy >= img.h || s.dx <= 0 - img.w || s.dy <= 0 - img.h { return }
     let shadow = Image.new(img.w, img.h)
     let c = s.color
+    let tint: [[u8; 4]; 256] = [[0u8; 4]; 256]
+    for i in 0..256u64 {
+        let k = i.to_f32() / 255.0 * s.alpha
+        tint[i] = [to_byte(c.r * k * 255.0), to_byte(c.g * k * 255.0), to_byte(c.b * k * 255.0), to_byte(k * 255.0)]
+    }
+    let chunk = row_chunk(img.w, img.h)
+    std.tasks.par_for_chunks_mut(mut shadow.px, chunk, { ci, mut rows =>
+        let first = ci * chunk
+        let i: u64 = 0
+        while i < rows.len() {
+            let pixel = tint[img.px[first + i + 3].to_u64()]
+            for j in 0..4u64 { rows[i + j] = pixel[j] }
+            i += 4
+        }
+    })
+    blur(mut shadow, s.blur)
+    let w = img.w
+    let start = std.num.max(0, s.dx)
+    let end = std.num.min(w, w + s.dx)
+    let step = chunk.to_i64() / (w * 4)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        for r in 0..rows.len().to_i64() / (w * 4) {
+            let y = ci.to_i64() * step + r - s.dy
+            if y < 0 || y >= shadow.h { continue }
+            let at = ((r * w + start) * 4).to_u64()
+            let from = shadow.at(start - s.dx, y)
+            let n = ((end - start) * 4).to_u64()
+            under_run(mut rows[at..at + n], shadow.px[from..from + n])
+        }
+    })
+}
+
+@overflow(wrap)
+priv fn under_run(mut dst: [u8], shadow: [u8]) {
     let i: u64 = 0
-    while i + 3 < img.px.len() {
-        let k = img.px[i + 3].to_f32() / 255.0 * s.alpha
-        shadow.px[i] = to_byte(c.r * k * 255.0)
-        shadow.px[i + 1] = to_byte(c.g * k * 255.0)
-        shadow.px[i + 2] = to_byte(c.b * k * 255.0)
-        shadow.px[i + 3] = to_byte(k * 255.0)
+    while i < dst.len() {
+        let a = dst[i + 3].to_u32()
+        if a < 255 {
+            for k in i..i + 4 {
+                let v = dst[k].to_u32() + (shadow[k].to_u32() * (255 - a) + 127) / 255
+                dst[k] = std.num.min(v, 255).to_u8()
+            }
+        }
         i += 4
     }
-    blur(mut shadow, s.blur)
-    let out = Image.new(img.w, img.h)
-    shift_into(mut out, shadow, s.dx, s.dy)
-    shift_into(mut out, img, 0, 0)
-    img = out
 }
