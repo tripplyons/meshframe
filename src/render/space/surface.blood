@@ -54,6 +54,15 @@ pub fn liquid_mesh(drops: Vec<mf.physics.P3>, apart: f64, walls: Vec<mf.physics.
     let number: Vec<u64> = Vec.from_fn(f.at.len(), |i| i)
     let grid: view Blocks = f
     let all = std.tasks.par_map(number, { i => grid.corners(i, grains, cuts, apart.to_f32() * 2.0) })
+    let count: u64 = 0
+    let edges: u64 = 0
+    for c in all {
+        count += c.places.len()
+        edges += c.cuts.len()
+    }
+    m.places = Vec.with_capacity<V3>(count)
+    m.normals = Vec.with_capacity<V3>(count)
+    m.index = Vec.with_capacity<u32>(edges * 6)
     let first: Vec<u32> = []
     for c in all {
         first.push(m.places.len().to_u32())
@@ -96,7 +105,7 @@ priv fn Blocks.sort(mut f: Blocks, grains: Vec<mf.physics.Grain>) {
     }
 }
 
-/// How much is missing at each place in and around a block: below 0 inside the liquid. Empty when there is no skin in it.
+/// How much is missing at each place in and around a block: below 0 inside the liquid.
 priv fn Blocks.measure(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, walls: Vec<(V3, f32)>, deep: f32) -> Vec<f32> {
     let far: Vec<f32> = Vec.filled(ROW * SPOTS * SPOTS, ENOUGH)
     let b = f.at[block]
@@ -121,6 +130,13 @@ priv fn Blocks.measure(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, wal
         let s = f.step
         let (xx, xy, xz) = (std.simd.f32x4.splat(g.to[0] * s), std.simd.f32x4.splat(g.to[3] * s), std.simd.f32x4.splat(g.to[4] * s))
         let weight = std.simd.f32x4.splat(g.weight)
+        // The same columns repeat through the whole drop. Work out their contribution only once.
+        let columns = [[none; 3]; 5]
+        for group in i0 / 4..i1 / 4 + 1 {
+            let i = group * 4
+            let dx = std.simd.f32x4.from_array([i.to_f32(), (i + 1).to_f32(), (i + 2).to_f32(), (i + 3).to_f32()]) - std.simd.f32x4.splat(x)
+            columns[group] = [xx * dx, xy * dx, xz * dx]
+        }
         for k in k0..k1 + 1 {
             let dz = (k.to_f32() - z) * s
             for j in j0..j1 + 1 {
@@ -131,10 +147,10 @@ priv fn Blocks.measure(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, wal
                 let row = (k * SPOTS + j) * ROW
                 let i = i0
                 while i <= i1 {
-                    let dx = std.simd.f32x4.from_array([i.to_f32(), (i + 1).to_f32(), (i + 2).to_f32(), (i + 3).to_f32()]) - std.simd.f32x4.splat(x)
-                    let u = xx * dx + u0
-                    let v = xy * dx + v0
-                    let w = xz * dx + w0
+                    let col = columns[i / 4]
+                    let u = col[0] + u0
+                    let v = col[1] + v0
+                    let w = col[2] + w0
                     let r = std.simd.f32x4.max(one - (u * u + v * v + w * w), none)
                     std.simd.f32x4.store_slice(std.simd.f32x4.load_slice(far, row + i) - r * r * r * weight, mut far, row + i)
                     i += 4
@@ -157,37 +173,31 @@ priv fn Blocks.corners(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, wal
     let out = Corners { places: [], normals: [], of: [], cuts: [] }
     let far = f.measure(block, grains, walls, deep)
     let b = f.at[block]
-    let none = std.simd.f32x4.splat(0.0)
+    // One bit per grid point. A cell cuts the surface exactly when some but not all
+    // of its eight bits are set. Test a whole row at once, then visit only those cells.
+    let none = std.simd.f32x8.splat(0.0)
     let sheet = ROW * SPOTS
+    let rows: [u64; 289] = [0; 289]
+    for k in 0..CELLS + 1 { for j in 0..CELLS + 1 {
+        let r = ((k + 1) * SPOTS + j + 1) * ROW + 1
+        let left = (std.simd.f32x8.load_slice(far, r) < none).bitmask().to_u64()
+        let right = (std.simd.f32x8.load_slice(far, r + 8) < none).bitmask().to_u64()
+        rows[k * (CELLS + 1) + j] = left | right << 8 | (if far[r + CELLS] < 0.0 { 1u64 << 16 } else { 0 })
+    } }
     for k in 0..CELLS { for j in 0..CELLS {
         let row = ((k + 1) * SPOTS + j + 1) * ROW + 1
-        let i: u64 = 0
-        while i < CELLS {
-            if i % 4 == 0 {
-                // Four cells in a row whose corners are all on one side have nothing.
-                let some = false
-                let all = true
-                for r in [row + i, row + i + ROW, row + i + sheet, row + i + sheet + ROW] {
-                    for side in [r, r + 1] {
-                        let bits = (std.simd.f32x4.load_slice(far, side) < none).bitmask()
-                        some = some || bits != 0
-                        all = all && bits == 15
-                    }
-                }
-                if !some || all {
-                    i += 4
-                    continue
-                }
-            }
+        let r = k * (CELLS + 1) + j
+        let some = rows[r] | rows[r + 1] | rows[r + CELLS + 1] | rows[r + CELLS + 2]
+        let all = rows[r] & rows[r + 1] & rows[r + CELLS + 1] & rows[r + CELLS + 2]
+        let cuts = ((some | some >> 1) ^ (all & all >> 1)) & 0xffff
+        while cuts != 0 {
+            let i = std.u64.trailing_zeros(cuts)
+            cuts &= cuts - 1
             let at = row + i
-            i += 1
             let v: [f32; 8] = [far[at], far[at + 1], far[at + ROW], far[at + ROW + 1], far[at + sheet], far[at + sheet + 1], far[at + sheet + ROW], far[at + sheet + ROW + 1]]
-            let inside: u64 = 0
-            for c in 0..8u64 { if v[c] < 0.0 { inside += 1 } }
-            if inside == 0 || inside == 8 { continue }
             if out.of.is_empty() { out.of = Vec.filled(CELLS * CELLS * CELLS, NONE) }
             let here = v[0] < 0.0
-            for way in 0..3u64 { if here != (v[1u64 << way] < 0.0) { out.cuts.push(Cut { i: (i - 1).to_u8(), j: j.to_u8(), k: k.to_u8(), way: way.to_u8(), out: here }) } }
+            for way in 0..3u64 { if here != (v[1u64 << way] < 0.0) { out.cuts.push(Cut { i: i.to_u8(), j: j.to_u8(), k: k.to_u8(), way: way.to_u8(), out: here }) } }
             // The middle of where it cuts the edges of the cell.
             let sum = v3(0.0, 0.0, 0.0)
             let n: f32 = 0.0
@@ -203,8 +213,8 @@ priv fn Blocks.corners(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, wal
                 }
             }
             let q = sum.mul(1.0 / n)
-            out.of[(k * CELLS + j) * CELLS + i - 1] = out.places.len().to_u32()
-            let cell = v3((b[0] * CELLS + i - 1).to_f32(), (b[1] * CELLS + j).to_f32(), (b[2] * CELLS + k).to_f32())
+            out.of[(k * CELLS + j) * CELLS + i] = out.places.len().to_u32()
+            let cell = v3((b[0] * CELLS + i).to_f32(), (b[1] * CELLS + j).to_f32(), (b[2] * CELLS + k).to_f32())
             out.places.push(f.lo.add(cell.add(q).mul(f.step)))
             out.normals.push(steepest(far, at, q))
         }

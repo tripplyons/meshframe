@@ -91,9 +91,17 @@ static uint scramble(uint x, uint seed) {
 struct Dice { uint index, seed, use; };
 static float2 roll(thread Dice &r) {
     uint s = mixed(r.seed + 0x9e3779b9u * ++r.use);
-    uint i = scramble(r.index, s), y = 0;
+    uint i = scramble(r.index, s);
     uint x = reverse_bits(i);
-    for (uint v = 1u << 31, k = i; k; k >>= 1, v ^= v >> 1) if (k & 1) y ^= v;
+    // The second Sobol direction numbers are Pascal's triangle modulo two. Bit k of the index contributes
+    // to every subset of k's bits. Fold one bit at a time, all 32 columns together, before reversing.
+    uint y = i;
+    y ^= (y & 0xaaaaaaaau) >> 1;
+    y ^= (y & 0xccccccccu) >> 2;
+    y ^= (y & 0xf0f0f0f0u) >> 4;
+    y ^= (y & 0xff00ff00u) >> 8;
+    y ^= y >> 16;
+    y = reverse_bits(y);
     x = scramble(x, mixed(s ^ 0xa511e9b3u));
     y = scramble(y, mixed(s ^ 0x63d83595u));
     return min(float2(x, y) * 0x1p-32f, 0.99999994f);
@@ -661,7 +669,11 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     uint at = pixel.y * f.size.x + pixel.x;
     // Only the pixels that need it get more than the first few.
     uint most = wanted[at] & WANTED, before = part.first, count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
-    if (part.side > 2 && part.first == f.seed.w && (wanted[at] & WAITS)) { before = 0; count = min(part.first + part.count, most); }
+    bool deferred = part.side > 2 && (wanted[at] & WAITS);
+    if (deferred && part.first == f.seed.w) { before = 0; count = min(part.first + part.count, most); }
+    // Both halves of the checkerboard defer glass until the budget is known. Use that budget
+    // for dispersion and indirect light, even when the work spans several runs.
+    uint glass_samples = deferred ? most : max(through_glass(f), f.seed.w);
     bool begins = before == 0;
     if (count == 0) return;
     float clears = 0;
@@ -923,7 +935,14 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     float often = clamp(back * 3, 0.25f, 1.0f);
                     float3 to = reflect(d, h);
                     if (dot(to, out) <= 0) to = reflect(d, out);
-                    if (which.x < often) {
+                    // In each triplet let the second path take the faint reflection and the first take
+                    // indirect light. Neighboring lanes then finish together. Strong reflections get more.
+                    float reflect_pick = which.x;
+                    if (deferred && glass_samples % 3 == 0) {
+                        often = max(often, 1.0f / 3);
+                        reflect_pick = (float((before + n + 2) % 3) + which.x) / 3;
+                    }
+                    if (reflect_pick < often) {
                         waits = true;
                         side_o = off(s.at, out); side_d = to; side_wide = wide; side_grows = grows + b.a.y;
                         side_left = left * sent / often * (b.a.y < MIRROR ? 1 : hidden(b, normal, to));
@@ -980,7 +999,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                                 if (band < -8) {
                                     // They take turns, and each counts for as much as there are few of it, so that white stays white.
                                     // What is seen through glass gets all samples.
-                                    uint shift = seed % 3, i = (before + n + shift) % 3, all = max(through_glass(f), f.seed.w), have = (all + 2 - (i + 3 - shift) % 3) / 3;
+                                    uint shift = seed % 3, i = (before + n + shift) % 3, all = glass_samples, have = (all + 2 - (i + 3 - shift) % 3) / 3;
                                     band = float(i) + min((which.x - p) / (1 - p), 0.999999f) - 1.5;
                                     left *= float3(i == 0, i == 1, i == 2) * (straight && all >= 3 ? float(all) / float(have) : 3.0);
                                 }
@@ -1069,7 +1088,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 if (last) break;
                 if (HAS_CLEAR && straight && split) {
                     // Few of the many samples that glass gets go on from what is seen through it, and neighbors do so together.
-                    uint all = max(through_glass(f), f.seed.w);
+                    uint all = glass_samples;
                     if ((before + n) % 3 != 0) break;
                     left *= float(all) / float((all + 2) / 3);
                 }
@@ -1162,13 +1181,14 @@ static bool alike(half4 facing, half4 other) { return dot(normalize(float3(facin
 constant float ROUGHLY = 0.08;
 
 // How many samples each pixel needs, after the first few. Smooth places need no more, as what is around them helps. Edges
-// need some, and what is seen through glass gets all.
+// need some. Spray and the edges of glass need more than a smooth window.
 kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Hint *hints [[buffer(1)]], device ushort *wanted [[buffer(2)]]) {
     int w = f.size.x, h = f.size.y, at = int(g.y) * w + int(g.x);
     float first = f.seed.w, moments = f.seed.z;
     Hint own = hints[at];
     half4 color = unpack_unorm4x8_to_half(own.paint), shown = unpack_unorm4x8_to_half(own.shown);
     bool there = own.facing.w > 0, all = color.w > 0, edge = false;
+    bool smooth_glass = all;
     float2 sum = 0, square = 0, n = 0;
     for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
         int2 q = int2(g) + int2(x, y);
@@ -1178,6 +1198,7 @@ kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [
         if (abs(x) <= 1 && abs(y) <= 1) {
             half4 its = unpack_unorm4x8_to_half(o.paint), says = unpack_unorm4x8_to_half(o.shown);
             all = all || its.w > 0;
+            smooth_glass = smooth_glass && its.w > 0 && dot(own.facing.xyz, o.facing.xyz) > 0.985h;
             half3 a = abs(its.xyz - color.xyz), b = abs(says.xyz - shown.xyz);
             edge = edge || abs(o.facing.w - own.facing.w) > 0.01h || (there && (!same || max(max(a.x, max(a.y, a.z)), max(b.x, max(b.y, b.z))) > 0.1h));
         }
@@ -1188,6 +1209,9 @@ kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [
     float noise = max(off.x, off.y) / ROUGHLY, need = noise * noise * first / moments;
     if (edge) need = max(need, 16 / moments);
     if (all) need = through_glass(f);
+    // Eight moments already give a smooth patch 24 paths, evenly divided among the three colors.
+    // Only change the count for deferred glass: none of its paths have taken a weight yet.
+    if (moments >= 8 && smooth_glass && !edge && (wanted[at] & WAITS)) need = 3;
     wanted[at] = (wanted[at] & ~WANTED) | ushort(clamp(ceil(need), first, float(f.size.z)));
 }
 
