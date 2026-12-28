@@ -86,11 +86,21 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
     let rows = count / line
     // As far as the corners of a triangle can be that is so close.
     let cell: f64 = 0.0
-    for i in 0..rows * line {
-        if i % line + 1 < line { cell = std.f64.max(cell, square_of(t.x[i + 1] - t.x[i]).to_f64()) }
-        if i + line < count { cell = std.f64.max(cell, square_of(t.x[i + line] - t.x[i]).to_f64()) }
-    }
+    let lo = t.x[0]
+    let hi = lo
+    for row in 0..rows { for col in 0..line {
+        let i = row * line + col
+        let p = t.x[i]
+        lo = std.simd.f32x4.min(lo, p)
+        hi = std.simd.f32x4.max(hi, p)
+        if col + 1 < line { cell = std.f64.max(cell, square_of(t.x[i + 1] - p).to_f64()) }
+        if row + 1 < rows { cell = std.f64.max(cell, square_of(t.x[i + line] - p).to_f64()) }
+    } }
     let size = reach + std.f64.min(cell.sqrt(), reach * 1.5)
+    // Outside this box no point can be within the grid's search radius.
+    let pad = std.simd.f32x4.splat(size.to_f32())
+    let low = lo - pad
+    let high = hi + pad
     let grid = Cells.new(t.x, size.to_f32())
     let x: view Vec<simd<f32, 4>> = t.x
     let v: view Vec<simd<f32, 4>> = t.v
@@ -101,6 +111,7 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
         let near: Vec<u32> = Vec.filled(count + 8, 0u32)
         for j in 0..out.len() {
             let here = was[ci * 256 + j]
+            if (here < low).bitmask() != 0 || (here > high).bitmask() != 0 { continue }
             let n = g.close(here, 0xffffffff, mut near, 0, count)
             if n == 0 { continue }
             let first: u64 = 0
@@ -114,6 +125,7 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
             }
             let p = wide(here)
             let best = reach
+            let closest: Option<(u64, u64, u64, f64, f64, f64, P3)> = .None
             let col = first % line
             let row = first / line
             for dj in 0..2u64 { for di in 0..2u64 {
@@ -128,16 +140,20 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
                     let long = d.length()
                     if long >= best { continue }
                     best = long
-                    let face = pb.sub(pa).cross(pc.sub(pa)).unit()
-                    let side: f64 = if d.dot(face) < 0.0 { -1.0 } else { 1.0 }
-                    // Past the hem it goes around, and is no wall.
-                    let c0 = at.sub(p).dot(face).abs()
-                    let edge = c0 < long * 0.7
-                    let way = if edge || long < 1e-9 { d.unit(face.mul(side)) } else { face.mul(side) }
-                    let speed = wide(v[i0]).mul(u).plus(wide(v[i1]), s).plus(wide(v[i2]), w)
-                    out[j] = Rests { there: true, a: i0.to_u32(), b: i1.to_u32(), c: i2.to_u32(), u: u.to_f32(), v: s.to_f32(), w: w.to_f32(), side: side.to_f32(), edge, surface: Surface { n: way, gap: long, v: speed, friction } }
+                    closest = .Some((i0, i1, i2, u, s, w, d))
                 }
             } }
+            // Only the winning triangle can give the drop a push.
+            let .Some((i0, i1, i2, u, s, w, d)) = closest else { continue }
+            let (pa, pb, pc) = (wide(x[i0]), wide(x[i1]), wide(x[i2]))
+            let face = pb.sub(pa).cross(pc.sub(pa)).unit()
+            let along = d.dot(face)
+            let side: f64 = if along < 0.0 { -1.0 } else { 1.0 }
+            // Past the hem it goes around, and is no wall.
+            let edge = along.abs() < best * 0.7
+            let way = if edge || best < 1e-9 { d.unit(face.mul(side)) } else { face.mul(side) }
+            let speed = wide(v[i0]).mul(u).plus(wide(v[i1]), s).plus(wide(v[i2]), w)
+            out[j] = Rests { there: true, a: i0.to_u32(), b: i1.to_u32(), c: i2.to_u32(), u: u.to_f32(), v: s.to_f32(), w: w.to_f32(), side: side.to_f32(), edge, surface: Surface { n: way, gap: best, v: speed, friction } }
         }
     })
     t.touch = found
@@ -147,6 +163,10 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
 /// Gives the sheet the push of the drops, as a change of its speed, and lets it go on for a part of a step.
 fn Sheet.answer(mut t: Sheet, x: Vec<simd<f32, 4>>, step: f64, heavy: f64, h: f64, free: Vec<bool>, mut gained: Vec<P3>) {
     if t.x.is_empty() { return }
+    if t.touch.is_empty() {
+        for i in 0..t.x.len() { if free[i] { t.x[i] = t.x[i] + times(t.v[i], h.to_f32()) } }
+        return
+    }
     let weight = step * step * step
     let push: Vec<P3> = Vec.filled(t.x.len(), ZERO)
     let load: Vec<f64> = Vec.filled(t.x.len(), 0.0)
