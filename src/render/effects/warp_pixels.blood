@@ -382,10 +382,9 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid, sh
         .Glitch => split_at(s, x - shift, py, p[0] * 0.2, 0.0)
         .Mosaic => read_at(s, p[1] + (((x - p[1]) / p[0]).floor() + 0.5) * p[0], p[2] + (((y - p[2]) / p[0]).floor() + 0.5) * p[0])
         .Wave => along_row(s, x - shift, py)
-        .Matte => {
-            let k = matte_at(p, x, y)
-            if k <= 0.0 { return [0.0, 0.0, 0.0, 0.0] }
+        .Matte | .Stipple => {
             let v = texel(s, px, py)
+            let k = pattern_factor(w, x, y, v[3])
             [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
         .Halftone => {
@@ -408,11 +407,6 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid, sh
             let old = texel(s, px, py)
             let rest = 1.0 - p[8]
             [ink[0] * k + old[0] * rest, ink[1] * k + old[1] * rest, ink[2] * k + old[2] * rest, k + old[3] * rest]
-        }
-        .Stipple => {
-            let v = texel(s, px, py)
-            let k = grained(v[3] / 255.0, x + p[3], y + p[4], p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(v[3], 0.001)
-            [v[0] * k, v[1] * k, v[2] * k, v[3] * k]
         }
         .Move => read_at(s, x * p[0] + y * p[1] + p[4], x * p[2] + y * p[3] + p[5])
         .Steady => {
@@ -653,9 +647,42 @@ priv fn mosaic_image(s: Image, w: Warp) -> Image needs { std.tasks.Tasks } {
     out
 }
 
+@inline
+@overflow(wrap)
+priv fn pattern_factor(w: Warp, x: f32, y: f32, a: f32) -> f32 {
+    let p = w.p
+    if w.kind is .Matte { return matte_at(p, x, y) }
+    grained(a / 255.0, x + p[3], y + p[4], p[0], p[1], 7 + p[2].to_u32() * 64) * 255.0 / std.f32.max(a, 0.001)
+}
+
+/// A matte or stipple only scales the pixel under it. It needs neither a
+/// map of occupied cells nor a separate surface to read its neighbors.
+@overflow(wrap)
+priv fn pattern_in_place(mut img: Image, w: Warp) needs { std.tasks.Tasks } {
+    let width = img.w
+    let chunk = row_chunk(width, img.h)
+    let step = chunk.to_i64() / (4 * width)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
+        let i: u64 = 0
+        for r in 0..rows.len().to_i64() / (width * 4) {
+            let y = (ci.to_i64() * step + r).to_f32() + 0.5
+            for x in 0..width {
+                let at = i
+                i += 4
+                let alpha = rows[at + 3]
+                if alpha == 0 || (alpha == 255 && w.kind is .Stipple) { continue }
+                let k = pattern_factor(w, x.to_f32() + 0.5, y, alpha.to_f32())
+                if k == 1.0 { continue }
+                for c in 0..4u64 { rows[at + c] = to_byte(rows[at + c].to_f32() * k) }
+            }
+        }
+    })
+}
+
 fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
     if w.kind is .Mosaic { img = mosaic_image(img, w); return }
+    if w.kind is .Matte | .Stipple { pattern_in_place(mut img, w); return }
     let out = Image.new(img.w, img.h)
     let width = img.w
     let chunk = row_chunk(width, img.h)
