@@ -501,16 +501,11 @@ priv fn plain_of(cmd: DrawCmd, s: f32, w: i64, h: i64) -> Option<Plain> {
 }
 
 /// Fills many plain shapes, one over the other. Each thread takes some rows of the image.
-priv fn fill_many(mut dst: Image, cmds: [DrawCmd], s: f32, dots: [Dot] = []) needs { std.tasks.Tasks } {
+priv fn fill_many(mut dst: Image, cmds: [DrawCmd], s: f32) needs { std.tasks.Tasks } {
     if dst.is_empty() { return }
     let w = dst.w
     let plain: Vec<Plain> = []
     for cmd in cmds { if plain_of(cmd, s, w, dst.h) is .Some(p) { if p.color.a > 0.0 { plain.push(p) } } }
-    for d in dots {
-        if d.color.a > 0.0 {
-            if plain_of(.Circle { x: d.x, y: d.y, r: d.r, color: d.color }, s, w, dst.h) is .Some(p) { plain.push(p) }
-        }
-    }
     let chunk = row_chunk(w, dst.h)
     let high = chunk.to_i64() / (w * 4)
     std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
@@ -531,6 +526,56 @@ priv fn fill_many(mut dst: Image, cmds: [DrawCmd], s: f32, dots: [Dot] = []) nee
     })
 }
 
+@derive(Copy)
+priv struct RoundDot { dot: Dot, n: u64, at: Bounds }
+
+/// A run of circles needs only one unit polygon per side count. List dots
+/// in drawing order for just the strips of rows they cross, and reuse one
+/// coverage buffer per strip instead of allocating one for each dot.
+priv fn fill_dots(mut dst: Image, dots: Vec<Dot>, s: f32) needs { std.tasks.Tasks } {
+    if dst.is_empty() || dots.is_empty() { return }
+    let w = dst.w
+    let chunk = row_chunk(w, dst.h)
+    let high = chunk.to_i64() / (w * 4)
+    let strips: Vec<Vec<u64>> = Vec.filled(((dst.h + high - 1) / high).to_u64(), [])
+    let rings: Vec<Vec<Vec2>> = Vec.filled(257, [])
+    let placed: Vec<RoundDot> = Vec.with_capacity<RoundDot>(dots.len())
+    for d in dots {
+        if !(d.color.a > 0.0) { continue }
+        let dot = Dot { x: d.x * s, y: d.y * s, r: d.r * s, color: d.color }
+        let r = dot.r.abs()
+        let .Some(at) = touched(dot.x - r, dot.y - r, dot.x + r + 1.0, dot.y + r + 1.0, w, dst.h) else { continue }
+        let n = clamp32(dot.r * 0.75, 16.0, 256.0).to_u64()
+        if rings[n].is_empty() { rings[n] = circle_points(0.0, 0.0, 1.0, n.to_i64()) }
+        for j in at.y0 / high..(at.y1 - 1) / high + 1 { strips[j.to_u64()].push(placed.len()) }
+        placed.push(RoundDot { dot, n, at })
+    }
+    std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
+        let first = ci.to_i64() * high
+        let last = first + rows.len().to_i64() / (w * 4)
+        let cov = Coverage { x0: 0, y0: 0, w: 0, h: 0, acc: [] }
+        for i in strips[ci] {
+            let q = placed[i]
+            let d = q.dot
+            cov.x0 = q.at.x0
+            cov.y0 = std.num.max(q.at.y0, first)
+            cov.w = q.at.x1 - q.at.x0
+            cov.h = std.num.min(q.at.y1, last) - cov.y0
+            let size = ((cov.w + 2) * cov.h).to_u64()
+            if size > cov.acc.len() { cov.acc = Vec.filled(size, 0.0) }
+            else { for k in 0..size { cov.acc[k] = 0.0 } }
+            let a = Vec2 { x: d.x + d.r, y: d.y }
+            for k in 1..q.n + 1 {
+                let p = rings[q.n][if k == q.n { 0 } else { k }]
+                let b = Vec2 { x: d.x + p.x * d.r, y: d.y + p.y * d.r }
+                cov.line(a, b)
+                a = b
+            }
+            cov.fill(mut rows, w, first, d.color)
+        }
+    })
+}
+
 /// Draws a generator's commands, scaling project coordinates by `s`.
 pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures: Pictures, s: f32) needs { std.tasks.Tasks, mf.native.Ft, mf.native.Shaders } {
     let next: u64 = 0
@@ -547,7 +592,7 @@ pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures:
         match cmd {
             .Clear(c) => fill(mut dst, c)
             .Rect { x, y, w, h, color } => fill_rect(mut dst, x * s, y * s, w * s, h * s, color)
-            .Dots(dots) => fill_many(mut dst, [], s, dots)
+            .Dots(dots) => fill_dots(mut dst, dots, s)
             .Circle { x, y, r, color } => fill_polygon(mut dst, circle_points(x * s, y * s, r * s), color)
             .Line { x1, y1, x2, y2, width, color } => fill_polygon(mut dst, line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s), color)
             .Text(r) => {
