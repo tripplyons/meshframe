@@ -28,38 +28,48 @@ priv fn cell_of(v: f32, size: f32) -> i64 { (v / size).floor().to_i64() }
 fn Cells.new(places: Vec<simd<f32, 4>>, size: f32) -> Cells {
     let table: u64 = 128
     while table < places.len() * 2 { table *= 2 }
-    let count: Vec<u32> = Vec.filled(table, 0u32)
+    // Count, then turn each count into an end offset. Filling backwards
+    // leaves start offsets in the same table and preserves the order within a cell.
+    let g = Cells { size, mask: table - 1, start: Vec.filled(table + 3, 0u32), list: [], x: [], y: [], z: [] }
     let slots: Vec<u32> = Vec.with_capacity<u32>(places.len())
     for p in places {
         let v = std.simd.f32x4.to_array(p)
-        let s = slot_of(cell_of(v[0], size), cell_of(v[1], size), cell_of(v[2], size), table - 1)
+        let s = slot_of(cell_of(v[0], size), cell_of(v[1], size), cell_of(v[2], size), g.mask)
         slots.push(s.to_u32())
-        count[s] += 1
+        g.start[s] += 1
     }
-    let g = Cells { size, mask: table - 1, start: Vec.with_capacity<u32>(table + 3), list: [], x: [], y: [], z: [] }
     let sum: u32 = 0
-    for i in 0..table + 2 {
-        g.start.push(sum)
-        sum += count[i & g.mask]
+    for i in 0..table {
+        sum += g.start[i]
+        g.start[i] = sum
     }
-    g.start.push(sum)
-    g.list = Vec.filled(sum.to_u64(), 0u32)
-    g.x = Vec.filled(sum.to_u64() + 4, 0.0f32)
-    g.y = Vec.filled(sum.to_u64() + 4, 0.0f32)
-    g.z = Vec.filled(sum.to_u64() + 4, 0.0f32)
-    let next = g.start.clone()
-    for i in 0..places.len() {
+    g.start[table] = sum
+    g.start[table + 1] = sum + g.start[0]
+    g.start[table + 2] = sum + g.start[1]
+    let total = g.start[table + 2].to_u64()
+    g.list = Vec.filled(total + 4, 0u32)
+    g.x = Vec.filled(total + 4, 0.0f32)
+    g.y = Vec.filled(total + 4, 0.0f32)
+    g.z = Vec.filled(total + 4, 0.0f32)
+    let i = places.len()
+    while i > 0 {
+        i -= 1
         let s = slots[i].to_u64()
+        g.start[s] -= 1
+        let at = g.start[s].to_u64()
         let v = std.simd.f32x4.to_array(places[i])
-        for t in [s, s + table] {
-            if t >= table + 2 { continue }
-            let at = next[t].to_u64()
-            g.list[at] = i.to_u32()
-            g.x[at] = v[0]
-            g.y[at] = v[1]
-            g.z[at] = v[2]
-            next[t] += 1
-        }
+        g.list[at] = i.to_u32()
+        g.x[at] = v[0]
+        g.y[at] = v[1]
+        g.z[at] = v[2]
+    }
+    // Wrap the first two cells just once.
+    for j in places.len()..total {
+        let k = j - places.len()
+        g.list[j] = g.list[k]
+        g.x[j] = g.x[k]
+        g.y[j] = g.y[k]
+        g.z[j] = g.z[k]
     }
     g
 }
@@ -69,6 +79,7 @@ fn Cells.new(places: Vec<simd<f32, 4>>, size: f32) -> Cells {
 fn Cells.close(g: Cells, p: simd<f32, 4>, i: u32, mut out: [u32], from: u64, most: u64) -> u64 {
     let v = std.simd.f32x4.to_array(p)
     let (px, py, pz) = (std.simd.f32x4.splat(v[0]), std.simd.f32x4.splat(v[1]), std.simd.f32x4.splat(v[2]))
+    let skip = std.simd.u32x4.splat(i)
     let far = std.simd.f32x4.splat(g.size * g.size)
     let x = cell_of(v[0], g.size) - 1
     let y = cell_of(v[1], g.size) - 1
@@ -84,12 +95,15 @@ fn Cells.close(g: Cells, p: simd<f32, 4>, i: u32, mut out: [u32], from: u64, mos
             let dy = std.simd.f32x4.load_slice(g.y, q) - py
             let dz = std.simd.f32x4.load_slice(g.z, q) - pz
             let hits = (dx * dx + dy * dy + dz * dz < far).bitmask()
-            // Without a branch for each, as nobody can guess which are close.
             if hits != 0 {
-                for k in 0..std.num.min(4, end - q) {
-                    let o = g.list[q + k]
-                    out[from + n] = o
-                    n += ((hits >> k.to_u32()) & 1).to_u64() & (if o == i { 0u64 } else { 1 })
+                // Keep a full group of four even at the end of a row.
+                // Advance only on hits, masking off padding and the point itself.
+                let ids = std.simd.u32x4.load_slice(g.list, q)
+                let mask = hits & (ids != skip).bitmask() & ((1u32 << std.num.min(4, end - q).to_u32()) - 1)
+                let a = std.simd.u32x4.to_array(ids)
+                for k in 0..4u64 {
+                    out[from + n] = a[k]
+                    n += ((mask >> k.to_u32()) & 1).to_u64()
                 }
                 if n >= most { return most }
             }
