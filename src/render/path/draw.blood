@@ -171,17 +171,35 @@ priv fn sort_hits(mut hits: Vec<Hit>) {
     }
 }
 
-/// Stroke coverage being gathered over the image.
+/// A thin stroke can span the whole image while touching very little of it.
+/// Allocate coverage for 32 consecutive pixels at a time, keeping the
+/// coordinates of the original raster even across row boundaries.
+priv struct StrokeBlock {
+    first: u64
+    /// How much discs cover of each pixel.
+    mask: [f32; 32] = [0.0; 32]
+    /// Which of the 4 x 4 points polygons cover, so that pieces join without seams.
+    samples: [u16; 32] = [0; 32]
+}
+
 priv struct StrokeMask {
     w: i64
     h: i64
     radius: f64
-    /// How much discs cover of each pixel.
-    mask: Vec<f32>
-    /// Which of the 4 x 4 points in each pixel polygons cover, so that the pieces of a curve join
-    /// without seams.
-    samples: Vec<u16>
+    /// Block numbers, from one. Zero means no stroke has visited these pixels.
+    index: Vec<u32>
+    blocks: Vec<StrokeBlock> = []
     work: u64
+}
+
+@inline
+priv fn StrokeMask.block(mut m: StrokeMask, i: u64) -> u64 {
+    let k = i / 32
+    if m.index[k] == 0 {
+        m.blocks.push(StrokeBlock { first: k * 32 })
+        m.index[k] = m.blocks.len().to_u32()
+    }
+    m.index[k].to_u64() - 1
 }
 
 priv fn StrokeMask.spend(mut m: StrokeMask, pixels: u64) fails { PathError } {
@@ -234,23 +252,13 @@ priv fn StrokeMask.polygon(mut m: StrokeMask, pts: Vec<PathPoint>) fails { PathE
                 for x in first..last {
                     let a = if s0 > x * 4 { s0 } else { x * 4 }
                     let b = if s1 < (x + 1) * 4 { s1 } else { (x + 1) * 4 }
-                    m.samples[(y * m.w + x).to_u64()] |= (((1u32 << (b - a).to_u32()) - 1) << (a - x * 4 + sy * 4).to_u32()).to_u16()
+                    let at = (y * m.w + x).to_u64()
+                    let block = m.block(at)
+                    m.blocks[block].samples[at % 32] |= (((1u32 << (b - a).to_u32()) - 1) << (a - x * 4 + sy * 4).to_u32()).to_u16()
                 }
             }
         }
     }
-}
-
-/// How much of a pixel is covered.
-priv fn StrokeMask.cover(m: StrokeMask, i: u64) -> f32 {
-    let n = m.samples[i]
-    if n == 0 { return m.mask[i] }
-    let count: u32 = 0
-    while n != 0 {
-        n &= n - 1
-        count += 1
-    }
-    std.f32.max(m.mask[i], count.to_f32() / 16.0)
 }
 
 priv fn StrokeMask.disc(mut m: StrokeMask, c: PathPoint) fails { PathError } {
@@ -267,7 +275,10 @@ priv fn StrokeMask.disc(mut m: StrokeMask, c: PathPoint) fails { PathError } {
             let dx = x.to_f64() + 0.5 - c.x
             let i = (y * m.w + x).to_u64()
             let v = mf.core.clamp(r + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0).to_f32()
-            m.mask[i] = std.f32.max(m.mask[i], v)
+            if v > 0.0 {
+                let block = m.block(i)
+                m.blocks[block].mask[i % 32] = std.f32.max(m.blocks[block].mask[i % 32], v)
+            }
         }
     }
 }
@@ -282,7 +293,7 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     if !radius.is_finite() || radius > 1e7 { fail path_error("excessive stroke width") }
     let m = StrokeMask {
         w: dst.w, h: dst.h, radius
-        mask: Vec.filled((dst.w * dst.h).to_u64(), 0.0), samples: Vec.filled((dst.w * dst.h).to_u64(), 0), work: 0
+        index: Vec.filled(((dst.w * dst.h + 31) / 32).to_u64(), 0), work: 0
     }
     let total: f64 = 0.0
     for c in p.contours { total += contour_length(c) }
@@ -303,9 +314,11 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     } else {
         m.stretch(p, style, begin, finish)?
     }
-    for i in 0..m.mask.len() {
-        let k = m.cover(i)
-        if k > 0.0 { paint_pixel(mut dst.px, i * 4, style.stroke, k.to_f64()) }
+    for block in m.blocks {
+        for i in 0..32u64 {
+            let k = std.f32.max(block.mask[i], block.samples[i].to_u32().popcount().to_f32() / 16.0)
+            if k > 0.0 { paint_pixel(mut dst.px, (block.first + i) * 4, style.stroke, k.to_f64()) }
+        }
     }
 }
 
