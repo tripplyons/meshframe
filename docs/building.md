@@ -195,6 +195,10 @@ Directional and zoom blur use Metal's texture units for the samples between pixe
 shares the buffer of the layer. When a row is too short for the required alignment, a copy adds padding between
 rows. The texture still ends at the last pixel, so a sample just past the edge sees the same amount of clear space.
 
+Consecutive calls to `g:circle` share a color and count in the Lua draw list until the color changes. The evaluator
+packs long runs into `DrawCmd.Dots`, even across color changes. It keeps one position, radius and color per dot.
+Each dot still blends separately, in order, on both the CPU and GPU.
+
 `src/render/gpu/batch.blood` collects shapes, strokes, soft lights and letters that follow each other, up to about 4096
 parts, and the GPU draws them in one pass, in their order. The CPU lists what touches each square of 128 pixels, and
 each tile of 16 pixels finds in its square's list what touches it. Large polygons are cut into cells of 32 pixels
