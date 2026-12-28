@@ -263,8 +263,23 @@ priv fn Gpu.box_pass(mut g: Gpu, from: Surface, to: Surface, r: i64, along: bool
     }
 }
 
+/// The halo for three passes must fit on both ends of a SIMD row.
+priv fn Gpu.short_boxes(mut g: Gpu, from: Surface, to: Surface, r: i64) needs { mf.native.Metal } {
+    let span = 64 - 6 * r
+    let groups = ((from.w + span - 1) / span, (from.h + 7) / 8)
+    g.run(SHORT_BLUR, [from, to], [[word(from.w), word(from.h), word(r), 0]], groups, .Some((32, 8)))
+}
+
 /// Three box passes each way.
 priv fn Gpu.blur_passes(mut g: Gpu, s: Surface, plan: BlurPlan, w: i64, h: i64) -> Surface needs { mf.native.Metal } {
+    let short = plan.radii[0]
+    if plan.shrink == 1 && short >= 1 && short <= 3 && g.pipeline(SHORT_BLUR) is .Some(p) && p.lanes == 32 && p.threads >= 256 {
+        let .Some(tmp) = g.scratch(s.h, s.w) else { return s }
+        g.short_boxes(s, tmp, short)
+        g.short_boxes(tmp, s, short)
+        g.retire(tmp)
+        return s
+    }
     // Turning a larger image on its side lets the column passes read along rows too. A small one
     // is quicker without the two extra passes.
     let turn = g.row_blur(plan.radii[2]).is_some() && s.w * s.h >= 65536 && (g.pipeline(TRANSPOSE) is .Some(p) && p.threads >= 256)

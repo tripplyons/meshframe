@@ -373,6 +373,67 @@ kernel void blur_borders(device uchar4* img [[buffer(0)]], constant uint4& p [[b
     for (uint k = high + 1; k <= last; ++k) img[i + k * step] = uchar4((b + n) / scale);
 }
 
+// Carry two neighbours per lane. The two windows overlap except for
+// their ends. Keep each rounded pass in registers, replicating the new
+// end pixels in the halo before the next pass.
+template<int radius>
+uint2 shortBoxes(uint2 v, int lane, int lo, int hi) {
+    for (int pass = 0; pass < 3; ++pass) {
+        ushort4 middle = ushort4(as_type<uchar4>(v.x)) + ushort4(as_type<uchar4>(v.y));
+        if (radius >= 2) {
+            middle += ushort4(as_type<uchar4>(simd_shuffle_up(v.y, 1)));
+            middle += ushort4(as_type<uchar4>(simd_shuffle_down(v.x, 1)));
+        }
+        if (radius == 3) {
+            middle += ushort4(as_type<uchar4>(simd_shuffle_up(v.x, 1)));
+            middle += ushort4(as_type<uchar4>(simd_shuffle_down(v.y, 1)));
+        }
+        uint left = radius == 2 ? simd_shuffle_up(v.x, 1) : simd_shuffle_up(v.y, ushort((radius + 1) / 2));
+        uint right = radius == 2 ? simd_shuffle_down(v.y, 1) : simd_shuffle_down(v.x, ushort((radius + 1) / 2));
+        middle += ushort(radius);
+        v.x = as_type<uint>(uchar4((middle + ushort4(as_type<uchar4>(left))) / ushort(2 * radius + 1)));
+        v.y = as_type<uint>(uchar4((middle + ushort4(as_type<uchar4>(right))) / ushort(2 * radius + 1)));
+        if (pass == 2) break;
+        if (lo > 0) {
+            uint first = simd_shuffle(v[lo & 1], ushort(lo / 2));
+            if (lane * 2 < lo) v.x = first;
+            if (lane * 2 + 1 < lo) v.y = first;
+        }
+        if (hi < 63) {
+            uint last = simd_shuffle(v[hi & 1], ushort(hi / 2));
+            if (lane * 2 > hi) v.x = last;
+            if (lane * 2 + 1 > hi) v.y = last;
+        }
+    }
+    return v;
+}
+
+// Each SIMD group reads a row. Transpose the tile as it leaves, so the
+// second dispatch does the columns and restores the original orientation.
+kernel void short_blur(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                       constant uint4& p [[buffer(2)]], uint2 tid [[thread_position_in_threadgroup]],
+                       uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup uchar4 tile[8][65];
+    uint halo = p.z * 3, span = 64 - 2 * halo;
+    int start = int(group.x * span) - int(halo);
+    int lane = int(tid.x), last = int(p.x) - 1;
+    int x = start + lane * 2;
+    uint row = min(group.y * 8 + tid.y, p.y - 1) * p.x;
+    uint2 pixel = uint2(as_type<uint>(src[row + clamp(x, 0, last)]),
+                        as_type<uint>(src[row + clamp(x + 1, 0, last)]));
+    if (p.z == 1) pixel = shortBoxes<1>(pixel, lane, -start, last - start);
+    else if (p.z == 2) pixel = shortBoxes<2>(pixel, lane, -start, last - start);
+    else pixel = shortBoxes<3>(pixel, lane, -start, last - start);
+    tile[tid.y][tid.x * 2] = as_type<uchar4>(pixel.x);
+    tile[tid.y][tid.x * 2 + 1] = as_type<uchar4>(pixel.y);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint j = tid.x % 8, y = group.y * 8 + j;
+    for (uint i = tid.y * 4 + tid.x / 8; i < span; i += 32) {
+        uint u = group.x * span + i;
+        if (u < p.x && y < p.y) dst[u * p.y + y] = tile[j][i + halo];
+    }
+}
+
 // A row tile reads each texel once, including its clamped halo. SIMD prefix
 // sums turn every box window into two threadgroup reads and a subtraction.
 kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
