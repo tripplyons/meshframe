@@ -721,8 +721,9 @@ uchar4 layOver(uchar4 under, float4 color, float cov) {
 // list starts, the lists, and the points. Each tile of 16 x 16 pixels first finds those of its cell that touch it.
 kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* words [[buffer(1)]], device const uchar* letters [[buffer(2)]],
                          constant uint4* p [[buffer(3)]], uint2 tid [[thread_position_in_threadgroup]], uint i [[thread_index_in_threadgroup]],
-                         uint2 group [[threadgroup_position_in_grid]]) {
-    threadgroup atomic_uint near[8];
+                         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                         uint simd [[simdgroup_index_in_threadgroup]], uint lanes [[threads_per_simdgroup]]) {
+    threadgroup atomic_uint near[4][8];
     device const BatchItem* items = (device const BatchItem*)words;
     device const uint* starts = words + p[1].x;
     device const float2* points = (device const float2*)(words + p[1].y);
@@ -737,12 +738,33 @@ kernel void raster_batch(device uchar4* dst [[buffer(0)]], device const uint* wo
     float4 color = 0;
     float cov = 0;
     for (; from < to; from += 256) {
-        if (i < 8) atomic_store_explicit(&near[i], 0, memory_order_relaxed);
+        uint count = min(8u, (to - from + 31) / 32);
+        if (lanes == 32) {
+            // Each SIMD group decides on 32 candidates. Keep four masks,
+            // one per four rows, so small shapes cost less in busy tiles.
+            if (simd < count) {
+                uint slot = from + simd * 32 + lane;
+                uint4 hit = 0;
+                if (slot < to) {
+                    device const BatchItem& t = items[words[slot]];
+                    if (reaches(t, tile)) {
+                        uint4 row = tile.y + uint4(0, 4, 8, 12);
+                        bool4 inBand = (row < (t.hi >> 16)) & (row + 4 > (t.lo >> 16));
+                        hit = select(uint4(0), uint4(1u << lane), inBand);
+                    }
+                }
+                uint4 masks = simd_or(hit);
+                if (lane < 4) atomic_store_explicit(&near[lane][simd], masks[lane], memory_order_relaxed);
+            }
+        } else {
+            if (i < 8) atomic_store_explicit(&near[0][i], 0, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (from + i < to && reaches(items[words[from + i]], tile)) atomic_fetch_or_explicit(&near[0][i / 32], 1u << (i % 32), memory_order_relaxed);
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (from + i < to && reaches(items[words[from + i]], tile)) atomic_fetch_or_explicit(&near[i / 32], 1u << (i % 32), memory_order_relaxed);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint word = 0; word < 8; ++word) {
-            for (uint left = atomic_load_explicit(&near[word], memory_order_relaxed); left != 0; left &= left - 1) {
+        uint band = lanes == 32 ? tid.y / 4 : 0;
+        for (uint word = 0; word < count; ++word) {
+            for (uint left = atomic_load_explicit(&near[band][word], memory_order_relaxed); left != 0; left &= left - 1) {
                 device const BatchItem& t = items[words[from + word * 32 + ctz(left)]];
                 if (any(pos < corner(t.lo)) || any(pos >= corner(t.hi))) continue;
                 if (t.shape != shape) {
