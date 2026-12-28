@@ -140,6 +140,13 @@ struct Hunt {
 @repr(C) @derive(Copy)
 struct Found { cost: i32, x: i32, y: i32, step: i32 }
 
+/// A close motion prediction for one 8x8 part. Spend less search time as
+/// the quantization step grows, but cap it at two SATD units per pixel.
+/// This only selects a predictor. Its residual is coded at the original QP.
+@inline(always)
+@overflow(wrap)
+priv fn close_cost(lambda: i32) -> i32 { least(lambda * 2, 128) }
+
 /// Finds a good vector for a part, beginning with `starts`. Returns it and its cost.
 @overflow(wrap)
 fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i32, i32) needs { std.Unsafe, Loops } {
@@ -153,7 +160,7 @@ fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i3
     // the predictor, instead of starting over from rounded positions.
     if p.w != 16 || p.h != 16 {
         let half = p.w != p.h
-        let close = if half { ALL } else { least(b.lambda * 2, 128) }
+        let close = if half { ALL } else { close_cost(b.lambda) }
         let candidates: [[i32; 2]; 4] = [[0, 0]; 4]
         let guess = b.limit(p.guess)
         candidates[0] = [vx(guess), vy(guess)]
@@ -195,7 +202,9 @@ fn Block.search(b: Block, f: Frame, from: Planes, p: Part, starts: [i32]) -> (i3
     best = Loops.try_quarter(h, [[0, 0]], 1, 0, 1, Found { cost: ALL, x: best.x * 4, y: best.y * 4, step: -1 })
     let exact = b.limit(p.guess)
     if exact != vector(best.x, best.y) { best = Loops.try_quarter(h, [[vx(exact) - best.x, vy(exact) - best.y]], 1, 0, 1, best) }
+    let close = close_cost(b.lambda) * (p.w * p.h / 64).to_i32()
     for step in [2i32, 1i32] {
+        if best.cost < close { break }
         best.step = -1
         for _ in 0..2 {
             best = Loops.try_quarter(h, CROSS, 4, if best.step < 0 { 0 } else { 1u64 << (best.step ^ 2).to_u64() }, step, best)
