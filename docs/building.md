@@ -147,8 +147,10 @@ and on any computer, when it is quicker than the hardware or `encoder=software` 
   wait is put aside, and its thread does something else. The same pictures always give the same bytes.
 - Most of the memory is for frames on the way and pictures ahead, about 200 MB at 1080p. `places_for` says how many frames
   there is room for: with fewer, the threads wait for each other. Levels have room for 24 rows of each frame.
-- `decide.blood` and `between.blood` choose how to predict each macroblock, `cabac.blood` writes it down, and
-  `smooth.blood` is the filter for the seams between blocks.
+- `decide.blood` and `between.blood` choose how to predict each macroblock. An 8 × 8 part tries the motion
+  of the whole block and its neighbors before searching on its own. A half block can choose among those and
+  the two parts inside it, at quarter-pixel precision. The encoder still codes the difference from the chosen
+  prediction. `cabac.blood` writes it down, and `smooth.blood` filters the seams between blocks.
 - `native/h264.c` has the innermost loops, which compare and move blocks of pixels and smooth the seams between them,
   through `Loops` in `memory.blood`. Blood checks each address that it reads from for 0, which cost more there than the
   rest.
