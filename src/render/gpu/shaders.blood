@@ -1150,6 +1150,58 @@ kernel void sampled_blur(texture2d<float> src [[texture(0)]], device uchar4* dst
     dst[xy.y * w.sizes.x + xy.x] = pack(sum / float(n));
 }
 
+// Each offset from an outline's rings is the same for the whole layer. Visit eight sectors
+// in turn, so the first few taps often find an opaque pixel and settle the maximum.
+kernel void outline_points(device float2* points [[buffer(0)]], constant WarpParams& w [[buffer(1)]],
+                           uint index [[thread_position_in_grid]]) {
+    constant float* p = w.p;
+    uint i = index, outer = uint(p[1]), ways = outer;
+    float radius = p[0];
+    if (i >= outer) {
+        i -= outer;
+        ways = min(36u, outer);
+        radius *= (p[2] - 1 - float(i / ways)) / p[2];
+        i %= ways;
+    }
+    if (i < ways / 8 * 8) i = (i % 8) * (ways / 8) + i / 8;
+    float a = float(i) / float(ways) * 6.2831855f;
+    points[index] = radius * float2(cos(a), sin(a));
+}
+
+// A group covers 8 x 8 pixels. Check the cells within reach once per SIMD group.
+// find_cells includes the extra pixel on each side for bilinear interpolation.
+kernel void sampled_outline(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                            device const uint* cells [[buffer(1)]], device const float2* points [[buffer(2)]],
+                            constant WarpParams& w [[buffer(3)]], constant uint2& size [[buffer(4)]],
+                            uint2 tid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                            uint lanes [[threads_per_simdgroup]]) {
+    constant float* p = w.p;
+    uint2 xy = tid + corner(w.sizes.w);
+    bool near = true;
+    if (p[0] <= 128) {
+        uint2 origin = xy - (tid & 7);
+        int r = int(ceil(p[0]));
+        uint2 lo = uint2(max(int2(origin) - r, 0)) / 8;
+        uint2 hi = min(origin + 7 + uint(r), w.sizes.xy - 1) / 8;
+        uint2 span = hi - lo + 1;
+        uint across = (w.sizes.x + 7) / 8;
+        uint found = 0;
+        for (uint i = lane; i < span.x * span.y; i += lanes)
+            found |= cells[(lo.y + i / span.x) * across + lo.x + i % span.x];
+        near = simd_any(found != 0);
+    }
+    if (any(tid >= size)) return;
+    uint index = xy.y * w.sizes.x + xy.x;
+    if (!near) { dst[index] = 0; return; }
+    float4 here = src.read(xy);
+    bool only = p[7] != 0;
+    if (here.a >= 1) { dst[index] = only ? uchar4(0) : pack(here); return; }
+    float cover = 0;
+    for (uint i = 0; i < w.sizes.z && cover < 0.998f; ++i)
+        cover = max(cover, src.sample(clear_edges, float2(xy) + 0.5f + points[i]).a);
+    dst[index] = pack((only ? float4(0) : here) + float4(p[3], p[4], p[5], 1) * (cover * p[6] * (1 - here.a)));
+}
+
 kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], device const uchar4* map [[buffer(2)]],
                        constant WarpParams& w [[buffer(3)]], uint2 tid [[thread_position_in_grid]]) {
     uint2 xy = tid + corner(w.sizes.w);
