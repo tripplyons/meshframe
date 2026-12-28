@@ -401,7 +401,8 @@ Notes:
   the video's shape and makes a quick preview. `motionBlur=16` averages 16
   moments within half of each frame, as a camera would, and takes a few times
   as long. `shutter=0.25` halves the smear and `shutter=1` doubles it. Fewer than 16 can show as separate copies of fast shapes,
-  but 8 is enough for a draft and takes about 40% less time.
+  but 8 is enough for a draft and takes about 40% less time. The GPU adds these moments in small groups to
+  limit memory use. Each moment still counts equally, even if the last group has fewer of them.
 - `params` sets values that the script asks for with `mf.param`, and
   `rows=FILE` goes through a table of them: a video, a line of a sheet, or a check
   for each row. See [batch.md](batch.md).

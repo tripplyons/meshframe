@@ -256,12 +256,27 @@ priv fn FrameRenderer.draw_moments(mut r: FrameRenderer, mut e: Evaluator, mut c
     if moments.len() == 1 { return r.compose(mut e, mut cache, moments[0], w, h, true).surface }
     e.moments = moments.clone()
     defer e.moments = []
+    // Reuse each group of canvases straight away. At larger sizes keep at most
+    // one extra canvas, and none when even that would cost more than 32 MiB.
+    let bytes = w * h * 4
+    let group: u64 = if bytes > 32 << 20 { 1 } else if bytes > 10 << 20 { 2 } else { 4 }
+    let batch: Vec<mf.render.Surface> = []
     for i in 0..moments.len() {
         e.moment = i
-        sum = r.gpu.expose(sum, r.compose(mut e, mut cache, moments[i], w, h, true).surface?)
+        let .Some(s) = r.compose(mut e, mut cache, moments[i], w, h, true).surface else {
+            if sum is .Some(t) { r.gpu.retire(t) }
+            for t in batch { r.gpu.retire(t) }
+            return .None
+        }
+        batch.push(s)
+        let last = i + 1 == moments.len()
+        if last || batch.len() == group {
+            sum = .Some(r.gpu.expose(sum, batch, if last { moments.len() } else { 0 })?)
+            batch.clear()
+        }
         r.gpu.pass_on()
     }
-    r.gpu.develop(sum?, moments.len())
+    sum
 }
 
 /// The mean of some moments, drawn on the CPU.

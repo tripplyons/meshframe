@@ -276,8 +276,9 @@ while the GPU draws the next and the CPU prepares the one after. In scenes with 
 as the CPU and the encoder, so more frames under way would only take memory.
 
 What an export keeps in memory follows what it uses. Buffers of the GPU serve again as soon as it is done with them; with
-motion blur it gets a frame in parts for that. Decoded frames have a quarter of their 256 MB until one is asked for that was
-dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
+motion blur it gets a frame in parts for that. `Gpu.expose` adds up to four moments at once, two at 4K and one
+for a canvas over 32 MiB. The last group writes the mean into one of its canvases, rounding just once for the
+whole frame. Decoded frames have a quarter of their 256 MB until one is asked for that was dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
 
 ## Simulations
 

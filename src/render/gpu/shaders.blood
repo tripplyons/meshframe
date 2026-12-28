@@ -177,18 +177,28 @@ kernel void lay_image(device uchar4* dst [[buffer(0)]], device const uchar4* ove
     if (mode == 36) dst[index] = pack(mix(d, s + p.back * (1 - s.a), k));
     else if (s.a > 0) dst[index] = pack(blend(s * k, d, mode));
 }
-// Motion blur: adds a moment to a frame's sum, or starts the sum with it.
-kernel void expose_image(device const uchar4* src [[buffer(0)]], device ushort4* sum [[buffer(1)]], constant uint4& p [[buffer(2)]],
-                         uint2 xy [[thread_position_in_grid]]) {
-    uint index = xy.y * p.x + xy.x;
-    ushort4 s = ushort4(src[index]);
-    sum[index] = p.z != 0 ? s : sum[index] + s;
+// Add up to four moments in registers. At 256 moments the largest sum is 65280.
+static ushort4 exposure(uchar4 first, device const uchar4* b, device const uchar4* c, device const uchar4* d,
+                        device const ushort4* sum, uint index, uint4 p) {
+    ushort4 s = ushort4(first);
+    if (p.y >= 2) s += ushort4(b[index]);
+    if (p.y >= 3) s += ushort4(c[index]);
+    if (p.y >= 4) s += ushort4(d[index]);
+    if (p.z) s += sum[index];
+    return s;
 }
-// The mean of p.z moments.
-kernel void develop_image(device const ushort4* sum [[buffer(0)]], device uchar4* out [[buffer(1)]], constant uint4& p [[buffer(2)]],
-                          uint2 xy [[thread_position_in_grid]]) {
+kernel void expose_image(device const uchar4* a [[buffer(0)]], device const uchar4* b [[buffer(1)]],
+                         device const uchar4* c [[buffer(2)]], device const uchar4* d [[buffer(3)]],
+                         device ushort4* sum [[buffer(4)]], constant uint4& p [[buffer(5)]], uint2 xy [[thread_position_in_grid]]) {
     uint index = xy.y * p.x + xy.x;
-    out[index] = uchar4((uint4(sum[index]) + p.z / 2) / p.z);
+    sum[index] = exposure(a[index], b, c, d, sum, index, p);
+}
+kernel void develop_image(device uchar4* a [[buffer(0)]], device const uchar4* b [[buffer(1)]],
+                          device const uchar4* c [[buffer(2)]], device const uchar4* d [[buffer(3)]],
+                          device const ushort4* sum [[buffer(4)]], constant uint4& p [[buffer(5)]], uint2 xy [[thread_position_in_grid]]) {
+    uint index = xy.y * p.x + xy.x;
+    ushort4 s = exposure(a[index], b, c, d, sum, index, p);
+    a[index] = uchar4((uint4(s) + p.w / 2) / p.w);
 }
 // The Y, U and V planes of a video frame, in BT.709 with limited range. Runs once for each 2x2 pixels.
 // Color is the mean of two pixels across and a wide bicubic filter down, as swscale has it.
