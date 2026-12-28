@@ -208,8 +208,45 @@ priv fn steps_out(at: f32, step: f32) -> f32 {
     if step.abs() < 1e-6 { 1e6 } else if step < 0.0 { (8.0 - at) / -step } else { at / step }
 }
 
+/// A kaleidoscope reduced to reflections in lines through its center.
+struct Mirrors {
+    normals: Vec<(f32, f32)> = []
+    c: f32 = 1.0
+    s: f32 = 0.0
+}
+
+/// First fold into the half plane starting at the mirror angle. Each
+/// further fold at a power of two sectors leaves at most that many.
+/// This also works when the number of sectors isn't a power of two.
+fn mirrors(sector: f32, angle: f32, turn: f32) -> Mirrors {
+    let out = Mirrors { normals: [(angle.sin(), 0.0 - angle.cos())], c: turn.cos(), s: turn.sin() }
+    let count = (std.f32.PI / sector).round().to_i64()
+    let step: i64 = 32
+    while step > 0 {
+        if step < count {
+            let a = angle + step.to_f32() * sector
+            out.normals.push((0.0 - a.sin(), a.cos()))
+        }
+        step /= 2
+    }
+    out
+}
+
+@inline
+fn Mirrors.fold(m: Mirrors, dx: f32, dy: f32) -> (f32, f32) {
+    let x = dx
+    let y = dy
+    for (nx, ny) in m.normals {
+        let d = 2.0 * std.f32.max(0.0, x * nx + y * ny)
+        x -= d * nx
+        y -= d * ny
+    }
+    (x * m.c - y * m.s, y * m.c + x * m.s)
+}
+
 /// What a warp works out once for all pixels.
 priv struct Aid {
+    mirror: Mirrors = Mirrors {}
     /// Which cells of 8 x 8 pixels a sample from inside them can find anything in, and how many are in a row.
     cells: Vec<u8> = []
     across: i64 = 0
@@ -220,6 +257,7 @@ priv struct Aid {
 }
 
 priv fn aid_for(s: Image, w: Warp) -> Aid needs { std.tasks.Tasks } {
+    if w.kind is .Mirror { return Aid { mirror: mirrors(w.p[2], w.p[3], w.p[4]) } }
     let across = (s.w + 7) / 8
     let cells: Vec<u8> = Vec.filled((across * ((s.h + 7) / 8)).to_u64(), 0)
     std.tasks.par_for_chunks_mut(mut cells, across.to_u64(), { row, mut line =>
@@ -513,13 +551,8 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) ->
             read_in(s, p[0] + dx * a.cos() + dy * a.sin(), p[1] + dy * a.cos() - dx * a.sin())
         }
         .Mirror => {
-            let dx = x - p[0]
-            let dy = y - p[1]
-            let r = std.f32.hypot(dx, dy)
-            let a = part((std.f32.atan2(dy, dx) - p[3]) / (2.0 * p[2])) * 2.0 * p[2]
-            if a > p[2] { a = 2.0 * p[2] - a }
-            a += p[3] + p[4]
-            read_in(s, p[0] + r * a.cos(), p[1] + r * a.sin())
+            let (dx, dy) = aid.mirror.fold(x - p[0], y - p[1])
+            read_in(s, p[0] + dx, p[1] + dy)
         }
         .Tilt => {
             let dx = x - p[9]
