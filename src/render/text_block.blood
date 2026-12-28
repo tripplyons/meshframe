@@ -350,6 +350,59 @@ fn draw_turned_text(mut dst: Image, mut f: Fonts, stack: u64, text: str, x: f32,
     }
 }
 
+/// Rise, drop, mask and slide translate a mask on just one axis. The
+/// blend weight is the same for the entire glyph. A run whose two source
+/// masks are both clear or both solid doesn't need interpolation at all.
+@overflow(wrap)
+priv fn shift_mask(mut dst: Image, g: Glyph, x0: f32, y0: f32, b: Bounds, paint: Paint, alpha: f32, floor: f32) {
+    let gx = x0.floor().to_i64()
+    let gy = y0.floor().to_i64()
+    let dx = if x0 == x0.floor() { 0i64 } else { 1i64 }
+    let dy = 1 - dx
+    let step = dx + dy * g.w
+    let weight = if dx == 1 { x0 - x0.floor() } else { y0 - y0.floor() }
+    let flat_ink = paint.kind is .Flat
+    let zero = std.simd.u8x16.splat(0)
+    let full = std.simd.u8x16.splat(255)
+    let end = std.num.min(b.x1, gx + g.w + dx)
+    for y in std.num.max(b.y0, gy)..std.num.min(b.y1, gy + g.h + dy) {
+        let sy = y - gy
+        let cut = unit32(floor - y.to_f32())
+        let x = std.num.max(b.x0, gx)
+        while x < end {
+            let sx = x - gx
+            if sy >= dy && sy < g.h && sx >= dx && sx + 16 <= g.w && x + 16 <= end {
+                let i = sy * g.w + sx
+                let a = std.simd.u8x16.load_slice(g.alpha, i.to_u64())
+                let p = std.simd.u8x16.load_slice(g.alpha, (i - step).to_u64())
+                if !std.simd.boolx16.any((a | p) != zero) { x += 16; continue }
+                if flat_ink && !std.simd.boolx16.any((a & p) != full) {
+                    let at = dst.at(x, y)
+                    if alpha * cut > 0.002 { cover_run(mut dst.px[at..at + 64], paint.from, alpha * cut) }
+                    x += 16
+                    continue
+                }
+                for j in 0..16i64 {
+                    let t = (g.alpha[(i + j - step).to_u64()].to_f32() * weight + g.alpha[(i + j).to_u64()].to_f32() * (1.0 - weight)) / 255.0 * alpha * cut
+                    if t > 0.002 {
+                        let at = dst.at(x + j, y)
+                        cover_pixel(mut dst.px, at, paint.color((x + j).to_f32() + 0.5, y.to_f32() + 0.5), t)
+                    }
+                }
+                x += 16
+                continue
+            }
+            // The outside neighbour of a boundary texel is transparent.
+            let a = (g.at(sx - dx, sy - dy) * weight + g.at(sx, sy) * (1.0 - weight)) / 255.0 * alpha * cut
+            if a > 0.002 {
+                let at = dst.at(x, y)
+                cover_pixel(mut dst.px, at, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a)
+            }
+            x += 1
+        }
+    }
+}
+
 /// Draws a glyph scaled around (cx, cy) and then moved, hiding what falls below `floor`.
 priv fn move_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, pose: Pose2, cx: f32, cy: f32, floor: f32) {
     let x0 = cx + (gx.to_f32() - cx) * pose.sx + pose.dx
@@ -357,6 +410,10 @@ priv fn move_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, pos
     let bounds = touched(x0 - 1.0, y0 - 1.0, x0 + g.w.to_f32() * pose.sx + 1.0, std.f32.min(floor, y0 + g.h.to_f32() * pose.sy + 1.0), dst.w, dst.h)
     let .Some(b) = bounds else { return }
     let picture = !g.rgba.is_empty()
+    if !picture && pose.sx == 1.0 && pose.sy == 1.0 && (x0 == x0.floor() || y0 == y0.floor()) {
+        shift_mask(mut dst, g, x0, y0, b, paint, pose.alpha, floor)
+        return
+    }
     for y in b.y0..b.y1 {
         let cut = unit32(floor - y.to_f32())
         for x in b.x0..b.x1 {
@@ -467,4 +524,25 @@ pub fn text_cells(text: str) -> Vec<(str, bool)> needs { mf.native.Ft } {
         i = end
     }
     out
+}
+
+test "single-axis glyph motion matches a bilinear sample at the edges and mask floor" {
+    let g = Glyph { w: 92, h: 12, left: 0, top: 0, alpha: [] }
+    for y in 0..g.h { for x in 0..g.w {
+        g.alpha.push(if x < 26 { 0 } else if x < 65 { 255 } else { ((x + y * 37) % 256).to_u8() })
+    } }
+    let color = mf.core.Color { g: 0.75, b: 1.0 }
+    for shift in [(0.0f32, -2.25f32), (3.125, 0.0), (-2.5, 0.0), (0.0, 1.5)] {
+        let pose = Pose2 { dx: shift.0, dy: shift.1, alpha: 0.7 }
+        let img = Image.new(97, 18)
+        fill_bytes(mut img, [15, 50, 20, 123])
+        let expected = img.clone()
+        move_glyph(mut img, g, 1, 3, flat(color), pose, 36.25, 10.5, 13.375)
+        for y in 0..img.h { for x in 0..img.w {
+            let a = glyph_sample(g, x.to_f32() - 1.0 - pose.dx, y.to_f32() - 3.0 - pose.dy) * pose.alpha * unit32(13.375 - y.to_f32())
+            let at = expected.at(x, y)
+            if a > 0.002 { cover_pixel(mut expected.px, at, color, a) }
+        } }
+        assert img == expected
+    }
 }
