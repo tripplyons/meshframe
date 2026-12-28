@@ -204,6 +204,10 @@ the edge sees the same amount of clear space.
 Crossfades, wipes, dips and slides blend straight into the canvas. Metal rounds the mixed color to bytes
 before the blend, so skipping an intermediate image leaves the same result even in sensitive blend modes.
 
+For noise displacement with cells of at least 12 pixels, Metal can compute the random vectors and their
+animation once per lattice point at both frequencies. Each pixel then gets its displacement by smooth
+interpolation and samples the original at full resolution.
+
 The chroma key first tests the colors in an 8 × 4 tile and the pixels around it. When every filtered pixel must
 disappear or every one must pass through unchanged, it skips the weighted averages. Matte cleanup keeps only one
 byte of alpha per pixel between passes. Only pixels that become more opaque need a color from their neighbors.

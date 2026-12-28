@@ -1213,6 +1213,46 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
 // Each tap costs one hardware sample. A pixel center is at a half integer, as in readAt.
 // Keep the same taps as the buffer path, including the transparent border.
 constexpr sampler clear_edges(coord::pixel, address::clamp_to_zero, filter::linear);
+constexpr sampler hold_edges(coord::pixel, address::clamp_to_edge, filter::linear);
+
+// The four corners of a noise cell are shared by many pixels. Interpolation
+// in time commutes with interpolation in space, so do it here once per corner.
+int4 drift_origin(constant WarpParams& w) {
+    float2 q = (float2(corner(w.sizes.w)) + 0.5f - float2(w.p[5], w.p[6])) / w.p[1];
+    return int4(floor(float4(q, q * 2.7f))) - 1;
+}
+float4 drift_corners(uint4 at, uint z) {
+    return float4(hash01(at.x, at.y, z), hash01(at.x, at.y, z + 53),
+                  hash01(at.z, at.w, z + 7), hash01(at.z, at.w, z + 60));
+}
+kernel void drift_grid(device float4* field [[buffer(0)]], constant WarpParams& w [[buffer(1)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    float phase = w.p[3], f = phase - floor(phase);
+    uint z = 21 + uint(w.p[4]) * 977u + uint(int(floor(phase))) * 131u;
+    uint4 at = uint4(drift_origin(w)) + xy.xyxy;
+    float4 values = drift_corners(at, z);
+    if (f > 0) values = mix(values, drift_corners(at, z + 131), f * f * (3 - 2 * f));
+    field[xy.y * corner(w.sizes.z).x + xy.x] = values;
+}
+float2 drift_at(device const float4* field, uint2 size, int2 origin, float2 q, bool fine) {
+    float2 base = floor(q), f = q - base;
+    f = f * f * (3 - 2 * f);
+    uint2 cell = uint2(clamp(int2(base) - origin, int2(0), int2(size) - 2));
+    uint i = cell.y * size.x + cell.x;
+    float4 t = mix(mix(field[i], field[i + 1], f.x), mix(field[i + size.x], field[i + size.x + 1], f.x), f.y);
+    return fine ? t.zw : t.xy;
+}
+kernel void drift_image(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                        device const float4* field [[buffer(1)]], constant WarpParams& w [[buffer(2)]],
+                        uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(w.sizes.w), size = corner(w.sizes.z);
+    float2 at = float2(xy) + 0.5f, q = (at - float2(w.p[5], w.p[6])) / w.p[1];
+    int4 origin = drift_origin(w);
+    float2 n = drift_at(field, size, origin.xy, q, false);
+    if (w.p[2] > 0) n += w.p[2] * drift_at(field, size, origin.zw, q * 2.7f, true);
+    float2 offset = (n / (1 + w.p[2]) * 2 - 1) * w.p[0];
+    dst[xy.y * w.sizes.x + xy.x] = pack(src.sample(hold_edges, at + offset));
+}
 kernel void sampled_layer(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
                           constant DrawParams& p [[buffer(1)]], uint2 tid [[thread_position_in_grid]]) {
     int2 xy = p.bounds.xy + int2(tid);

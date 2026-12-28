@@ -321,7 +321,18 @@ priv fn repeat_steps(w: Warp) -> Vec<u32> {
 priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u32>, grid: (i64, i64), occupied: Option<Surface> = .None) -> bool needs { mf.native.Metal } {
     let .Some(texture) = g.bind_texture(s, true) else { return false }
     defer g.release_texture(texture)
-    if occupied is .Some(cells) {
+    if w.kind is .Displace {
+        // Each float4 holds both directions at both noise frequencies. Leave
+        // a cell on either side for fractional origins and float rounding.
+        let per = 2.7 / w.p[1].to_f64()
+        let nx = (grid.0.to_f64() * per).ceil().to_i64() + 4
+        let ny = (grid.1.to_f64() * per).ceil().to_i64() + 4
+        let .Some(field) = g.scratch(nx * 4, ny) else { return false }
+        defer g.retire(field)
+        p[2] = word(nx) | word(ny) << 16
+        g.run(DRIFT_GRID, [field], [p.clone()], (nx, ny), .None)
+        g.run(DRIFT_IMAGE, [out, field], [p], grid, .None)
+    } else if occupied is .Some(cells) {
         g.run(SAMPLED_EXTRUDE, [out, cells], [p, [word(grid.0), word(grid.1)]], ((grid.0 + 7) / 8, (grid.1 + 7) / 8), .Some((8, 8)))
     } else if w.kind is .Echo {
         let copies = repeat_steps(w)
@@ -386,8 +397,10 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> 
             }
             g.retire(cells)
         }
-    } else if !(w.kind is .Streak || w.kind is .Zoom || w.kind is .Outline || w.kind is .Echo) || !g.sampled(s, out, w, p.clone(), grid) {
-        g.run(WARP, [s, out, map], [p], grid, .None)
+    } else {
+        let sampled = w.kind is .Streak || w.kind is .Zoom || w.kind is .Outline || w.kind is .Echo
+            || (w.kind is .Displace && w.p[1] >= 12.0 && grid.0 * grid.1 >= 16384)
+        if !sampled || !g.sampled(s, out, w, p.clone(), grid) { g.run(WARP, [s, out, map], [p], grid, .None) }
     }
     g.retire(s)
     out.inked(ink)
