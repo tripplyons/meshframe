@@ -1,11 +1,42 @@
 /// Decides on macroblocks of frames between two others, which nothing else is predicted from.
 namespace mf.h264
 
+/// The predictor already exists in one of the four reference planes
+/// when neither coordinate requires a quarter-pixel average.
+@inline(always)
+@overflow(wrap)
+priv fn half_at(p: Planes, stride: u64, x: i32, y: i32, mv: i32) -> u64 {
+    let a = if (vy(mv) & 2) == 0 {
+        if (vx(mv) & 2) == 0 { p.y } else { p.right }
+    } else {
+        if (vx(mv) & 2) == 0 { p.below } else { p.both }
+    }
+    on(a, (y + (vy(mv) >> 2)).to_i64() * stride.to_i64() + (x + (vx(mv) >> 2)).to_i64())
+}
+
 /// Predicts luma and chroma of a part from one frame or from the mean of both.
 @overflow(wrap)
 fn Block.mix(b: Block, f: Frame, q: u64, uses: u8, first: i32, second: i32, w: u64, h: u64) needs { std.Unsafe, Loops } {
     if uses == 2 {
         b.move_part(f, f.next, TRIAL, COLOR, q, second, w, h)
+        return
+    }
+    // Every eighth quarter step is a whole chroma pixel as well.
+    // Average the two references straight into the predictor, avoiding
+    // six scratch copies for stationary or even-pixel motion.
+    if uses == 3 && ((first | second) & 0x70007) == 0 {
+        let x = b.x.to_i32() * 16 + (q & 1).to_i32() * 8
+        let y = b.y.to_i32() * 16 + (q >> 1).to_i32() * 8
+        let dst = b.scratch + (q >> 1) * 128 + (q & 1) * 8 + TRIAL
+        let a = half_at(f.past, f.stride, x, y, first)
+        let c = half_at(f.next, f.stride, x, y, second)
+        Loops.mean_part(dst, 16, a, f.stride, c, f.stride, w, h)
+        let half = f.stride / 2
+        let uv = b.scratch + (q >> 1) * 64 + (q & 1) * 4 + COLOR
+        let i = (y / 2 + (vy(first) >> 3)).to_i64() * half.to_i64() + (x / 2 + (vx(first) >> 3)).to_i64()
+        let j = (y / 2 + (vy(second) >> 3)).to_i64() * half.to_i64() + (x / 2 + (vx(second) >> 3)).to_i64()
+        Loops.mean_part(uv, 16, on(f.past.u, i), half, on(f.next.u, j), half, w / 2, h / 2)
+        Loops.mean_part(uv + 8, 16, on(f.past.v, i), half, on(f.next.v, j), half, w / 2, h / 2)
         return
     }
     b.move_part(f, f.past, TRIAL, COLOR, q, first, w, h)
@@ -35,6 +66,11 @@ fn Block.at_both(b: Block, f: Frame, p: Part, first: i32, second: i32, limit: i3
     if limit <= 0 { return 0 }
     let px = b.x.to_i32() * 16 + p.x
     let py = b.y.to_i32() * 16 + p.y
+    if ((first | second) & 0x10001) == 0 {
+        let a = half_at(f.past, f.stride, px, py, first)
+        let c = half_at(f.next, f.stride, px, py, second)
+        return Loops.satd_mean(b.source + p.y.to_u64() * f.stride + p.x.to_u64(), f.stride, a, c, f.stride, p.w, p.h, limit)
+    }
     let one = b.scratch + OTHER
     let two = b.scratch + THIRD
     move_luma(one, 16, f.past, f.stride, px, py, first, p.w, p.h)
@@ -156,4 +192,14 @@ fn Block.decide_between(b: Block, f: Frame, index: u64) needs { std.Unsafe, Loop
     b.keep(motion)
     b.mix_all(f, motion)
     if !b.code_rest(f) && kind == DIRECT { put(r + KIND, SKIP) }
+}
+
+test "half-pixel predictors use the right plane and signed offset" {
+    let p = Planes { y: 10000, right: 20000, below: 30000, both: 40000, u: 0, v: 0 }
+    for x in -7i32..8i32 { for y in -7i32..8i32 {
+        let mv = vector(x * 2, y * 2)
+        let origin = 10000 + (x & 1) * 10000 + (y & 1) * 20000
+        let offset = (12 + (y >> 1)) * 128 + 26 + (x >> 1)
+        assert half_at(p, 128, 26, 12, mv) == (origin + offset).to_u64()
+    } }
 }
