@@ -1065,10 +1065,47 @@ float4 readSmooth(device const uchar4* src, constant uint4& sizes, float2 at, in
     sum.a = clamp(sum.a, 0.0f, 255.0f);
     return float4(clamp(sum.rgb, 0.0f, sum.a), sum.a);
 }
+// Each tap costs one hardware sample. A pixel center is at a half integer, as in readAt.
+// Keep the same taps as the buffer path, including the transparent border.
+constexpr sampler clear_edges(coord::pixel, address::clamp_to_zero, filter::linear);
+constexpr sampler hold_edges(coord::pixel, address::clamp_to_edge, filter::linear);
+
+float4 readAt(texture2d<float> src, constant uint4& sizes, float2 at) { return src.sample(clear_edges, at) * 255; }
+float4 readIn(texture2d<float> src, constant uint4& sizes, float2 at) { return src.sample(hold_edges, at) * 255; }
+
+// The middle two Catmull-Rom weights are positive, so one linear lookup
+// can apply both. Keep the negative lobes that sharpen edges and lettering.
+// Clamp to the centers of the actual picture, inside any effect margins.
+float4 readSmooth(texture2d<float> src, constant uint4& sizes, float2 at, int edge) {
+    float2 uv = clamp(at, -4.0f, float2(sizes.xy) + 4.0f) - 0.5f;
+    float2 base = floor(uv), f = uv - base;
+    float4 a = fourWeights(f.x), b = fourWeights(f.y);
+    float3 xw(a.x, a.y + a.z, a.w), yw(b.x, b.y + b.z, b.w);
+    float3 x = clamp(base.x + float3(-0.5f, 0.5f + a.z / xw.y, 2.5f), edge + 0.5f, float(sizes.x) - edge - 0.5f);
+    float3 y = clamp(base.y + float3(-0.5f, 0.5f + b.z / yw.y, 2.5f), edge + 0.5f, float(sizes.y) - edge - 0.5f);
+    float4 sum = 0;
+    for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i)
+        sum += readIn(src, sizes, float2(x[i], y[j])) * xw[i] * yw[j];
+    sum.a = clamp(sum.a, 0.0f, 255.0f);
+    return float4(clamp(sum.rgb, 0.0f, sum.a), sum.a);
+}
+
+template<typename Source>
+float4 steadyAt(Source src, constant WarpParams& w, float2 at) {
+    constant float* p = w.p;
+    if (any(at < p[6]) || any(at > float2(w.sizes.xy) - p[6])) return 0;
+    return readSmooth(src, w.sizes, float2(at.x * p[0] + at.y * p[1] + p[4], at.x * p[2] + at.y * p[3] + p[5]), int(p[6]));
+}
+kernel void sampled_steady(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                           constant WarpParams& w [[buffer(1)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(w.sizes.w);
+    dst[xy.y * w.sizes.x + xy.x] = uchar4(clamp(steadyAt(src, w, float2(xy) + 0.5f) + 0.5f, 0.0f, 255.0f));
+}
+
 // A canvas on a surface seen at an angle. See project.blood.
 struct ProjectParams { uint4 sizes; int4 from; float4 rect; float m[9]; };
-kernel void project_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ProjectParams& p [[buffer(2)]],
-                          uint2 tid [[thread_position_in_grid]]) {
+template<typename Source>
+void projectPixel(Source src, device uchar4* dst, constant ProjectParams& p, uint2 tid) {
     constant float* m = p.m;
     float2 at = float2(int2(tid) + p.from.xy) + 0.5f;
     device uchar4& out = dst[tid.y * p.sizes.z + tid.x];
@@ -1091,6 +1128,14 @@ kernel void project_image(device const uchar4* src [[buffer(0)]], device uchar4*
     }
     out = uchar4(clamp(sum * in.x * in.y + 0.5f, 0.0f, 255.0f));
 }
+kernel void project_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ProjectParams& p [[buffer(2)]],
+                          uint2 tid [[thread_position_in_grid]]) {
+    projectPixel(src, dst, p, tid);
+}
+kernel void sampled_project(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                            constant ProjectParams& p [[buffer(1)]], uint2 tid [[thread_position_in_grid]]) {
+    projectPixel(src, dst, p, tid);
+}
 float drift(float2 q, float detail, uint seed, uint k, float part) {
     uint at = seed + k * 131u;
     float n = softNoise(q, at) + detail * softNoise(q * 2.7f, at + 7);
@@ -1098,14 +1143,6 @@ float drift(float2 q, float detail, uint seed, uint k, float part) {
     return n / (1 + detail) * 2 - 1;
 }
 float lensLight(float f) { return -0.4f * f * f * f; }
-// Each tap costs one hardware sample. A pixel center is at a half integer, as in readAt.
-// Keep the same taps as the buffer path, including the transparent border.
-constexpr sampler clear_edges(coord::pixel, address::clamp_to_zero, filter::linear);
-constexpr sampler hold_edges(coord::pixel, address::clamp_to_edge, filter::linear);
-
-float4 readAt(texture2d<float> src, constant uint4& sizes, float2 at) { return src.sample(clear_edges, at) * 255; }
-float4 readIn(texture2d<float> src, constant uint4& sizes, float2 at) { return src.sample(hold_edges, at) * 255; }
-
 // Glass holds the outer pixels. Chromatic aberration and glitch let the
 // channels go beyond the image. Share the three taps with the buffer fallback.
 template<typename Source>
@@ -1221,10 +1258,7 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
         if (dx == 0 && dy == 0) return here;
         return readIn(src, w.sizes, at + p[0] * float2(dx, dy));
     }
-    if (kind == 22) {
-        if (any(at < p[6]) || any(at > float2(w.sizes.xy) - p[6])) return 0;
-        return readSmooth(src, w.sizes, float2(at.x * p[0] + at.y * p[1] + p[4], at.x * p[2] + at.y * p[3] + p[5]), int(p[6]));
-    }
+    if (kind == 22) return steadyAt(src, w, at);
     float r = length(d);
     if (kind == 17) {
         if (r >= p[2]) return here;
