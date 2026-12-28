@@ -219,36 +219,66 @@ fn LottieStage.cover(mut s: LottieStage, path: VectorPath, map: Affine, grow: f6
     out
 }
 
+@inline
+priv fn mask_mix(mode: u8, c: f32, k: f32) -> f32 {
+    match mode {
+        's' => c * (1.0 - k)
+        'i' => c * k
+        'l' => std.f32.max(c, k)
+        'd' => std.f32.min(c, k)
+        'f' => (c - k).abs()
+        _ => c + k - c * k
+    }
+}
+
 /// Cuts the topmost layer by the masks of a layer.
 fn LottieStage.cut_masks(mut s: LottieStage, masks: Vec<LottieMask>, t: f64, map: Affine) needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
     let kept: Vec<f32> = []
-    for m in masks {
-        let detail = map.reach()
+    let detail = map.reach()
+    for index in 0..masks.len() {
+        let m = masks[index]
         let flat = VectorPath { contours: [] }
         if !m.path.keys.is_empty() { flat.contours.push(bend_path(m.path.at(t), true).flat(detail)) }
         let img = s.cover(flat, map, m.grow.num(t, 0.0))?
         let soft = m.feather.num(t, 0.0)
         if soft > 0.0 { blur(mut img, box_radius(soft / 2.0 * map.scale())) }
         let opacity = percent(m.opacity, t).to_f32()
-        // The first mask starts from nothing when it adds, and from everything when it takes away.
-        if kept.is_empty() { kept = Vec.filled(img.px.len() / 4, if m.mode == 's' || m.mode == 'i' || m.mode == 'd' { 1.0 } else { 0.0 }) }
-        for i in 0..kept.len() {
-            let v = img.px[i * 4 + 3].to_f32() / 255.0
+        // Fold the first operation into the 256 possible mask values.
+        // A single mask then needs no full-size floating-point image.
+        let mode = m.mode
+        let start: f32 = if mode == 's' || mode == 'i' || mode == 'd' { 1.0 } else { 0.0 }
+        let table: [f32; 256] = [0.0f32; 256]
+        for a in 0..256u64 {
+            let v = a.to_f32() / 255.0
             let k = (if m.inverted { 1.0 - v } else { v }) * opacity
-            let c = kept[i]
-            kept[i] = match m.mode {
-                's' => c * (1.0 - k)
-                'i' => c * k
-                'l' => std.f32.max(c, k)
-                'd' => std.f32.min(c, k)
-                'f' => (c - k).abs()
-                _ => c + k - c * k
-            }
+            table[a] = if index == 0 { mask_mix(mode, start, k) } else { k }
         }
+        let chunk = row_chunk(img.w, img.h)
+        if index + 1 == masks.len() {
+            // Apply the last operation directly to the layer in strips.
+            let top = s.canvas.layers.len() - 1
+            std.tasks.par_for_chunks_mut(mut s.canvas.layers[top].px, chunk, { ci, mut rows =>
+                let first = ci * chunk
+                for j in 0..rows.len() / 4 {
+                    let i = first + j * 4
+                    let k = table[img.px[i + 3].to_u64()]
+                    let a = if index == 0 { k } else { mask_mix(mode, kept[i / 4], k) }
+                    if a < 1.0 {
+                        for c in j * 4..j * 4 + 4 { rows[c] = to_byte(rows[c].to_f32() * a) }
+                    }
+                }
+            })
+            return
+        }
+        if index == 0 { kept = Vec.filled(img.px.len() / 4, 0.0) }
+        std.tasks.par_for_chunks_mut(mut kept, chunk / 4, { ci, mut rows =>
+            let first = ci * chunk
+            for j in 0..rows.len() {
+                let k = table[img.px[first + j * 4 + 3].to_u64()]
+                rows[j] = if index == 0 { k } else { mask_mix(mode, rows[j], k) }
+            }
+        })
     }
-    if kept.is_empty() { return }
-    let top = s.canvas.layers.len() - 1
-    for i in 0..kept.len() { if kept[i] < 1.0 { for c in 0..4u64 { s.canvas.layers[top].px[i * 4 + c] = to_byte(s.canvas.layers[top].px[i * 4 + c].to_f32() * kept[i]) } } }
 }
 
 /// Runs a layer's effects on the topmost layer.
