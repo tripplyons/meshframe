@@ -183,9 +183,29 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut
         if op == 1 {
             out.push(.Clear(op_color(ops, i)))
             i += 4
-        } else if op == 2 {
-            out.push(.Rect { x: ops[i].to_f32(), y: ops[i + 1].to_f32(), w: ops[i + 2].to_f32(), h: ops[i + 3].to_f32(), color: op_color(ops, i + 4) })
-            i += 8
+        } else if op == 2 || op == 4 || op == 7 {
+            // Don't allocate a full DrawCmd per bar or tick. Adjacent runs can
+            // share the same vector even where the color or the shape changes.
+            let shapes: Vec<mf.render.SimpleShape> = []
+            let kind = op
+            loop {
+                let count = ops[i].to_u64()
+                let color = op_color(ops, i + 1)
+                i += 5
+                for k in 0..count {
+                    let (x, y, w, h) = (ops[i].to_f32(), ops[i + 1].to_f32(), ops[i + 2].to_f32(), ops[i + 3].to_f32())
+                    i += 4
+                    if kind == 2 { shapes.push(.Rect { x, y, w, h, color }) }
+                    else if kind == 4 { shapes.push(.Line { x1: x, y1: y, x2: w, y2: h, width: ops[i].to_f32(), color }); i += 1 }
+                    else { shapes.push(.Round { x, y, w, h, r: ops[i].to_f32(), color }); i += 1 }
+                }
+                if i == ops.len() { break }
+                kind = ops[i].to_i64()
+                if kind != 2 && kind != 4 && kind != 7 { break }
+                i += 1
+            }
+            if shapes.len() < 24 { for shape in shapes { out.push(shape.command()) } }
+            else { out.push(.Shapes(shapes)) }
         } else if op == 3 {
             // Keep adjacent runs together through bounds checking, caching and GPU submission.
             // A full DrawCmd has room for a 3D scene, far more than one dot needs.
@@ -206,12 +226,6 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut
             } else {
                 out.push(.Dots(dots))
             }
-        } else if op == 4 {
-            out.push(.Line {
-                x1: ops[i].to_f32(), y1: ops[i + 1].to_f32(), x2: ops[i + 2].to_f32(), y2: ops[i + 3].to_f32(), width: ops[i + 4].to_f32()
-                color: op_color(ops, i + 5)
-            })
-            i += 9
         } else if op == 5 {
             let text = op_text(co, ops[i].to_i32())
             let font = op_text(co, ops[i].to_i32() + 1)
@@ -228,9 +242,6 @@ priv fn read_draw_list(mut fonts: mf.render.Fonts, mut looks: Vec<Vec<f64>>, mut
                 anchor: if ops[i + 13] == 1.0 { .Cap } else if ops[i + 13] == 2.0 { .Baseline } else { .Top }
             }))
             i += 14
-        } else if op == 7 {
-            out.push(.Round { x: ops[i].to_f32(), y: ops[i + 1].to_f32(), w: ops[i + 2].to_f32(), h: ops[i + 3].to_f32(), r: ops[i + 4].to_f32(), color: op_color(ops, i + 5) })
-            i += 9
         } else if op == 10 {
             let n = ops[i + 2].to_u64()
             let points: Vec<f32> = []

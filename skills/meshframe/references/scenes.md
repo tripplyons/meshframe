@@ -483,7 +483,7 @@ end, {at = 0})
 | --- | --- |
 | `g.w`, `g.h`, `g.cx`, `g.cy`, `g.t`, `g.lt`, `g.progress` | Size, middle, project time, own time, 0 to 1 |
 | `g:clear(color)` | |
-| `g:rect(x, y, w, h, color)`, `g:rrect(x, y, w, h, radius, color)` | From the top-left corner |
+| `g:rect(x, y, w, h, color)`, `g:rrect(x, y, w, h, radius, color)` | From the top-left corner. For a chart, keep boxes and lines together in one `s:draw` so Meshframe batches them in order, even across color changes. |
 | `g:circle(x, y, r, color)` | For particles, keep calls together in one `s:draw`. Meshframe batches them automatically and preserves the order of overlapping dots. |
 | `g:ring(x, y, r, width, color, from, to)` | An outlined circle, or an arc of it |
 | `g:line(x1, y1, x2, y2, width, color)` | |

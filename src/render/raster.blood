@@ -11,6 +11,22 @@ pub struct Vec2 {
 @derive(Copy, Eq)
 pub struct Dot { pub x: f32, pub y: f32, pub r: f32, pub color: mf.core.Color }
 
+/// The common small commands in a chart or pattern, kept in drawing order.
+@derive(Copy, Eq)
+pub enum SimpleShape {
+    Rect { x: f32, y: f32, w: f32, h: f32, color: mf.core.Color }
+    Round { x: f32, y: f32, w: f32, h: f32, r: f32, color: mf.core.Color }
+    Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: mf.core.Color }
+}
+
+pub fn SimpleShape.command(p: SimpleShape) -> DrawCmd {
+    match p {
+        .Rect { x, y, w, h, color } => .Rect { x, y, w, h, color }
+        .Round { x, y, w, h, r, color } => .Round { x, y, w, h, r, color }
+        .Line { x1, y1, x2, y2, width, color } => .Line { x1, y1, x2, y2, width, color }
+    }
+}
+
 /// A generator's drawing command, in project pixels with y down.
 @derive(Eq)
 pub enum DrawCmd {
@@ -18,6 +34,7 @@ pub enum DrawCmd {
     Rect { x: f32, y: f32, w: f32, h: f32, color: mf.core.Color }
     Circle { x: f32, y: f32, r: f32, color: mf.core.Color }
     Dots(Vec<Dot>)
+    Shapes(Vec<SimpleShape>)
     Line { x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: mf.core.Color }
     Text(TextRun)
     /// A line through flat x, y pairs, with round corners and ends.
@@ -464,7 +481,7 @@ fn line_points(x1: f32, y1: f32, x2: f32, y2: f32, width: f32) -> Vec<Vec2> {
 priv const MANY: u64 = 24
 
 /// Whether a command fills shapes with one color.
-priv fn is_plain(cmd: DrawCmd) -> bool { cmd is .Rect { .. } || cmd is .Circle { .. } || cmd is .Line { .. } || cmd is .Round { .. } || cmd is .Poly { .. } || cmd is .Stroke { .. } }
+priv fn is_plain(cmd: DrawCmd) -> bool { cmd is .Shapes(_) || cmd is .Rect { .. } || cmd is .Circle { .. } || cmd is .Line { .. } || cmd is .Round { .. } || cmd is .Poly { .. } || cmd is .Stroke { .. } }
 
 /// A plain shape ready to fill: a rectangle by its place and size, or outlines, and the rows it touches.
 priv struct Plain { rect: Option<[f32; 4]>, shapes: Vec<Vec<Vec2>>, color: mf.core.Color, at: Bounds }
@@ -505,7 +522,11 @@ priv fn fill_many(mut dst: Image, cmds: [DrawCmd], s: f32) needs { std.tasks.Tas
     if dst.is_empty() { return }
     let w = dst.w
     let plain: Vec<Plain> = []
-    for cmd in cmds { if plain_of(cmd, s, w, dst.h) is .Some(p) { if p.color.a > 0.0 { plain.push(p) } } }
+    for cmd in cmds {
+        if cmd is .Shapes(run) {
+            for shape in run { if plain_of(shape.command(), s, w, dst.h) is .Some(p) { if p.color.a > 0.0 { plain.push(p) } } }
+        } else if plain_of(cmd, s, w, dst.h) is .Some(p) { if p.color.a > 0.0 { plain.push(p) } }
+    }
     let chunk = row_chunk(w, dst.h)
     let high = chunk.to_i64() / (w * 4)
     std.tasks.par_for_chunks_mut(mut dst.px, chunk, { ci, mut rows =>
@@ -581,8 +602,12 @@ pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures:
     let next: u64 = 0
     while next < cmds.len() {
         let end = next
-        while end < cmds.len() && is_plain(cmds[end]) { end += 1 }
-        if end - next >= MANY {
+        let packed = false
+        while end < cmds.len() && is_plain(cmds[end]) {
+            if cmds[end] is .Shapes(_) { packed = true }
+            end += 1
+        }
+        if packed || end - next >= MANY {
             fill_many(mut dst, cmds[next..end], s)
             next = end
             continue
@@ -592,6 +617,7 @@ pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures:
         match cmd {
             .Clear(c) => fill(mut dst, c)
             .Rect { x, y, w, h, color } => fill_rect(mut dst, x * s, y * s, w * s, h * s, color)
+            .Shapes(_) => () // Always handled by fill_many above.
             .Dots(dots) => fill_dots(mut dst, dots, s)
             .Circle { x, y, r, color } => fill_polygon(mut dst, circle_points(x * s, y * s, r * s), color)
             .Line { x1, y1, x2, y2, width, color } => fill_polygon(mut dst, line_points(x1 * s, y1 * s, x2 * s, y2 * s, width * s), color)
