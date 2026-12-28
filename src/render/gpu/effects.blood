@@ -296,6 +296,28 @@ priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface need
     s.inked(blurred(s.ink, b.blur))
 }
 
+/// Turn, scale and opacity of each repeated copy, shared by all pixels. Even
+/// over a clear background the omitted tail adds less than half a byte per channel.
+priv fn repeat_steps(w: Warp) -> Vec<u32> {
+    let p = w.p
+    let c = p[5].cos() * p[4]
+    let s = p[5].sin() * p[4]
+    let x: f32 = 1.0
+    let y: f32 = 0.0
+    let a: f32 = 1.0
+    let steps: Vec<u32> = []
+    for i in 0..p[7].to_i64() {
+        let remaining = p[7] - i.to_f32()
+        if a * remaining * 255.0 < 0.5 || a * 255.0 < 0.5 * (1.0 - p[6]) { break }
+        for v in [x, y, a, i.to_f32()] { steps.push(bits(v)) }
+        let next = x * c - y * s
+        y = x * s + y * c
+        x = next
+        a *= p[6]
+    }
+    steps
+}
+
 /// Lets the texture units interpolate pixels straight out of a buffer. Only a row stride that
 /// Metal cannot use needs a copy, and only the stride changes, so the edges still read as clear.
 priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u32>, grid: (i64, i64), occupied: Option<Surface> = .None) -> bool needs { mf.native.Metal } {
@@ -322,6 +344,10 @@ priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u
     mf.native.Metal.set_texture(r.encoder, image, 0)
     if occupied is .Some(cells) {
         g.run(SAMPLED_EXTRUDE, [out, cells], [p, [word(grid.0), word(grid.1)]], ((grid.0 + 7) / 8, (grid.1 + 7) / 8), .Some((8, 8)))
+    } else if w.kind is .Echo {
+        let copies = repeat_steps(w)
+        p[2] = (copies.len() / 4).to_u32()
+        g.run(SAMPLED_REPEAT, [out], [p, copies], grid, .None)
     } else if w.kind is .Outline {
         let outer = w.p[1].to_i64()
         let count = outer + std.num.min(36, outer) * (w.p[2].to_i64() - 1)
@@ -381,7 +407,7 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> 
             }
             g.retire(cells)
         }
-    } else if !(w.kind is .Streak || w.kind is .Zoom || w.kind is .Outline) || !g.sampled(s, out, w, p.clone(), grid) {
+    } else if !(w.kind is .Streak || w.kind is .Zoom || w.kind is .Outline || w.kind is .Echo) || !g.sampled(s, out, w, p.clone(), grid) {
         g.run(WARP, [s, out, map], [p], grid, .None)
     }
     g.retire(s)

@@ -191,9 +191,11 @@ blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`
 effects still run on the CPU. Of what generators draw, the CPU draws only polygons
 with a texture, and hands those over as a layer.
 
-Directional and zoom blur use Metal's texture units for the samples between pixels. Where possible the texture
-shares the buffer of the layer. When a row is too short for the required alignment, a copy adds padding between
-rows. The texture still ends at the last pixel, so a sample just past the edge sees the same amount of clear space.
+Directional blur, zoom blur and repeated copies use Metal's texture units for samples between pixels. The copies
+share a list of turns, scales and opacities. A fading trail ends once all its remaining copies together could add
+less than half a level to a channel. Where possible the texture shares the buffer of the layer. When the row stride
+doesn't fit, a copy adds padding between rows. The texture still ends at the last pixel, so a sample just past
+the edge sees the same amount of clear space.
 
 The chroma key first tests the colors in an 8 × 4 tile and the pixels around it. When every filtered pixel must
 disappear or every one must pass through unchanged, it skips the weighted averages. Matte cleanup keeps only one

@@ -1213,6 +1213,25 @@ kernel void sampled_blur(texture2d<float> src [[texture(0)]], device uchar4* dst
     dst[xy.y * w.sizes.x + xy.x] = pack(sum / float(n));
 }
 
+// Repeated layers are composited front to back. The first is always the original.
+kernel void sampled_repeat(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                           constant WarpParams& w [[buffer(1)]], constant float4* steps [[buffer(2)]],
+                           uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(w.sizes.w);
+    float2 mid = float2(w.p[0], w.p[1]), shift = float2(w.p[2], w.p[3]);
+    float2 d = float2(xy) + 0.5f - mid;
+    float4 c = src.read(xy);
+    for (uint i = 1; i < w.sizes.z && c.a < 254.5f / 255.0f; ++i) {
+        float4 step = steps[i];
+        float2 q = d - shift * step.w;
+        float2 uv = mid + float2(dot(q, step.xy), q.y * step.x - q.x * step.y);
+        // Repeated shrinking can take coordinates well outside sampler range.
+        if (all(uv > -0.5f) && all(uv < float2(w.sizes.xy) + 0.5f))
+            c += src.sample(clear_edges, uv) * ((1 - c.a) * step.z);
+    }
+    dst[xy.y * w.sizes.x + xy.x] = pack(c);
+}
+
 // One bit for each eight consecutive samples (extrusions have at most 256). Share the
 // search for occupied cells across the whole tile. The one-pixel halo in find_cells
 // includes both sides of a bilinear tap even at the edge of the image.
