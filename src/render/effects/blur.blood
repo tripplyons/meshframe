@@ -238,23 +238,43 @@ pub struct Bloom {
     pub gain: f32
 }
 
+/// Extract light in independent strips. With the threshold off, keep
+/// the original bytes except for additive light carried by clear pixels.
+@overflow(wrap)
+priv fn bright_rows(mut dst: [u8], src: [u8], threshold: f32) {
+    let i: u64 = 0
+    if threshold <= 0.0 {
+        while i < src.len() {
+            if src[i + 3] != 0 {
+                for j in i..i + 4 { dst[j] = src[j] }
+            }
+            i += 4
+        }
+        return
+    }
+    while i < src.len() {
+        let a = src[i + 3].to_f32()
+        if a > 0.0 {
+            let l = luma(src[i].to_f32(), src[i + 1].to_f32(), src[i + 2].to_f32()) / a
+            let k = unit32((l - threshold) / (1.001 - threshold))
+            if k > 0.0 {
+                for j in i..i + 4 { dst[j] = to_byte(src[j].to_f32() * k) }
+            }
+        }
+        i += 4
+    }
+}
+
 @overflow(wrap)
 fn bloom_image(mut img: Image, b: Bloom) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
     let light = Image.new(img.w, img.h)
-    let i: u64 = 0
-    while i + 3 < img.px.len() {
-        let a = img.px[i + 3].to_f32()
-        if a > 0.0 {
-            let l = luma(img.px[i].to_f32(), img.px[i + 1].to_f32(), img.px[i + 2].to_f32()) / a
-            let k = if b.threshold <= 0.0 { 1.0 } else { unit32((l - b.threshold) / (1.001 - b.threshold)) }
-            for c in 0..4u64 { light.px[i + c] = to_byte(img.px[i + c].to_f32() * k) }
-        }
-        i += 4
-    }
+    let chunk = row_chunk(img.w, img.h)
+    std.tasks.par_for_chunks_mut(mut light.px, chunk, { ci, mut rows =>
+        let at = ci * chunk
+        bright_rows(mut rows, img.px[at..at + rows.len()], b.threshold)
+    })
     blur(mut light, b.blur)
-    let width = img.w
-    let chunk = row_chunk(width, img.h)
     std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
         let at = ci * chunk
         let k: u64 = 0
