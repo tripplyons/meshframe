@@ -39,7 +39,8 @@ script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `f
 `contrast`, `saturation`, `lut`, `letterbox`. A value is a strength, or a table of that effect's settings
 (`schema videoEffects`). For `contrast` and `saturation`, 1 changes nothing and 0 is gray.
 `lut = 'film.cube'`, or `{file = 'film.cube', amount = 0.8}`, grades with the color table of a `.cube` file
-beside the script. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
+beside the script. For independent red, green and blue curves, a `LUT_1D_SIZE` file keeps the table
+small. Use `LUT_3D_SIZE` when the channels affect one another. `effects = {{type = ...}}` adds others. Film grain multiplies the file's size.
 
 ### Overrides
 
