@@ -243,6 +243,39 @@ pub fn draw_layer(mut dst: Image, src: Image, at: Placement, opacity: f32, blend
     })
 }
 
+/// Source over at unit opacity, on byte-aligned premultiplied pixels.
+/// A group that is all clear or all opaque never reads the destination.
+/// For mixed groups, round the one division by 255 only at the end.
+@overflow(wrap)
+priv fn over_run(mut dst: [u8], src: [u8]) {
+    let mask = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let zero = std.simd.u8x16.splat(0)
+    let i: u64 = 0
+    while i < dst.len() {
+        if i + 16 <= dst.len() {
+            let v = std.simd.u8x16.load_slice(src, i)
+            let a = v & mask
+            if !std.simd.boolx16.any(a != mask) {
+                std.simd.u8x16.store_slice(v, mut dst, i)
+                i += 16
+                continue
+            }
+            if !std.simd.boolx16.any(a != zero) { i += 16; continue }
+        }
+        let end = std.num.min(dst.len(), i + 16)
+        while i < end {
+            let a = src[i + 3].to_u32()
+            if a > 0 {
+                for k in i..i + 4 {
+                    let v = src[k].to_u32() + (dst[k].to_u32() * (255 - a) + 127) / 255
+                    dst[k] = std.num.min(v, 255).to_u8()
+                }
+            }
+            i += 4
+        }
+    }
+}
+
 /// Rows of an unscaled layer that lands on whole pixels.
 @overflow(wrap)
 priv fn copy_rows(mut rows: [u8], y_first: i64, w: i64, src: Image, b: Bounds, ox: i64, oy: i64, opacity: f32, blend: Blend) {
@@ -253,14 +286,14 @@ priv fn copy_rows(mut rows: [u8], y_first: i64, w: i64, src: Image, b: Bounds, o
         if y < b.y0 || y >= b.y1 { continue }
         let d = ((r * w + b.x0) * 4).to_u64()
         let i = src.at(b.x0 - ox, y - oy)
+        if opacity == 1.0 && blend is .Normal {
+            let n = ((b.x1 - b.x0) * 4).to_u64()
+            over_run(mut rows[d..d + n], s[i..i + n])
+            continue
+        }
         for _ in b.x0..b.x1 {
             let a = s[i + 3]
-            if a == 255 && opacity == 1.0 && blend is .Normal {
-                rows[d] = s[i]
-                rows[d + 1] = s[i + 1]
-                rows[d + 2] = s[i + 2]
-                rows[d + 3] = 255
-            } else if a > 0 {
+            if a > 0 {
                 let k = opacity / 255.0
                 blend_pixel(mut rows, d, s[i].to_f32() * k, s[i + 1].to_f32() * k, s[i + 2].to_f32() * k, a.to_f32() * k, blend)
             }
@@ -485,6 +518,10 @@ pub fn merge_images(mut under: Image, over: Image, m: Merge) needs { std.tasks.T
 @overflow(wrap)
 priv fn merge_rows(mut d: [u8], over: [u8], first: u64, m: Merge) {
     let mix = m.mix
+    if m.mode == 0 && mix == 1.0 {
+        over_run(mut d, over[first..first + d.len()])
+        return
+    }
     let mode = blend_at(m.mode)
     let i: u64 = 0
     while i + 3 < d.len() {
