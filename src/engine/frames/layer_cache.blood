@@ -1,11 +1,11 @@
 /// Keeps drawn layers, so that a clip whose inputs did not change is not drawn again.
 namespace mf.engine
 
-/// Properties that place a finished layer. They never change its pixels, so layers are reused when
-/// only these change.
-priv const PLACEMENT: [str; 19] = [
+/// Ignore placement when comparing layer pixels. The final property, reveal,
+/// is omitted only when typing, where we compare the visible parts separately.
+priv const PLACEMENT: [str; 20] = [
     "x", "y", "scale", "rotation", "opacity", "blend", "motionPath", "motionProgress", "motionRotate", "anchorX", "anchorY", "parent", "matte", "matteBlend",
-    "follow", "followPlace", "followMode", "followLost", "followSize",
+    "follow", "followPlace", "followMode", "followLost", "followSize", "reveal",
 ]
 
 /// Layers kept between frames, bounded by memory rather than count.
@@ -29,11 +29,13 @@ priv fn append_pictures(media: Vec<mf.model.MediaSource>, cmds: Vec<mf.render.Dr
 }
 
 /// Everything a clip's own pixels depend on besides `cmds`, what a generator drew, so equal keys and
-/// commands mean equal images. None for clips that are drawn again every frame: a map can hold
+/// commands, at the same typing step, mean equal images. None for clips that are drawn again every frame: a map can hold
 /// anything. The key's first bytes, as many as the number, are what the pixels depend on before effects.
-priv fn layer_key(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool, cmds: Vec<mf.render.DrawCmd>) -> Option<(std.bytes.Bytes, u64)> needs { mf.native.Machine } {
+priv fn layer_key(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, unit: f64, detail: f64, w: i64, h: i64, t: f64, on_gpu: bool, cmds: Vec<mf.render.DrawCmd>) -> Option<(std.bytes.Bytes, u64, f32)> needs { mf.native.Machine } {
     if maps_in(mut e, c) { return .None }
     let key = std.bytes.Bytes.new()
+    let typing = c.kind is .Text && e.text(c.id, "revealStyle") == "type"
+    let amount = if typing { e.num(c.id, "reveal", 1.0).to_f32() } else { 1.0f32 }
     key.push_byte(if on_gpu { 1 } else { 0 })
     for v in [unit, detail, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
     if c.kind is .Media {
@@ -61,7 +63,8 @@ priv fn layer_key(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, 
             }
         }
     } else {
-        e.append_props(c.id, PLACEMENT, mut key)
+        let n = if typing { PLACEMENT.len() } else { PLACEMENT.len() - 1 }
+        e.append_props(c.id, PLACEMENT[0..n], mut key)
     }
     let bare = key.len()
     for fx in c.effects {
@@ -75,7 +78,7 @@ priv fn layer_key(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, 
         if fx.1 == "lut" { key.push_u64_le(e.luts.version) }
         e.append_props(fx.0, [], mut key)
     }
-    .Some((key, bare))
+    .Some((key, bare, amount))
 }
 
 priv fn fully_opaque(img: mf.render.Image) -> bool {
@@ -111,10 +114,18 @@ fn FrameRenderer.drop_unused(mut r: FrameRenderer) {
     while !r.layers.is_empty() && r.layers[r.layers.len() - 1].used + LAYER_FRAMES < r.frame { r.drop_layer(r.layers.len() - 1) }
 }
 
+/// A part is visible when progress times count exceeds its zero-based
+/// index. Use the same f32 arithmetic as arrival, including on boundaries.
+priv fn Layer.same_letters(l: Layer, amount: f32) -> bool {
+    let .Some(t) = l.typed else { return true }
+    let n = t.0.to_f32()
+    amount > 0.0 && (std.f32.min(amount, 1.0) * n).ceil() == (std.f32.min(t.1, 1.0) * n).ceil()
+}
+
 /// Finds a kept layer and moves it to the front.
-fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: view [u8], cmds: Vec<mf.render.DrawCmd>) -> bool {
+fn FrameRenderer.recall(mut r: FrameRenderer, clip: u64, bare: bool, key: view [u8], cmds: Vec<mf.render.DrawCmd>, amount: f32) -> bool {
     for i in 0..r.layers.len() {
-        if r.layers[i].clip == clip && r.layers[i].bare == bare && r.layers[i].key.view_of() == key && r.layers[i].cmds == cmds {
+        if r.layers[i].clip == clip && r.layers[i].bare == bare && r.layers[i].key.view_of() == key && r.layers[i].cmds == cmds && r.layers[i].layer.same_letters(amount) {
             r.layers[i].used = r.frame
             if i > 0 { if (try r.layers.remove(i)).ok() is .Some(l) { let _ = try r.layers.insert(0, l) } }
             return true
@@ -132,8 +143,12 @@ fn FrameRenderer.has_layer(r: FrameRenderer, clip: u64) -> bool {
 priv fn same_start(a: std.bytes.Bytes, b: std.bytes.Bytes, n: u64) -> bool { a.len() >= n && b.len() >= n && a.view_of()[0..n] == b.view_of()[0..n] }
 
 /// Whether the clip's kept layer differs from one with this key only in its effects.
-fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64, cmds: Vec<mf.render.DrawCmd>) -> bool {
-    for i in 0..r.layers.len() { if r.layers[i].clip == clip && !r.layers[i].bare && r.layers[i].key.len() > bare { return same_start(r.layers[i].key, key, bare) && r.layers[i].cmds == cmds } }
+fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64, cmds: Vec<mf.render.DrawCmd>, amount: f32) -> bool {
+    for l in r.layers {
+        if l.clip == clip && !l.bare && l.key.len() > bare {
+            return same_start(l.key, key, bare) && l.cmds == cmds && l.layer.same_letters(amount)
+        }
+    }
     false
 }
 
@@ -162,5 +177,38 @@ test "a video layer lasts one source frame while its effects can change within i
         assert keys[0].view_of() == keys[1].view_of()
         assert keys[1].view_of() != keys[2].view_of() && same_start(keys[1], keys[2], bare)
         assert !same_start(keys[2], keys[3], bare) && same_start(keys[3], keys[4], bare)
+    }
+}
+
+test "typing reuses only the same visible words across shutter samples" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let p = mf.model.Project.make_default()
+        p.settings.width = 480
+        p.settings.height = 120
+        let track: u64 = 0
+        for v in p.tracks { if v.kind is .Video { track = v.id; break } }
+        let id = p.add_clip(mf.model.Clip { track, kind: .Text, name: "type", start: 0.0, duration: 2.0 })?
+        p.set_prop(id, "text", .Constant(.Text("One two three four")))?
+        p.set_prop(id, "size", .Constant(.Number(36.0)))?
+        p.set_prop(id, "revealStyle", .Constant(.Text("type")))?
+        p.set_prop(id, "revealBy", .Constant(.Text("word")))?
+        p.set_prop(id, "reveal", .Expr("t"))?
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 22)
+        let r = FrameRenderer.new()
+        e.set_project(p)
+        for t in [0.01f64, 0.24, 0.25, 0.25001, 0.75, 0.76, 1.0, 0.0, 0.01] {
+            let fresh = FrameRenderer.new()
+            assert r.render(mut e, mut cache, t, 480, 120) == fresh.render(mut e, mut cache, t, 480, 120)
+            if t == 0.25 || t == 0.25001 {
+                let .Some(step) = r.layers[0].layer.typed else { assert false; return }
+                assert step.0 == 4
+                // The first step was last drawn at .01. Its upper bound still belongs to it.
+                assert step.1 == (if t == 0.25 { 0.01f32 } else { t.to_f32() })
+            }
+        }
+        assert e.errors().is_empty()
+        cache.clear()
+        e.close()
     }
 }
