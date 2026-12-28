@@ -23,13 +23,29 @@ priv const MAX_CURVE: i64 = 65536
 
 priv fn cube_error(line: u64, why: str) -> BadCube { BadCube { message: "line $line: $why" } }
 
+/// Most samples in a grid are short decimals in [0, 1). Both integers
+/// below are exact in f64, so only the division rounds. Other spellings,
+/// including signed values and exponents, use the usual number reader.
+priv fn sample_of(w: str, line: u64) -> f64 fails { BadCube } {
+    if w.len() > 2 && w.len() <= 17 && w.byte(0) == '0' && w.byte(1) == '.' {
+        let value = 0u64
+        let scale = 1u64
+        let i = 2u64
+        while i < w.len() && is_digit(w.byte(i)) {
+            value = value * 10 + (w.byte(i) - '0').to_u64()
+            scale *= 10
+            i += 1
+        }
+        if i == w.len() { return value.to_f64() / scale.to_f64() }
+    }
+    let .Some(v) = parse_number(w) else { fail cube_error(line, "'$w' is not a number") }
+    if !v.is_finite() { fail cube_error(line, "'$w' is not a number") }
+    v
+}
+
 priv fn numbers_of(words: Vec<str>, count: u64, line: u64) -> Vec<f64> fails { BadCube } {
     let out: Vec<f64> = []
-    for w in words {
-        let .Some(v) = parse_number(w) else { fail cube_error(line, "'$w' is not a number") }
-        if !v.is_finite() { fail cube_error(line, "'$w' is not a number") }
-        out.push(v)
-    }
+    for w in words { out.push(sample_of(w, line)?) }
     if out.len() != count { fail cube_error(line, "needs $count numbers, not ${out.len()}") }
     out
 }
@@ -46,17 +62,21 @@ pub fn read_cube(source: str) -> Cube fails { BadCube } {
     let curves = false
     let low: Vec<f64> = [0.0, 0.0, 0.0]
     let high: Vec<f64> = [1.0, 1.0, 1.0]
+    // Curves are resampled below. Grid entries can go straight into
+    // the packed table as we read them, without an entire grid of f64s.
     let rows: Vec<f64> = []
+    let points: Vec<u8> = []
+    let seen: u64 = 0
     let wanted: u64 = 0
     let at: u64 = 0
     for raw in source.lines() {
         at += 1
         let line = raw.trim()
         if line.is_empty() || line.starts_with("#") { continue }
-        let words = [w.clone() for w in line.split_whitespace()]
-        let key = words[0].clone()
-        let first = key.byte(0)
+        let first = line.byte(0)
         if (first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') {
+            let words = [w.clone() for w in line.split_whitespace()]
+            let key = words[0].clone()
             let rest = words[1..].to_vec()
             match key {
                 "TITLE" => ()
@@ -67,7 +87,7 @@ pub fn read_cube(source: str) -> Cube fails { BadCube } {
                     let most = if curves { MAX_CURVE } else { MAX_CUBE }
                     if n != n.floor() || n < 2.0 || n > most.to_f64() { fail cube_error(at, "$key must be a whole number from 2 to $most") }
                     size = n.to_i64()
-                    wanted = (if curves { size } else { size * size * size }).to_u64() * 3
+                    wanted = (if curves { size } else { size * size * size }).to_u64()
                 }
                 "DOMAIN_MIN" => low = numbers_of(rest, 3, at)?
                 "DOMAIN_MAX" => high = numbers_of(rest, 3, at)?
@@ -81,18 +101,25 @@ pub fn read_cube(source: str) -> Cube fails { BadCube } {
             continue
         }
         if size == 0 { fail cube_error(at, "colors before LUT_3D_SIZE") }
-        if rows.len() == wanted { fail cube_error(at, "more colors than the size says, which is ${wanted / 3}") }
-        for v in numbers_of(words, 3, at)? { rows.push(v) }
+        if seen == wanted { fail cube_error(at, "more colors than the size says, which is $wanted") }
+        let count = 0u64
+        for w in line.split_whitespace() {
+            let v = sample_of(w, at)?
+            if curves { rows.push(v) } else { push_channel(mut points, v) }
+            count += 1
+        }
+        if count != 3 { fail cube_error(at, "needs 3 numbers, not $count") }
+        if !curves { push_channel(mut points, 0.0) }
+        seen += 1
     }
     if size == 0 { fail BadCube { message: "no LUT_3D_SIZE; is this a .cube file?" } }
-    if rows.len() != wanted { fail BadCube { message: "${rows.len() / 3} colors, but the size says ${wanted / 3}" } }
+    if seen != wanted { fail BadCube { message: "$seen colors, but the size says $wanted" } }
     let scale: [f32; 3] = [0.0, 0.0, 0.0]
     for c in 0..3u64 {
         if !(high[c] - low[c] > 1e-6) { fail BadCube { message: "DOMAIN_MAX must be above DOMAIN_MIN" } }
         scale[c] = (1.0 / (high[c] - low[c])).to_f32()
     }
     let side = if curves { MAX_CUBE } else { size }
-    let points: Vec<u8> = []
     if curves {
         for step in 0..side {
             for c in 0..3u64 {
@@ -102,11 +129,6 @@ pub fn read_cube(source: str) -> Cube fails { BadCube } {
                 push_channel(mut points, from + (rows[k.to_u64() * 3 + 3 + c] - from) * (x - k.to_f64()))
             }
             push_channel(mut points, 0.0)
-        }
-    } else {
-        for i in 0..rows.len() {
-            push_channel(mut points, rows[i])
-            if i % 3 == 2 { push_channel(mut points, 0.0) }
         }
     }
     Cube { size: side, curves, low: [low[0].to_f32(), low[1].to_f32(), low[2].to_f32()], scale, points }
