@@ -124,12 +124,41 @@ priv fn drift(u: f32, v: f32, detail: f32, seed: u32, k: u32, part_of: f32) -> f
 @inline
 priv fn lens_light(f: f32) -> f32 { 0.0 - 0.4 * f * f * f }
 
-/// Red from one place, blue from another, green and the most opaque alpha from the middle.
+/// Wave and glitch move an entire scanline by the same amount.
+@overflow(wrap)
+priv fn line_shift(w: Warp, y: i64) -> f32 {
+    let p = w.p
+    if w.kind is .Wave { return p[0] * (((y.to_f32() + 0.5) / p[1] + p[2]) * 6.2831855).sin() }
+    if w.kind is .Glitch {
+        let row = cell_word((y.to_f32() + p[3]) / p[2])
+        let moment = p[1].to_u32()
+        if hash01(row, moment, 1) < 0.45 { return (hash01(row, moment, 2) * 2.0 - 1.0) * p[0] }
+    }
+    0.0
+}
+
+/// Linear interpolation along an existing row. A sample can straddle
+/// either transparent edge. The next row always has zero weight.
 @inline
-priv fn split_at(s: Image, x: f32, y: f32, dx: f32, dy: f32) -> [f32; 4] {
-    let m = read_at(s, x, y)
-    let r = read_at(s, x - dx, y - dy)
-    let b = read_at(s, x + dx, y + dy)
+@overflow(wrap)
+priv fn along_row(s: Image, x: f32, y: i64) -> [f32; 4] {
+    let u = x - 0.5
+    let out: [f32; 4] = [0.0; 4]
+    if !(u > -1.0 && u < s.w.to_f32()) { return out }
+    let i = u.floor().to_i64()
+    let f = u - u.floor()
+    if i >= 0 { add_texel(mut out, s.px, s.at(i, y), 1.0 - f) }
+    if i + 1 < s.w { add_texel(mut out, s.px, s.at(i + 1, y), f) }
+    out
+}
+
+/// Red from one place, blue from another, green from the middle and the largest alpha.
+@inline
+priv fn split_at(s: Image, x: f32, y: i64, dx: f32, dy: f32) -> [f32; 4] {
+    let m = along_row(s, x, y)
+    let v = y.to_f32() + 0.5
+    let r = if dy == 0.0 { along_row(s, x - dx, y) } else { read_at(s, x - dx, v - dy) }
+    let b = if dy == 0.0 { along_row(s, x + dx, y) } else { read_at(s, x + dx, v + dy) }
     [r[0], m[1], b[2], std.f32.max(m[3], std.f32.max(r[3], b[3]))]
 }
 
@@ -315,12 +344,12 @@ priv fn Aid.ink(a: Aid) -> Reach {
 }
 
 @overflow(wrap)
-priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) -> [f32; 4] {
+priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid, shift: f32 = 0.0) -> [f32; 4] {
     let p = w.p
     let x = px.to_f32() + 0.5
     let y = py.to_f32() + 0.5
     match w.kind {
-        .Split => split_at(s, x, y, p[0], p[1])
+        .Split => split_at(s, x, py, p[0], p[1])
         .Streak | .Zoom => {
             let streak = w.kind is .Streak
             let n = if streak { p[2] } else { p[3] }
@@ -339,15 +368,9 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) ->
             }
             [sum[0] / n, sum[1] / n, sum[2] / n, sum[3] / n]
         }
-        .Glitch => {
-            let row = cell_word((py.to_f32() + p[3]) / p[2])
-            let moment = p[1].to_u32()
-            let on = hash01(row, moment, 1) < 0.45
-            let dx = if on { (hash01(row, moment, 2) * 2.0 - 1.0) * p[0] } else { 0.0 }
-            split_at(s, x - dx, y, p[0] * 0.2, 0.0)
-        }
+        .Glitch => split_at(s, x - shift, py, p[0] * 0.2, 0.0)
         .Mosaic => read_at(s, p[1] + (((x - p[1]) / p[0]).floor() + 0.5) * p[0], p[2] + (((y - p[2]) / p[0]).floor() + 0.5) * p[0])
-        .Wave => read_at(s, x - p[0] * ((y / p[1] + p[2]) * 6.2831855).sin(), y)
+        .Wave => along_row(s, x - shift, py)
         .Matte => {
             let k = matte_at(p, x, y)
             if k <= 0.0 { return [0.0, 0.0, 0.0, 0.0] }
@@ -636,9 +659,10 @@ fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
         for r in 0..count {
             let y = ci.to_i64() * chunk_rows + r
             if y < b.y0 || y >= b.y1 { continue }
+            let shift = line_shift(w, y)
             let i = ((r * width + b.x0) * 4).to_u64()
             for x in b.x0..b.x1 {
-                let v = warp_pixel(src, w, map, x, y, aid)
+                let v = warp_pixel(src, w, map, x, y, aid, shift)
                 for c in 0..4u64 { rows[i + c] = to_byte(v[c]) }
                 i += 4
             }
