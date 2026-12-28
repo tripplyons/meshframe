@@ -1268,6 +1268,45 @@ kernel void sampled_prism(texture2d<float> src [[texture(0)]], device uchar4* ds
     dst[xy.y * w.sizes.x + xy.x] = uchar4(clamp(prismAt(src, w, xy) + 0.5f, 0.0f, 255.0f));
 }
 
+// Each warp here looks up a single position. Wave, mosaic and affine
+// transforms can uncover transparent pixels. Radial effects hold the edges.
+template<typename Source>
+float4 warpedPixel(Source src, constant WarpParams& w, uint2 xy) {
+    constant float* p = w.p;
+    float2 at = float2(xy) + 0.5f;
+    uint kind = w.sizes.z;
+    if (kind == 4) return readAt(src, w.sizes, float2(p[1], p[2]) + (floor((at - float2(p[1], p[2])) / p[0]) + 0.5f) * p[0]);
+    if (kind == 5) return readAt(src, w.sizes, float2(at.x - p[0] * sin((at.y / p[1] + p[2]) * 6.2831855f), at.y));
+    if (kind == 10) return readAt(src, w.sizes, float2(at.x * p[0] + at.y * p[1] + p[4], at.x * p[2] + at.y * p[3] + p[5]));
+    float2 mid = float2(p[0], p[1]), d = at - mid;
+    float r = length(d);
+    if (kind == 17) {
+        if (r >= p[2]) return readIn(src, w.sizes, at);
+        float k = clamp((1 - r / p[2]) / p[4], 0.0f, 1.0f);
+        return readIn(src, w.sizes, mid + d * (1 + (p[3] - 1) * k * k * (3 - 2 * k)));
+    }
+    if (kind == 18) {
+        float fall = 1 - r / p[5];
+        if (fall <= 0 || r < 0.001f) return readIn(src, w.sizes, at);
+        return readIn(src, w.sizes, at - d * (p[2] * sin((r / p[3] - p[4]) * 6.2831855f) * fall * fall / r));
+    }
+    if (kind == 19) {
+        float fall = 1 - r / p[2];
+        if (fall <= 0) return readIn(src, w.sizes, at);
+        float a = p[3] * fall * fall, c = cos(a), s = sin(a);
+        return readIn(src, w.sizes, mid + float2(d.x * c + d.y * s, d.y * c - d.x * s));
+    }
+    float v = (atan2(d.y, d.x) - p[3]) / (2 * p[2]), a = (v - floor(v)) * 2 * p[2];
+    if (a > p[2]) a = 2 * p[2] - a;
+    a += p[3] + p[4];
+    return readIn(src, w.sizes, mid + r * float2(cos(a), sin(a)));
+}
+kernel void sampled_warp(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                         constant WarpParams& w [[buffer(1)]], uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(w.sizes.w);
+    dst[xy.y * w.sizes.x + xy.x] = uchar4(clamp(warpedPixel(src, w, xy) + 0.5f, 0.0f, 255.0f));
+}
+
 // The kinds from 10 on. See warp.blood for what each number is.
 // A displacement map is sampled along one axis at a time. The other
 // coordinate is already a pixel center. Whole-pixel offsets need just one read.
@@ -1283,7 +1322,6 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
     float2 at = float2(xy) + 0.5f;
     float4 here = float4(src[xy.y * w.sizes.x + xy.x]);
     float2 mid = float2(p[0], p[1]), d = at - mid;
-    if (kind == 10) return readAt(src, w.sizes, float2(at.x * p[0] + at.y * p[1] + p[4], at.x * p[2] + at.y * p[3] + p[5]));
     if (kind == 11) {
         float4 out = 0;
         float2 step = float2(cos(p[5]), sin(p[5])) * p[4], m = float2(1, 0);
@@ -1340,28 +1378,7 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
         if (dx == 0 && dy == 0) return here;
         return readIn(src, w.sizes, at + p[0] * float2(dx, dy));
     }
-    if (kind == 22) return steadyAt(src, w, at);
-    float r = length(d);
-    if (kind == 17) {
-        if (r >= p[2]) return here;
-        float k = clamp((1 - r / p[2]) / p[4], 0.0f, 1.0f);
-        return readIn(src, w.sizes, mid + d * (1 + (p[3] - 1) * k * k * (3 - 2 * k)));
-    }
-    if (kind == 18) {
-        float fall = 1 - r / p[5];
-        if (fall <= 0 || r < 0.001f) return here;
-        return readIn(src, w.sizes, at - d * (p[2] * sin((r / p[3] - p[4]) * 6.2831855f) * fall * fall / r));
-    }
-    if (kind == 19) {
-        float fall = 1 - r / p[2];
-        if (fall <= 0) return here;
-        float a = p[3] * fall * fall, c = cos(a), s = sin(a);
-        return readIn(src, w.sizes, mid + float2(d.x * c + d.y * s, d.y * c - d.x * s));
-    }
-    float v = (atan2(d.y, d.x) - p[3]) / (2 * p[2]), a = (v - floor(v)) * 2 * p[2];
-    if (a > p[2]) a = 2 * p[2] - a;
-    a += p[3] + p[4];
-    return readIn(src, w.sizes, mid + r * float2(cos(a), sin(a)));
+    return steadyAt(src, w, at);
 }
 // The four corners of a noise cell are shared by many pixels. Interpolation
 // in time commutes with interpolation in space, so do it here once per corner.
@@ -1560,10 +1577,8 @@ kernel void warp_image(device const uchar4* src [[buffer(0)]], device uchar4* ds
                            : readAt(src, w.sizes, float2(p[0], p[1]) + (at - float2(p[0], p[1])) * (1 - p[2] * t));
         }
         c /= n;
-    } else if (kind == 4) {
-        c = readAt(src, w.sizes, float2(p[1], p[2]) + (floor((at - float2(p[1], p[2])) / p[0]) + 0.5f) * p[0]);
-    } else if (kind == 5) {
-        c = readAt(src, w.sizes, float2(at.x - p[0] * sin((at.y / p[1] + p[2]) * 6.2831855f), at.y));
+    } else if (kind == 4 || kind == 5 || kind == 10 || (kind >= 17 && kind <= 20)) {
+        c = warpedPixel(src, w, xy);
     } else if (kind == 7) {
         c = float4(src[xy.y * w.sizes.x + xy.x]) * matteAt(p, at);
     } else if (kind == 8) {
