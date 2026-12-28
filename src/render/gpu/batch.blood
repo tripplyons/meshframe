@@ -14,6 +14,7 @@
 /// 5 and 6, a letter and an emoji: where its pixels start among the letters, its width, and where its corner goes.
 /// 7 and 8, the same with a turn: where its pixels start, its size, the point it turns around, the cosine and sine of
 /// the turn over the scale, and where its corner is from that point.
+/// 9, a rounded rectangle: its edges, corner radius, first point, segments per arc, and inner radius.
 ///
 /// What the items of one shape cover adds up, as the CPU adds up the parts of a stroke.
 namespace mf.render
@@ -151,41 +152,29 @@ priv fn Batch.line(mut b: Batch, x1: f32, y1: f32, x2: f32, y2: f32, width: f32,
     if at is .Some(on) { b.item(on, 3, c, [bits(x1), bits(y1), bits(x2), bits(y2), bits(half), 0, 0, 0]) }
 }
 
-/// A rounded rectangle is three rectangles and four corners, so that few pixels have to look at the edges.
+/// Keep a rounded rectangle in one item. Only pixels near a corner
+/// need to use the polygon, whose four arcs share a single quadrant.
 priv fn Batch.round(mut b: Batch, x: f32, y: f32, rw: f32, rh: f32, r: f32, c: mf.core.Color, w: i64, h: i64) {
     let k = clamp32(r, 0.0, std.f32.min(rw, rh) / 2.0)
     if k < 0.25 {
         b.rect(x, y, rw, rh, c, w, h)
         return
     }
-    if !(c.a > 0.0) || touched(x, y, x + rw, y + rh, w, h) is .None { return }
+    if !(c.a > 0.0) { return }
+    let .Some(at) = touched(x, y, x + rw, y + rh, w, h) else { return }
     let n = clamp32(k * 0.35, 6.0, 48.0).to_i64()
     let first: Option<u32> = .None
     for q in b.corners { if q.0 == n { first = .Some(q.1) } }
     if first.is_none() {
         first = .Some((b.points.len() / 2).to_u32())
         b.corners.push((n, (b.points.len() / 2).to_u32()))
-        for corner in 0..4i64 {
-            b.point(0.0, 0.0)
-            for i in 0..n + 1 {
-                let a = (corner.to_f32() + i.to_f32() / n.to_f32()) * std.f32.PI / 2.0
-                b.point(a.cos(), a.sin())
-            }
+        for i in 0..n + 1 {
+            let a = i.to_f32() / n.to_f32() * std.f32.PI / 2.0
+            b.point(a.cos(), a.sin())
         }
     }
-    b.rect(x, y + k, rw, rh - 2.0 * k, c, w, h)
-    b.rect(x + k, y, rw - 2.0 * k, k, c, w, h)
-    b.rect(x + k, y + rh - k, rw - 2.0 * k, k, c, w, h)
-    for corner in 0..4i64 {
-        let left = corner == 1 || corner == 2
-        let cx = if left { x + k } else { x + rw - k }
-        let cy = if corner < 2 { y + rh - k } else { y + k }
-        let x0 = if left { cx - k } else { cx }
-        let y0 = if corner < 2 { cy } else { cy - k }
-        if touched(x0, y0, x0 + k + 1.0, y0 + k + 1.0, w, h) is .Some(at) {
-            b.item(at, 1, c, [bits(cx), bits(cy), bits(k), (first ?? 0) + (corner * (n + 2)).to_u32(), word(n + 2), 0, bits(k), 0])
-        }
-    }
+    let inner = k * (std.f32.PI / (4.0 * n.to_f32())).cos()
+    b.item(at, 9, c, [bits(x), bits(y), bits(x + rw), bits(y + rh), bits(k), first ?? 0, word(n), bits(inner)])
 }
 
 priv fn Batch.stroke(mut b: Batch, pts: Vec<f32>, width: f32, closed: bool, c: mf.core.Color, s: f32, w: i64, h: i64) {

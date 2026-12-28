@@ -631,9 +631,48 @@ bool reaches(device const BatchItem& t, uint2 tile) {
     }
     return true;
 }
+float boxArea(float2 lo, float2 hi) {
+    float2 c = clamp(min(1.0f, hi) - max(0.0f, lo), 0.0f, 1.0f);
+    return c.x * c.y;
+}
+// Reflect a corner onto the first quadrant. Replace just its square
+// in the rectangular coverage by the area under the polygonal arc.
+float roundArea(device const BatchItem& t, device const float2* pts, float2 origin) {
+    float4 e = as_type<float4>(t.a) - origin.xyxy;
+    float r = as_type<float>(t.b.x), inner = as_type<float>(t.b.w);
+    float2 lo = e.xy + r, hi = e.zw - r;
+    float area = boxArea(e.xy, e.zw);
+    float2 far = max(max(lo, 1.0f - hi), 0.0f);
+    if (dot(far, far) <= inner * inner || any(far <= 0)) return area;
+    float2 near = max(max(lo - 1.0f, -hi), 0.0f);
+    if (dot(near, near) >= r * r) return 0;
+    for (uint side = 0; side < 4; ++side) {
+        float2 a = float2((side & 1) ? hi.x : 1.0f - lo.x, (side & 2) ? hi.y : 1.0f - lo.y);
+        if (any(a >= 1.0f)) continue;
+        area -= boxArea(a, a + r);
+        uint start = 0, end = t.b.z;
+        if (end > 6) {
+            // The same three-side fan as on a disc, cut to the quadrant.
+            float2 ray = max(0.5f - a, 0.0f);
+            uint sideAt = uint(atan2(ray.y, ray.x) * (0.63661977237f * float(end)));
+            start = max(1u, sideAt) - 1;
+            end = min(end, sideAt + 2);
+        }
+        float2 last = a + pts[start] * r;
+        float arc = edgeArea(a, last);
+        for (uint i = start + 1; i <= end; ++i) {
+            float2 next = a + pts[i] * r;
+            arc += edgeArea(last, next);
+            last = next;
+        }
+        area += abs(arc + edgeArea(last, a));
+    }
+    return clamp(area, 0.0f, 1.0f);
+}
 float coverage(device const BatchItem& t, device const float2* points, device const uchar* letters, uint2 pos) {
     float2 origin = float2(pos);
     switch (t.kind) {
+        case 9: return roundArea(t, points + t.b.y, origin);
         case 0: {
             float4 e = as_type<float4>(t.a);
             float2 c = clamp(min(origin + 1.0f, e.zw) - max(origin, e.xy), 0.0f, 1.0f);
