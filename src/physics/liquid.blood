@@ -206,7 +206,7 @@ fn LiquidRun.step_with(mut r: LiquidRun, world: WorldSpec, motion: Motion, s: Li
             d.v[i] = f4(s.poured(world.gravity, off, now + h - left).sub(at).mul(1.0 / h).plus(world.gravity, -h))
             d.free.push((i, left, off))
         }
-        if !d.x.is_empty() { d.move_on(world, motion, k, s, h, world.gravity, mut sheet) }
+        if !d.x.is_empty() { d.move_on(world, motion, k, s, h, world.gravity, mut sheet, false) }
         sheet.answer(d.x, s.step, heavy, h, free, mut gained)
     }
     r.d = d
@@ -223,10 +223,7 @@ priv fn Drops.drop(mut d: Drops, at: P3, v: P3) {
 priv fn Drops.fill(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64) needs { std.tasks.Tasks } {
     for p in s.block() { d.drop(p, ZERO) }
     let none = Sheet.none()
-    for _ in 0..SETTLES {
-        d.move_on(world, motion, k, s, h, ZERO, mut none)
-        for i in 0..d.v.len() { d.v[i] = f4(ZERO) }
-    }
+    for _ in 0..SETTLES { d.move_on(world, motion, k, s, h, ZERO, mut none, true) }
     for i in 0..d.v.len() { d.v[i] = f4(s.velocity) }
     d.flying = true
 }
@@ -284,7 +281,7 @@ priv fn in_air(world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, lo: P3, 
     (a > f4(hi) + r).bitmask() != 0 || (b < f4(lo) - r).bitmask() != 0
 }
 
-priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64, pull: P3, mut sheet: Sheet) needs { std.tasks.Tasks } {
+priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64, pull: P3, mut sheet: Sheet, settling: bool) needs { std.tasks.Tasks } {
     let n = d.x.len()
     let reach = s.step * 1.9
     let most = (s.step / h * 0.7).to_f32()
@@ -292,12 +289,14 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
     let hi = d.x[0]
     let falls = f4(pull.mul(h))
     for i in 0..n {
-        let v = d.v[i] + falls
-        let fast = square_of(v)
-        if fast > most * most { v = times(v, most / fast.sqrt()) }
-        if d.flying { d.v[i] = v }
         d.was[i] = d.x[i]
-        d.x[i] = d.x[i] + times(v, h.to_f32())
+        if !settling {
+            let v = d.v[i] + falls
+            let fast = square_of(v)
+            if fast > most * most { v = times(v, most / fast.sqrt()) }
+            if d.flying { d.v[i] = v }
+            d.x[i] = d.x[i] + times(v, h.to_f32())
+        }
         lo = std.simd.f32x4.min(lo, d.x[i])
         hi = std.simd.f32x4.max(hi, d.x[i])
     }
@@ -394,6 +393,9 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
         }
         d.x = shift
     }
+    // A block settles from rest on every pass. Only the positions carry
+    // over, and fill assigns the starting velocity after the last pass.
+    if settling { return }
     // Neighbors take on each other's speed.
     let fast: Vec<simd<f32, 4>> = Vec.with_capacity<simd<f32, 4>>(n)
     for i in 0..n { fast.push(times(d.x[i] - d.was[i], (1.0 / h).to_f32())) }
