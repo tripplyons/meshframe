@@ -243,7 +243,9 @@ the space, `src/render/gpu/trace.blood` builds the structure that Metal finds tr
 follows the light. Metal's own test finds the triangles; on edges its answers change with the way the structure was
 built, so what the camera sees is looked up again within a hair's breadth, and the first triangle in order wins.
 
-A change of camera or paint can keep that structure. When vertices move with the same indices and the same split
+A change of camera or paint can keep that structure. For moving instances of a fixed mesh with no emitting faces,
+the GPU keeps indices and face assignments together. If the instances only shift, the normals stay there too.
+When vertices move with the same indices and the same split
 between opaque and transparent triangles, the next build enables Metal refitting. Up to 15 further poses update the
 bounds in place on the same command queue. Then a fresh build groups the triangles by where they have moved to.
 

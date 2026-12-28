@@ -110,7 +110,7 @@ priv const EACH_TIME: [u64; 4] = [TRACE_MATERIALS, TRACE_PICTURES, TRACE_SCREENS
 
 /// A picture that the GPU has: its last commands, and which of the buffers it reads.
 @derive(Copy)
-priv struct Flying { commands: mf.native.Obj, turn: u64, laid: u64, shaded: u64 }
+priv struct Flying { commands: mf.native.Obj, turn: u64, laid: u64, shaded: u64, indexed: u64 }
 
 /// The GPU's side of spaces that are traced. Whoever has it closes it.
 pub struct Tracer {
@@ -126,7 +126,10 @@ pub struct Tracer {
     queue: Option<mf.native.Obj> = .None
     turn: u64 = 0
     laid: u64 = 0
-    /// Normals, face assignments and emitting triangles may change without moving a vertex.
+    /// Face assignments and indices outlive the poses that use them.
+    indexed: u64 = 0
+    pub layouts: u64 = 0
+    /// Normals and emitting triangles may change without moving a vertex.
     shaded: u64 = 0
     pub geometry: Option<mf.space.TraceGeometry> = .None
     pub uploads: u64 = 0
@@ -205,8 +208,9 @@ pub fn Tracer.begin(mut t: Tracer, queue: Option<mf.native.Obj> = .None) needs {
 
 /// Where the buffer of a slot is now.
 priv fn Tracer.now(t: Tracer, slot: u64) -> u64 {
-    if slot == TRACE_PLACES || slot == TRACE_INDEX { return slot + t.laid * TRACE_SLOTS }
-    if slot == TRACE_CORNERS || slot == TRACE_MARKS || slot == TRACE_GLOWS { return slot + t.shaded * TRACE_SLOTS }
+    if slot == TRACE_PLACES { return slot + t.laid * TRACE_SLOTS }
+    if slot == TRACE_INDEX || slot == TRACE_MARKS { return slot + t.indexed * TRACE_SLOTS }
+    if slot == TRACE_CORNERS || slot == TRACE_GLOWS { return slot + t.shaded * TRACE_SLOTS }
     for k in EACH_TIME { if k == slot { return slot + t.turn * TRACE_SLOTS } }
     slot
 }
@@ -323,22 +327,32 @@ pub fn Tracer.fill(mut t: Tracer, slot: u64, words: Vec<u32>) -> bool needs { mf
 
 /// The camera can use the same geometry for many pictures. Change these
 /// buffers together, after the last picture that still reads their slot.
-pub fn Tracer.shade(mut t: Tracer, corners: Vec<u32>, marks: Vec<u32>, lights: Vec<u32>) -> bool needs { mf.native.Metal, mf.native.Mem } {
+pub fn Tracer.shade(mut t: Tracer, corners: Vec<u32>, lights: Vec<u32>) -> bool needs { mf.native.Metal, mf.native.Mem } {
     t.geometry = .None
     t.shaded = (t.shaded + 1) % TURNS
     let count: u64 = 0
     for i in 0..t.flying.len() { if t.flying[i].shaded == t.shaded { count = i + 1 } }
     t.wait_for(count)
     t.uploads += 1
-    t.fill(TRACE_CORNERS, corners) && t.fill(TRACE_MARKS, marks) && t.fill(TRACE_GLOWS, lights)
+    t.fill(TRACE_CORNERS, corners) && t.fill(TRACE_GLOWS, lights)
 }
 
 /// Puts triangles in place: three numbers for each corner, and three corners for each triangle. The first `solid` of them
 /// let no light through. The structure stays when they are where they were.
-pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, solid: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
+/// A kept layout already has the indices and face assignments on this queue.
+pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, marks: Vec<u32>, solid: u64, kept: bool) -> bool needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return false }
     t.geometry = .None
-    if t.things.is_some() && t.solid == solid && t.places == places && t.index == index { return true }
+    if !kept {
+        t.indexed = (t.indexed + 1) % TURNS
+        let wait: u64 = 0
+        for i in 0..t.flying.len() { if t.flying[i].indexed == t.indexed { wait = i + 1 } }
+        t.wait_for(wait)
+        if !t.fill(TRACE_INDEX, index) || !t.fill(TRACE_MARKS, marks) { return false }
+        t.layouts += 1
+    }
+    let same = t.solid == solid && (kept || t.index == index)
+    if t.things.is_some() && same && t.places == places { return true }
     t.laid = (t.laid + 1) % TURNS
     let count: u64 = 0
     for i in 0..t.flying.len() { if t.flying[i].laid == t.laid { count = i + 1 } }
@@ -346,18 +360,18 @@ pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, so
     // Keep the normal layout for a still model. Once it moves without
     // changing topology, update the bounds on the same queue as the rays.
     // Repartition periodically as distant parts can move past one another.
-    let moving = t.things.is_some() && t.solid == solid && t.places.len() == places.len() && t.index == index
+    let moving = t.things.is_some() && same && t.places.len() == places.len()
     let refit = moving && t.poses > 0 && t.poses < 16
     t.places = []
-    t.index = []
+    if !kept { t.index = index }
     if !refit {
         if t.things is .Some(old) { mf.native.Metal.release(old) }
         t.things = .None
         t.things_bytes = 0
     }
-    if !t.fill(TRACE_PLACES, places) || !t.fill(TRACE_INDEX, index) { return false }
+    if !t.fill(TRACE_PLACES, places) { return false }
     let pool = mf.native.Metal.pool_push()
-    let made = t.build(index.len() / 3, solid, moving)
+    let made = t.build(t.index.len() / 3, solid, moving)
     mf.native.Metal.pool_pop(pool)
     if !made { return false }
     if refit {
@@ -368,7 +382,6 @@ pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, so
         t.builds += 1
     }
     t.places = places
-    t.index = index
     t.solid = solid
     true
 }
@@ -479,7 +492,7 @@ pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, h
         g.retire(out)
         return .None
     }
-    t.flying.push(Flying { commands: mf.native.Metal.retain(t.runs[t.runs.len() - 1]), turn: t.turn, laid: t.laid, shaded: t.shaded })
+    t.flying.push(Flying { commands: mf.native.Metal.retain(t.runs[t.runs.len() - 1]), turn: t.turn, laid: t.laid, shaded: t.shaded, indexed: t.indexed })
     for r in std.mem.replace(mut t.runs, []) { g.parts.push(r) }
     g.brought += out.bytes()
     .Some(out)
