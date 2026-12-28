@@ -235,26 +235,58 @@ fn cover_picture(mut d: [u8], i: u64, p: [f32; 4], k: f32) {
     for c in 0..4u64 { d[i + c] = to_byte(p[c] * k + d[i + c].to_f32() * inv) }
 }
 
+/// Skip empty groups of 16 texels, and blend runs of solid ink just
+/// like the interior of a shape. Thin edges still use the full mask.
+@overflow(wrap)
+priv fn stamp_mask(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32, b: Bounds) {
+    let flat_ink = paint.kind is .Flat
+    let none = std.simd.u8x16.splat(0)
+    let solid = std.simd.u8x16.splat(255)
+    for y in b.y0..b.y1 {
+        let row = (y - gy) * g.w - gx
+        let x = b.x0
+        while x < b.x1 {
+            let i = (row + x).to_u64()
+            if x + 16 <= b.x1 {
+                let v = std.simd.u8x16.load_slice(g.alpha, i)
+                if !std.simd.boolx16.any(v != none) { x += 16; continue }
+                if flat_ink && !std.simd.boolx16.any(v != solid) {
+                    let end = x + 16
+                    while end + 16 <= b.x1 && !std.simd.boolx16.any(std.simd.u8x16.load_slice(g.alpha, (row + end).to_u64()) != solid) { end += 16 }
+                    let at = dst.at(x, y)
+                    cover_run(mut dst.px[at..at + (end - x).to_u64() * 4], paint.from, alpha)
+                    x = end
+                    continue
+                }
+            }
+            // A mixed group. Resume testing groups after its edge.
+            let end = std.num.min(x + 16, b.x1)
+            while x < end {
+                let a = g.alpha[(row + x).to_u64()]
+                if a != 0 {
+                    let c = paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5)
+                    let at = dst.at(x, y)
+                    cover_pixel(mut dst.px, at, c, a.to_f32() / 255.0 * alpha)
+                }
+                x += 1
+            }
+        }
+    }
+}
+
 /// Draws a glyph with its corner at (gx, gy). Of the paint, a picture only takes how much is seen.
 @overflow(wrap)
 fn stamp_glyph(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32) {
-    let picture = !g.rgba.is_empty()
-    for row in 0..g.h {
-        let y = gy + row
-        if y < 0 || y >= dst.h { continue }
-        for col in 0..g.w {
-            let x = gx + col
-            if x < 0 || x >= dst.w { continue }
-            let i = (row * g.w + col).to_u64()
-            let at = ((y * dst.w + x) * 4).to_u64()
-            if picture {
-                if g.rgba[i * 4 + 3] == 0 { continue }
-                let p: [f32; 4] = [g.rgba[i * 4].to_f32(), g.rgba[i * 4 + 1].to_f32(), g.rgba[i * 4 + 2].to_f32(), g.rgba[i * 4 + 3].to_f32()]
-                cover_picture(mut dst.px, at, p, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5).a * alpha)
-                continue
-            }
-            let a = g.alpha[i]
-            if a > 0 { cover_pixel(mut dst.px, at, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5), a.to_f32() / 255.0 * alpha) }
+    let b = Bounds { x0: std.num.max(0, gx), y0: std.num.max(0, gy), x1: std.num.min(dst.w, gx + g.w), y1: std.num.min(dst.h, gy + g.h) }
+    if b.x1 <= b.x0 || b.y1 <= b.y0 { return }
+    if g.rgba.is_empty() { stamp_mask(mut dst, g, gx, gy, paint, alpha, b); return }
+    for y in b.y0..b.y1 {
+        for x in b.x0..b.x1 {
+            let i = (((y - gy) * g.w + x - gx) * 4).to_u64()
+            if g.rgba[i + 3] == 0 { continue }
+            let p = [g.rgba[i].to_f32(), g.rgba[i + 1].to_f32(), g.rgba[i + 2].to_f32(), g.rgba[i + 3].to_f32()]
+            let at = dst.at(x, y)
+            cover_picture(mut dst.px, at, p, paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5).a * alpha)
         }
     }
 }
