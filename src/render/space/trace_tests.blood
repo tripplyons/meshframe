@@ -31,6 +31,41 @@ priv fn Studio.shot(mut s: Studio, space: Space, how: mf.render.Tracing, screens
     s.store.trace(mut s.tracer, space, how, mut s.fonts, screens, TRACED, TRACED)?
 }
 
+test "tracing packs reflected and transparent batches the same way as the full stage" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem } {
+        let store = SpaceStore.new()
+        let fonts = mf.render.Fonts.new()
+        let clear = Material { color: v3(0.3, 0.2, 0.1), opacity: 0.1 }
+        let opaque = Material { color: v3(0.8, 0.5, 0.6) }
+        // All three spheres cross task boundaries. Only the reflected one sets the shadow radius.
+        let a = scene_of([stand(.Sphere { r: 0.5 }, 0.0, -4.0, 0.0, 0),
+            stand(.Sphere { r: 1.0 }, 2.0, 1.0, 0.0, 1), stand(.Sphere { r: 1.0 }, 10.0, 0.0, 0.0, 1)], [clear, opaque])
+        a.items[1].place.x.x = -2.0
+        a.items[2].shadow = false
+        let full = store.stage(a, mut fonts)?
+        let small = store.stage(a, mut fonts, false)?
+        let .Some((mesh, ball, low)) = store.trace_mesh(small) else { assert false; return }
+        assert mesh.solid == full.batches[1].count
+        assert ball.r > 2.01 && ball.r < 2.03 && low == -4.5
+        assert mesh.places.len() == full.corners.len() * 3 && mesh.corners.len() == full.corners.len() * CORNER_WORDS
+        for i in 0..full.corners.len() {
+            let c = full.corners[i]
+            assert mesh.point(i) == c.at
+            assert mesh.corners[i * CORNER_WORDS + 1] == word(c.uv[0]) && mesh.corners[i * CORNER_WORDS + 2] == word(c.uv[1])
+        }
+        let next: u64 = 0
+        for j in [1u64, 0, 2] {
+            let b = full.batches[j]
+            for k in b.first * 3..(b.first + b.count) * 3 {
+                assert mesh.index[next] == full.index[k]
+                next += 1
+            }
+        }
+        assert next == mesh.index.len()
+        fonts.close()
+    }
+}
+
 test "a traced space is the same each time, whatever was drawn before" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
         let s = Studio.new()

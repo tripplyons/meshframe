@@ -25,7 +25,7 @@ priv const CASTS: u32 = 1 << 31
 priv const LAMP: f32 = 0.02
 /// Words for each material, and for each corner.
 priv const MATERIAL_WORDS: u64 = 48
-priv const CORNER_WORDS: u64 = 8
+const CORNER_WORDS: u64 = 8
 
 @inline
 fn word(x: f32) -> u32 { std.f32.to_bits(x) }
@@ -332,25 +332,140 @@ fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Sp
     t.draw(r.0, r.1, how, w, h) ?? fail space_error("the GPU could not finish a traced space of $w x $h pixels with ${how.samples} samples; use fewer")
 }
 
+/// The tracer needs world coordinates, but can read everything else straight from the meshes.
+/// Keep positions in the form the acceleration structure takes, including while measuring lights.
+struct TraceMesh {
+    places: Vec<u32>
+    corners: Vec<u32>
+    index: Vec<u32>
+    marks: Vec<u32>
+    solid: u64
+    batches: Vec<Batch>
+}
+
+@inline
+fn TraceMesh.point(m: TraceMesh, i: u64) -> V3 {
+    v3(std.f32.from_bits(m.places[i * 3]), std.f32.from_bits(m.places[i * 3 + 1]), std.f32.from_bits(m.places[i * 3 + 2]))
+}
+
+/// Only referenced points that cast shadows set the radius. Unused points still count for the floor.
+priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>) -> Option<(Ball, f32)> {
+    let all = Box3.none()
+    let b = Box3.none()
+    for i in 0..casts.len() {
+        let p = m.point(i)
+        all = all.with(p)
+        if casts[i] { b = b.with(p) }
+    }
+    if b.is_none() { b = all }
+    if !b.lo.is_finite() || !b.hi.is_finite() || !all.lo.is_finite() || !all.hi.is_finite() { return .None }
+    let mid = b.middle()
+    let far: f32 = 0.0
+    for i in 0..casts.len() {
+        if !casts[i] { continue }
+        let d = m.point(i).sub(mid)
+        far = std.f32.max(far, d.dot(d))
+    }
+    .Some((Ball { at: mid, r: std.f32.max(far.sqrt() * 1.01, 1e-4) }, all.lo.y))
+}
+
+@inline
+priv fn Placed.point(p: Placed, m: Mesh, i: u64) -> V3 {
+    if p.shape is .Bent { places, .. } { places[i] } else { m.places[i] }
+}
+
+@inline
+priv fn Placed.normal(p: Placed, m: Mesh, i: u64) -> V3 {
+    if p.shape is .Bent { normals, .. } { normals[i] } else { m.normals[i] }
+}
+
+fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage) -> Option<(TraceMesh, Ball, f32)> needs { std.tasks.Tasks } {
+    if stage.triangles == 0 { return .None }
+    let base: Vec<u64> = [0]
+    let first: Vec<u64> = []
+    let count: u64 = 0
+    for i in 0..stage.placed.len() {
+        count += store.mesh_of(stage.placed[i].shape).places.len()
+        base.push(count)
+        while first.len() * 4096 < count { first.push(i) }
+    }
+    let out = TraceMesh {
+        places: Vec.filled(count * 3, 0), corners: Vec.filled(count * CORNER_WORDS, 0),
+        index: Vec.filled(stage.triangles * 3, 0), marks: Vec.filled(stage.triangles, 0), solid: 0, batches: []
+    }
+    // Stable partition by material while rebasing the triangles, including reflected instances.
+    let casts: Vec<bool> = Vec.filled(count, false)
+    let start: u64 = 0
+    for last in [false, true] { for i in 0..stage.placed.len() {
+        let p: view Placed = stage.placed[i]
+        let m = store.mesh_of(p.shape)
+        for k in p.batches {
+            let batch = stage.batches[k.batch]
+            let f = stage.finishes[batch.finish]
+            if (!batch.casts || f.clear || f.cutoff.is_some()) != last { continue }
+            if !last { out.solid += batch.count }
+            out.batches.push(Batch { first: start, ..batch })
+            let mark = batch.finish.to_u32() | (if batch.casts { CASTS } else { 0 })
+            for j in 0..batch.count {
+                let t = (k.first + j) * 3
+                let a = base[i].to_u32() + m.index[t]
+                let b = base[i].to_u32() + m.index[t + 1]
+                let c = base[i].to_u32() + m.index[t + 2]
+                out.index[start * 3] = a
+                out.index[start * 3 + 1] = if p.turned { c } else { b }
+                out.index[start * 3 + 2] = if p.turned { b } else { c }
+                out.marks[start] = mark
+                if k.casts { casts[a.to_u64()] = true; casts[b.to_u64()] = true; casts[c.to_u64()] = true }
+                start += 1
+            }
+        }
+    } }
+    // Divide the final buffers by vertex, so many small meshes can share a task and a large one can span tasks.
+    std.tasks.par_for_chunks_mut(mut out.places, 4096 * 3, { ci, mut part =>
+        let i = first[ci]
+        let offset = ci * 4096
+        let end = offset + part.len() / 3
+        while base[i] < end {
+            let p: view Placed = stage.placed[i]
+            let m = store.mesh_of(p.shape)
+            for j in std.num.max(base[i], offset)..std.num.min(base[i + 1], end) {
+                let q = p.map.map(p.point(m, j - base[i]))
+                let at = (j - offset) * 3
+                part[at] = word(q.x)
+                part[at + 1] = word(q.y)
+                part[at + 2] = word(q.z)
+            }
+            i += 1
+        }
+    })
+    let .Some((ball, low)) = out.around(casts) else { return .None }
+    std.tasks.par_for_chunks_mut(mut out.corners, 4096 * CORNER_WORDS, { ci, mut part =>
+        let i = first[ci]
+        let offset = ci * 4096
+        let end = offset + part.len() / CORNER_WORDS
+        while base[i] < end {
+            let p: view Placed = stage.placed[i]
+            let m = store.mesh_of(p.shape)
+            let turn = p.map.for_normals()
+            for j in std.num.max(base[i], offset)..std.num.min(base[i + 1], end) {
+                let k = j - base[i]
+                m.corner(k, v3(0.0, 0.0, 0.0), p.normal(m, k), p.map, turn).pack(mut part, (j - offset) * CORNER_WORDS)
+            }
+            i += 1
+        }
+    })
+    .Some((out, ball, low))
+}
+
 /// Writes down for the GPU what is in a space. Returns the words of the kernels' `Frame` and what the space has, or None
 /// when there is nothing to see.
 priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> Option<(Vec<u32>, u64)> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
     if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
-    let stage = store.stage(space, mut fonts)?
-    if stage.index.is_empty() { return .None }
-    // As for the rasterizer: what throws shadows says how large everything is.
-    let all = Box3.none()
-    for p in stage.places { all = all.with(p) }
-    let b = Box3.none()
-    for i in stage.casts { b = b.with(stage.places[i.to_u64()]) }
-    if b.is_none() { b = all }
-    if !b.lo.is_finite() || !b.hi.is_finite() || !all.lo.is_finite() || !all.hi.is_finite() { return .None }
-    let r: f32 = 0.0
-    for i in stage.casts { r = std.f32.max(r, stage.places[i.to_u64()].sub(b.middle()).length()) }
-    let ball = Ball { at: b.middle(), r: std.f32.max(r * 1.01, 1e-4) }
+    let stage = store.stage(space, mut fonts, false)?
+    let .Some((mesh, ball, low)) = store.trace_mesh(stage) else { return .None }
     let floor: Option<f32> = .None
-    if space.floor is .Some(f) { floor = .Some(f.y ?? (all.lo.y - ball.r * 0.0005)) }
-    let full = space_error("the GPU has no memory left to trace a space of ${stage.index.len() / 3} triangles at $w x $h")
+    if space.floor is .Some(f) { floor = .Some(f.y ?? (low - ball.r * 0.0005)) }
+    let full = space_error("the GPU has no memory left to trace a space of ${stage.triangles} triangles at $w x $h")
 
     let shelf = store.shelve(mut t, screens) ?? fail full
     let shines: Vec<f32> = []
@@ -359,30 +474,22 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let glows: Vec<(u32, f64)> = []
     let sum: f64 = 0.0
     let around = Box3.none()
-    let marks: Vec<u32> = Vec.with_capacity<u32>(stage.index.len() / 3)
-    // Solid triangles come first, and then those that a shadow may go through.
-    let index: Vec<u32> = Vec.with_capacity<u32>(stage.index.len())
-    let solid: u64 = 0
-    for last in [false, true] { for batch in stage.batches {
-        let f = stage.finishes[batch.finish]
-        if (!batch.casts || f.clear || f.cutoff.is_some()) != last { continue }
-        if !last { solid += batch.count }
+    for batch in mesh.batches {
+        let shine = shines[batch.finish].to_f64()
+        if !(shine > 0.0) { continue }
         for i in batch.first..batch.first + batch.count {
-            let id = marks.len().to_u32()
-            marks.push(batch.finish.to_u32() | (if batch.casts { CASTS } else { 0 }))
-            for k in 0..3u64 { index.push(stage.index[i * 3 + k]) }
-            if !(shines[batch.finish] > 0.0) { continue }
-            let a = stage.places[stage.index[i * 3].to_u64()]
-            let c = stage.places[stage.index[i * 3 + 1].to_u64()]
-            let e = stage.places[stage.index[i * 3 + 2].to_u64()]
+            let a = mesh.point(mesh.index[i * 3].to_u64())
+            let c = mesh.point(mesh.index[i * 3 + 1].to_u64())
+            let e = mesh.point(mesh.index[i * 3 + 2].to_u64())
             let area = c.sub(a).cross(e.sub(a)).length().to_f64() / 2.0
             if !(area > 0.0) { continue }
-            sum += area * shines[batch.finish].to_f64()
-            glows.push((id, sum))
+            sum += area * shine
+            glows.push((i.to_u32(), sum))
             around = around.with(a).with(c).with(e)
         }
-    } }
-    let passes = solid < marks.len()
+    }
+    let solid = mesh.solid
+    let passes = solid < mesh.marks.len()
     let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
     for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
     let lights: Vec<u32> = []
@@ -390,21 +497,9 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
         lights.push(g.0)
         lights.push(word((g.1 / sum).to_f32()))
     }
-    let corners: Vec<u32> = Vec.filled(stage.corners.len() * CORNER_WORDS, 0)
-    let places: Vec<u32> = Vec.filled(stage.corners.len() * 3, 0)
-    let from: view Vec<Corner> = stage.corners
-    std.tasks.par_for_chunks_mut(mut corners, 4096 * CORNER_WORDS, { ci, mut part => for j in 0..part.len() / CORNER_WORDS { from[ci * 4096 + j].pack(mut part, j * CORNER_WORDS) } })
-    std.tasks.par_for_chunks_mut(mut places, 4096 * 3, { ci, mut part =>
-        for j in 0..part.len() / 3 {
-            let p = from[ci * 4096 + j].at
-            part[j * 3] = word(p.x)
-            part[j * 3 + 1] = word(p.y)
-            part[j * 3 + 2] = word(p.z)
-        }
-    })
     let glow = if glows.is_empty() { (Ball { at: ball.at, r: 0.0 }, 0.0f32) } else { (Ball { at: around.middle(), r: around.size().length() / 2.0 }, sum.to_f32()) }
     let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, glow, glows.len(), passes, solid, w, h)
-    if !t.fill(mf.render.TRACE_CORNERS, corners) || !t.fill(mf.render.TRACE_MARKS, marks) || !t.fill(mf.render.TRACE_MATERIALS, materials) || !t.fill(mf.render.TRACE_GLOWS, lights) { fail full }
+    if !t.fill(mf.render.TRACE_CORNERS, mesh.corners) || !t.fill(mf.render.TRACE_MARKS, mesh.marks) || !t.fill(mf.render.TRACE_MATERIALS, materials) || !t.fill(mf.render.TRACE_GLOWS, lights) { fail full }
     let has: u64 = 0
     if space.lights.len() > 1 { has |= mf.render.TRACE_HAS_LAMPS }
     if sky.picture.levels > 0 { has |= mf.render.TRACE_HAS_PICTURE }
@@ -428,6 +523,6 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
         if !t.fill(mf.render.TRACE_SKY, if sky_key == "" { [] } else { sky.picture.traced() }) { fail full }
         t.sky = sky_key
     }
-    if !t.lay(places, index, solid) { fail full }
+    if !t.lay(mesh.places, mesh.index, solid) { fail full }
     .Some((frame, has))
 }
