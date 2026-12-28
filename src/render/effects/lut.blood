@@ -39,7 +39,30 @@ priv fn read_lut(path: str, file: str, folder: str) -> mf.core.Cube needs { std.
         std.sys.IoError { .. } => fail FileError { message: "lut: no file at $file${if file.starts_with("/") || folder.is_empty() { "" } else { " (paths start from $folder)" }}" }
     }
     if bytes.len() > MAX_FILE { fail FileError { message: "lut: $file: file exceeds 16 MiB" } }
-    mf.core.read_cube(std.text.from_utf8_lossy(bytes)) catch { mf.core.BadCube { message } => fail FileError { message: "lut: $file: $message" } }
+    let table = mf.core.read_cube(std.text.from_utf8_lossy(bytes)) catch { mf.core.BadCube { message } => fail FileError { message: "lut: $file: $message" } }
+    compact_curves(mut table)
+    table
+}
+
+/// Some tools always export a grid, even for three independent curves.
+/// Check every quantized channel against the main diagonal before dropping
+/// any data. A cross-channel grade usually exits after the first few points.
+@overflow(wrap)
+priv fn compact_curves(mut table: mf.core.Cube) {
+    if table.curves { return }
+    let n = table.size.to_u64()
+    let stride = (n * n + n + 1) * 8
+    let i = 0u64
+    for z in 0..n { for y in 0..n { for x in 0..n {
+        if channel_at(table.points, i) != channel_at(table.points, x * stride) ||
+           channel_at(table.points, i + 2) != channel_at(table.points, y * stride + 2) ||
+           channel_at(table.points, i + 4) != channel_at(table.points, z * stride + 4) { return }
+        i += 8
+    } } }
+    let row: Vec<u8> = []
+    for k in 0..n { for byte in 0..8u64 { row.push(table.points[k * stride + byte]) } }
+    table.curves = true
+    table.points = row
 }
 
 /// A table to put colors through, `amount` of the way.
@@ -101,3 +124,20 @@ priv fn lut_rows(mut p: [u8], l: Lookup) {
 @inline
 @overflow(wrap)
 priv fn channel_at(points: [u8], i: u64) -> f32 { (points[i].to_u32() + points[i + 1].to_u32() * 256).to_f32() }
+
+test "grids of independent color curves keep their native spacing and reject channel mixing" {
+    let grid = mf.core.read_cube("LUT_3D_SIZE 2\nDOMAIN_MIN -1 -2 -3\n1 0 0.2\n0 0 0.2\n1 1 0.2\n0 1 0.2\n1 0 0.8\n0 0 0.8\n1 1 0.8\n0 1 0.8\n")?
+    let curves = grid.clone()
+    compact_curves(mut curves)
+    assert curves.curves && curves.size == 2 && curves.points.len() == 16
+    assert curves.low == grid.low && curves.scale == grid.scale
+    let a: Vec<u8> = [0, 0, 0, 0, 15, 20, 55, 80, 255, 225, 105, 255]
+    let b = a.clone()
+    lut_rows(mut a, Lookup { cube: grid.clone(), amount: 0.87 })
+    lut_rows(mut b, Lookup { cube: curves, amount: 0.87 })
+    assert a == b
+    // A difference in just the low bit of blue, off the diagonal.
+    grid.points[52] ^= 1
+    compact_curves(mut grid)
+    assert !grid.curves && grid.points.len() == 64
+}
