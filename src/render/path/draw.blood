@@ -176,7 +176,9 @@ priv fn sort_hits(mut hits: Vec<Hit>) {
 /// coordinates of the original raster even across row boundaries.
 priv struct StrokeBlock {
     first: u64
-    /// How much discs cover of each pixel.
+    /// Every set bit is a pixel wholly inside a round cap or join.
+    full: u32 = 0
+    /// How much discs cover of each pixel at their edges.
     mask: [f32; 32] = [0.0; 32]
     /// Which of the 4 x 4 points polygons cover, so that pieces join without seams.
     samples: [u16; 32] = [0; 32]
@@ -266,6 +268,33 @@ priv fn StrokeMask.polygon(mut m: StrokeMask, pts: Vec<PathPoint>) fails { PathE
     }
 }
 
+/// Cover the solid middle of a disc a word at a time, even if a row
+/// starts or ends halfway through a block.
+@overflow(wrap)
+priv fn StrokeMask.solid(mut m: StrokeMask, first: u64, end: u64) {
+    let i = first
+    while i < end {
+        let block = m.block(i)
+        let lo = (i % 32).to_u32()
+        let n = std.num.min(32 - lo.to_u64(), end - i)
+        m.blocks[block].full |= (std.u32.MAX >> (32 - n).to_u32()) << lo
+        i += n
+    }
+}
+
+@inline
+priv fn StrokeMask.fringe(mut m: StrokeMask, row: i64, x0: i64, x1: i64, cx: f64, dy: f64) {
+    for x in x0..x1 {
+        let dx = x.to_f64() + 0.5 - cx
+        let v = mf.core.clamp(m.radius + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0).to_f32()
+        if v > 0.0 {
+            let i = (row + x).to_u64()
+            let block = m.block(i)
+            m.blocks[block].mask[i % 32] = std.f32.max(m.blocks[block].mask[i % 32], v)
+        }
+    }
+}
+
 priv fn StrokeMask.disc(mut m: StrokeMask, c: PathPoint) fails { PathError } {
     let r = m.radius
     let x0 = mf.core.clamp((c.x - r - 1.0).floor(), 0.0, m.w.to_f64()).to_i64()
@@ -276,15 +305,30 @@ priv fn StrokeMask.disc(mut m: StrokeMask, c: PathPoint) fails { PathError } {
     m.spend(((x1 - x0) * (y1 - y0)).to_u64())?
     for y in y0..y1 {
         let dy = y.to_f64() + 0.5 - c.y
-        for x in x0..x1 {
-            let dx = x.to_f64() + 0.5 - c.x
-            let i = (y * m.w + x).to_u64()
-            let v = mf.core.clamp(r + 0.5 - (dx * dx + dy * dy).sqrt(), 0.0, 1.0).to_f32()
-            if v > 0.0 {
-                let block = m.block(i)
-                m.blocks[block].mask[i % 32] = std.f32.max(m.blocks[block].mask[i % 32], v)
-            }
+        let row = y * m.w
+        if r < 6.0 {
+            m.fringe(row, x0, x1, c.x, dy)
+            continue
         }
+        // Pixel centres more than half a pixel inside have coverage one.
+        // Round the outer span out and the inner span in. Only the fringe
+        // needs the exact distance from the centre.
+        let outer = (r + 0.5) * (r + 0.5) - dy * dy
+        if outer <= 0.0 { continue }
+        let edge = outer.sqrt()
+        let inner = std.f64.max(0.0, (r - 0.5) * (r - 0.5) - dy * dy).sqrt()
+        let mid = c.x - 0.5
+        let a = std.num.max(x0, (mid - edge).floor().to_i64())
+        let b = std.num.min(x1, (mid + edge).ceil().to_i64() + 1)
+        let left = std.num.max(a, (mid - inner).ceil().to_i64())
+        let right = std.num.min(b, (mid + inner).floor().to_i64())
+        if left >= right {
+            m.fringe(row, a, b, c.x, dy)
+            continue
+        }
+        m.fringe(row, a, left, c.x, dy)
+        m.solid((row + left).to_u64(), (row + right).to_u64())
+        m.fringe(row, right, b, c.x, dy)
     }
 }
 
@@ -321,7 +365,7 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     }
     for block in m.blocks {
         for i in 0..32u64 {
-            let k = std.f32.max(block.mask[i], block.samples[i].to_u32().popcount().to_f32() / 16.0)
+            let k = if (block.full & (1u32 << i.to_u32())) != 0 { 1.0 } else { std.f32.max(block.mask[i], block.samples[i].to_u32().popcount().to_f32() / 16.0) }
             if k > 0.0 { paint_pixel(mut dst.px, (block.first + i) * 4, style.stroke, k.to_f64()) }
         }
     }
