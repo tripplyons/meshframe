@@ -292,7 +292,10 @@ comes back to it. A block or ball of liquid settles once at the start, then fall
 a floor, tank, body or sheet comes within reach. The simulation keeps this flag when saved. From the
 first possible contact on, and throughout a pour, each drop feels its neighbors.
 
-The skin of a liquid (`src/render/space/surface.blood`) is made anew for each moment. Each drop is an ellipsoid, flat in a film and long
+The skin of a liquid (`src/render/space/surface.blood`) can travel with the drops. The store keeps one initial
+mesh and translates it while every drop follows the same motion to within 1/500 of the spacing. It uses the
+first nonempty sample even on a seek, so the result is independent of draw order. Near a wall or when the shape
+changes, it makes the skin anew for each moment. Each drop is an ellipsoid, flat in a film and long
 in a thread (`src/physics/grains.blood`), and only blocks of the grid that drops reach are there. Each row of 17 grid points
 fits in a word, one bit for each point inside. Four such words give all 16 cells in a row that the surface cuts.
 
