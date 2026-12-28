@@ -659,70 +659,81 @@ pub fn draw_list(mut dst: Image, mut fonts: Fonts, cmds: Vec<DrawCmd>, pictures:
     }
 }
 
-/// Squared distance along one line to the nearest seed, by the lower envelope of parabolas
-/// (Felzenszwalb).
-priv fn distance_line(mut line: Vec<f32>, mut out: Vec<f32>, mut v: Vec<u64>, mut z: Vec<f32>) {
-    let far: f32 = 1e20
-    let n = line.len()
-    let k: u64 = 0
-    v[0] = 0
-    z[0] = 0.0 - far
-    z[1] = far
-    for q in 1..n {
-        let at = meet(line, q, v[k])
-        while k > 0 && at <= z[k] {
-            k -= 1
-            at = meet(line, q, v[k])
+/// Lower envelope of squared horizontal distances plus the vertical
+/// cost at each column. A flat stretch needs only its two ends to reach
+/// outside it. Inside, the pixel's own vertical cost is at least as good.
+@overflow(wrap)
+priv fn outline_line(line: [f32], limit: f32, mut v: [u64], mut z: [f32]) -> u64 {
+    let n: u64 = 0
+    for x in 0..line.len() {
+        if line[x] >= limit { continue }
+        if x > 0 && x + 1 < line.len() && line[x - 1] == line[x] && line[x] == line[x + 1] { continue }
+        let at: f32 = 0.0
+        while n > 0 {
+            let p = v[n - 1]
+            at = ((line[x] - line[p]) / (x - p).to_f32() + (x + p).to_f32()) * 0.5
+            if n == 1 || at > z[n - 1] { break }
+            n -= 1
         }
-        k += 1
-        v[k] = q
-        z[k] = at
-        z[k + 1] = far
+        v[n] = x
+        z[n] = at
+        n += 1
     }
-    k = 0
-    for q in 0..n {
-        while z[k + 1] < q.to_f32() { k += 1 }
-        let d = q.to_f32() - v[k].to_f32()
-        out[q] = d * d + line[v[k]]
-    }
-}
-
-@inline
-priv fn meet(line: Vec<f32>, q: u64, p: u64) -> f32 {
-    let fq = q.to_f32()
-    let fp = p.to_f32()
-    ((line[q] + fq * fq) - (line[p] + fp * fp)) / (2.0 * (fq - fp))
+    n
 }
 
 /// Fills `color` around and under the shapes in `src`, by its alpha, out to `width` pixels.
+@overflow(wrap)
 pub fn outline_of(src: Image, width: f32, color: mf.core.Color) -> Image {
     let out = Image.new(src.w, src.h)
-    if out.is_empty() { return out }
+    if out.is_empty() || color.a <= 0.0 { return out }
     let w = src.w.to_u64()
     let h = src.h.to_u64()
-    let d: Vec<f32> = Vec.filled(w * h, 0.0)
-    for i in 0..w * h { d[i] = if src.px[i * 4 + 3] >= 128 { 0.0 } else { 1e20 } }
-    for pass in 0..2u64 {
-        let length = if pass == 0 { h } else { w }
-        let count = if pass == 0 { w } else { h }
-        let stride = if pass == 0 { w } else { 1 }
-        let line: Vec<f32> = Vec.filled(length, 0.0)
-        let res: Vec<f32> = Vec.filled(length, 0.0)
-        let v: Vec<u64> = Vec.filled(length + 1, 0)
-        let z: Vec<f32> = Vec.filled(length + 2, 0.0)
-        for i in 0..count {
-            let base = if pass == 0 { i } else { i * w }
-            for q in 0..length { line[q] = d[base + q * stride] }
-            distance_line(mut line, mut res, mut v, mut z)
-            for q in 0..length { d[base + q * stride] = res[q] }
+    // Binary seeds need just two sweeps to find the vertical distance.
+    // Both visit whole rows in order, including the vertical neighbours.
+    let above: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x
+            above[i] = if src.px[i * 4 + 3] >= 128 { 0.0 } else if y > 0 { above[i - w] + 1.0 } else { 1e10 }
         }
     }
-    for i in 0..w * h {
-        let a = std.f32.max(clamp32(width + 0.5 - d[i].sqrt(), 0.0, 1.0), src.px[i * 4 + 3].to_f32() / 255.0) * color.a
-        out.px[i * 4] = to_byte(color.r * a * 255.0)
-        out.px[i * 4 + 1] = to_byte(color.g * a * 255.0)
-        out.px[i * 4 + 2] = to_byte(color.b * a * 255.0)
-        out.px[i * 4 + 3] = to_byte(a * 255.0)
+    let below: Vec<f32> = Vec.filled(w, 1e10)
+    let line: Vec<f32> = Vec.filled(w, 0.0)
+    let v: Vec<u64> = Vec.filled(w, 0)
+    let z: Vec<f32> = Vec.filled(w, 0.0)
+    let edge = std.f32.max(0.0, width + 0.5)
+    let limit = edge * edge
+    let inner = std.f32.max(0.0, width - 0.5)
+    let solid = color_bytes(color)
+    for row in 0..h {
+        let base = (h - row - 1) * w
+        for x in 0..w {
+            below[x] = std.f32.min(above[base + x], below[x] + 1.0)
+            line[x] = below[x] * below[x]
+        }
+        let n = outline_line(line, limit, mut v, mut z)
+        let k: u64 = 0
+        for x in 0..w {
+            let i = (base + x) * 4
+            let alpha = src.px[i + 3]
+            let d = line[x]
+            if n > 0 {
+                while k + 1 < n && z[k + 1] < x.to_f32() { k += 1 }
+                let dx = x.to_f32() - v[k].to_f32()
+                d = std.f32.min(d, dx * dx + line[v[k]])
+            }
+            if alpha == 0 && d >= limit { continue }
+            if width >= 0.5 && d <= inner * inner {
+                for j in 0..4u64 { out.px[i + j] = solid[j] }
+                continue
+            }
+            let a = std.f32.max(unit32(edge - d.sqrt()), alpha.to_f32() / 255.0) * color.a
+            out.px[i] = to_byte(color.r * a * 255.0)
+            out.px[i + 1] = to_byte(color.g * a * 255.0)
+            out.px[i + 2] = to_byte(color.b * a * 255.0)
+            out.px[i + 3] = to_byte(a * 255.0)
+        }
     }
     out
 }
