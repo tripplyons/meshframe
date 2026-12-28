@@ -564,8 +564,64 @@ priv fn warp_pixel(s: Image, w: Warp, map: Image, px: i64, py: i64, aid: Aid) ->
     }
 }
 
+/// Last pixel (exclusive) that samples the same cell as the first.
+/// Use the same division as the sampler even for fractional sizes and off-centre grids.
+@inline
+priv fn cell_end(first: i64, limit: i64, middle: f32, size: f32) -> i64 {
+    let cell = ((first.to_f32() + 0.5 - middle) / size).floor()
+    let end = first + 1
+    while end < limit && ((end.to_f32() + 0.5 - middle) / size).floor() == cell { end += 1 }
+    end
+}
+
+/// Sample each mosaic cell once in a worker's strip, then paint its whole rectangle.
+@overflow(wrap)
+priv fn mosaic_image(s: Image, w: Warp) -> Image needs { std.tasks.Tasks } {
+    let ends: Vec<i64> = []
+    let x = 0i64
+    while x < s.w {
+        x = cell_end(x, s.w, w.p[1], w.p[0])
+        ends.push(x)
+    }
+    let out = Image.new(s.w, s.h)
+    let chunk = row_chunk(s.w, s.h)
+    let stride = s.w * 4
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut rows =>
+        let first = ci.to_i64() * (chunk.to_i64() / stride)
+        let limit = first + rows.len().to_i64() / stride
+        let y = first
+        let aid = Aid {}
+        while y < limit {
+            let bottom = cell_end(y, limit, w.p[2], w.p[0])
+            let left = 0i64
+            for right in ends {
+                let v = warp_pixel(s, w, s, left, y, aid)
+                let c = [to_byte(v[0]), to_byte(v[1]), to_byte(v[2]), to_byte(v[3])]
+                let four = std.simd.u8x16.from_array([c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]])
+                for r in y..bottom {
+                    let at = (r - first) * stride
+                    let i = (at + left * 4).to_u64()
+                    let stop = (at + right * 4).to_u64()
+                    while i + 16 <= stop {
+                        std.simd.u8x16.store_slice(four, mut rows, i)
+                        i += 16
+                    }
+                    while i < stop {
+                        for k in 0..4u64 { rows[i + k] = c[k] }
+                        i += 4
+                    }
+                }
+                left = right
+            }
+            y = bottom
+        }
+    })
+    out
+}
+
 fn warp_image(mut img: Image, w: Warp, map: Image) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
+    if w.kind is .Mosaic { img = mosaic_image(img, w); return }
     let out = Image.new(img.w, img.h)
     let width = img.w
     let chunk = row_chunk(width, img.h)
