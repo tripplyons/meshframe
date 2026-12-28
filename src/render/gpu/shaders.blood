@@ -1150,7 +1150,15 @@ kernel void sampled_prism(texture2d<float> src [[texture(0)]], device uchar4* ds
 }
 
 // The kinds from 10 on. See warp.blood for what each number is.
-float lightAt(device const uchar4* map, constant uint4& sizes, float2 at) { return dot(readIn(map, sizes, at).rgb, float3(0.2126f, 0.7152f, 0.0722f)) / 255.0f; }
+// A displacement map is sampled along one axis at a time. The other
+// coordinate is already a pixel center. Whole-pixel offsets need just one read.
+float axisLight(device const uchar4* map, uint base, uint stride, uint count, float at) {
+    float u = clamp(at, 0.5f, float(count) - 0.5f) - 0.5f;
+    uint i = uint(u);
+    float3 c = float3(map[base + i * stride].rgb);
+    if (u > float(i)) c = mix(c, float3(map[base + (i + 1) * stride].rgb), u - float(i));
+    return dot(c, float3(0.2126f, 0.7152f, 0.0722f)) / 255.0f;
+}
 float4 movedAt(device const uchar4* src, device const uchar4* map, constant WarpParams& w, uint kind, uint2 xy) {
     constant float* p = w.p;
     float2 at = float2(xy) + 0.5f;
@@ -1207,8 +1215,11 @@ float4 movedAt(device const uchar4* src, device const uchar4* map, constant Warp
         return readIn(src, w.sizes, at + p[0] * float2(drift(q, p[2], seed, k, f), drift(q, p[2], seed + 53, k, f)));
     }
     if (kind == 21) {
-        float2 e = float2(p[1], 0);
-        return readIn(src, w.sizes, at + p[0] * float2(lightAt(map, w.sizes, at + e) - lightAt(map, w.sizes, at - e), lightAt(map, w.sizes, at + e.yx) - lightAt(map, w.sizes, at - e.yx)));
+        uint width = w.sizes.x, row = xy.y * width;
+        float dx = axisLight(map, row, 1, width, at.x + p[1]) - axisLight(map, row, 1, width, at.x - p[1]);
+        float dy = axisLight(map, xy.x, width, w.sizes.y, at.y + p[1]) - axisLight(map, xy.x, width, w.sizes.y, at.y - p[1]);
+        if (dx == 0 && dy == 0) return here;
+        return readIn(src, w.sizes, at + p[0] * float2(dx, dy));
     }
     if (kind == 22) {
         if (any(at < p[6]) || any(at > float2(w.sizes.xy) - p[6])) return 0;
