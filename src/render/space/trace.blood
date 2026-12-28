@@ -457,19 +457,53 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage) -> Option<(TraceMesh, 
     .Some((out, ball, low))
 }
 
-/// Writes down for the GPU what is in a space. Returns the words of the kernels' `Frame` and what the space has, or None
-/// when there is nothing to see.
-priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> Option<(Vec<u32>, u64)> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
-    if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
-    let stage = store.stage(space, mut fonts, false, h)?
-    let .Some((mesh, ball, low)) = store.trace_mesh(stage) else { return .None }
-    let floor: Option<f32> = .None
-    if space.floor is .Some(f) { floor = .Some(f.y ?? (low - ball.r * 0.0005)) }
-    let full = space_error("the GPU has no memory left to trace a space of ${stage.triangles} triangles at $w x $h")
+/// Everything that changes packed geometry or its light sampling table.
+/// In particular a camera move may change the tessellation of a round shape.
+@derive(Eq)
+priv struct TraceKey {
+    read: u64
+    parts: Vec<TracePart>
+    batches: Vec<TraceBatch>
+    shines: Vec<f32>
+}
 
-    let shelf = store.shelve(mut t, screens) ?? fail full
-    let shines: Vec<f32> = []
-    for f in stage.finishes { shines.push(store.shining(f, screens, space.exposure)) }
+@derive(Eq)
+priv enum TraceSource {
+    Shape { key: str, id: u64 }
+    Model { path: str, mesh: u64 }
+}
+
+@derive(Eq)
+priv struct TracePart { source: TraceSource, map: Map3, turned: bool, count: u64 }
+
+@derive(Eq)
+priv struct TraceBatch { first: u64, count: u64, finish: u64, bounds: bool, casts: bool, passes: bool }
+
+priv fn SpaceStore.trace_key(store: SpaceStore, stage: Stage, shines: Vec<f32>) -> Option<TraceKey> {
+    let key = TraceKey { read: store.read, parts: [], batches: [], shines: shines.clone() }
+    for p in stage.placed {
+        let source: TraceSource = match p.shape {
+            .Kept(i) => .Shape { key: store.meshes[i].key.clone(), id: store.meshes[i].id }
+            .Model { model, mesh } => .Model { path: store.models[model].path.clone(), mesh }
+            .Made(_) | .Bent { .. } => return .None
+        }
+        key.parts.push(TracePart { source, map: p.map, turned: p.turned, count: p.batches.len() })
+        for k in p.batches {
+            let b = stage.batches[k.batch]
+            let f = stage.finishes[b.finish]
+            key.batches.push(TraceBatch { first: k.first, count: b.count, finish: b.finish, bounds: k.casts, casts: b.casts, passes: f.clear || f.cutoff.is_some() })
+        }
+    }
+    .Some(key)
+}
+
+@derive(Copy)
+priv struct TraceBounds { ball: Ball, low: f32, solid: u64, glow: (Ball, f32), count: u64, sum: f64 }
+
+/// Kept beside the GPU buffers. No second copy of the triangles is needed.
+pub struct TraceGeometry { key: TraceKey, bounds: TraceBounds }
+
+priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, low: f32) -> (TraceBounds, Vec<u32>) {
     // Triangles that shine, each with the sum of the light up to it.
     let glows: Vec<(u32, f64)> = []
     let sum: f64 = 0.0
@@ -488,24 +522,59 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
             around = around.with(a).with(c).with(e)
         }
     }
-    let solid = mesh.solid
-    let passes = solid < mesh.marks.len()
-    let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
-    for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
     let lights: Vec<u32> = []
     for g in glows {
         lights.push(g.0)
         lights.push(word((g.1 / sum).to_f32()))
     }
     let glow = if glows.is_empty() { (Ball { at: ball.at, r: 0.0 }, 0.0f32) } else { (Ball { at: around.middle(), r: around.size().length() / 2.0 }, sum.to_f32()) }
-    let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, glow, glows.len(), passes, solid, w, h)
-    if !t.fill(mf.render.TRACE_CORNERS, mesh.corners) || !t.fill(mf.render.TRACE_MARKS, mesh.marks) || !t.fill(mf.render.TRACE_MATERIALS, materials) || !t.fill(mf.render.TRACE_GLOWS, lights) { fail full }
+    (TraceBounds { ball, low, solid: mesh.solid, glow, count: glows.len(), sum }, lights)
+}
+
+/// Writes down for the GPU what is in a space. Returns the words of the kernels' `Frame` and what the space has, or None
+/// when there is nothing to see.
+priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> Option<(Vec<u32>, u64)> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
+    let stage = store.stage(space, mut fonts, false, h)?
+    if stage.triangles == 0 { return .None }
+    let full = space_error("the GPU has no memory left to trace a space of ${stage.triangles} triangles at $w x $h")
+    let shelf = store.shelve(mut t, screens) ?? fail full
+    let sky_key = if sky.picture.levels > 0 { "${space.sky_path}|${store.read}" } else { "" }
+    if t.sky != sky_key || sky_key == "" {
+        if sky_key != "" { t.settle() }
+        t.sky = ""
+        if !t.fill(mf.render.TRACE_SKY, if sky_key == "" { [] } else { sky.picture.traced() }) { fail full }
+        t.sky = sky_key
+    }
+    let shines: Vec<f32> = []
+    for f in stage.finishes { shines.push(store.shining(f, screens, space.exposure)) }
+    let key = store.trace_key(stage, shines)
+    let same: Option<TraceBounds> = .None
+    if key is .Some(k) && t.geometry is .Some(g) && k == g.key { same = .Some(g.bounds) }
+    let fresh: Option<TraceMesh> = .None
+    let bounds = if same is .Some(saved) { saved } else {
+        let .Some((mesh, ball, low)) = store.trace_mesh(stage) else { return .None }
+        let (made, lights) = mesh.lights(shines, ball, low)
+        if !t.shade(mesh.corners, mesh.marks, lights) { fail full }
+        fresh = .Some(mesh)
+        made
+    }
+    let ball = bounds.ball
+    let solid = bounds.solid
+    let sum = bounds.sum
+    let passes = solid < stage.triangles
+    let floor: Option<f32> = .None
+    if space.floor is .Some(f) { floor = .Some(f.y ?? (bounds.low - ball.r * 0.0005)) }
+    let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
+    for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
+    let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, bounds.glow, bounds.count, passes, solid, w, h)
+    if !t.fill(mf.render.TRACE_MATERIALS, materials) { fail full }
     let has: u64 = 0
     if space.lights.len() > 1 { has |= mf.render.TRACE_HAS_LAMPS }
     if sky.picture.levels > 0 { has |= mf.render.TRACE_HAS_PICTURE }
     if space.fog.is_some() { has |= mf.render.TRACE_HAS_FOG }
     if space.camera.focus > 0.0 && space.camera.aperture > 0.0 { has |= mf.render.TRACE_HAS_LENS }
-    if !glows.is_empty() { has |= mf.render.TRACE_HAS_GLOWS }
+    if bounds.count > 0 { has |= mf.render.TRACE_HAS_GLOWS }
     if passes { has |= mf.render.TRACE_HAS_PASSES }
     for f in stage.finishes {
         if f.color_map.is_some() || f.metal_map.is_some() || f.normal_map.is_some() || f.emission_map.is_some() { has |= mf.render.TRACE_HAS_MAPS }
@@ -516,13 +585,9 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let looks: Vec<u32> = []
     for l in stage.looks { l.traced(mut looks) }
     if !t.fill(mf.render.TRACE_EXTRAS, looks) { fail full }
-    let sky_key = if sky.picture.levels > 0 { "${space.sky_path}|${store.read}" } else { "" }
-    if t.sky != sky_key || sky_key == "" {
-        if sky_key != "" { t.settle() }
-        t.sky = ""
-        if !t.fill(mf.render.TRACE_SKY, if sky_key == "" { [] } else { sky.picture.traced() }) { fail full }
-        t.sky = sky_key
+    if fresh is .Some(mesh) {
+        if !t.lay(mesh.places, mesh.index, solid) { fail full }
+        if key is .Some(k) { t.geometry = .Some(TraceGeometry { key: k, bounds }) }
     }
-    if !t.lay(mesh.places, mesh.index, solid) { fail full }
     .Some((frame, has))
 }

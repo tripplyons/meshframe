@@ -104,11 +104,11 @@ priv struct Slot { buffer: Option<mf.native.Obj>, bytes: u64 }
 /// many times.
 priv const TURNS: u64 = 3
 /// What the CPU writes for each picture. The places of triangles are there as often, but change only when a thing moves.
-priv const EACH_TIME: [u64; 7] = [TRACE_CORNERS, TRACE_MARKS, TRACE_MATERIALS, TRACE_PICTURES, TRACE_SCREENS, TRACE_GLOWS, TRACE_EXTRAS]
+priv const EACH_TIME: [u64; 4] = [TRACE_MATERIALS, TRACE_PICTURES, TRACE_SCREENS, TRACE_EXTRAS]
 
 /// A picture that the GPU has: its last commands, and which of the buffers it reads.
 @derive(Copy)
-priv struct Flying { commands: mf.native.Obj, turn: u64, laid: u64 }
+priv struct Flying { commands: mf.native.Obj, turn: u64, laid: u64, shaded: u64 }
 
 /// The GPU's side of spaces that are traced. Whoever has it closes it.
 pub struct Tracer {
@@ -124,6 +124,10 @@ pub struct Tracer {
     queue: Option<mf.native.Obj> = .None
     turn: u64 = 0
     laid: u64 = 0
+    /// Normals, face assignments and emitting triangles may change without moving a vertex.
+    shaded: u64 = 0
+    pub geometry: Option<mf.space.TraceGeometry> = .None
+    pub uploads: u64 = 0
     flying: Vec<Flying> = []
     /// The commands for the picture that is being drawn.
     runs: Vec<mf.native.Obj> = []
@@ -169,7 +173,7 @@ priv fn Tracer.wait_for(mut t: Tracer, count: u64) needs { mf.native.Metal } {
         let c = t.flying[i].commands
         mf.native.Metal.wait(c)
         // The structure may be no good either.
-        if mf.native.Metal.status(c) != 4 { t.places = [] }
+        if mf.native.Metal.status(c) != 4 { t.places = []; t.geometry = .None }
         mf.native.Metal.release(c)
     }
     let left: Vec<Flying> = []
@@ -197,6 +201,7 @@ pub fn Tracer.begin(mut t: Tracer, queue: Option<mf.native.Obj> = .None) needs {
 /// Where the buffer of a slot is now.
 priv fn Tracer.now(t: Tracer, slot: u64) -> u64 {
     if slot == TRACE_PLACES || slot == TRACE_INDEX { return slot + t.laid * TRACE_SLOTS }
+    if slot == TRACE_CORNERS || slot == TRACE_MARKS || slot == TRACE_GLOWS { return slot + t.shaded * TRACE_SLOTS }
     for k in EACH_TIME { if k == slot { return slot + t.turn * TRACE_SLOTS } }
     slot
 }
@@ -311,10 +316,23 @@ pub fn Tracer.fill(mut t: Tracer, slot: u64, words: Vec<u32>) -> bool needs { mf
     true
 }
 
+/// The camera can use the same geometry for many pictures. Change these
+/// buffers together, after the last picture that still reads their slot.
+pub fn Tracer.shade(mut t: Tracer, corners: Vec<u32>, marks: Vec<u32>, lights: Vec<u32>) -> bool needs { mf.native.Metal, mf.native.Mem } {
+    t.geometry = .None
+    t.shaded = (t.shaded + 1) % TURNS
+    let count: u64 = 0
+    for i in 0..t.flying.len() { if t.flying[i].shaded == t.shaded { count = i + 1 } }
+    t.wait_for(count)
+    t.uploads += 1
+    t.fill(TRACE_CORNERS, corners) && t.fill(TRACE_MARKS, marks) && t.fill(TRACE_GLOWS, lights)
+}
+
 /// Puts triangles in place: three numbers for each corner, and three corners for each triangle. The first `solid` of them
 /// let no light through. The structure stays when they are where they were.
 pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, solid: u64) -> bool needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return false }
+    t.geometry = .None
     if t.things.is_some() && t.solid == solid && t.places == places && t.index == index { return true }
     t.places = []
     t.index = []
@@ -411,7 +429,7 @@ priv fn Tracer.wait(mut t: Tracer) -> bool needs { mf.native.Metal } {
         done = done && mf.native.Metal.status(r) == 4
         mf.native.Metal.release(r)
     }
-    if !done { t.places = [] }
+    if !done { t.places = []; t.geometry = .None }
     done
 }
 
@@ -440,7 +458,7 @@ pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, h
         g.retire(out)
         return .None
     }
-    t.flying.push(Flying { commands: mf.native.Metal.retain(t.runs[t.runs.len() - 1]), turn: t.turn, laid: t.laid })
+    t.flying.push(Flying { commands: mf.native.Metal.retain(t.runs[t.runs.len() - 1]), turn: t.turn, laid: t.laid, shaded: t.shaded })
     for r in std.mem.replace(mut t.runs, []) { g.parts.push(r) }
     g.brought += out.bytes()
     .Some(out)
