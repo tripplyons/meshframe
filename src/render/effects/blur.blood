@@ -91,23 +91,49 @@ fn blur(mut img: Image, r: i64) needs { std.tasks.Tasks } {
     if r < 1 || img.is_empty() { return }
     let plan = blur_plan(r)
     if plan.shrink == 1 {
-        blur_passes(mut img, plan.radii)
+        blur_passes(mut img, plan, img.w, img.h)
         return
     }
     let small = shrunk(img, plan.shrink)
-    blur_passes(mut small, plan.radii)
+    blur_passes(mut small, plan, img.w, img.h)
     grow_into(mut img, small, plan.shrink)
 }
 
-priv fn blur_passes(mut img: Image, radii: [i64; 3]) needs { std.tasks.Tasks } {
+priv fn blur_passes(mut img: Image, plan: BlurPlan, w: i64, h: i64) needs { std.tasks.Tasks } {
     let tmp = Image.new(img.w, img.h)
-    for r in radii {
-        blur_rows(img, mut tmp, r)
+    for i in 0..3u64 {
+        blur_rows(img, mut tmp, plan.radii[i])
+        if plan.shrink > 1 && i < 2 { blur_borders(mut tmp, plan.shrink, w, true) }
         std.mem.swap(mut img, mut tmp)
     }
-    for r in radii {
-        blur_cols(img, mut tmp, r)
+    for i in 0..3u64 {
+        blur_cols(img, mut tmp, plan.radii[i])
+        if plan.shrink > 1 && i < 2 { blur_borders(mut tmp, plan.shrink, h, false) }
         std.mem.swap(mut img, mut tmp)
+    }
+}
+
+/// On the next pass, repeat the value at the original edge pixel. The centers of the
+/// outside cells can be more than a whole cell away from it on the right and bottom.
+@overflow(wrap)
+priv fn blur_borders(mut img: Image, n: i64, side: i64, along: bool) {
+    let count = if along { img.h } else { img.w }
+    let stride = if along { img.w } else { 1 }
+    let step = if along { 1u64 } else { img.w.to_u64() }
+    let last = shrunk_size(side, n).to_u64() - 1
+    let high = ((2 * side + n - 1) / (2 * n)).to_u64()
+    let scale = (2 * n).to_u32()
+    let f = (n + 1).to_u32()
+    let g = ((2 * side + n - 1) % (2 * n)).to_u32()
+    for row in 0..count {
+        for c in 0..4u64 {
+            let i = (row * stride * 4).to_u64() + c
+            let j = i + high * step * 4
+            let a = img.px[i].to_u32() * (scale - f) + img.px[i + step * 4].to_u32() * f
+            let b = img.px[j].to_u32() * (scale - g) + img.px[j + step * 4].to_u32() * g
+            img.px[i] = ((a + scale / 2) / scale).to_u8()
+            for k in high + 1..last + 1 { img.px[i + k * step * 4] = ((b + scale / 2) / scale).to_u8() }
+        }
     }
 }
 
@@ -119,18 +145,20 @@ struct BlurPlan {
 
 /// A wide blur leaves no detail that a smaller image cannot hold. The radii may differ by one, so
 /// that together they spread as far as three of `r` at full size, also while a radius is animated.
-/// Boxes stay at 16 or wider, as edges would jump where the image gets smaller.
+/// At one third size, adding one cell to one of the three passes adds one full-size pixel
+/// to the mean radius. Keep the boxes wider for coarser steps to avoid jumps as r changes.
 fn blur_plan(r: i64) -> BlurPlan {
-    let n: i64 = 1
-    while r / (n * 2) >= 16 { n *= 2 }
-    if n == 1 { return BlurPlan { shrink: 1, radii: [r, r, r] } }
+    if r < 8 { return BlurPlan { shrink: 1, radii: [r, r, r] } }
+    let n: i64 = if r < 12 { 2 } else { 3 }
+    while r / (n * 2) >= 8 && n < 768 { n *= 2 }
     // A box of radius a has a variance of a (a + 1) / 3, so three have a (a + 1). Shrinking and growing blur a little too.
     let size = (n * n).to_f64()
     let aim = ((r * (r + 1)).to_f64() - (size - 1.0) / 12.0 - size / 6.0) / size
     let a: i64 = 1
     while ((a + 1) * (a + 2)).to_f64() <= aim { a += 1 }
     let more = mf.core.lround((aim - (a * (a + 1)).to_f64()) * 3.0 / (2 * (a + 1)).to_f64())
-    BlurPlan { shrink: n, radii: [a + (if more > 0 { 1 } else { 0 }), a + (if more > 1 { 1 } else { 0 }), a + (if more > 2 { 1 } else { 0 })] }
+    // Use the nearest width first. Its clamped edge contributes to both later passes.
+    BlurPlan { shrink: n, radii: [a + (if more > 1 { 1 } else { 0 }), a + (if more > 2 { 1 } else { 0 }), a + (if more > 0 { 1 } else { 0 })] }
 }
 
 /// The means of n x n pixels, with a cell more on each side that repeats the edge pixels, as a blur does.

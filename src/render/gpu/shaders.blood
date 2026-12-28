@@ -325,12 +325,28 @@ kernel void shrink_image(device const uchar4* src [[buffer(0)]], device uchar4* 
 }
 kernel void grow_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ShrinkParams& p [[buffer(2)]],
                        uint2 xy [[thread_position_in_grid]]) {
-    float2 uv = (float2(xy) + 0.5f) / float(p.n.x) + 0.5f;
-    uint2 a = uint2(uv), b = a + 1;
-    float2 f = uv - float2(a);
+    // Compute the fraction locally so a cropped layer gets the same rounding at every origin.
+    uint2 uv = xy * 2 + 1 + p.n.x;
+    uint scale = 2 * p.n.x;
+    uint2 a = uv / scale, b = a + 1;
+    float2 f = float2(uv - scale * a) / float(scale);
     float4 upper = mix(float4(src[a.y * p.sizes.z + a.x]), float4(src[a.y * p.sizes.z + b.x]), f.x);
     float4 lower = mix(float4(src[b.y * p.sizes.z + a.x]), float4(src[b.y * p.sizes.z + b.x]), f.x);
     dst[xy.y * p.sizes.x + xy.x] = uchar4(mix(upper, lower, f.y) + 0.5f);
+}
+
+// The next box repeats the blurred value at the true edge of the full-sized image.
+// See blur_borders in blur.blood. Each thread owns both ends, even for a one-pixel side.
+kernel void blur_borders(device uchar4* img [[buffer(0)]], constant uint4& p [[buffer(1)]],
+                         uint row [[thread_position_in_grid]]) {
+    uint i = row * p.x, step = p.y, side = p.z, n = p.w;
+    uint last = (side + n - 1) / n + 1, scale = 2 * n;
+    uint high = (2 * side + n - 1) / scale, j = i + high * step;
+    uint f = n + 1, g = (2 * side + n - 1) % scale;
+    uint4 a = uint4(img[i]) * (scale - f) + uint4(img[i + step]) * f;
+    uint4 b = uint4(img[j]) * (scale - g) + uint4(img[j + step]) * g;
+    img[i] = uchar4((a + n) / scale);
+    for (uint k = high + 1; k <= last; ++k) img[i + k * step] = uchar4((b + n) / scale);
 }
 
 // A row tile reads each texel once, including its clamped halo. SIMD prefix
