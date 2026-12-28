@@ -1166,6 +1166,51 @@ kernel void sampled_blur(texture2d<float> src [[texture(0)]], device uchar4* dst
     dst[xy.y * w.sizes.x + xy.x] = pack(sum / float(n));
 }
 
+// One bit for each eight consecutive samples (extrusions have at most 256). Share the
+// search for occupied cells across the whole tile. The one-pixel halo in find_cells
+// includes both sides of a bilinear tap even at the edge of the image.
+kernel void sampled_extrude(texture2d<float> src [[texture(0)]], device uchar4* dst [[buffer(0)]],
+                            device const uint* cells [[buffer(1)]], constant WarpParams& w [[buffer(2)]],
+                            constant uint2& size [[buffer(3)]], uint2 tid [[thread_position_in_grid]],
+                            uint lane [[thread_index_in_simdgroup]], uint lanes [[threads_per_simdgroup]]) {
+    uint2 xy = tid + corner(w.sizes.w);
+    constant float* p = w.p;
+    float2 origin = float2(xy - (tid & 7)) + 0.5f, step = float2(p[0], p[1]);
+    uint count = uint(p[2]), mask = 0;
+    for (uint i = lane; i * 8 < count; i += lanes) {
+        float2 start = origin - step * float(i * 8 + 1);
+        float2 end = origin - step * float(min(count, i * 8 + 8));
+        float2 lo = min(start, end), hi = max(start, end) + 7;
+        if (any(hi <= -0.5f) || any(lo >= float2(w.sizes.xy) + 0.5f)) continue;
+        int2 last = int2((w.sizes.xy - 1) / 8);
+        int2 from = clamp(int2(lo / 8), 0, last), to = clamp(int2(hi / 8), 0, last);
+        uint found = 0;
+        for (int y = from.y; y <= to.y; ++y)
+            for (int x = from.x; x <= to.x; ++x) found |= cells[y * w.sizes.z + x];
+        if (found != 0) mask |= 1u << i;
+    }
+    mask = simd_or(mask);
+    if (any(tid >= size)) return;
+    uint index = xy.y * w.sizes.x + xy.x;
+    float4 here = src.read(xy);
+    float cover = 0, far = 0;
+    while (mask && here.a < 1 && cover < 0.998f) {
+        uint first = ctz(mask) * 8 + 1;
+        mask &= mask - 1;
+        for (uint i = first; i < min(first + 8, count + 1); ++i) {
+            float2 at = float2(xy) + 0.5f - step * float(i);
+            float a = src.sample(clear_edges, at).a;
+            if (a > cover) {
+                if (cover < 0.5f) far = float(i) / p[2];
+                cover = a;
+                if (cover > 0.998f) break;
+            }
+        }
+    }
+    float3 color = mix(float3(p[3], p[4], p[5]), float3(p[7], p[8], p[9]), p[10] != 0 ? far : 0.0f);
+    dst[index] = pack(here + float4(color, 1) * (cover * p[6] * (1 - here.a)));
+}
+
 // Each offset from an outline's rings is the same for the whole layer. Visit eight sectors
 // in turn, so the first few taps often find an opaque pixel and settle the maximum.
 kernel void outline_points(device float2* points [[buffer(0)]], constant WarpParams& w [[buffer(1)]],

@@ -294,7 +294,7 @@ priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface need
 
 /// Lets the texture units interpolate pixels straight out of a buffer. Only a row stride that
 /// Metal cannot use needs a copy, and only the stride changes, so the edges still read as clear.
-priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u32>, grid: (i64, i64)) -> bool needs { mf.native.Metal } {
+priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u32>, grid: (i64, i64), occupied: Option<Surface> = .None) -> bool needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) || s.w > 16384 || s.h > 16384 { return false }
     let .Some(d) = g.device else { return false }
     let .Some(r) = g.recording else { return false }
@@ -316,7 +316,9 @@ priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, w: Warp, move p: Vec<u
     let .Some(image) = mf.native.Metal.buffer_texture(source.buffer, desc, 0, stride) else { return false }
     defer mf.native.Metal.release(image)
     mf.native.Metal.set_texture(r.encoder, image, 0)
-    if w.kind is .Outline {
+    if occupied is .Some(cells) {
+        g.run(SAMPLED_EXTRUDE, [out, cells], [p, [word(grid.0), word(grid.1)]], ((grid.0 + 7) / 8, (grid.1 + 7) / 8), .Some((8, 8)))
+    } else if w.kind is .Outline {
         let outer = w.p[1].to_i64()
         let count = outer + std.num.min(36, outer) * (w.p[2].to_i64() - 1)
         let .Some(points) = g.scratch(2 * count, 1) else { return false }
@@ -369,7 +371,10 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> 
         if g.scratch((s.w + 7) / 8, (s.h + 7) / 8) is .Some(cells) {
             g.run(CELLS, [s, cells], [[word(s.w), word(s.h), word(cells.w), 0]], (cells.w, cells.h), .None)
             p[2] = word(cells.w)
-            g.run(EXTRUDE, [s, cells, out], [p], grid, .None)
+            // When the 256-tap limit makes the steps long, test each cell separately.
+            if w.p[0].abs() > 1.0 || w.p[1].abs() > 1.0 || !g.sampled(s, out, w, p.clone(), grid, .Some(cells)) {
+                g.run(EXTRUDE, [s, cells, out], [p], grid, .None)
+            }
             g.retire(cells)
         }
     } else if !(w.kind is .Streak || w.kind is .Zoom || w.kind is .Outline) || !g.sampled(s, out, w, p.clone(), grid) {
