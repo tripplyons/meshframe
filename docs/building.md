@@ -201,6 +201,9 @@ less than half a level to a channel. Where possible the texture shares the buffe
 doesn't fit, a copy adds padding between rows. The texture still ends at the last pixel, so a sample just past
 the edge sees the same amount of clear space.
 
+Crossfades, wipes, dips and slides blend straight into the canvas. Metal rounds the mixed color to bytes
+before the blend, so skipping an intermediate image leaves the same result even in sensitive blend modes.
+
 The chroma key first tests the colors in an 8 × 4 tile and the pixels around it. When every filtered pixel must
 disappear or every one must pass through unchanged, it skips the weighted averages. Matte cleanup keeps only one
 byte of alpha per pixel between passes. Only pixels that become more opaque need a color from their neighbors.
