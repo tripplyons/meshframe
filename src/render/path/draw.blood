@@ -181,7 +181,8 @@ priv struct StrokeBlock {
     /// How much discs cover of each pixel at their edges.
     mask: [f32; 32] = [0.0; 32]
     /// Which of the 4 x 4 points polygons cover, so that pieces join without seams.
-    samples: [u16; 32] = [0; 32]
+    /// Four sample rows for each half of the block. A nibble holds four horizontal samples.
+    samples: [u64; 8] = [0; 8]
 }
 
 priv struct StrokeMask {
@@ -212,6 +213,30 @@ priv fn StrokeMask.block(mut m: StrokeMask, i: u64) -> u64 {
 priv fn StrokeMask.spend(mut m: StrokeMask, pixels: u64) fails { PathError } {
     if pixels > WORK_LIMIT - m.work { fail path_error("stroke exceeds render work limit") }
     m.work += pixels
+}
+
+/// Mark up to 16 pixels of a subpixel scanline with one OR. Coordinates
+/// are in quarter pixels from the start of the image, the end excluded.
+@overflow(wrap)
+priv fn StrokeMask.span(mut m: StrokeMask, first: u64, end: u64, row: u64) {
+    let i = first
+    while i < end {
+        let block = m.block(i / 4)
+        let lo = i % 64
+        let n = std.num.min(64 - lo, end - i)
+        m.blocks[block].samples[(i / 64 % 2) * 4 + row] |= (std.u64.MAX >> (64 - n).to_u32()) << lo.to_u32()
+        i += n
+    }
+}
+
+@inline
+priv fn StrokeBlock.cover(b: StrokeBlock, x: u64) -> f32 {
+    if (b.full & (1u32 << x.to_u32())) != 0 { return 1.0 }
+    let i = x / 16 * 4
+    let bits = 15u64 << ((x % 16) * 4).to_u32()
+    let hits = (b.samples[i] & bits).popcount() + (b.samples[i + 1] & bits).popcount()
+        + (b.samples[i + 2] & bits).popcount() + (b.samples[i + 3] & bits).popcount()
+    std.f32.max(b.mask[x], hits.to_f32() / 16.0)
 }
 
 /// Covers a convex polygon on a 4x4 grid per pixel.
@@ -254,15 +279,8 @@ priv fn StrokeMask.polygon(mut m: StrokeMask, pts: Vec<PathPoint>) fails { PathE
                 let s0 = mf.core.clamp((hits[i * 2].x * 4.0 - 0.5).ceil(), lo4, hi4).to_i64()
                 let s1 = mf.core.clamp((hits[i * 2 + 1].x * 4.0 - 0.5).ceil(), lo4, hi4).to_i64()
                 if s0 >= s1 { continue }
-                let first = s0 / 4
-                let last = (s1 + 3) / 4
-                for x in first..last {
-                    let a = if s0 > x * 4 { s0 } else { x * 4 }
-                    let b = if s1 < (x + 1) * 4 { s1 } else { (x + 1) * 4 }
-                    let at = (y * m.w + x).to_u64()
-                    let block = m.block(at)
-                    m.blocks[block].samples[at % 32] |= (((1u32 << (b - a).to_u32()) - 1) << (a - x * 4 + sy * 4).to_u32()).to_u16()
-                }
+                let at = y * m.w * 4
+                m.span((at + s0).to_u64(), (at + s1).to_u64(), sy.to_u64())
             }
         }
     }
@@ -365,7 +383,7 @@ priv fn stroke_path(mut dst: Image, p: VectorPath, unit: f64, style: PathStyle, 
     }
     for block in m.blocks {
         for i in 0..32u64 {
-            let k = if (block.full & (1u32 << i.to_u32())) != 0 { 1.0 } else { std.f32.max(block.mask[i], block.samples[i].to_u32().popcount().to_f32() / 16.0) }
+            let k = block.cover(i)
             if k > 0.0 { paint_pixel(mut dst.px, (block.first + i) * 4, style.stroke, k.to_f64()) }
         }
     }
