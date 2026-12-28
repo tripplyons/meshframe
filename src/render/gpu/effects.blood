@@ -295,36 +295,36 @@ priv fn Gpu.turn(mut g: Gpu, mut from: Surface, mut to: Surface) needs { mf.nati
 }
 
 priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow, need: Reach) -> Surface needs { mf.native.Metal } {
-    let p: Vec<u32> = [
-        word(s.w), word(s.h), 0, 0, word(d.dx), word(d.dy), 0, 0, bits(d.color.r), bits(d.color.g), bits(d.color.b), 0, bits(d.alpha), 0, 0, 0,
-    ]
-    let .Some(mask) = g.scratch(s.w, s.h) else { return s }
-    g.run(SHADOW_MASK, [s, mask], [p.clone()], (s.w, s.h), .None)
-    if d.blur >= 1 { mask = g.blur(mask.inked(s.ink), d.blur, need.moved(0.0 - d.dx.to_f32(), 0.0 - d.dy.to_f32())) }
-    g.run(SHADOW_COMPOSITE, [s, mask, s], [p], (s.w, s.h), .None)
-    g.retire(mask)
+    if d.dx <= 0 - s.w || d.dx >= s.w || d.dy <= 0 - s.h || d.dy >= s.h { return s }
+    let here = need.moved(0.0 - d.dx.to_f32(), 0.0 - d.dy.to_f32())
+    g.light(s, d.blur, here, true, [bits(d.color.r), bits(d.color.g), bits(d.color.b), bits(d.alpha)], d.dx, d.dy)
     s.inked(s.ink.with(blurred(s.ink, d.blur).moved(d.dx.to_f32(), d.dy.to_f32())))
 }
 
 priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface needs { mf.native.Metal } {
-    // Threshold before averaging. The only intermediate is at blur
-    // resolution, and the blend reads it directly at each output pixel.
-    let plan = blur_plan(b.blur)
+    g.light(s, b.blur, need, false, [bits(b.threshold), bits(b.gain), 0, 0], 0, 0)
+    s.inked(blurred(s.ink, b.blur))
+}
+
+/// Threshold or tint before averaging. The only intermediate is at blur
+/// resolution. The blend reads it directly at each output pixel.
+priv fn Gpu.light(mut g: Gpu, s: Surface, r: i64, need: Reach, shadow: bool, props: [u32; 4], dx: i64, dy: i64) needs { mf.native.Metal } {
+    let plan = blur_plan(r)
     let n = plan.shrink
-    let area = blur_area(s, b.blur, n, need)
+    let area = blur_area(s, r, n, need)
     let w = area.x1 - area.x0
     let h = area.y1 - area.y0
     let dw = if n == 1 { w } else { shrunk_size(w, n) }
     let dh = if n == 1 { h } else { shrunk_size(h, n) }
-    let .Some(light) = g.scratch(dw, dh) else { return s }
+    let .Some(light) = g.scratch(dw, dh) else { return }
     let p: Vec<u32> = [
-        word(s.w), word(dw), word(n), corner(area), bits(b.threshold), bits(b.gain), 0, 0, word(w), word(h), 0, 0,
+        word(s.w), word(dw), word(n), corner(area), props[0], props[1], props[2], props[3]
+        word(w), word(h), word(s.h), 0, word(dx), word(dy), 0, 0,
     ]
-    g.run(BLOOM_LIGHT, [s, light], [p.clone()], (dw, dh), .None)
-    light = g.blur_passes(light, plan, w, h)
-    g.run(BLOOM_ADD, [s, light], [p], (w, h), .None)
+    g.run(if shadow { SHADOW_MASK } else { BLOOM_LIGHT }, [s, light], [p.clone()], (dw, dh), .None)
+    if r > 0 { light = g.blur_passes(light, plan, w, h) }
+    g.run(if shadow { SHADOW_COMPOSITE } else { BLOOM_ADD }, [s, light], [p], (w, h), .None)
     g.retire(light)
-    s.inked(blurred(s.ink, b.blur))
 }
 
 /// Turn, scale and opacity of each repeated copy, shared by all pixels. Even

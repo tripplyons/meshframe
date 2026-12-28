@@ -904,12 +904,20 @@ kernel void raster_figures(device uchar4* dst [[buffer(0)]], constant FigurePara
     if (any(c != first)) dst[index] = c;
 }
 
-struct BloomParams {
+struct LightParams {
     uint4 sizes; // source stride, light stride, blur scale and origin
     float4 props;
     uint4 area;
+    int4 shifts;
 };
-uchar4 bloomPixel(uchar4 pixel, float threshold) {
+uchar4 shadowPack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
+template<bool shadow>
+uchar4 lightPixel(uchar4 pixel, float4 props) {
+    if (shadow) {
+        float a = float(pixel.a) / 255.0f * props.w;
+        return shadowPack(float4(props.rgb * a, a));
+    }
+    float threshold = props.x;
     if (pixel.a == 0) return 0;
     if (threshold <= 0) return pixel;
     float4 c = float4(pixel);
@@ -917,30 +925,51 @@ uchar4 bloomPixel(uchar4 pixel, float threshold) {
     float k = clamp((l - threshold) / (1.001f - threshold), 0.0f, 1.0f);
     return uchar4(clamp(c * k + 0.5f, 0.0f, 255.0f));
 }
-kernel void bloom_light(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                        constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+template<bool shadow>
+void lightCell(device const uchar4* src, device uchar4* dst, constant LightParams& p, uint2 xy) {
     uint2 start = corner(p.sizes.w);
     uint index = xy.y * p.sizes.y + xy.x;
     int n = int(p.sizes.z);
     if (n == 1) {
         uint2 at = start + xy;
-        dst[index] = bloomPixel(src[at.y * p.sizes.x + at.x], p.props.x);
+        dst[index] = lightPixel<shadow>(src[at.y * p.sizes.x + at.x], p.props);
         return;
     }
     int2 from = (int2(xy) - 1) * n, last = int2(p.area.xy) - 1;
     uint4 sum = 0;
     for (int y = from.y; y < from.y + n; ++y) for (int x = from.x; x < from.x + n; ++x) {
         uint2 at = start + uint2(clamp(int2(x, y), 0, last));
-        sum += uint4(bloomPixel(src[at.y * p.sizes.x + at.x], p.props.x));
+        sum += uint4(lightPixel<shadow>(src[at.y * p.sizes.x + at.x], p.props));
     }
     uint count = p.sizes.z * p.sizes.z;
     dst[index] = uchar4((sum + count / 2) / count);
 }
+kernel void bloom_light(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                        constant LightParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    lightCell<false>(src, dst, p, xy);
+}
+kernel void shadow_mask(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
+                        constant LightParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    lightCell<true>(src, dst, p, xy);
+}
+uchar4 lightAt(device const uchar4* light, constant LightParams& p, uint2 xy) {
+    return p.sizes.z == 1 ? light[xy.y * p.sizes.y + xy.x] : grownPixel(light, p.sizes.y, p.sizes.z, xy);
+}
+kernel void shadow_composite(device uchar4* img [[buffer(0)]], device const uchar4* shadow [[buffer(1)]],
+                             constant LightParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+    int2 at = int2(xy + corner(p.sizes.w)) + p.shifts.xy;
+    if (any(at < 0) || at.x >= int(p.sizes.x) || at.y >= int(p.area.z)) return;
+    uint index = uint(at.y) * p.sizes.x + uint(at.x);
+    if (img[index].a == 255) return;
+    float4 under = float4(lightAt(shadow, p, xy)) / 255.0f;
+    float4 original = float4(img[index]) / 255.0f;
+    img[index] = shadowPack(original + under * (1.0f - original.a));
+}
 kernel void bloom_add(device uchar4* img [[buffer(0)]], device const uchar4* light [[buffer(1)]],
-                      constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
+                      constant LightParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
     uint2 at = xy + corner(p.sizes.w);
     uint index = at.y * p.sizes.x + at.x;
-    uchar4 lit = p.sizes.z == 1 ? light[xy.y * p.sizes.y + xy.x] : grownPixel(light, p.sizes.y, p.sizes.z, xy);
+    uchar4 lit = lightAt(light, p, xy);
     float4 c = float4(img[index]), l = float4(lit) * p.props.y;
     float a = c.a + (1.0f - c.a / 255.0f) * clamp(l.a * 0.6f / 255.0f, 0.0f, 1.0f) * 255.0f;
     img[index] = uchar4(clamp(float4(c.rgb + l.rgb, a) + 0.5f, 0.0f, 255.0f));
@@ -1680,28 +1709,4 @@ kernel void extrude_image(device const uchar4* src [[buffer(0)]], device const u
     dst[index] = uchar4(clamp(here + 0.5f, 0.0f, 255.0f));
 }
 
-struct ShadowParams {
-    uint4 sizes;
-    int4 shifts;
-    float4 color;
-    float4 props;
-};
-uchar4 shadowPack(float4 c) { return uchar4(clamp(c * 255.0f + 0.5f, 0.0f, 255.0f)); }
-kernel void shadow_mask(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
-                         constant ShadowParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
-    uint index = xy.y * p.sizes.x + xy.x;
-    float alpha = float(src[index].a) / 255.0f * p.props.x;
-    dst[index] = shadowPack(float4(p.color.rgb * alpha, alpha));
-}
-kernel void shadow_composite(device const uchar4* src [[buffer(0)]], device const uchar4* shadow [[buffer(1)]],
-                              device uchar4* dst [[buffer(2)]], constant ShadowParams& p [[buffer(3)]],
-                              uint2 xy [[thread_position_in_grid]]) {
-    uint index = xy.y * p.sizes.x + xy.x;
-    int2 shifted = int2(xy) - p.shifts.xy;
-    float4 under = 0;
-    if (all(shifted >= 0) && shifted.x < int(p.sizes.x) && shifted.y < int(p.sizes.y))
-        under = float4(shadow[shifted.y * p.sizes.x + shifted.x]) / 255.0f;
-    float4 original = float4(src[index]) / 255.0f;
-    dst[index] = shadowPack(original + under * (1.0f - original.a));
-}
 "#
