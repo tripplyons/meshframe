@@ -822,13 +822,43 @@ struct KeyParams {
     float4 rest;
     float4 props;
 };
+// The filtered channel differences are weighted means with positive weights. If every
+// pixel under the tile and its halo is above both cutoffs, the tile is fully keyed.
+// If one difference never rises above zero, neither the key nor spill changes it.
+static uint key_tile(device const uchar4* src, constant KeyParams& p, int2 base, uint lane, uint lanes) {
+    int n = int(p.props.z);
+    if (!n) return 0;
+    int2 size = int2(p.sizes.xy);
+    int2 lo = max(base - n, 0), hi = min(base + int2(8, 4) + n, size);
+    uint width = uint(hi.x - lo.x), count = width * uint(hi.y - lo.y);
+    uint flags = 7;
+    for (uint i = lane; i < count && flags; i += min(lanes, 32u)) {
+        uint index = (lo.y + i / width) * size.x + lo.x + i % width;
+        uchar4 raw = src[index];
+        if (any(raw.rgb > raw.a)) { flags = 0; break; }
+        if (raw.a == 0) continue;
+        float3 c = float3(raw.rgb);
+        float2 has = float2(dot(c, p.one.rgb), dot(c, p.two.rgb));
+        uint gone = min(has.x, has.y) > (p.props.x + 0.0001f) * float(raw.a) ? 1u : 0u;
+        flags &= gone | (has.x <= 0 ? 2u : 0u) | (has.y <= 0 ? 4u : 0u);
+    }
+    return simd_and(flags);
+}
 kernel void key_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant KeyParams& p [[buffer(2)]],
-                      uint2 tid [[thread_position_in_grid]]) {
+                      constant uint2& grid [[buffer(3)]], uint2 tid [[thread_position_in_grid]],
+                      uint2 local [[thread_position_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint lanes [[threads_per_simdgroup]]) {
     const float3 luma = float3(0.2126f, 0.7152f, 0.0722f);
     int2 size = int2(p.sizes.xy), xy = int2(tid + corner(p.sizes.z));
-    uchar4 raw = src[xy.y * size.x + xy.x];
-    if (raw.a == 0) {
-        dst[xy.y * size.x + xy.x] = raw;
+    uint tile = key_tile(src, p, xy - int2(local), lane, lanes);
+    if (any(tid >= grid)) return;
+    uint index = xy.y * size.x + xy.x;
+    uchar4 raw = src[index];
+    if (raw.a == 0) { dst[index] = raw; return; }
+    if (tile != 0) {
+        bool gone = (tile & 1) != 0;
+        if (p.sizes.w != 0) dst[index] = uchar4(uchar3(gone ? 0 : raw.a), raw.a);
+        else dst[index] = gone ? uchar4(0) : raw;
         return;
     }
     float4 c = unpack(raw);
