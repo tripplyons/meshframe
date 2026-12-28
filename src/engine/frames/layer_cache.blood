@@ -37,12 +37,16 @@ priv fn layer_key(mut e: Evaluator, mut cache: mf.media.MediaCache, c: Subject, 
     key.push_byte(if on_gpu { 1 } else { 0 })
     for v in [unit, detail, w.to_f64(), h.to_f64()] { key.push_u64_le(std.f64.to_bits(v)) }
     if c.kind is .Media {
-        // A video picks its frame from the time in its source, which stands still in a freeze; a still does not.
-        let i = e.project.media_index(c.media)?
-        let lottie = mf.render.is_lottie(e.project.media[i].path)
-        if lottie || !(e.project.media[i].kind is .Image) { key.push_u64_le(std.f64.to_bits(media_time(mut cache, e.project.media[i], c, t))) }
-        if lottie { key.push_str(e.project.media[i].animation) }
-        key.push_str(e.project.media[i].path)
+        // Several moments of motion blur can show one video frame. Keep its pixels and effects
+        // until the decoder would choose another. Lotties can change between frames.
+        let m = e.project.media[e.project.media_index(c.media)?]
+        if mf.render.is_lottie(m.path) {
+            key.push_u64_le(std.f64.to_bits(media_time(mut cache, m, c, t)))
+            key.push_str(m.animation)
+        } else if !(m.kind is .Image) {
+            key.push_u64_le(mf.media.video_index(media_time(mut cache, m, c, t), m.fps).to_u64())
+        }
+        key.push_str(m.path)
         key.push_byte(31)
     }
     if c.kind is .Generator {
@@ -131,4 +135,32 @@ priv fn same_start(a: std.bytes.Bytes, b: std.bytes.Bytes, n: u64) -> bool { a.l
 fn FrameRenderer.effects_move(r: FrameRenderer, clip: u64, key: std.bytes.Bytes, bare: u64, cmds: Vec<mf.render.DrawCmd>) -> bool {
     for i in 0..r.layers.len() { if r.layers[i].clip == clip && !r.layers[i].bare && r.layers[i].key.len() > bare { return same_start(r.layers[i].key, key, bare) && r.layers[i].cmds == cmds } }
     false
+}
+
+test "a video layer lasts one source frame while its effects can change within it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let p = mf.model.Project.make_default()
+        let m = p.add_media(mf.model.MediaSource { path: "film.mp4", width: 320, height: 180, fps: 24.0, duration: 3.0, has_video: true })?
+        let id = p.add_media_clips(m, 0.0)?[0]
+        p.set_prop(id, "x", .Expr("20 * t"))?
+        let fx = p.add_effect(id, false, "tint")?
+        p.set_prop(fx, "amount", .Expr("max(t - 0.02, 0)"))?
+        let e = Evaluator.new()
+        let cache = mf.media.MediaCache.new(1 << 24)
+        defer e.close()
+        defer cache.clear()
+        e.set_project(p)
+        let .Some(c) = FrameRenderer.subject(e, id) else { assert false; return }
+        let keys: Vec<std.bytes.Bytes> = []
+        let bare: u64 = 0
+        for t in [0.0f64, 0.015, 0.04, 1.0 / 24.0 - 1e-8, 1.0 / 24.0] {
+            e.set_time(t)
+            let .Some(k) = layer_key(mut e, mut cache, c, 1.0, 1.0, 320, 180, t, true, []) else { assert false; return }
+            bare = k.1
+            keys.push(k.0)
+        }
+        assert keys[0].view_of() == keys[1].view_of()
+        assert keys[1].view_of() != keys[2].view_of() && same_start(keys[1], keys[2], bare)
+        assert !same_start(keys[2], keys[3], bare) && same_start(keys[3], keys[4], bare)
+    }
 }
