@@ -66,6 +66,10 @@ priv const LISTED: u64 = 64
 
 /// Paths in one run of the kernel. The system stops one that takes seconds, and others want the GPU too.
 priv const RUN_PATHS: i64 = 4 << 20
+
+/// Also used to keep each pixel's sample sequence fixed when the trace is cropped.
+pub fn trace_rows(w: i64, h: i64) -> i64 { std.num.clamp(RUN_PATHS / w, 1, h) }
+
 /// How often noise is spread, each time twice as far.
 priv const SPREADS: u64 = 4
 /// Buffers that only the GPU sees.
@@ -474,17 +478,17 @@ priv fn Tracer.make_room(mut t: Tracer, w: i64, h: i64) -> bool needs { mf.nativ
 
 /// Traces a picture like `draw`, for the frame that `g` records. It is there once the GPU gets to that frame's own
 /// commands, so nobody waits for it. None when there is no memory.
-pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
+pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64, area: Bounds) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
     // What the frame's own commands are done with is not free yet, as these here come before them.
-    let s: Option<Surface> = if t.make_room(w, h) { g.allocate(w, h) } else { .None }
+    let s: Option<Surface> = if t.make_room(area.x1 - area.x0, area.y1 - area.y0) { g.allocate(w, h) } else { .None }
     let .Some(out) = s else {
         let _ = t.wait()
         return .None
     }
     let pool = mf.native.Metal.pool_push()
     t.image = .Some(out.buffer)
-    let whole = t.record_all(frame, has, how, w, h)
+    let whole = t.record_all(frame, has, how, w, h, area)
     t.image = .None
     mf.native.Metal.pool_pop(pool)
     if !whole {
@@ -499,11 +503,11 @@ pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, h
 }
 
 /// Traces a picture of `w` x `h` pixels. `frame` has the words of the kernels' `Frame`, and `has` says what is in it. None when the GPU could not.
-pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64) -> Option<Image> needs { mf.native.Metal, mf.native.Mem } {
+pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64, area: Bounds) -> Option<Image> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
-    let done = t.make_room(w, h) && t.hold(TRACE_IMAGE, (w * h * 4).to_u64())
+    let done = t.make_room(area.x1 - area.x0, area.y1 - area.y0) && t.hold(TRACE_IMAGE, (w * h * 4).to_u64())
     let pool = mf.native.Metal.pool_push()
-    done = done && t.record_all(frame, has, how, w, h)
+    done = done && t.record_all(frame, has, how, w, h, area)
     done = t.wait() && done
     mf.native.Metal.pool_pop(pool)
     if !done { return .None }
@@ -513,13 +517,15 @@ pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, w: i6
 }
 
 /// Hands all work to the GPU, in runs that follow each other. Returns false when some of it could not be recorded.
-priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64) -> bool needs { mf.native.Metal, mf.native.Mem } {
+priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, full_w: i64, full_h: i64, area: Bounds) -> bool needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return false }
     let queue = t.queue ?? return false
     let things = t.things ?? return false
     let light = t.light(has) ?? return false
     let look = if how.takes_turns() { t.light(has | TRACE_LOOKS) ?? return false } else { light }
-    let rows = std.num.clamp(RUN_PATHS / w, 1, h)
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    let rows = trace_rows(w, h)
     let each = if rows < h { 1u32 } else { std.num.clamp(RUN_PATHS / (w * h), 1, 64).to_u32() }
     let first: u32 = 0
     let begin = how.first()
@@ -588,7 +594,7 @@ priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing
             to = was
         }
     }
-    t.record(e, t.kernels[TRACE_DEVELOP], [from, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_IMAGE], 1, w, h)
+    t.record(e, t.kernels[TRACE_DEVELOP], [from, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_IMAGE], 1, full_w, full_h)
     mf.native.Metal.end_encoding(e)
     t.hand_over(commands)
     true

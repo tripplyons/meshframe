@@ -251,6 +251,9 @@ bounds in place on the same command queue. Then a fresh build groups the triangl
 
 Light is only followed as far as it shows:
 
+- For a pinhole camera without a floor or fog, the tracer projects the bounds of every mesh and keeps 36 extra
+  pixels on each side for the denoiser. Only the result needs a full frame. Sampling uses the original screen
+  coordinates, including which half of the pixels gets light at each moment.
 - A pixel gets an eighth of its samples first. `trace_judge` looks at how much those differ around it, and only edges,
   glass and noisy places get more.
 - With motion blur, the moments of a frame share the samples. From four moments on, each follows light for half of the

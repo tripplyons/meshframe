@@ -469,6 +469,9 @@ s:model(shoe, {traced = {samples = 128, bounces = 6}})
 | `bounces` | How often light goes from one thing to the next, 0 to 32 (4). More for rooms and things that hold light; passing through glass does not count |
 | `denoise = false` | Leaves the noise in |
 
+- A small traced object can sit anywhere in a large transparent frame. With a pinhole camera, no fog and
+  `floor = false`, Meshframe limits the rays and denoising to the projected objects with room for soft edges.
+  Moving an existing mesh lets Metal reuse its triangle layout. Translation also keeps its surface normals.
 - Things light each other and take each other's colors, shadows are as soft as the lights are large, and shiny things show what is beside them.
 - **Glass** bends what is behind it, in the space: put things there, as the scene behind the space shows through straight. All clear things do, as if with
   `ior = 1.5`, but for cards (`v:plane`) and clear parts of a model. With `ior`, glass also shows in other glass, `tint` colors its shadow, and `dispersion`

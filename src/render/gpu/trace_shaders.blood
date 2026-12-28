@@ -26,6 +26,7 @@ struct Frame {
     float4 fog, fog_at;                               // color, density; start, height, how it falls, how far away the background is
     uint4 picture;                                    // width, height and copies of a picture of the sky; triangles that let no light through, which come first
     float4 spin;                                      // cosine and sine of its turn, and its power
+    uint4 window;                                     // origin of the trace, whole row width, original rows per run
 };
 struct Part { uint first, count, top, side, turn; };  // samples and the first row of one run; which half of the pixels, from 1, and the moment
 struct Map { uint texture, bits; float a, b, c, d, e, f; };
@@ -667,6 +668,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     } else if (part.side > 0) pixel.x = 2 * g.x + ((pixel.y + part.side + part.turn) & 1);
     if (pixel.x >= f.size.x) return;
     uint at = pixel.y * f.size.x + pixel.x;
+    pixel += f.window.xy; // Rays and random numbers use coordinates in the whole image.
     // Only the pixels that need it get more than the first few.
     uint most = wanted[at] & WANTED, before = part.first, count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
     bool deferred = part.side > 2 && (wanted[at] & WAITS);
@@ -695,7 +697,7 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
         if (part.first < f.seed.w && f.seed.w < f.size.z) {
             // The first samples of 8 x 8 pixels lie evenly together (after Ahmed and Wonka), as the pixels around say more
             // than each one does.
-            uint2 q = part.side > 0 ? g : pixel, t = q & 7;
+            uint2 q = part.side > 0 ? uint2(pixel.x / 2, pixel.y % f.window.w) : pixel, t = q & 7;
             uint m = 0;
             for (uint i = 0; i < 3; i++) m |= (t.x >> i & 1) << (2 * i) | (t.y >> i & 1) << (2 * i + 1);
             dice.index = (part.turn * f.seed.w + before + n) * 64 + m;
@@ -1366,7 +1368,10 @@ static float3 tone(float3 c) {
 
 kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Clean *from [[buffer(1)]], const device float4 *dark [[buffer(2)]],
     const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device uchar4 *to [[buffer(5)]]) {
-    uint at = g.y * f.size.x + g.x;
+    uint dest = g.y * f.window.z + g.x;
+    uint2 q = g - f.window.xy;
+    if (any(q >= f.size.xy)) { to[dest] = uchar4(0); return; }
+    uint at = q.y * f.size.x + q.x;
     Clean c = from[at];
     float hits = shown[at].w;
     float4 out = 0;
@@ -1380,6 +1385,6 @@ kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f
     }
     float k = saturate(f.floor.y * dark[at].x * float(c.other.x));
     out += float4(f.floor_color.xyz, 1) * k;
-    to[at] = uchar4(floor(saturate(out) * 255 + 0.5));
+    to[dest] = uchar4(floor(saturate(out) * 255 + 0.5));
 }
 "##

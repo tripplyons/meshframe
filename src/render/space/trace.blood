@@ -254,7 +254,7 @@ priv fn Space.seed(s: Space) -> u32 {
 }
 
 /// All but the triangles, for the kernels' `Frame`, in its order. `glow` is around what shines, with its power.
-priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, ball: Ball, floor: Option<f32>, glow: (Ball, f32), glows: u64, passes: bool, solid: u64, w: i64, h: i64) -> Vec<u32> {
+priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, ball: Ball, floor: Option<f32>, glow: (Ball, f32), glows: u64, passes: bool, solid: u64, w: i64, h: i64, area: mf.render.Bounds) -> Vec<u32> {
     let out: Vec<u32> = []
     let c = space.camera
     let kept = space.sky_strength > 0.0
@@ -274,7 +274,7 @@ priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, 
     put4(mut out, glow.0.at, glow.1)
     put4(mut out, v3(c.focus, space.exposure, glow.0.r), 0.0)
     for v in sky.falls { put4(mut out, v, 0.0) }
-    for x in [w.to_u32(), h.to_u32(), how.samples, how.bounces] { out.push(x) }
+    for x in [(area.x1 - area.x0).to_u32(), (area.y1 - area.y0).to_u32(), how.samples, how.bounces] { out.push(x) }
     for x in [sky.boxes.len().to_u32(), space.lights.len().to_u32(), glows.to_u32(), if passes { 1 } else { 0 }] { out.push(x) }
     for x in [space.seed(), how.part * how.samples, how.moments, how.first()] { out.push(x) }
     for i in 0..6u64 {
@@ -306,6 +306,7 @@ priv fn frame_words(space: Space, how: mf.render.Tracing, sky: Sky, view: View, 
     put4(mut out, v3(g.start, g.y, g.fall), g.behind)
     for x in [sky.picture.w.to_u32(), sky.picture.h.to_u32(), sky.picture.levels.to_u32(), solid.to_u32()] { out.push(x) }
     put4(mut out, v3(sky.spin.x.x, sky.spin.x.z, sky.power), 0.0)
+    for x in [area.x0, area.y0, w, mf.render.trace_rows(w, h)] { out.push(x.to_u32()) }
     out
 }
 
@@ -320,7 +321,7 @@ pub fn SpaceStore.trace_there(mut store: SpaceStore, mut t: mf.render.Tracer, mu
     t.begin(g.queue())
     let ready = store.write_down(mut t, space, how, store.sky_of(space), mut fonts, screens, w, h)?
     let .Some(r) = ready else { return .None }
-    .Some(t.draw_there(mut g, r.0, r.1, how, w, h) ?? fail space_error("the GPU has no memory left to trace a space at $w x $h"))
+    .Some(t.draw_there(mut g, r.0, r.1, how, w, h, r.2) ?? fail space_error("the GPU has no memory left to trace a space at $w x $h"))
 }
 
 fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
@@ -329,7 +330,7 @@ fn SpaceStore.trace_in(mut store: SpaceStore, mut t: mf.render.Tracer, space: Sp
     t.begin()
     let ready = store.write_down(mut t, space, how, sky, mut fonts, screens, w, h)?
     let .Some(r) = ready else { return none }
-    t.draw(r.0, r.1, how, w, h) ?? fail space_error("the GPU could not finish a traced space of $w x $h pixels with ${how.samples} samples; use fewer")
+    t.draw(r.0, r.1, how, w, h, r.2) ?? fail space_error("the GPU could not finish a traced space of $w x $h pixels with ${how.samples} samples; use fewer")
 }
 
 /// The tracer needs world coordinates, but can read everything else straight from the meshes.
@@ -350,7 +351,7 @@ fn TraceMesh.point(m: TraceMesh, i: u64) -> V3 {
 }
 
 /// Only referenced points that cast shadows set the radius. Unused points still count for the floor.
-priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>) -> Option<(Ball, f32)> {
+priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>) -> Option<(Ball, Box3)> {
     let all = Box3.none()
     let b = Box3.none()
     for i in 0..casts.len() {
@@ -367,7 +368,7 @@ priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>) -> Option<(Ball, f32)> 
         let d = m.point(i).sub(mid)
         far = std.f32.max(far, d.dot(d))
     }
-    .Some((Ball { at: mid, r: std.f32.max(far.sqrt() * 1.01, 1e-4) }, all.lo.y))
+    .Some((Ball { at: mid, r: std.f32.max(far.sqrt() * 1.01, 1e-4) }, all))
 }
 
 @inline
@@ -380,7 +381,7 @@ priv fn Placed.normal(p: Placed, m: Mesh, i: u64) -> V3 {
     if p.shape is .Bent { normals, .. } { normals[i] } else { m.normals[i] }
 }
 
-fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<TraceGeometry> = .None, translated: bool = false) -> Option<(TraceMesh, Ball, f32)> needs { std.tasks.Tasks } {
+fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<TraceGeometry> = .None, translated: bool = false) -> Option<(TraceMesh, Ball, Box3)> needs { std.tasks.Tasks } {
     if stage.triangles == 0 { return .None }
     let base: Vec<u64> = [0]
     let first: Vec<u64> = []
@@ -445,8 +446,8 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
             i += 1
         }
     })
-    let .Some((ball, low)) = out.around(out.casts) else { return .None }
-    if translated { return .Some((out, ball, low)) }
+    let .Some((ball, box)) = out.around(out.casts) else { return .None }
+    if translated { return .Some((out, ball, box)) }
     out.corners = Vec.filled(count * CORNER_WORDS, 0)
     std.tasks.par_for_chunks_mut(mut out.corners, 4096 * CORNER_WORDS, { ci, mut part =>
         let i = first[ci]
@@ -463,7 +464,7 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
             i += 1
         }
     })
-    .Some((out, ball, low))
+    .Some((out, ball, box))
 }
 
 /// Everything that changes packed geometry or its light sampling table.
@@ -507,7 +508,7 @@ priv fn SpaceStore.trace_key(store: SpaceStore, stage: Stage, shines: Vec<f32>) 
 }
 
 @derive(Copy)
-priv struct TraceBounds { ball: Ball, low: f32, solid: u64, glow: (Ball, f32), count: u64, sum: f64 }
+priv struct TraceBounds { ball: Ball, box: Box3, solid: u64, glow: (Ball, f32), count: u64, sum: f64 }
 
 /// A rigid pose can share the triangle order and material assignments.
 /// Translation also preserves packed normals and tangents. Emitting faces
@@ -528,7 +529,7 @@ priv fn TraceKey.motion(a: TraceKey, b: TraceKey) -> Option<bool> {
 /// Only the mask for measuring the shadow bounds is kept per vertex.
 pub struct TraceGeometry { key: TraceKey, bounds: TraceBounds, casts: Vec<bool> }
 
-priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, low: f32) -> (TraceBounds, Vec<u32>) {
+priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, box: Box3) -> (TraceBounds, Vec<u32>) {
     // Triangles that shine, each with the sum of the light up to it.
     let glows: Vec<(u32, f64)> = []
     let sum: f64 = 0.0
@@ -553,12 +554,37 @@ priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, low: f32
         lights.push(word((g.1 / sum).to_f32()))
     }
     let glow = if glows.is_empty() { (Ball { at: ball.at, r: 0.0 }, 0.0f32) } else { (Ball { at: around.middle(), r: around.size().length() / 2.0 }, sum.to_f32()) }
-    (TraceBounds { ball, low, solid: mesh.solid, glow, count: glows.len(), sum }, lights)
+    (TraceBounds { ball, box, solid: mesh.solid, glow, count: glows.len(), sum }, lights)
+}
+
+/// For a pinhole camera the eight corners bound the projection of a
+/// box in front of it. Include even the objects that cast no shadows.
+fn View.trace_area(v: View, space: Space, box: Box3, w: i64, h: i64) -> mf.render.Bounds {
+    let full = mf.render.Bounds { x1: w, y1: h }
+    let c = space.camera
+    if space.floor.is_some() || space.fog.is_some() || (c.focus > 0.0 && c.aperture > 0.0) { return full }
+    let b = mf.render.Bounds { x0: w, y0: h }
+    // Four denoising passes reach 2 * (1 + 2 + 4 + 8) pixels.
+    // Leave a few more for estimating noise and rounding the camera rays.
+    let margin: f64 = 36.0
+    for x in [box.lo.x, box.hi.x] { for y in [box.lo.y, box.hi.y] { for z in [box.lo.z, box.hi.z] {
+        let q = v.place(v3(x, y, z))
+        if !(q.near > 0.0) || !q.x.is_finite() || !q.y.is_finite() { return full }
+        b.x0 = std.num.min(b.x0, (q.x - margin).floor().to_i64())
+        b.y0 = std.num.min(b.y0, (q.y - margin).floor().to_i64())
+        b.x1 = std.num.max(b.x1, (q.x + margin).ceil().to_i64())
+        b.y1 = std.num.max(b.y1, (q.y + margin).ceil().to_i64())
+    } } }
+    b = b.meet(full)
+    // Half-width runs visit alternating pixels on successive rows.
+    b.x0 = b.x0 / 2 * 2
+    b.y0 = b.y0 / 2 * 2
+    b
 }
 
 /// Writes down for the GPU what is in a space. Returns the words of the kernels' `Frame` and what the space has, or None
 /// when there is nothing to see.
-priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> Option<(Vec<u32>, u64)> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, space: Space, how: mf.render.Tracing, sky: Sky, mut fonts: mf.render.Fonts, screens: Vec<Texture>, w: i64, h: i64) -> Option<(Vec<u32>, u64, mf.render.Bounds)> needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
     if w > MAX_VIEW || h > MAX_VIEW { fail space_error("a space can be drawn $MAX_VIEW pixels wide and high, and this is $w x $h") }
     let stage = store.stage(space, mut fonts, false, h)?
     if stage.triangles == 0 { return .None }
@@ -584,8 +610,8 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let bounds = if same is .Some(saved) { saved } else {
         let kept: Option<TraceGeometry> = if motion.is_some() { std.mem.replace(mut t.geometry, .None) } else { .None }
         let translated = motion ?? false
-        let .Some((mesh, ball, low)) = store.trace_mesh(stage, kept, translated) else { return .None }
-        let (made, lights) = mesh.lights(shines, ball, low)
+        let .Some((mesh, ball, box)) = store.trace_mesh(stage, kept, translated) else { return .None }
+        let (made, lights) = mesh.lights(shines, ball, box)
         if !translated && !t.shade(mesh.corners, lights) { fail full }
         fresh = .Some(mesh)
         made
@@ -595,10 +621,13 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let sum = bounds.sum
     let passes = solid < stage.triangles
     let floor: Option<f32> = .None
-    if space.floor is .Some(f) { floor = .Some(f.y ?? (bounds.low - ball.r * 0.0005)) }
+    if space.floor is .Some(f) { floor = .Some(f.y ?? (bounds.box.lo.y - ball.r * 0.0005)) }
     let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
     for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
-    let frame = frame_words(space, how, sky, View.new(space.camera, w, h, ball.r), ball, floor, bounds.glow, bounds.count, passes, solid, w, h)
+    let view3 = View.new(space.camera, w, h, ball.r)
+    let area = view3.trace_area(space, bounds.box, w, h)
+    if area.is_empty() { return .None }
+    let frame = frame_words(space, how, sky, view3, ball, floor, bounds.glow, bounds.count, passes, solid, w, h, area)
     if !t.fill(mf.render.TRACE_MATERIALS, materials) { fail full }
     let has: u64 = 0
     if space.lights.len() > 1 { has |= mf.render.TRACE_HAS_LAMPS }
@@ -620,5 +649,5 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
         if !t.lay(mesh.places, mesh.index, mesh.marks, solid, motion.is_some()) { fail full }
         if key is .Some(k) { t.geometry = .Some(TraceGeometry { key: k, bounds, casts: mesh.casts }) }
     }
-    .Some((frame, has))
+    .Some((frame, has, area))
 }
