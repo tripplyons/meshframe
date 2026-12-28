@@ -1,5 +1,5 @@
 /// Traces the light of a space on the GPU, with Metal's own ray tracing. The triangles of all things lie in one
-/// structure, which is built anew only when one of them moves. `space/trace.blood` fills the buffers that
+/// structure, which can be refitted when they move. `space/trace.blood` fills the buffers that
 /// `trace_shaders.blood` reads.
 namespace mf.render
 
@@ -72,6 +72,8 @@ priv const SPREADS: u64 = 4
 priv const PRIVATE: u64 = 32
 /// MTLIndexTypeUInt32.
 priv const INDEX_32: u64 = 1
+/// MTLAccelerationStructureUsageRefit.
+priv const CAN_REFIT: u64 = 1
 
 /// How a space is traced.
 @derive(Copy, Eq)
@@ -146,6 +148,9 @@ pub struct Tracer {
     pub problem: str = ""
     /// How often the structure was built.
     pub builds: u64 = 0
+    pub refits: u64 = 0
+    /// Zero for the static layout. Otherwise, poses since the last full partition, including that pose.
+    poses: u64 = 0
 }
 
 pub fn Tracer.new() -> Tracer { Tracer {} }
@@ -334,28 +339,41 @@ pub fn Tracer.lay(mut t: Tracer, move places: Vec<u32>, move index: Vec<u32>, so
     if !(std.os.target() is .MacOs) { return false }
     t.geometry = .None
     if t.things.is_some() && t.solid == solid && t.places == places && t.index == index { return true }
-    t.places = []
-    t.index = []
-    if t.things is .Some(old) { mf.native.Metal.release(old) }
-    t.things = .None
-    t.things_bytes = 0
     t.laid = (t.laid + 1) % TURNS
     let count: u64 = 0
     for i in 0..t.flying.len() { if t.flying[i].laid == t.laid { count = i + 1 } }
     t.wait_for(count)
+    // Keep the normal layout for a still model. Once it moves without
+    // changing topology, update the bounds on the same queue as the rays.
+    // Repartition periodically as distant parts can move past one another.
+    let moving = t.things.is_some() && t.solid == solid && t.places.len() == places.len() && t.index == index
+    let refit = moving && t.poses > 0 && t.poses < 16
+    t.places = []
+    t.index = []
+    if !refit {
+        if t.things is .Some(old) { mf.native.Metal.release(old) }
+        t.things = .None
+        t.things_bytes = 0
+    }
     if !t.fill(TRACE_PLACES, places) || !t.fill(TRACE_INDEX, index) { return false }
     let pool = mf.native.Metal.pool_push()
-    let made = t.build(index.len() / 3, solid)
+    let made = t.build(index.len() / 3, solid, moving)
     mf.native.Metal.pool_pop(pool)
     if !made { return false }
+    if refit {
+        t.poses += 1
+        t.refits += 1
+    } else {
+        t.poses = if moving { 1 } else { 0 }
+        t.builds += 1
+    }
     t.places = places
     t.index = index
     t.solid = solid
-    t.builds += 1
     true
 }
 
-priv fn Tracer.build(mut t: Tracer, count: u64, solid: u64) -> bool needs { mf.native.Metal } {
+priv fn Tracer.build(mut t: Tracer, count: u64, solid: u64, moving: bool) -> bool needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return false }
     let .Some(d) = t.device else { return false }
     let .Some(places) = t.buffer(TRACE_PLACES) else { return false }
@@ -378,21 +396,24 @@ priv fn Tracer.build(mut t: Tracer, count: u64, solid: u64) -> bool needs { mf.n
     }
     let plan = mf.native.Metal.descriptor(mf.native.Metal.accel_class())
     mf.native.Metal.set_geometry(plan, mf.native.Metal.array_of_all(mf.native.Metal.array_class(), shapes, shapes.len()))
+    if moving { mf.native.Metal.set_accel_usage(plan, CAN_REFIT) }
     let sizes = mf.native.Metal.accel_sizes(d.0, plan)
-    if !t.hold(TRACE_SCRATCH, sizes.build, PRIVATE) { return false }
+    let refit = t.things.is_some()
+    if !t.hold(TRACE_SCRATCH, if refit { sizes.refit } else { sizes.build }, PRIVATE) { return false }
     let .Some(scratch) = t.buffer(TRACE_SCRATCH) else { return false }
-    let .Some(things) = mf.native.Metal.new_accel(d.0, sizes.whole) else { return false }
+    let .Some(things) = (if refit { t.things } else { mf.native.Metal.new_accel(d.0, sizes.whole) }) else { return false }
     let done = false
     if mf.native.Metal.command_buffer(t.queue ?? d.1) is .Some(commands) {
         if mf.native.Metal.accel_encoder(commands) is .Some(e) {
-            mf.native.Metal.build_accel(e, things, plan, scratch, 0)
+            if refit { mf.native.Metal.refit_accel(e, things, plan, things, scratch, 0) }
+            else { mf.native.Metal.build_accel(e, things, plan, scratch, 0) }
             mf.native.Metal.end_encoding(e)
             t.hand_over(commands)
             done = true
         }
     }
     if !done {
-        mf.native.Metal.release(things)
+        if !refit { mf.native.Metal.release(things) }
         return false
     }
     t.things = .Some(things)
