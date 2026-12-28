@@ -84,7 +84,7 @@ fn Mesh.spread(mut m: Mesh) {
     for i in 0..m.places.len() { m.uv[i] = [(m.places[i].x - b.lo.x) / w, (b.hi.y - m.places[i].y) / h] }
 }
 
-priv const AROUND: u64 = 96
+const AROUND: u64 = 96
 
 /// A surface over a grid: `at` gives the place and normal for u and v from 0 to 1. Seen from outside, u goes
 /// right and v down.
@@ -114,20 +114,25 @@ priv fn around_y(u: f32) -> V3 {
     v3(a.sin(), 0.0, a.cos())
 }
 
-pub fn sphere(r: f32) -> Mesh {
+pub fn sphere(r: f32) -> Mesh { sphere_mesh(r, AROUND) }
+
+fn sphere_mesh(r: f32, sides: u64) -> Mesh {
     let m = Mesh.new()
-    grid(mut m, AROUND, AROUND / 2, { u, v =>
+    grid(mut m, sides, sides / 2, { u, v =>
         let a = v * std.f32.PI
-        let n = around_y(u).mul(a.sin()).add(v3(0.0, a.cos(), 0.0))
+        // sin(pi) rounds slightly negative and turns the last triangles inside out.
+        let n = if v == 1.0 { v3(0.0, -1.0, 0.0) } else { around_y(u).mul(a.sin()).add(v3(0.0, a.cos(), 0.0)) }
         (n.mul(r), n)
     })
     m.close(0)
     m
 }
 
-pub fn torus(r: f32, thick: f32) -> Mesh {
+pub fn torus(r: f32, thick: f32) -> Mesh { torus_mesh(r, thick, AROUND) }
+
+fn torus_mesh(r: f32, thick: f32, sides: u64) -> Mesh {
     let m = Mesh.new()
-    grid(mut m, AROUND * 3 / 2, AROUND / 2, { u, v =>
+    grid(mut m, sides * 3 / 2, sides / 2, { u, v =>
         let d = around_y(u)
         let a = v * std.f32.TAU
         let n = d.mul(0.0 - a.cos()).add(v3(0.0, a.sin(), 0.0))
@@ -138,10 +143,10 @@ pub fn torus(r: f32, thick: f32) -> Mesh {
 }
 
 /// A surface turned around y from a line of (distance, height, normal outwards, normal up), top to bottom.
-priv fn turned(mut m: Mesh, line: Vec<[f32; 4]>) {
+priv fn turned(mut m: Mesh, line: Vec<[f32; 4]>, sides: u64) {
     let rows = line.len() - 1
     let base = m.places.len()
-    grid(mut m, AROUND, rows, { u, v =>
+    grid(mut m, sides, rows, { u, v =>
         let q = line[std.num.min((v * rows.to_f32()).round().to_u64(), rows)]
         let d = around_y(u)
         (d.mul(q[0]).add(v3(0.0, q[1], 0.0)), d.mul(q[2]).add(v3(0.0, q[3], 0.0)))
@@ -150,28 +155,33 @@ priv fn turned(mut m: Mesh, line: Vec<[f32; 4]>) {
     let gone: Vec<f32> = [0.0]
     for i in 0..rows { gone.push(gone[i] + (line[i + 1][0] - line[i][0]).hypot(line[i + 1][1] - line[i][1])) }
     if !(gone[rows] > 0.0) { return }
-    for i in base..m.uv.len() { m.uv[i][1] = gone[(i - base) / (AROUND + 1)] / gone[rows] }
+    for i in base..m.uv.len() { m.uv[i][1] = gone[(i - base) / (sides + 1)] / gone[rows] }
 }
 
-pub fn capsule(r: f32, h: f32) -> Mesh {
+pub fn capsule(r: f32, h: f32) -> Mesh { capsule_mesh(r, h, AROUND) }
+
+fn capsule_mesh(r: f32, h: f32, sides: u64) -> Mesh {
     let m = Mesh.new()
     let half = std.f32.max(0.0, h / 2.0 - r)
     let line: Vec<[f32; 4]> = []
-    let steps = AROUND / 4
+    let steps = sides / 4
     for side in 0..2u64 {
         for i in 0..steps + 1 {
             let a = (i + side * steps).to_f32() / (2 * steps).to_f32() * std.f32.PI
             let y = if side == 0 { half } else { 0.0 - half }
-            line.push([a.sin() * r, y + a.cos() * r, a.sin(), a.cos()])
+            let out = if side == 1 && i == steps { 0.0 } else { a.sin() }
+            line.push([out * r, y + a.cos() * r, out, a.cos()])
         }
     }
-    turned(mut m, line)
+    turned(mut m, line, sides)
     m.close(0)
     m
 }
 
 /// A cylinder, or a cone when `top` is smaller. The rims are rounded by `round`.
-pub fn cylinder(r: f32, top: f32, h: f32, round: f32) -> Mesh {
+pub fn cylinder(r: f32, top: f32, h: f32, round: f32) -> Mesh { cylinder_mesh(r, top, h, round, AROUND) }
+
+fn cylinder_mesh(r: f32, top: f32, h: f32, round: f32, sides: u64) -> Mesh {
     let m = Mesh.new()
     // The side leans by this angle.
     let lean = (r - top).atan2(h)
@@ -200,15 +210,15 @@ pub fn cylinder(r: f32, top: f32, h: f32, round: f32) -> Mesh {
             line.push([std.f32.max(0.0, mid + k * a.cos()), k - half + k * a.sin(), a.cos(), a.sin()])
         }
     }
-    turned(mut m, line)
+    turned(mut m, line, sides)
     m.close(0)
     let caps: [(f32, f32, f32); 2] = [(line[0][0], half, 1.0), (line[line.len() - 1][0], 0.0 - half, -1.0)]
     for c in caps {
         if !(c.0 > 1e-6) { continue }
         let n = v3(0.0, c.2, 0.0)
         let mid = m.point(v3(0.0, c.1, 0.0), n, 0.5, 0.5)
-        for i in 0..AROUND + 1 {
-            let d = around_y(i.to_f32() / AROUND.to_f32())
+        for i in 0..sides + 1 {
+            let d = around_y(i.to_f32() / sides.to_f32())
             let at = m.point(d.mul(c.0).add(v3(0.0, c.1, 0.0)), n, 0.5 + d.x / 2.0, 0.5 + d.z * c.2 / 2.0)
             if i > 0 { if c.2 > 0.0 { m.triangle(mid, at - 1, at) } else { m.triangle(mid, at, at - 1) } }
         }

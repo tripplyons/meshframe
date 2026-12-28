@@ -167,15 +167,53 @@ pub fn SpaceStore.clear(mut s: SpaceStore) {
     s.lit = Lit.none()
 }
 
+/// A small round object can use wider arcs. Aim for less than a fifth of a pixel
+/// of sag across a grid diagonal (about radius * (pi / sides)^2). Keep the axes
+/// on vertices and use a short list of meshes shared across sizes and frames.
+fn Item.sides(item: Item, view: Option<View>, face: Material, body: Material) -> u64 {
+    let .Some(v) = view else { return AROUND }
+    if item.shard.is_some() { return AROUND }
+    let (radius, bound) = match item.form {
+        .Sphere { r } => (r, r)
+        .Capsule { r, h } => (r, std.f32.max(h / 2.0, r))
+        .Cylinder { r, top, h, .. } => (std.f32.max(r, top), std.f32.max(r, top).hypot(h / 2.0))
+        .Torus { r, thick } => (std.f32.max(r + thick, 4.0 * thick), r + thick)
+        _ => return AROUND
+    }
+    if !face.smooth_arcs() || !body.smooth_arcs() { return AROUND }
+    // Largest row sum of the Gram matrix bounds squared stretch even for a
+    // sheared object, and is exact for ordinary rotated and scaled shapes.
+    let m = item.place
+    let xy = m.x.dot(m.y).abs()
+    let xz = m.x.dot(m.z).abs()
+    let yz = m.y.dot(m.z).abs()
+    let stretch = v3(m.x.dot(m.x) + xy + xz, m.y.dot(m.y) + xy + yz, m.z.dot(m.z) + xz + yz).top().sqrt()
+    let from = v.eye.sub(m.at)
+    let depth = from.dot(v.back) - stretch * bound
+    if !(depth > v.near) { return AROUND }
+    let pixels = (v.k * (radius * stretch / depth).to_f64()) * ((from.length() + bound * stretch) / depth).to_f64()
+    for n in [24u64, 32, 48, 64, 80] {
+        if pixels < 0.018 * (n * n).to_f64() { return n }
+    }
+    AROUND
+}
+
+/// A change in a refracted ray, a texture seam or the area of a light can be seen far away.
+priv fn Material.smooth_arcs(m: Material) -> bool {
+    if m.screen != 0 || m.opacity < 0.999 || m.emission.top() > 0.0 { return false }
+    if m.look is .Some(l) { if l.bends() { return false } }
+    true
+}
+
 /// Makes the shape of a thing, or finds it made. None for a model.
-fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.render.Fonts) -> Option<u64> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.render.Fonts, sides: u64 = AROUND) -> Option<u64> needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
     let key = match form {
         .Box { w, h, d, round, corner } => "box $w $h $d $round $corner"
-        .Sphere { r } => "sphere $r"
-        .Cylinder { r, top, h, round } => "cylinder $r $top $h $round"
-        .Torus { r, thick } => "torus $r $thick"
+        .Sphere { r } => "sphere $r $sides"
+        .Cylinder { r, top, h, round } => "cylinder $r $top $h $round $sides"
+        .Torus { r, thick } => "torus $r $thick $sides"
         .Plane { w, h, corner } => "plane $w $h $corner"
-        .Capsule { r, h } => "capsule $r $h"
+        .Capsule { r, h } => "capsule $r $h $sides"
         .Text { text, face, size, depth, bevel, align, tracking, only } => "text ${fonts.faces[face].handle} $size $depth $bevel $align $tracking $only $text"
         .Drawing { path, size, depth, bevel } => "svg $plain $size $depth $bevel $path"
         .Made(m) => "made ${m.id}"
@@ -192,11 +230,11 @@ fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.re
     let colors: Vec<mf.core.Color> = []
     let mesh = match form {
         .Box { w, h, d, round, corner } => box_mesh(w, h, d, round, corner)
-        .Sphere { r } => sphere(r)
-        .Cylinder { r, top, h, round } => cylinder(r, top, h, round)
-        .Torus { r, thick } => torus(r, thick)
+        .Sphere { r } => sphere_mesh(r, sides)
+        .Cylinder { r, top, h, round } => cylinder_mesh(r, top, h, round, sides)
+        .Torus { r, thick } => torus_mesh(r, thick, sides)
         .Plane { w, h, corner } => plane(w, h, corner)
-        .Capsule { r, h } => capsule(r, h)
+        .Capsule { r, h } => capsule_mesh(r, h, sides)
         .Text { text, face, size, depth, bevel, align, tracking, only } => text_mesh(mut fonts, face, text, size, depth, bevel, align, tracking, only)?
         .Drawing { path, size, depth, bevel } => drawing_mesh(mut fonts, path, size, depth, bevel, plain, mut colors)?
         .Made(m) => made_mesh(m)?
@@ -397,8 +435,9 @@ priv fn Stage.moved(mut s: Stage, finishes: Vec<u64>, looks: Vec<Option<Look>>, 
 }
 
 /// Puts everything in a space in its place. Models have to be in the store already. For the GPU it is not `whole`.
-fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, whole: bool = true) -> Stage needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
+fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fonts, whole: bool = true, height: i64 = 0) -> Stage needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
     let s = Stage { corners: [], index: [], batches: [], finishes: [], places: [], casts: [], whole }
+    let lens: Option<View> = if height > 0 { .Some(View.new(space.camera, 0, height, 1.0)) } else { .None }
     let since = store.clock
     for item in space.items {
         s.items.push(s.batches.len())
@@ -467,7 +506,7 @@ fn SpaceStore.stage(mut store: SpaceStore, space: Space, mut fonts: mf.render.Fo
             s.close(first, [i for i in finish..s.finishes.len()])
             continue
         }
-        let .Some(k) = store.shape(item.form, item.painted, mut fonts)? else { continue }
+        let .Some(k) = store.shape(item.form, item.painted, mut fonts, item.sides(lens, face, body))? else { continue }
         let finishes: Vec<u64> = []
         if item.form is .Drawing { .. } {
             for c in store.meshes[k].colors {
