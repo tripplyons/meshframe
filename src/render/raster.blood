@@ -683,22 +683,54 @@ priv fn outline_line(line: [f32], limit: f32, mut v: [u64], mut z: [f32]) -> u64
 }
 
 /// Fills `color` around and under the shapes in `src`, by its alpha, out to `width` pixels.
-@overflow(wrap)
 pub fn outline_of(src: Image, width: f32, color: mf.core.Color) -> Image {
     let out = Image.new(src.w, src.h)
-    if out.is_empty() || color.a <= 0.0 { return out }
+    if !out.is_empty() && color.a > 0.0 { outline_rows(mut out.px, src, width, color, 0, 0, false) }
+    out
+}
+
+/// For a text layer, composite the type while its outline is still in
+/// the worker's cache. Each strip reads just enough of the next strips to
+/// find seeds within reach. Use taller strips for a wide outline.
+pub fn outlined_text(src: Image, width: f32, color: mf.core.Color) -> Image needs { std.tasks.Tasks } {
+    if src.is_empty() || color.a <= 0.0 { return src.clone() }
+    let out = Image.new(src.w, src.h)
+    let reach = std.num.min(src.h.to_u64(), (width + 0.5).ceil().to_u64())
+    let rows = std.num.max(32u64, std.num.max(reach * 3, src.h.to_u64() / 32))
+    let chunk = rows * src.w.to_u64() * 4
+    std.tasks.par_for_chunks_mut(mut out.px, chunk, { ci, mut strip =>
+        outline_rows(mut strip, src, width, color, ci * rows, reach, true)
+    })
+    out
+}
+
+@overflow(wrap)
+priv fn outline_rows(mut dst: [u8], src: Image, width: f32, color: mf.core.Color, first: u64, reach: u64, ink: bool) {
     let w = src.w.to_u64()
-    let h = src.h.to_u64()
+    let h = dst.len() / (4 * w)
+    let offset = first * w
     // Binary seeds need just two sweeps to find the vertical distance.
     // Both visit whole rows in order, including the vertical neighbours.
-    let above: Vec<f32> = Vec.filled(w * h, 0.0)
+    let above: Vec<f32> = Vec.filled(w * h, 1e10)
+    let below: Vec<f32> = Vec.filled(w, 1e10)
+    for y in first - std.num.min(first, reach)..first {
+        for x in 0..w {
+            if src.px[(y * w + x) * 4 + 3] >= 128 { above[x] = (first - y).to_f32() }
+        }
+    }
+    let end = first + h
+    for y in end..std.num.min(end + reach, src.h.to_u64()) {
+        for x in 0..w {
+            if src.px[(y * w + x) * 4 + 3] >= 128 { below[x] = std.f32.min(below[x], (y - end).to_f32()) }
+        }
+    }
     for y in 0..h {
         for x in 0..w {
             let i = y * w + x
-            above[i] = if src.px[i * 4 + 3] >= 128 { 0.0 } else if y > 0 { above[i - w] + 1.0 } else { 1e10 }
+            if src.px[(offset + i) * 4 + 3] >= 128 { above[i] = 0.0 }
+            else if y > 0 { above[i] = above[i - w] + 1.0 }
         }
     }
-    let below: Vec<f32> = Vec.filled(w, 1e10)
     let line: Vec<f32> = Vec.filled(w, 0.0)
     let v: Vec<u64> = Vec.filled(w, 0)
     let z: Vec<f32> = Vec.filled(w, 0.0)
@@ -716,7 +748,12 @@ pub fn outline_of(src: Image, width: f32, color: mf.core.Color) -> Image {
         let k: u64 = 0
         for x in 0..w {
             let i = (base + x) * 4
-            let alpha = src.px[i + 3]
+            let from = offset * 4 + i
+            let alpha = src.px[from + 3]
+            if ink && alpha == 255 {
+                for c in 0..4u64 { dst[i + c] = src.px[from + c] }
+                continue
+            }
             let d = line[x]
             if n > 0 {
                 while k + 1 < n && z[k + 1] < x.to_f32() { k += 1 }
@@ -725,15 +762,18 @@ pub fn outline_of(src: Image, width: f32, color: mf.core.Color) -> Image {
             }
             if alpha == 0 && d >= limit { continue }
             if width >= 0.5 && d <= inner * inner {
-                for j in 0..4u64 { out.px[i + j] = solid[j] }
-                continue
+                for j in 0..4u64 { dst[i + j] = solid[j] }
+            } else {
+                let a = std.f32.max(unit32(edge - d.sqrt()), alpha.to_f32() / 255.0) * color.a
+                dst[i] = to_byte(color.r * a * 255.0)
+                dst[i + 1] = to_byte(color.g * a * 255.0)
+                dst[i + 2] = to_byte(color.b * a * 255.0)
+                dst[i + 3] = to_byte(a * 255.0)
             }
-            let a = std.f32.max(unit32(edge - d.sqrt()), alpha.to_f32() / 255.0) * color.a
-            out.px[i] = to_byte(color.r * a * 255.0)
-            out.px[i + 1] = to_byte(color.g * a * 255.0)
-            out.px[i + 2] = to_byte(color.b * a * 255.0)
-            out.px[i + 3] = to_byte(a * 255.0)
+            if ink && alpha > 0 {
+                let a = 1.0f32 / 255.0
+                blend_pixel(mut dst, i, src.px[from].to_f32() * a, src.px[from + 1].to_f32() * a, src.px[from + 2].to_f32() * a, alpha.to_f32() * a, .Normal)
+            }
         }
     }
-    out
 }
