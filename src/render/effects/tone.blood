@@ -178,23 +178,47 @@ priv fn cover_at(c: Cover, x: i64, y: i64) -> f32 {
     }
 }
 
+/// Coverage is monotone along either side of the centre. That includes
+/// outside masks and reversed fades. Equal clear or solid endpoints
+/// establish a whole run without evaluating the distance in between.
+@overflow(wrap)
+priv fn cover_span(mut row: [u8], c: Cover, y: i64, from: i64, to: i64) {
+    let x = from
+    while x < to {
+        let end = std.num.min(x + 32, to)
+        let k = cover_at(c, x, y)
+        if (k == 0.0 || k == 1.0) && k == cover_at(c, end - 1, y) {
+            if k == 0.0 { solid_run(mut row, x.to_u64() * 4, end.to_u64() * 4, [0, 0, 0, 0]) }
+        } else {
+            for j in x..end {
+                let value = if j == x { k } else { cover_at(c, j, y) }
+                if value < 1.0 {
+                    let i = j.to_u64() * 4
+                    for ch in i..i + 4 { row[ch] = to_byte(row[ch].to_f32() * value) }
+                }
+            }
+        }
+        x = end
+    }
+}
+
 priv fn cover_image(mut img: Image, c: Cover) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
     let w = img.w
     let chunk = row_chunk(w, img.h)
     let chunk_rows = chunk.to_i64() / (w * 4)
+    let centre = match c {
+        .Crop { l, r, .. } => (l + r) * 0.5
+        .Mask { cx, .. } => cx
+        .Fade { ux, radial, .. } => if radial > 0.0 { ux.to_f64() } else { 0.0 }
+    }
+    let split = mf.core.clamp(centre, 0.0, w.to_f64()).to_i64()
+    let stride = w.to_u64() * 4
     std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
-        let count = rows.len().to_i64() / (w * 4)
-        let i: u64 = 0
-        for r in 0..count {
-            let y = ci.to_i64() * chunk_rows + r
-            for x in 0..w {
-                let k = cover_at(c, x, y)
-                if k < 1.0 {
-                    for ch in 0..4u64 { rows[i + ch] = to_byte(rows[i + ch].to_f32() * k) }
-                }
-                i += 4
-            }
+        for r in 0..rows.len() / stride {
+            let y = ci.to_i64() * chunk_rows + r.to_i64()
+            cover_span(mut rows[r * stride..(r + 1) * stride], c, y, 0, split)
+            cover_span(mut rows[r * stride..(r + 1) * stride], c, y, split, w)
         }
     })
 }
