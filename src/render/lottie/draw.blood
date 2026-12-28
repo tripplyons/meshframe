@@ -6,7 +6,13 @@ priv const STAGE_DEPTH: u64 = 128
 /// What the smallest shape or layer costs, counted like the pixels of large ones.
 priv const SMALL_WORK: u64 = 20000
 
+/// Only the sampled levels of embedded images, shared by layers and
+/// frames of the same parsed animation. Never keep a whole pyramid.
+struct ReducedImage { asset: u64, level: u64, image: Image }
+priv const REDUCED_BYTES: u64 = 4 * 1024 * 1024
+
 priv struct LottieStage {
+    reduced: Vec<ReducedImage> = []
     canvas: SvgCanvas
     /// What a script changes, as numbers for each part; see `PartLook`.
     look: Vec<f64>
@@ -121,25 +127,50 @@ fn LottieStage.paint(mut s: LottieStage, scene: LottieScene, p: LottiePaint, map
 }
 
 /// Draws an image from its own size to w x h, under a map.
-fn LottieStage.picture(mut s: LottieStage, from: LottieImage, map: Affine) needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
+fn LottieStage.picture(mut s: LottieStage, asset: u64, from: LottieImage, map: Affine) needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
     if from.image.is_empty() { return }
     let m = affine_mul(map, Affine { a: from.w / from.image.w.to_f64(), d: from.h / from.image.h.to_f64() })
-    // Halved until no pixel is passed over.
-    let small: Option<Image> = .None
+    // Determine the level and exact map without touching the pixels.
+    // Each odd side rounds up separately. Charge the same work on hits
+    // and misses so access order cannot affect the drawing limit.
+    let w = from.image.w
+    let h = from.image.h
+    let level: u64 = 0
     let k = std.f64.min(std.f64.hypot(m.a, m.b), std.f64.hypot(m.c, m.d))
-    while k > 0.0 && k <= 0.5 {
-        let old = if small is .Some(img) { (img.w, img.h) } else { (from.image.w, from.image.h) }
-        if old.0 < 2 || old.1 < 2 { break }
-        s.canvas.spend((old.0 * old.1 * 4).to_u64())?
-        let next = if small is .Some(img) { halved(img) } else { halved(from.image) }
-        m = affine_mul(m, Affine { a: old.0.to_f64() / next.w.to_f64(), d: old.1.to_f64() / next.h.to_f64() })
-        small = .Some(next)
+    while k > 0.0 && k <= 0.5 && w >= 2 && h >= 2 {
+        s.canvas.spend((w * h * 4).to_u64())?
+        let nw = (w + 1) / 2
+        let nh = (h + 1) / 2
+        m = affine_mul(m, Affine { a: w.to_f64() / nw.to_f64(), d: h.to_f64() / nh.to_f64() })
+        w = nw
+        h = nh
+        level += 1
         k *= 2.0
     }
     let .Some(back) = m.inverse() else { return }
     s.canvas.spend((s.w() * s.h() * 8).to_u64())?
     let top = s.canvas.layers.len() - 1
-    if small is .Some(img) { sample_image(mut s.canvas.layers[top], img, back) } else { sample_image(mut s.canvas.layers[top], from.image, back) }
+    if level == 0 {
+        sample_image(mut s.canvas.layers[top], from.image, back)
+        return
+    }
+    let used: u64 = 0
+    for old in s.reduced {
+        if old.asset == asset && old.level == level {
+            sample_image(mut s.canvas.layers[top], old.image, back)
+            return
+        }
+        used += old.image.px.len()
+    }
+    let image = halved(from.image)
+    for _ in 1u64..level { image = halved(image) }
+    sample_image(mut s.canvas.layers[top], image, back)
+    if image.px.len() > REDUCED_BYTES { return }
+    while used + image.px.len() > REDUCED_BYTES || s.reduced.len() >= 16 {
+        used -= s.reduced[0].image.px.len()
+        let _ = try s.reduced.remove(0)
+    }
+    s.reduced.push(ReducedImage { asset, level, image })
 }
 
 /// Draws an image over another one. `back` leads from a pixel of that to where it is in the image.
@@ -402,7 +433,7 @@ fn LottieStage.layer(mut s: LottieStage, p: LottiePicture, k: u64, i: u64, t: f6
             let inner = if l.remap is .Some(m) { m.num(t, 0.0) * p.fps } else { (t - l.start) / l.stretch }
             s.comp(p, l.shows, inner, map, own, depth + 1)?
         }
-        .Picture => s.picture(p.images[l.shows], map)?
+        .Picture => s.picture(l.shows, p.images[l.shows], map)?
         _ => s.scene(scene, map)?
     }
     if alone { return }
@@ -443,13 +474,31 @@ priv fn covers(map: Affine, w: f64, h: f64, across: f64, down: f64) -> bool {
 /// Draws an animation `time` seconds after its start, w x h pixels large. `look` is empty or as for
 /// `draw_svg`, with the places of names among `names` for its parts.
 pub fn draw_lottie(p: LottiePicture, look: [f64], time: f64, w: i64, h: i64) -> Image needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
+    let held: Vec<ReducedImage> = []
+    paint_lottie(p, look, time, w, h, mut held)?
+}
+
+/// A media cache already retains this animation. Its source images are
+/// immutable, so a change in pose, time or output size needs no flush.
+pub fn LottiePicture.draw_cached(mut p: LottiePicture, look: [f64], time: f64, w: i64, h: i64) -> Image needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
+    let held: Vec<ReducedImage> = []
+    std.mem.swap(mut held, mut p.reduced)
+    let out = try paint_lottie(p, look, time, w, h, mut held)
+    std.mem.swap(mut held, mut p.reduced)
+    out?
+}
+
+priv fn paint_lottie(p: LottiePicture, look: [f64], time: f64, w: i64, h: i64, mut held: Vec<ReducedImage>) -> Image needs { std.tasks.Tasks, mf.native.Shaders } fails { PathError } {
     let box: [f64; 4] = [0.0, 0.0, p.w, p.h]
     if look.len() >= 4 { for i in 0..4u64 { box[i] = look[i] } }
     let sx = w.to_f64() / (box[2] - box[0])
     let sy = h.to_f64() / (box[3] - box[1])
     if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 { fail lottie_error("Lottie drawn at no size") }
     let s = LottieStage { canvas: SvgCanvas { map: Affine {}, what: "Lottie", layers: [Image.new(w, h)] }, look: look.to_vec() }
+    std.mem.swap(mut held, mut s.reduced)
     let map = Affine { a: sx, d: sy, e: 0.0 - box[0] * sx, f: 0.0 - box[1] * sy }
-    s.comp(p, 0, p.frame(time), map, LottieLook {}, 0)?
+    let done = try s.comp(p, 0, p.frame(time), map, LottieLook {}, 0)
+    std.mem.swap(mut held, mut s.reduced)
+    done?
     s.take()
 }

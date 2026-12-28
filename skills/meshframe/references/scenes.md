@@ -730,6 +730,10 @@ All that have a name change together. What a layer or group gets applies to all 
 flat color takes the place of a gradient. `parts = function(p, u)` is asked for each name, with `p.id`, and whether it has a
 `p.fill` and a `p.stroke`. `media.inspect badge.json` lists the names and the markers, and what cannot be drawn.
 
+When several layers show the same bitmap, reference one image asset ID in the Lottie file.
+Meshframe reuses reduced copies of that image across layers and frames, even as the layers move.
+Each loaded animation can keep up to 16 reduced images totaling at most 4 MiB.
+
 An archive may hold several animations: `mf.import('pack.lottie', {animation = 'wave'})`. A wrong name lists them. Without
 one, it is the one that the archive starts with. Other JSON is data; read it with `mf.data`.
 
