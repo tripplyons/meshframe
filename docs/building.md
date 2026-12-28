@@ -250,7 +250,9 @@ Without `traced`, a smooth surface is shaded once for each pixel, however many o
 frame, whose mean is all that shows, also share their work:
 
 - They take turns with the places that a soft light or the sky looks from. Each draws only the shadow maps that it reads, and
-  its own map of the floor's shadows.
+  its own map of the floor's shadows. A pair can share maps when even the fastest point on a shadow caster moves
+  less than one shadow texel. This comparison uses the same lights and shapes, skips floors that follow the lowest
+  object, and starts afresh with each pair. The geometry for refraction still uses the exact poses.
 - Each takes four samples to a pixel, at other places than the others, so that edges have 32 with eight moments.
 - `space_see` lists what all pixels show, `space_shade` shades that list, and `space_join` puts the picture together.
 - Each second moment takes its colors from where the same places were in the moment before (`space_again`), and shades only

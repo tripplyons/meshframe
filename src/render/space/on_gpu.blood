@@ -62,6 +62,9 @@ priv const MADE: u32 = 0x80000000
 priv struct HeldLight {
     /// Its things and where they are.
     key: Vec<u32>
+    poses: Vec<Map3>
+    run: u64 = 0
+    part: u32 = 0
     given: Vec<Light>
     look: SkyLook
     maps: mf.render.Surface
@@ -323,7 +326,7 @@ priv fn half(mut out: Vec<u32>, v: u64) {
     out.push((v >> 32).to_u32())
 }
 
-/// All that the light depends on besides the lights and the sky.
+/// All that the light depends on besides the lights, the sky and the separately compared poses.
 priv fn SpaceStore.light_key(s: SpaceStore, stage: Stage, floor: Option<Floor>) -> Vec<u32> {
     let out: Vec<u32> = [if floor.is_some() { 1 } else { 0 }]
     if floor is .Some(f) { if f.y is .Some(y) { out.push(word(y)) } }
@@ -352,10 +355,39 @@ priv fn SpaceStore.light_key(s: SpaceStore, stage: Stage, floor: Option<Floor>) 
                 for v in key { out.push(v) }
             }
         }
-        for v in [p.map.x, p.map.y, p.map.z, p.map.at] { for c in [v.x, v.y, v.z] { out.push(word(c)) } }
+        out.push(p.batches.len().to_u32())
         for b in p.batches { out.push(if b.casts { 1 } else { 0 }) }
     }
     out
+}
+
+/// A bound on how far any point in the old shadow ball moves. The length of the
+/// change at the center plus the radius times the Frobenius norm of the change
+/// of the linear map bounds even a rotation around a distant pivot.
+fn Map3.within_step(now: Map3, old: Map3, ball: Ball, step: f32) -> bool {
+    if now == old { return true }
+    let .Some(back) = old.inverse() else { return false }
+    let change = now.after(back)
+    let x = change.x.sub(SAME.x)
+    let y = change.y.sub(SAME.y)
+    let z = change.z.sub(SAME.z)
+    let far = change.map(ball.at).sub(ball.at).length() + ball.r * (x.dot(x) + y.dot(y) + z.dot(z)).sqrt()
+    far < step
+}
+
+/// Reuse at most one moment, with the same lights and shapes. Never chain an approximation
+/// into another frame, move an implicit floor, or lose one of the turns of a soft light.
+priv fn HeldLight.follows(l: HeldLight, s: Space, poses: Vec<Map3>) -> bool {
+    if s.run == 0 || l.run != s.run || s.part % 2 != 1 || s.part != l.part + 1 || s.parts % (2 * l.turns) != 0 { return false }
+    if s.floor is .Some(floor) && floor.y.is_none() { return false }
+    if l.poses.len() != poses.len() || l.work.is_empty() { return false }
+    let side: i64 = 512
+    for m in l.work { side = std.num.max(side, m.side) }
+    let step = 2.0 * l.ball.r / side.to_f32()
+    for i in 0..poses.len() {
+        if !poses[i].within_step(l.poses[i], l.ball, step) { return false }
+    }
+    true
 }
 
 /// The ball around what throws shadows, or around everything when nothing does, and the lowest place. None when a place is
@@ -478,12 +510,23 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     let sky = found.1.clone()
     let kept = space.sky_strength > 0.0
     let key = store.light_key(stage, space.floor)
+    key.push(if kept { 1 } else { 0 })
+    let poses: Vec<Map3> = [p.map for p in stage.placed]
     // Every so many moments have looked at all places that light comes from.
     let turns: u32 = if space.parts % 4 == 0 && space.parts >= 8 { 4 } else if space.parts % 2 == 0 && space.parts >= 4 { 2 } else { 1 }
     // Of two moments, the first is shaded and the second takes most from it, so the first ones alone go through all turns, too.
     let turn = (space.part / 2 + space.part % 2 * (turns / 2)) % turns
     let lit: Option<u64> = .None
-    for i in 0..g.spaces.lights.len() { if g.spaces.lights[i].turns == turns && g.spaces.lights[i].look == look && g.spaces.lights[i].given == space.lights && g.spaces.lights[i].key == key { lit = .Some(i) } }
+    for i in 0..g.spaces.lights.len() {
+        let l: view HeldLight = g.spaces.lights[i]
+        if l.turns != turns || l.look != look || l.given != space.lights || l.key != key { continue }
+        if l.poses == poses {
+            lit = .Some(i)
+            break
+        }
+        if l.follows(space, poses) { lit = .Some(i) }
+    }
+    if lit is .Some(i) && g.spaces.lights[i].poses != poses { turn = (space.part / 2) % turns }
     if lit.is_none() {
         let work: Vec<MapWork> = []
         let .Some(around) = store.around(stage) else { return g.clear(w, h) }
@@ -498,7 +541,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
             if (try g.spaces.lights.remove(old)).ok() is .Some(l) { g.retire(l.maps) }
         }
         let size: u64 = 0
-        let l = HeldLight { key: key.clone(), given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], turns, drawn: 0, work: [], used: 0 }
+        let l = HeldLight { key: key.clone(), poses: poses.clone(), given: space.lights.clone(), look, maps: g.scratch(1, 1)?, ball, floor_y, ground: 0, sets: [], eyes: [], turns, drawn: 0, work: [], used: 0 }
         let many = space.lights.len() + 1 > 2
         for v in space.lights { l.add(if casts && v.shadow { eyes_of(v, ball, many) } else { ShadowSet.none() }, mut size, mut work) }
         let sun = Light { kind: .Sun, at: sky.sun_to, to: v3(0.0, 0.0, 0.0), color: sky.sun, soft: sky.sun_soft }
@@ -515,6 +558,10 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
     }
     let lamp = lit ?? 0
     g.spaces.lights[lamp].used = g.spaces.clock
+    if space.part % 2 == 0 {
+        g.spaces.lights[lamp].run = space.run
+        g.spaces.lights[lamp].part = space.part
+    }
 
     // All that stays goes on the shelf before anything asks where it is there, as things may move.
     let has: u64 = 0
@@ -711,6 +758,8 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
             copies.push(pixels.to_u32())
             pixels += (wide >> l) * (high >> l)
         }
+        // Refraction always needs the exact geometry, even when two moments shared shadows.
+        for m in poses { for v in [m.x, m.y, m.z, m.at] { for c in [v.x, v.y, v.z] { key.push(word(c)) } } }
         for p in stage.placed { for b in p.batches { key.push(if finishes[stage.batches[b.batch].finish].clear { 1 } else { 0 }) } }
         for q in stage.solids { key.push(q.first.to_u32()) }
         let old: Option<(mf.native.Obj, u64)> = .None
