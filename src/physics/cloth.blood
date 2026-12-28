@@ -353,13 +353,50 @@ priv fn Threads.along(mut t: Threads, rows: u64, line: u64, step: u64, tie: Tie,
     }
 }
 
+/// Can we rule out self contact without a grid? A pair we care about differs by at least
+/// three columns or rows. If columns differ more, every step across advances by at least
+/// `dx` along the first axis and there are at most as many steps down, each losing at
+/// most `slip_x`. The projected separation is then at least 3 * (dx - slip_x). Likewise
+/// for rows. Measure on the same rounded positions as the grid, allowing for its f32 math.
+fn spread_out(x: Vec<simd<f32, 4>>, line: u64, reach: f32) -> bool {
+    let rows = x.len() / line
+    let row = rows / 2 * line
+    let col = line / 2
+    let across = wide(x[row + line - 1]).sub(wide(x[row])).unit(ZERO)
+    let down = wide(x[x.len() - line + col]).sub(wide(x[col])).unit(ZERO)
+    let dx = std.f64.INFINITY
+    let dy = std.f64.INFINITY
+    let slip_x: f64 = 0.0
+    let slip_y: f64 = 0.0
+    let need = reach.to_f64() * (1.00001 / 3.0)
+    for j in 0..rows {
+        for i in j * line..(j + 1) * line {
+            let p = wide(x[i])
+            if i > j * line {
+                let d = p.sub(wide(x[i - 1]))
+                dx = std.f64.min(dx, d.dot(across))
+                slip_y = std.f64.max(slip_y, d.dot(down).abs())
+            }
+            if j > 0 {
+                let d = p.sub(wide(x[i - line]))
+                dy = std.f64.min(dy, d.dot(down))
+                slip_x = std.f64.max(slip_x, d.dot(across).abs())
+            }
+        }
+        if dx - slip_x <= need || dy - slip_y <= need { return false }
+    }
+    true
+}
+
 /// Finds points that are close to each other and not neighbors in the sheet.
 priv fn Cloth.near_itself(s: Cloth, reach: f64, line: u64, mut out: Vec<(u64, u64)>) {
     out.clear()
-    let grid = Cells.new([f4(p) for p in s.x], reach.to_f32())
+    let x = [f4(p) for p in s.x]
+    if spread_out(x, line, reach.to_f32()) { return }
+    let grid = Cells.new(x, reach.to_f32())
     let near: Vec<u32> = Vec.filled(s.x.len() + 4, 0u32)
     for i in 0..s.x.len() {
-        let n = grid.close(f4(s.x[i]), i.to_u32(), mut near, 0, s.x.len())
+        let n = grid.close(x[i], i.to_u32(), mut near, 0, s.x.len())
         for q in 0..n {
             let j = near[q].to_u64()
             if j <= i { continue }
