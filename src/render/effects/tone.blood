@@ -25,18 +25,39 @@ pub enum Tone {
 @inline
 fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
 
+/// For independent channels the existing byte conversion is a complete
+/// transfer function at any one alpha. Opaque pixels cover most footage.
+/// Also try the first pixel's alpha for graphics on a translucent backing.
+priv fn tone_table(img: Image, tone: Tone) -> Vec<u8> {
+    if img.px.len() < 16384 { return [] }
+    if !(tone is .Contrast { .. } || tone is .Invert(_) || tone is .Fill { .. } || tone is .Posterize(_)) { return [] }
+    let other = img.px[3]
+    let n: u64 = if other > 0 && other < 255 { 512 } else { 256 }
+    let table = Vec.zeroed_u8(n * 4)
+    for i in 0..n {
+        let value = (i % 256).to_u8()
+        table[i * 4] = value
+        table[i * 4 + 1] = value
+        table[i * 4 + 2] = value
+        table[i * 4 + 3] = if i < 256 { 255 } else { other }
+    }
+    tone_rows(mut table, 0, n.to_i64(), tone, [])
+    table
+}
+
 priv fn tone_image(mut img: Image, tone: Tone) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
     let w = img.w
+    let table = tone_table(img, tone)
     let chunk = row_chunk(w, img.h)
     let chunk_rows = chunk.to_i64() / (w * 4)
     std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
-        tone_rows(mut rows, ci.to_i64() * chunk_rows, w, tone)
+        tone_rows(mut rows, ci.to_i64() * chunk_rows, w, tone, table)
     })
 }
 
 @overflow(wrap)
-priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
+priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone, table: [u8]) {
     let count = p.len().to_i64() / (w * 4)
     let i: u64 = 0
     for row in 0..count {
@@ -44,8 +65,16 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone) {
         for x in 0..w {
             let at = i
             i += 4
-            if p[at + 3] == 0 { continue }
-            let a = p[at + 3].to_f32() / 255.0
+            let alpha = p[at + 3]
+            if alpha == 0 { continue }
+            if !table.is_empty() && (alpha == 255 || (table.len() > 1024 && alpha == table[1027])) {
+                let off: u64 = if alpha == 255 { 0 } else { 1024 }
+                p[at] = table[off + p[at].to_u64() * 4]
+                p[at + 1] = table[off + p[at + 1].to_u64() * 4 + 1]
+                p[at + 2] = table[off + p[at + 2].to_u64() * 4 + 2]
+                continue
+            }
+            let a = alpha.to_f32() / 255.0
             let r = p[at].to_f32() / 255.0 / a
             let g = p[at + 1].to_f32() / 255.0 / a
             let b = p[at + 2].to_f32() / 255.0 / a
