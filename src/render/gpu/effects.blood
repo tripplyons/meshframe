@@ -214,16 +214,21 @@ priv fn cover_words(c: Cover) -> Vec<u32> {
 /// How far three box passes spread.
 priv fn blurred(ink: Reach, r: i64) -> Reach { ink.grown((3 * r).to_f32(), (3 * r).to_f32()) }
 
+/// Use the same cell lattice at any crop origin. Above three quarters
+/// of the surface it is cheaper to keep the original dimensions.
+priv fn blur_area(s: Surface, r: i64, n: i64, need: Reach) -> Bounds {
+    let b = s.inked(blurred(s.ink, r).meet(blur_needs(need, r))).span()
+    b = Bounds { x0: b.x0 / n * n, y0: b.y0 / n * n, x1: b.x1, y1: b.y1 }
+    if (b.x1 - b.x0) * (b.y1 - b.y0) * 4 > s.w * s.h * 3 { Bounds { x1: s.w, y1: s.h } } else { b }
+}
+
 /// Blurs what is needed. When that is a part of the surface, it is done on one of that size.
 priv fn Gpu.blur(mut g: Gpu, s: Surface, r: i64, need: Reach) -> Surface needs { mf.native.Metal } {
     let ink = blurred(s.ink, r)
-    let n = blur_plan(r).shrink
-    let b = s.inked(ink.meet(blur_needs(need, r))).span()
-    // A smaller image has the same cells as that of the whole surface.
-    b = Bounds { x0: b.x0 / n * n, y0: b.y0 / n * n, x1: b.x1, y1: b.y1 }
+    let b = blur_area(s, r, blur_plan(r).shrink, need)
     let w = b.x1 - b.x0
     let h = b.y1 - b.y0
-    if w * h * 4 > s.w * s.h * 3 { return g.blur_whole(s, r).inked(ink.meet(need)) }
+    if w == s.w && h == s.h { return g.blur_whole(s, r).inked(ink.meet(need)) }
     let part = g.blur_whole(g.cut_out(s, b), r)
     g.run(COPY, [part, s], [[word(s.w), corner(b), word(w), word(h)], [word(0 - b.x0), word(0 - b.y0)]], (w, h), .None)
     g.retire(part)
@@ -302,11 +307,22 @@ priv fn Gpu.shadow(mut g: Gpu, s: Surface, d: Shadow, need: Reach) -> Surface ne
 }
 
 priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface needs { mf.native.Metal } {
-    let p: Vec<u32> = [word(s.w), word(s.h), 0, 0, bits(b.threshold), bits(b.gain), 0, 0]
-    let .Some(light) = g.scratch(s.w, s.h) else { return s }
-    g.run(BLOOM_LIGHT, [s, light], [p.clone()], (s.w, s.h), .None)
-    light = g.blur(light.inked(s.ink), b.blur, need)
-    g.run(BLOOM_ADD, [s, light], [p], (s.w, s.h), .None)
+    // Threshold before averaging. The only intermediate is at blur
+    // resolution, and the blend reads it directly at each output pixel.
+    let plan = blur_plan(b.blur)
+    let n = plan.shrink
+    let area = blur_area(s, b.blur, n, need)
+    let w = area.x1 - area.x0
+    let h = area.y1 - area.y0
+    let dw = if n == 1 { w } else { shrunk_size(w, n) }
+    let dh = if n == 1 { h } else { shrunk_size(h, n) }
+    let .Some(light) = g.scratch(dw, dh) else { return s }
+    let p: Vec<u32> = [
+        word(s.w), word(dw), word(n), corner(area), bits(b.threshold), bits(b.gain), 0, 0, word(w), word(h), 0, 0,
+    ]
+    g.run(BLOOM_LIGHT, [s, light], [p.clone()], (dw, dh), .None)
+    light = g.blur_passes(light, plan, w, h)
+    g.run(BLOOM_ADD, [s, light], [p], (w, h), .None)
     g.retire(light)
     s.inked(blurred(s.ink, b.blur))
 }

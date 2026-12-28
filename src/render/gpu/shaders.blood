@@ -343,16 +343,20 @@ kernel void shrink_image(device const uchar4* src [[buffer(0)]], device uchar4* 
     uint count = p.n.x * p.n.x;
     dst[xy.y * p.sizes.z + xy.x] = uchar4((sum + count / 2) / count);
 }
-kernel void grow_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ShrinkParams& p [[buffer(2)]],
-                       uint2 xy [[thread_position_in_grid]]) {
+uchar4 grownPixel(device const uchar4* src, uint stride, uint n, uint2 xy) {
     // Compute the fraction locally so a cropped layer gets the same rounding at every origin.
-    uint2 uv = xy * 2 + 1 + p.n.x;
-    uint scale = 2 * p.n.x;
+    uint2 uv = xy * 2 + 1 + n;
+    uint scale = 2 * n;
     uint2 a = uv / scale, b = a + 1;
     float2 f = float2(uv - scale * a) / float(scale);
-    float4 upper = mix(float4(src[a.y * p.sizes.z + a.x]), float4(src[a.y * p.sizes.z + b.x]), f.x);
-    float4 lower = mix(float4(src[b.y * p.sizes.z + a.x]), float4(src[b.y * p.sizes.z + b.x]), f.x);
-    dst[xy.y * p.sizes.x + xy.x] = uchar4(mix(upper, lower, f.y) + 0.5f);
+    float4 upper = mix(float4(src[a.y * stride + a.x]), float4(src[a.y * stride + b.x]), f.x);
+    float4 lower = mix(float4(src[b.y * stride + a.x]), float4(src[b.y * stride + b.x]), f.x);
+    return uchar4(mix(upper, lower, f.y) + 0.5f);
+}
+
+kernel void grow_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]], constant ShrinkParams& p [[buffer(2)]],
+                       uint2 xy [[thread_position_in_grid]]) {
+    dst[xy.y * p.sizes.x + xy.x] = grownPixel(src, p.sizes.z, p.n.x, xy);
 }
 
 // The next box repeats the blurred value at the true edge of the full-sized image.
@@ -901,25 +905,43 @@ kernel void raster_figures(device uchar4* dst [[buffer(0)]], constant FigurePara
 }
 
 struct BloomParams {
-    uint4 sizes;
+    uint4 sizes; // source stride, light stride, blur scale and origin
     float4 props;
+    uint4 area;
 };
+uchar4 bloomPixel(uchar4 pixel, float threshold) {
+    if (pixel.a == 0) return 0;
+    if (threshold <= 0) return pixel;
+    float4 c = float4(pixel);
+    float l = dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)) / c.a;
+    float k = clamp((l - threshold) / (1.001f - threshold), 0.0f, 1.0f);
+    return uchar4(clamp(c * k + 0.5f, 0.0f, 255.0f));
+}
 kernel void bloom_light(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
                         constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
-    uint index = xy.y * p.sizes.x + xy.x;
-    float4 c = float4(src[index]);
-    if (c.a == 0) {
-        dst[index] = 0;
+    uint2 start = corner(p.sizes.w);
+    uint index = xy.y * p.sizes.y + xy.x;
+    int n = int(p.sizes.z);
+    if (n == 1) {
+        uint2 at = start + xy;
+        dst[index] = bloomPixel(src[at.y * p.sizes.x + at.x], p.props.x);
         return;
     }
-    float l = dot(c.rgb, float3(0.2126f, 0.7152f, 0.0722f)) / c.a;
-    float k = p.props.x <= 0 ? 1.0f : clamp((l - p.props.x) / (1.001f - p.props.x), 0.0f, 1.0f);
-    dst[index] = uchar4(clamp(c * k + 0.5f, 0.0f, 255.0f));
+    int2 from = (int2(xy) - 1) * n, last = int2(p.area.xy) - 1;
+    uint4 sum = 0;
+    for (int y = from.y; y < from.y + n; ++y) for (int x = from.x; x < from.x + n; ++x) {
+        uint2 at = start + uint2(clamp(int2(x, y), 0, last));
+        sum += uint4(bloomPixel(src[at.y * p.sizes.x + at.x], p.props.x));
+    }
+    uint count = p.sizes.z * p.sizes.z;
+    dst[index] = uchar4((sum + count / 2) / count);
 }
 kernel void bloom_add(device uchar4* img [[buffer(0)]], device const uchar4* light [[buffer(1)]],
                       constant BloomParams& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
-    uint index = xy.y * p.sizes.x + xy.x;
-    float4 c = float4(img[index]), l = float4(light[index]) * p.props.y;
+    uint2 at = xy + corner(p.sizes.w);
+    uint index = at.y * p.sizes.x + at.x;
+    uchar4 lit = p.sizes.z == 1 ? light[xy.y * p.sizes.y + xy.x] : grownPixel(light, p.sizes.y, p.sizes.z, xy);
+    float4 c = float4(img[index]), l = float4(lit) * p.props.y;
     float a = c.a + (1.0f - c.a / 255.0f) * clamp(l.a * 0.6f / 255.0f, 0.0f, 1.0f) * 255.0f;
     img[index] = uchar4(clamp(float4(c.rgb + l.rgb, a) + 0.5f, 0.0f, 255.0f));
 }
