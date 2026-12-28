@@ -4,7 +4,7 @@ namespace mf.render
 /// The SIMD lanes of the prefix-sum kernel, when it can run. Below a radius of 4 it is no quicker.
 priv fn Gpu.row_blur(mut g: Gpu, r: i64) -> Option<u64> needs { mf.native.Metal } {
     let p = g.pipeline(BLUR_ROWS)?
-    if r < 4 || p.lanes < 32 || BLUR_TILE % p.lanes != 0 || p.threads < BLUR_TILE { return .None }
+    if r < 4 || r > 48 || p.lanes < 32 || BLUR_TILE % p.lanes != 0 || p.threads < BLUR_TILE { return .None }
     .Some(p.lanes)
 }
 
@@ -229,6 +229,20 @@ priv fn Gpu.blur_whole(mut g: Gpu, s: Surface, r: i64) -> Surface needs { mf.nat
     s
 }
 
+/// A matte borrows straight color from nearby pixels. Make the row mean opaque in
+/// the same pass. The low 16 bits say which way to read, or how many lanes to use.
+priv fn Gpu.box_pass(mut g: Gpu, from: Surface, to: Surface, r: i64, along: bool, solid: bool = false) needs { mf.native.Metal } {
+    let flag: u32 = if solid { 1 << 16 } else { 0 }
+    if along && g.row_blur(r) is .Some(lanes) {
+        let core = BLUR_TILE.to_i64() - 2 * r
+        let p: Vec<u32> = [word(from.w), word(from.h), word(r), flag | lanes.to_u32()]
+        g.run(BLUR_ROWS, [from, to], [p], ((from.w + core - 1) / core, from.h), .Some((BLUR_TILE, 1)))
+    } else {
+        let p: Vec<u32> = [word(from.w), word(from.h), word(r), flag | (if along { 1 } else { 0 })]
+        g.run(BLUR, [from, to], [p], (from.w, from.h), .None)
+    }
+}
+
 /// Three box passes each way.
 priv fn Gpu.blur_passes(mut g: Gpu, s: Surface, plan: BlurPlan, w: i64, h: i64) -> Surface needs { mf.native.Metal } {
     // Turning a larger image on its side lets the column passes read along rows too. A small one
@@ -240,17 +254,7 @@ priv fn Gpu.blur_passes(mut g: Gpu, s: Surface, plan: BlurPlan, w: i64, h: i64) 
         if pass == 3 && turn { g.turn(mut from, mut to) }
         let along = pass < 3 || turn
         let r = plan.radii[pass % 3]
-        let rows = g.row_blur(r)
-        let direct = true
-        if along {
-            if rows is .Some(lanes) {
-                let core = BLUR_TILE.to_i64() - 2 * r
-                let p: Vec<u32> = [word(from.w), word(from.h), word(r), lanes.to_u32()]
-                g.run(BLUR_ROWS, [from, to], [p], ((from.w + core - 1) / core, from.h), .Some((BLUR_TILE, 1)))
-                direct = false
-            }
-        }
-        if direct { g.run(BLUR, [from, to], [[word(from.w), word(from.h), word(r), if along { 1 } else { 0 }]], (from.w, from.h), .None) }
+        g.box_pass(from, to, r, along)
         if plan.shrink > 1 && pass % 3 < 2 {
             let p: Vec<u32> = [word(if along { to.w } else { 1 }), word(if along { 1 } else { to.w }), word(if pass < 3 { w } else { h }), word(plan.shrink)]
             g.run(BLUR_BORDERS, [to], [p], (if along { to.h } else { to.w }, 1), .None)
@@ -404,14 +408,14 @@ priv fn Gpu.put_back(mut g: Gpu, s: Surface, part: Surface, b: Bounds) needs { m
     g.run(COPY, [part, s], [[word(s.w), corner(b), word(part.w), word(part.h)], [word(0 - b.x0), word(0 - b.y0)]], (part.w, part.h), .None)
 }
 
-/// One pass of `matte_image`, from up to two surfaces to a new one.
-priv fn Gpu.matte_pass(mut g: Gpu, kind: u32, a: Surface, b: Surface, size: f32, flags: u32, weights: Vec<u32> = [0]) -> Surface needs { mf.native.Metal } {
-    let .Some(out) = g.scratch(a.w, a.h) else { return a }
-    g.run(MATTE, [a, b, out], [[word(a.w), word(a.h), kind, flags, bits(size), 0, 0, 0], weights.clone()], (a.w, a.h), .None)
+/// The first pass reads RGBA. Later passes read and write one byte per pixel, packed
+/// four to a word even across row boundaries. Keep the grid separate from the storage.
+priv fn Gpu.matte_pass(mut g: Gpu, grid: (i64, i64), kind: u32, a: Surface, b: Surface, size: f32, flags: u32, weights: Vec<u32> = [0]) -> Surface needs { mf.native.Metal } {
+    let .Some(out) = g.scratch((grid.0 * grid.1 + 3) / 4, 1) else { return a }
+    g.run(MATTE, [a, b, out], [[word(grid.0), word(grid.1), kind, flags, bits(size), 0, 0, 0], weights.clone()], grid, .None)
     out
 }
 
-/// The same steps as on the CPU. Between them, every channel of a surface holds the alpha.
 priv fn Gpu.cleanup(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { mf.native.Metal } {
     if c.hold is .Some(b) {
         let made = g.clean_whole(g.cut_out(s, b), c)
@@ -426,20 +430,21 @@ priv fn Gpu.cleanup(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { mf.na
 }
 
 priv fn Gpu.clean_whole(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { mf.native.Metal } {
-    let a = g.matte_pass(0, s, s, c.black, 0, [bits(c.white)])
+    let grid = (s.w, s.h)
+    let a = g.matte_pass(grid, 0, s, s, c.black, 0, [bits(c.white)])
     for turn in 0..2u32 {
         let r = if turn == 0 { c.specks } else { c.holes }
         if r == 0 { continue }
-        let near = g.extreme(a, r, turn == 1)
-        let kept = g.extreme(near, 3 * r, turn == 0)
-        let next = g.matte_pass(2, a, kept, 0.0, turn)
-        for old in [a, near, kept] { g.retire(old) }
+        let near = g.extreme(grid, a, r, turn == 1)
+        let next = g.extreme(grid, near, 3 * r, turn == 0, .Some(a))
+        g.retire(a)
+        g.retire(near)
         a = next
     }
     if c.shrink != 0.0 {
         let up = c.shrink < 0.0
-        let most = g.extreme(a, c.shrink.abs().ceil().to_i64(), up)
-        let next = g.matte_pass(3, a, most, c.shrink.abs(), if up { 1 } else { 0 })
+        let most = g.extreme(grid, a, c.shrink.abs().ceil().to_i64(), up)
+        let next = g.matte_pass(grid, 3, a, most, c.shrink.abs(), if up { 1 } else { 0 })
         g.retire(a)
         g.retire(most)
         a = next
@@ -447,35 +452,36 @@ priv fn Gpu.clean_whole(mut g: Gpu, s: Surface, c: Cleanup) -> Surface needs { m
     if c.feather > 0.0 {
         let weights: Vec<u32> = [bits(v) for v in feather_weights(c.feather)]
         for along in [2u32, 0] {
-            let next = g.matte_pass(4, a, a, feather_reach(c.feather).to_f32(), along, weights)
+            let next = g.matte_pass(grid, 4, a, a, feather_reach(c.feather).to_f32(), along, weights)
             g.retire(a)
             a = next
         }
     }
-    if c.mask {
-        let shown = g.matte_pass(5, a, a, 0.0, 0)
-        g.retire(a)
-        g.retire(s)
-        return shown
+    // Only pixels gaining alpha need a color. A cut, erosion or speck removal
+    // alone can never need one. The last pass writes the original pixels in place.
+    let grow = !c.mask && c.can_grow()
+    let r = if grow { c.donor() } else { 0 }
+    let near = a
+    if grow {
+        let .Some(rows) = g.scratch(s.w, s.h) else {
+            g.retire(a)
+            return s
+        }
+        g.box_pass(s, rows, r, true, true)
+        near = rows
     }
-    let .Some(near) = g.scratch(s.w, s.h) else { return s }
-    let .Some(donor) = g.scratch(s.w, s.h) else { return s }
-    g.run(BLUR, [s, near], [[word(s.w), word(s.h), word(c.donor()), 1]], (s.w, s.h), .None)
-    let solid = g.matte_pass(6, near, near, 0.0, 0)
-    g.run(BLUR, [solid, donor], [[word(s.w), word(s.h), word(c.donor()), 0]], (s.w, s.h), .None)
-    g.retire(solid)
-    // The blur is done with it.
-    let out = near
-    g.run(MATTE_APPLY, [s, a, donor, out], [[word(s.w), word(s.h), 0, 0]], (s.w, s.h), .None)
-    for old in [s, a, donor] { g.retire(old) }
-    out
+    g.run(MATTE_APPLY, [s, a, near], [[word(s.w), word(s.h), word(r), if c.mask { 1 } else { 0 }]], grid, .None)
+    if grow { g.retire(near) }
+    g.retire(a)
+    if c.mask { s.inked(ALL) } else { s }
 }
 
-/// The highest or lowest value in a square around each pixel.
-priv fn Gpu.extreme(mut g: Gpu, s: Surface, r: i64, up: bool) -> Surface needs { mf.native.Metal } {
+/// The highest or lowest value in a square. A final pass for specks or holes
+/// also clips the result to the original alpha, keeping the shape's own edges.
+priv fn Gpu.extreme(mut g: Gpu, grid: (i64, i64), s: Surface, r: i64, up: bool, clip: Option<Surface> = .None) -> Surface needs { mf.native.Metal } {
     let flag: u32 = if up { 1 } else { 0 }
-    let half = g.matte_pass(1, s, s, r.to_f32(), flag | 2)
-    let all = g.matte_pass(1, half, half, r.to_f32(), flag)
+    let half = g.matte_pass(grid, 1, s, s, r.to_f32(), flag | 2)
+    let all = g.matte_pass(grid, if clip.is_some() { 2 } else { 1 }, half, clip ?? half, r.to_f32(), flag)
     g.retire(half)
     all
 }

@@ -293,16 +293,22 @@ kernel void transition_image(device const uchar4* a [[buffer(0)]], device const 
     out[index] = pack(result);
 }
 
+// The donor rows of a matte use the straight color of each rounded mean.
+static uchar4 box_mean(uint4 sum, uint4 p) {
+    uchar4 v = uchar4(float4(sum) * (1.0f / float(2 * p.z + 1)) + 0.5f);
+    if ((p.w >> 16) && v.a) v = uchar4(min(float4(v) * 255.0f / float(v.a) + 0.5f, 255.0f));
+    return v;
+}
 kernel void blur_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
                        constant uint4& p [[buffer(2)]], uint2 xy [[thread_position_in_grid]]) {
     uint4 sum = 0;
     int r = int(p.z);
     for (int offset = -r; offset <= r; ++offset) {
-        int x = p.w ? clamp(int(xy.x) + offset, 0, int(p.x) - 1) : int(xy.x);
-        int y = p.w ? int(xy.y) : clamp(int(xy.y) + offset, 0, int(p.y) - 1);
+        int x = (p.w & 1) ? clamp(int(xy.x) + offset, 0, int(p.x) - 1) : int(xy.x);
+        int y = (p.w & 1) ? int(xy.y) : clamp(int(xy.y) + offset, 0, int(p.y) - 1);
         sum += uint4(src[y * p.x + x]);
     }
-    dst[xy.y * p.x + xy.x] = uchar4(float4(sum) * (1.0f / float(2 * r + 1)) + 0.5f);
+    dst[xy.y * p.x + xy.x] = box_mean(sum, p);
 }
 
 // A wide blur runs on the means of n x n pixels, and grows back smoothly. The small image has a cell
@@ -359,7 +365,7 @@ kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst
     uint core = 128 - 2 * p.z;
     int sx = clamp(int(group.x * core + tid) - int(p.z), 0, int(p.x) - 1);
     uint4 sum = simd_prefix_inclusive_sum(uint4(src[group.y * p.x + sx]));
-    if (lane + 1 == p.w) totals[simd] = sum;
+    if (lane + 1 == (p.w & 0xffff)) totals[simd] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0; i < simd; ++i) sum += totals[i];
     prefix[tid] = sum;
@@ -368,7 +374,7 @@ kernel void blur_rows(device const uchar4* src [[buffer(0)]], device uchar4* dst
     if (tid >= core || x >= p.x) return;
     sum = prefix[tid + 2 * p.z];
     if (tid) sum -= prefix[tid - 1];
-    dst[group.y * p.x + x] = uchar4(float4(sum) * (1.0f / float(2 * p.z + 1)) + 0.5f);
+    dst[group.y * p.x + x] = box_mean(sum, p);
 }
 
 kernel void transpose_image(device const uchar4* src [[buffer(0)]], device uchar4* dst [[buffer(1)]],
@@ -899,32 +905,33 @@ struct MatteParams {
     float4 props;
 };
 // The passes of a cleanup, by p.sizes.z. Bit 0 of p.sizes.w is for growing and bit 1 for along rows.
-kernel void matte_image(device const uchar4* src [[buffer(0)]], device const uchar4* other [[buffer(1)]], device uchar4* dst [[buffer(2)]],
+kernel void matte_image(device const uchar* src [[buffer(0)]], device const uchar* other [[buffer(1)]], device uchar* dst [[buffer(2)]],
                         constant MatteParams& p [[buffer(3)]], constant float* weights [[buffer(4)]], uint2 tid [[thread_position_in_grid]]) {
     int2 size = int2(p.sizes.xy), xy = int2(tid);
     int index = xy.y * size.x + xy.x;
     uint kind = p.sizes.z;
     bool up = (p.sizes.w & 1) != 0, along = (p.sizes.w & 2) != 0;
-    uchar was = src[index].a, now = was;
+    uchar was = kind == 0 ? src[index * 4 + 3] : src[index], now = was;
     if (kind == 0) {
         float v = float(was) / 255.0f, span = weights[0] - p.props.x;
         now = pack(float4(span < 0.004f ? (v > p.props.x ? 1.0f : 0.0f) : clamp((v - p.props.x) / span, 0.0f, 1.0f))).a;
-    } else if (kind == 1) {
+    } else if (kind == 1 || kind == 2) {
         int n = int(p.props.x), at = along ? xy.x : xy.y, last = (along ? size.x : size.y) - 1, stride = along ? 1 : size.x;
-        for (int i = max(at - n, 0); i <= min(at + n, last); ++i) {
-            uchar v = src[index + (i - at) * stride].a;
-            now = up ? max(now, v) : min(now, v);
+        if (now != (up ? 255 : 0)) {
+            for (int i = max(at - n, 0); i <= min(at + n, last); ++i) {
+                uchar v = src[index + (i - at) * stride];
+                now = up ? max(now, v) : min(now, v);
+            }
         }
-    } else if (kind == 2) {
-        now = up ? max(was, other[index].a) : min(was, other[index].a);
+        if (kind == 2) now = up ? min(now, other[index]) : max(now, other[index]);
     } else if (kind == 3) {
-        if (other[index].a != was) {
+        if (other[index] != was) {
             int n = int(ceil(p.props.x));
             int2 lo = max(xy - n, 0), hi = min(xy + n, size - 1);
             float best = 0;
             for (int y = lo.y; y <= hi.y; ++y) for (int x = lo.x; x <= hi.x; ++x) {
                 int2 d = int2(x, y) - xy;
-                float v = float(src[y * size.x + x].a);
+                float v = float(src[y * size.x + x]);
                 best = max(best, (up ? v : 255 - v) * clamp(p.props.x + 1 - sqrt(float(d.x * d.x + d.y * d.y)), 0.0f, 1.0f));
             }
             now = uchar((up ? best : 255 - best) + 0.5f);
@@ -934,26 +941,36 @@ kernel void matte_image(device const uchar4* src [[buffer(0)]], device const uch
         float sum = 0;
         for (int k = -n; k <= n; ++k) {
             int2 at = clamp(xy + (along ? int2(k, 0) : int2(0, k)), 0, size - 1);
-            sum += float(src[at.y * size.x + at.x].a) * weights[abs(k)];
+            sum += float(src[at.y * size.x + at.x]) * weights[abs(k)];
         }
         now = uchar(clamp(sum + 0.5f, 0.0f, 255.0f));
-    } else if (kind == 5) {
-        dst[index] = uchar4(was, was, was, 255);
-        return;
-    } else if (kind == 6) {
-        dst[index] = was == 0 ? src[index] : uchar4(clamp(float4(src[index]) * 255.0f / float(was) + 0.5f, 0.0f, 255.0f));
-        return;
     }
-    dst[index] = uchar4(now);
+    dst[index] = now;
 }
-kernel void matte_apply(device const uchar4* src [[buffer(0)]], device const uchar4* alpha [[buffer(1)]], device const uchar4* donor [[buffer(2)]],
-                        device uchar4* dst [[buffer(3)]], constant uint4& p [[buffer(4)]], uint2 xy [[thread_position_in_grid]]) {
+kernel void matte_apply(device uchar4* img [[buffer(0)]], device const uchar* alpha [[buffer(1)]], device const uchar4* rows [[buffer(2)]],
+                        constant uint4& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
     uint index = xy.y * p.x + xy.x;
-    float4 c = float4(src[index]), near = float4(donor[index]);
-    float now = float(alpha[index].a);
+    uchar a = alpha[index];
+    if (p.w) { img[index] = uchar4(uchar3(a), 255); return; }
+    uchar4 raw = img[index];
+    if (raw.a == a) return;
+    float4 c = float4(raw);
+    float now = float(a);
     if (now < c.a) c = float4(c.rgb * now / c.a, now);
-    else if (now > c.a && near.a > 0) c = float4(min(now, c.rgb + (now - c.a) * near.rgb / near.a), now);
-    dst[index] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
+    else {
+        if (!p.z) return;
+        // Only complete the vertical blur where the matte has grown.
+        int r = int(p.z);
+        uint4 sum = 0;
+        for (int k = -r; k <= r; ++k) {
+            int y = clamp(int(xy.y) + k, 0, int(p.y) - 1);
+            sum += uint4(rows[y * p.x + xy.x]);
+        }
+        float4 near = float4(box_mean(sum, p));
+        if (!near.a) return;
+        c = float4(min(now, c.rgb + (now - c.a) * near.rgb / near.a), now);
+    }
+    img[index] = uchar4(clamp(c + 0.5f, 0.0f, 255.0f));
 }
 
 kernel void wrap_light(device const uchar4* src [[buffer(0)]], device const uchar4* below [[buffer(1)]], device uchar4* light [[buffer(2)]],

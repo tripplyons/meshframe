@@ -195,6 +195,10 @@ Directional and zoom blur use Metal's texture units for the samples between pixe
 shares the buffer of the layer. When a row is too short for the required alignment, a copy adds padding between
 rows. The texture still ends at the last pixel, so a sample just past the edge sees the same amount of clear space.
 
+The chroma key first tests the colors in an 8 × 4 tile and the pixels around it. When every filtered pixel must
+disappear or every one must pass through unchanged, it skips the weighted averages. Matte cleanup keeps only one
+byte of alpha per pixel between passes. Only pixels that become more opaque need a color from their neighbors.
+
 Consecutive calls to `g:circle` share a color and count in the Lua draw list until the color changes. The evaluator
 packs long runs into `DrawCmd.Dots`, even across color changes. It keeps one position, radius and color per dot.
 Each dot still blends separately, in order, on both the CPU and GPU.
