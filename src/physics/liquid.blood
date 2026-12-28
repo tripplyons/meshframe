@@ -112,6 +112,8 @@ priv struct Drops {
     /// At `i * LINE`, how many neighbors drop i has, and then which.
     near: Vec<u32>
     walls: Vec<Walls>
+    /// A settled block with one velocity, until its first possible contact.
+    flying: bool = false
     /// The drops of a jet that nothing has touched yet: which, when it left, and where in the jet.
     free: Vec<(u64, f64, P3)>
 }
@@ -226,6 +228,7 @@ priv fn Drops.fill(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: Li
         for i in 0..d.v.len() { d.v[i] = f4(ZERO) }
     }
     for i in 0..d.v.len() { d.v[i] = f4(s.velocity) }
+    d.flying = true
 }
 
 priv fn Drops.keep(d: Drops, mut out: LiquidMotion) {
@@ -260,6 +263,27 @@ priv fn missing(q: f64) -> (f64, f64) {
 @inline
 priv fn Surface.after(t: Surface, was: P3, at: P3) -> f64 { t.gap + at.sub(was).dot(t.n) }
 
+/// A settled ball or block in uniform gravity falls as a whole. Once any
+/// surface gets within reach, pressure and viscosity stay active from then on.
+/// Include a full step around the new bounds as a drop can move 0.7 of one.
+priv fn in_air(world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, lo: P3, hi: P3, sheet: Sheet, margin: f64) -> bool {
+    if world.floor is .Some(f) && lo.y <= f.y + margin { return false }
+    if s.tank is .Some(t) {
+        if lo.y <= t.0.y + margin || lo.x <= t.0.x - t.1.x / 2.0 + margin || hi.x >= t.0.x + t.1.x / 2.0 - margin { return false }
+        if lo.z <= t.0.z - t.1.z / 2.0 + margin || hi.z >= t.0.z + t.1.z / 2.0 - margin { return false }
+    }
+    if !world.bodies.is_empty() && !around(world, motion, k, lo, hi, margin).parts.is_empty() { return false }
+    if sheet.x.is_empty() { return true }
+    let a = sheet.x[0]
+    let b = a
+    for p in sheet.x {
+        a = std.simd.f32x4.min(a, p)
+        b = std.simd.f32x4.max(b, p)
+    }
+    let r = std.simd.f32x4.splat(margin.to_f32())
+    (a > f4(hi) + r).bitmask() != 0 || (b < f4(lo) - r).bitmask() != 0
+}
+
 priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s: LiquidSpec, h: f64, pull: P3, mut sheet: Sheet) needs { std.tasks.Tasks } {
     let n = d.x.len()
     let reach = s.step * 1.9
@@ -271,10 +295,15 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
         let v = d.v[i] + falls
         let fast = square_of(v)
         if fast > most * most { v = times(v, most / fast.sqrt()) }
+        if d.flying { d.v[i] = v }
         d.was[i] = d.x[i]
         d.x[i] = d.x[i] + times(v, h.to_f32())
         lo = std.simd.f32x4.min(lo, d.x[i])
         hi = std.simd.f32x4.max(hi, d.x[i])
+    }
+    if d.flying {
+        if in_air(world, motion, k, s, wide(lo), wide(hi), sheet, reach + s.step) { return }
+        d.flying = false
     }
     sheet.feel(d.was, reach)
     d.find(world, motion, k, s, reach, wide(lo), wide(hi), sheet)

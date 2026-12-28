@@ -288,7 +288,9 @@ Bodies are simulated while the script runs, all the way, since it may ask for th
 wait until a frame shows them. Cloth and liquid then go on just as far as that frame needs, and from there for the next.
 What comes out is the same whichever frames are drawn, and in any order. A liquid with a `cloth` and that cloth are one
 simulation (`src/physics/soak.blood`): in each part of a step the drops feel the sheet as a wall that moves, and what it pushes them
-comes back to it.
+comes back to it. A block or ball of liquid settles once at the start, then falls with one velocity until
+a floor, tank, body or sheet comes within reach. The simulation keeps this flag when saved. From the
+first possible contact on, and throughout a pour, each drop feels its neighbors.
 
 The skin of a liquid (`src/render/space/surface.blood`) is made anew for each moment. Each drop is an ellipsoid, flat in a film and long
 in a thread (`src/physics/grains.blood`), and only blocks of the grid that drops reach are there. Each row of 17 grid points

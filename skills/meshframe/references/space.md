@@ -361,6 +361,8 @@ w:liquid{pour = 3, r = 0.13, at = {0, 2.8, 0}, viscosity = 0.8, color = '#d98a1e
 | `viscosity` | 0 for water to 1 for honey |
 | `velocity`, `start` | How it moves at first, and when it is there |
 
+A ball or block keeps its shape in free fall until it nears a surface. A jet flows from the start.
+
 It is drawn as one surface. A color like `'#1f7fd1'` with `'gloss'` looks like water that is painted. For water as in a photograph, make it clear,
 give it many drops, and [trace](#traced-light) the space with something bright beside it, or it has nothing to reflect.
 
