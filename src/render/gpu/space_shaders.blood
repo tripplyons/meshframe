@@ -1495,6 +1495,12 @@ kernel void space_see(uint2 group [[threadgroup_position_in_grid]], uint2 lid [[
         }
     }
     uint found[4 + LAYERS], parts = 0, left = mask_of(show != NONE);
+    // Most interiors need just one task for all four samples. Only the
+    // boundaries have neighboring triangles to compare for continuity.
+    if (left == 15 && all(show == show.x)) {
+        found[parts++] = show.x << 4 | 15;
+        left = 0;
+    }
     while (left) {
         uint i = ctz(left), mask = 0, last = show[i];
         id = last;
@@ -1599,6 +1605,21 @@ kernel void space_shade(uint id [[thread_position_in_grid]],
 kernel void space_join(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device uint *pixels [[buffer(1)]], const device ushort4 *colors [[buffer(2)]], device uchar4 *out [[buffer(3)]]) {
     uint pixel = pixels[g.y * f.size.x + g.x];
     if (pixel == NONE) return;
+    // With a single surface, its covered samples have the very same color,
+    // even if it is translucent. Only overlapping layers need four composites.
+    uint parts = pixel & 15;
+    if (parts <= 1) {
+        float4 sum = 0;
+        if (parts) {
+            ushort4 bits = colors[pixel >> 4];
+            uint samples = popcount(bits.w & 15u);
+            bits.w &= ~15;
+            float4 o = float4(as_type<half4>(bits));
+            sum = float4(to_frame(o.xyz), 1) * (o.w * (float(samples) * 0.25f));
+        }
+        out[g.y * f.size.x + g.x] = uchar4(clamp(hazy(f, sum, way_at(f, float2(g) + 0.5)) * 255 + 0.5, 0.0f, 255.0f));
+        return;
+    }
     float4 c[4] = {0, 0, 0, 0}, sum = 0;
     for (uint i = pixel >> 4, end = i + (pixel & 15); i < end; i++) {
         ushort4 bits = colors[i];
