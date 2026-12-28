@@ -52,21 +52,20 @@ priv fn grain(x: Vec<simd<f32, 4>>, i: u64, near: Vec<u32>, n: u64, a: f32) -> G
     // The middle of what is around it, and how that is spread, both seen from the drop.
     let all: f32 = 1.0
     let mid = std.simd.f32x4.splat(0.0)
-    let s: [f32; 6] = [0.0; 6]
+    let diag = std.simd.f32x4.splat(0.0)
+    let cross = std.simd.f32x4.splat(0.0)
     for k in 0..n {
         let d = x[near[k].to_u64()] - here
         let q = square_of(d).sqrt() * per
         let w = 1.0 - q * q * q
         if w <= 0.0 { continue }
         all += w
-        mid = mid + times(d, w)
+        let wd = times(d, w)
+        mid = mid + wd
+        diag = diag + wd * d
         let v = std.simd.f32x4.to_array(d)
-        s[0] += w * v[0] * v[0]
-        s[1] += w * v[1] * v[1]
-        s[2] += w * v[2] * v[2]
-        s[3] += w * v[0] * v[1]
-        s[4] += w * v[0] * v[2]
-        s[5] += w * v[1] * v[2]
+        let u = std.simd.f32x4.to_array(wd)
+        cross = cross + std.simd.f32x4.from_array([u[0], u[0], u[1], 0.0]) * std.simd.f32x4.from_array([v[1], v[2], v[2], 0.0])
     }
     let m = std.simd.f32x4.to_array(times(mid, 1.0 / all))
     let p = std.simd.f32x4.to_array(here)
@@ -76,7 +75,54 @@ priv fn grain(x: Vec<simd<f32, 4>>, i: u64, near: Vec<u32>, n: u64, a: f32) -> G
     // A drop of its own is small and round, and no two are quite the same.
     let own = ((i * 7919 + 13) % 1009).to_f32() / 1009.0
     let long = a * (GOES * joined + (0.55 + 0.5 * own) * (1.0 - joined))
-    let c: [f32; 6] = [s[0] / all - m[0] * m[0], s[1] / all - m[1] * m[1], s[2] / all - m[2] * m[2], s[3] / all - m[0] * m[1], s[4] / all - m[0] * m[2], s[5] / all - m[1] * m[2]]
+    // The weight (1 - q²)³ of a ball of radius 1 is 64π / 315 in all.
+    let k = a / long
+    let weight = 1.5667 * k * k * k
+    if joined == 0.0 {
+        let l = 1.0 / long
+        return Grain { at, to: [l, l, l, 0.0, 0.0, 0.0], reach: [long; 3], weight }
+    }
+    let s = std.simd.f32x4.to_array(diag)
+    let t = std.simd.f32x4.to_array(cross)
+    let c: [f32; 6] = [
+        s[0] / all - m[0] * m[0], s[1] / all - m[1] * m[1], s[2] / all - m[2] * m[2],
+        t[0] / all - m[0] * m[1], t[1] / all - m[0] * m[2], t[2] / all - m[1] * m[2],
+    ]
+    if joined == 1.0 {
+        if middle_grain(c, at, long, weight) is .Some(g) { return g }
+    }
+    limited_grain(c, at, long, weight, joined)
+}
+
+/// With enough neighbors and no axis at the flatness limit, the ellipsoid
+/// is the covariance matrix itself scaled to the right volume. Gershgorin
+/// bounds on its eigenvalues tell when we can skip finding the axes.
+fn middle_grain(c: [f32; 6], at: [f32; 3], long: f32, weight: f32) -> Option<Grain> {
+    let dx = c[3].abs() + c[4].abs()
+    let dy = c[3].abs() + c[5].abs()
+    let dz = c[4].abs() + c[5].abs()
+    let hi = std.f32.max(c[0] + dx, std.f32.max(c[1] + dy, c[2] + dz))
+    let lo = std.f32.min(c[0] - dx, std.f32.min(c[1] - dy, c[2] - dz))
+    if !(lo > 1e-12 && hi <= lo * FLATTEST) { return .None }
+    // Remove the units before taking the determinant, even for tiny drops.
+    let inv = 1.0 / hi
+    let (x, y, z) = (c[0] * inv, c[1] * inv, c[2] * inv)
+    let (xy, xz, yz) = (c[3] * inv, c[4] * inv, c[5] * inv)
+    let a = y * z - yz * yz
+    let b = xz * yz - xy * z
+    let d = xy * yz - xz * y
+    let det = x * a + xy * b + xz * d
+    let scale = long / det.cbrt()
+    // The inverse maps to the unit sphere, and each row length of the
+    // forward map is how far the drop reaches along that coordinate.
+    let f = 1.0 / (det * scale)
+    let to = [a * f, (x * z - xz * xz) * f, (x * y - xy * xy) * f, b * f, d * f, (xy * xz - x * yz) * f]
+    let reach = [(x * x + xy * xy + xz * xz).sqrt() * scale, (y * y + xy * xy + yz * yz).sqrt() * scale, (z * z + xz * xz + yz * yz).sqrt() * scale]
+    .Some(Grain { at, to, reach, weight })
+}
+
+/// Where a drop is isolated in part, or in a thin stream or sheet.
+fn limited_grain(c: [f32; 6], at: [f32; 3], long: f32, weight: f32, joined: f32) -> Grain {
     let (sizes, axes) = main_axes(c)
     let top = std.f32.max(sizes[0], std.f32.max(sizes[1], sizes[2]))
     let r: [f32; 3] = [1.0; 3]
@@ -101,9 +147,7 @@ priv fn grain(x: Vec<simd<f32, 4>>, i: u64, near: Vec<u32>, n: u64, a: f32) -> G
         for b in 0..3u64 { reach[b] += v[b] * v[b] * wide_ * wide_ }
     }
     for b in 0..3u64 { reach[b] = reach[b].sqrt() }
-    // The weight (1 - q²)³ of a ball of radius 1 is 64π / 315 in all.
-    let k = a / long
-    Grain { at, to, reach, weight: 1.5667 * k * k * k / (r[0] * r[1] * r[2]) }
+    Grain { at, to, reach, weight: weight / (r[0] * r[1] * r[2]) }
 }
 
 /// The lengths and ways of the axes of a symmetric matrix (xx, yy, zz, xy, xz, yz), by Jacobi's turns.
