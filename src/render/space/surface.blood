@@ -178,14 +178,46 @@ priv fn Blocks.measure(f: Blocks, block: u64, grains: Vec<mf.physics.Grain>, wal
             }
         }
     }
-    for (n, out) in walls {
-        for k in 0..SPOTS { for j in 0..SPOTS { for i in 0..SPOTS {
-            let p = v3(f.lo.x + (bx + i.to_f32()) * f.step, f.lo.y + (by + j.to_f32()) * f.step, f.lo.z + (bz + k.to_f32()) * f.step)
-            let at = (k * SPOTS + j) * ROW + i
-            far[at] = std.f32.max(far[at], (n.dot(p) - out) / deep)
-        } } }
-    }
+    if !walls.is_empty() { f.clip(mut far, walls, deep, bx, by, bz) }
     far
+}
+
+/// Every floor and tank wall faces along an axis. For each coordinate keep
+/// the larger cut of the two opposing planes, then clip the block once.
+priv fn Blocks.clip(f: Blocks, mut far: Vec<f32>, walls: Vec<(V3, f32)>, deep: f32, bx: f32, by: f32, bz: f32) {
+    let cut = [[-std.f32.INFINITY; 20]; 3]
+    for (n, out) in walls {
+        let (axis, normal, lo, base) = if n.y == 0.0 && n.z == 0.0 { (0u64, n.x, f.lo.x, bx) }
+            else if n.x == 0.0 && n.z == 0.0 { (1u64, n.y, f.lo.y, by) }
+            else if n.x == 0.0 && n.y == 0.0 { (2u64, n.z, f.lo.z, bz) }
+            else {
+                // Also accept an arbitrary plane from a caller of liquid_mesh.
+                for k in 0..SPOTS { for j in 0..SPOTS { for i in 0..SPOTS {
+                    let p = v3(f.lo.x + (bx + i.to_f32()) * f.step, f.lo.y + (by + j.to_f32()) * f.step, f.lo.z + (bz + k.to_f32()) * f.step)
+                    let at = (k * SPOTS + j) * ROW + i
+                    far[at] = std.f32.max(far[at], (n.dot(p) - out) / deep)
+                } } }
+                continue
+            }
+        for i in 0..SPOTS {
+            let d = (normal * (lo + (base + i.to_f32()) * f.step) - out) / deep
+            cut[axis][i] = std.f32.max(cut[axis][i], d)
+        }
+    }
+    let xs = [std.simd.f32x4.splat(0.0); 5]
+    for i in 0..ROW / 4 {
+        let x = i * 4
+        xs[i] = std.simd.f32x4.from_array([cut[0][x], cut[0][x + 1], cut[0][x + 2], cut[0][x + 3]])
+    }
+    for k in 0..SPOTS { for j in 0..SPOTS {
+        let row = (k * SPOTS + j) * ROW
+        let yz = std.simd.f32x4.splat(std.f32.max(cut[1][j], cut[2][k]))
+        for i in 0..ROW / 4 {
+            let at = row + i * 4
+            let limit = std.simd.f32x4.max(xs[i], yz)
+            std.simd.f32x4.store_slice(std.simd.f32x4.max(std.simd.f32x4.load_slice(far, at), limit), mut far, at)
+        }
+    } }
 }
 
 /// Puts one corner into each cell of a block that the surface passes.
