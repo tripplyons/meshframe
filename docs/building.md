@@ -191,6 +191,10 @@ blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`
 effects still run on the CPU. Of what generators draw, the CPU draws only polygons
 with a texture, and hands those over as a layer.
 
+Directional and zoom blur use Metal's texture units for the samples between pixels. Where possible the texture
+shares the buffer of the layer. When a row is too short for the required alignment, a copy adds padding between
+rows. The texture still ends at the last pixel, so a sample just past the edge sees the same amount of clear space.
+
 `src/render/gpu/batch.blood` collects shapes, strokes, soft lights and letters that follow each other, up to about 4096
 parts, and the GPU draws them in one pass, in their order. The CPU lists what touches each square of 128 pixels, and
 each tile of 16 pixels finds in its square's list what touches it. Large polygons are cut into cells of 32 pixels

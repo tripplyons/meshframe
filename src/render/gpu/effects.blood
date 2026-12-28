@@ -288,6 +288,34 @@ priv fn Gpu.bloom(mut g: Gpu, s: Surface, b: Bloom, need: Reach) -> Surface need
     s.inked(blurred(s.ink, b.blur))
 }
 
+/// Lets the texture units interpolate pixels straight out of a buffer. Only a row stride that
+/// Metal cannot use needs a copy, and only the stride changes, so the edges still read as clear.
+priv fn Gpu.sampled(mut g: Gpu, s: Surface, out: Surface, p: Vec<u32>, grid: (i64, i64)) -> bool needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) || s.w > 16384 || s.h > 16384 { return false }
+    let .Some(d) = g.device else { return false }
+    let .Some(r) = g.recording else { return false }
+    let format: u64 = 70 // MTLPixelFormatRGBA8Unorm
+    let alignment = mf.native.Metal.texture_alignment(d.object, format)
+    if alignment == 0 { return false }
+    let stride = ((s.w * 4).to_u64() + alignment - 1) / alignment * alignment
+    let source = s
+    if stride != (s.w * 4).to_u64() {
+        let .Some(padded) = g.scratch((stride / 4).to_i64(), s.h) else { return false }
+        g.run(COPY, [s, padded], [[word(padded.w), 0, word(s.w), word(s.h)], [0, 0]], (s.w, s.h), .None)
+        source = padded
+    }
+    defer { if source.buffer != s.buffer { g.retire(source) } }
+    let pool = mf.native.Metal.pool_push()
+    defer mf.native.Metal.pool_pop(pool)
+    let desc = mf.native.Metal.texture_2d(mf.native.Metal.texture_class(), format, s.w.to_u64(), s.h.to_u64(), false)
+    mf.native.Metal.set_options(desc, 0)
+    let .Some(image) = mf.native.Metal.buffer_texture(source.buffer, desc, 0, stride) else { return false }
+    defer mf.native.Metal.release(image)
+    mf.native.Metal.set_texture(r.encoder, image, 0)
+    g.run(SAMPLED_BLUR, [out], [p.clone()], grid, .None)
+    true
+}
+
 priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> Surface needs { mf.native.Metal } {
     let .Some(out) = g.scratch(s.w, s.h) else { return s }
     let kind: u32 = match w.kind {
@@ -327,7 +355,7 @@ priv fn Gpu.warp(mut g: Gpu, s: Surface, w: Warp, map: Surface, need: Reach) -> 
             g.run(EXTRUDE, [s, cells, out], [p], grid, .None)
             g.retire(cells)
         }
-    } else {
+    } else if !(w.kind is .Streak || w.kind is .Zoom) || !g.sampled(s, out, p, grid) {
         g.run(WARP, [s, out, map], [p], grid, .None)
     }
     g.retire(s)
