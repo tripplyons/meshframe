@@ -255,7 +255,10 @@ Light is only followed as far as it shows:
   pixels on each side for the denoiser. Only the result needs a full frame. Sampling uses the original screen
   coordinates, including which half of the pixels gets light at each moment.
 - A pixel gets an eighth of its samples first. `trace_judge` looks at how much those differ around it, and only edges,
-  glass and noisy places get more.
+  glass and noisy places get more. A fixed sample count skips this scan entirely. When denoising is off,
+  the final pass works directly from the sums, including the same fallback to nearby shadows.
+- The denoiser uses the memory of the sample hints and pixel lists for its guide and first filtered image.
+  The GPU finishes sampling before either is overwritten.
 - With motion blur, the moments of a frame share the samples. From four moments on, each follows light for half of the
   pixels only, like the black fields of a chessboard, and the next one for the others. The rest just look what is there,
   with a much shorter kernel, and take the light from the pixels around. Mirrors, bumps, haze and glass do not take part.

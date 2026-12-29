@@ -15,7 +15,7 @@ struct Frame {
     float4 sky_up, sky_side, sky_down;                // how much brighter reflections are, whether there is a sky
     float4 sun, sun_to;                               // power; sine of its radius
     float4 glow;                                      // middle of what shines, and its power
-    float4 more;                                      // focus, exposure, radius of what shines
+    float4 more;                                      // focus, exposure, radius of what shines, denoise
     float4 falls[9];
     uint4 size;                                       // width, height, all samples, bounces
     uint4 count;                                      // boxes, lamps, triangles that shine, whether glass can part colors
@@ -673,8 +673,9 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
     uint at = pixel.y * f.size.x + pixel.x;
     pixel += f.window.xy; // Rays and random numbers use coordinates in the whole image.
     // Only the pixels that need it get more than the first few.
-    uint most = wanted[at] & WANTED, before = part.first, count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
-    bool deferred = part.side > 2 && (wanted[at] & WAITS);
+    uint flags = part.side > 2 ? wanted[at] : 0;
+    uint most = flags & WANTED, before = part.first, count = part.first < f.seed.w ? part.count : min(part.count, most - min(most, part.first));
+    bool deferred = flags & WAITS;
     if (deferred && part.first == f.seed.w) { before = 0; count = min(part.first + part.count, most); }
     // Both halves of the checkerboard defer glass until the budget is known. Use that budget
     // for dispersion and indirect light, even when the work spans several runs.
@@ -1152,16 +1153,17 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
         lit += float4(sum, s * s);
         if (met) { paint.w += passes; dark.w += passes * passes; }
     }
-    if (part.first == 0) wanted[at] = waits_on ? WAITS : unseen ? UNSEEN : 0;
     sum_lit[at] = lit;
     sum_dark[at] = dark;
     float share = 1 / float(before + count), old = float(before) * share;
     shown.w = hits;
     mean_shown[at] = half4((begins ? float4(0) : float4(mean_shown[at]) * old) + shown * share);
     mean_paint[at] = half4((begins ? float4(0) : float4(mean_paint[at]) * old) + paint * share);
+    if (f.more.w == 0) return;
+    if (part.first == 0) wanted[at] = f.seed.w == f.size.z ? ushort(f.size.z) : waits_on ? WAITS : unseen ? UNSEEN : 0;
     mean_facing[at] = half4((begins ? float4(0) : float4(mean_facing[at]) * old) + float4(facing, clears) * share);
     sum_depth[at] = (begins ? 0 : sum_depth[at]) + deep;
-    if (part.first < f.seed.w) {
+    if (part.first + part.count == f.seed.w && f.seed.w < f.size.z) {
         half4 all_shown = mean_shown[at], turned = mean_facing[at];
         float met = float(all_shown.w) * float(before + count);
         hints[at] = {half4(half3(normalize(float3(turned.xyz) + float3(0, 0, 1e-6))), all_shown.w),
@@ -1221,6 +1223,25 @@ kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [
     wanted[at] = (wanted[at] & ~WANTED) | ushort(clamp(ceil(need), first, float(f.size.z)));
 }
 
+static half2 shadow_at(uint2 g, int w, int h, const device float4 *dark, float n) {
+    uint at = g.y * w + g.x;
+    if (dark[at].x > 0 && dark[at].z > 0) {
+        float k = saturate(1 - dark[at].y / dark[at].z);
+        return half2(k, sqrt(max(k * (1 - k), 0.25 / n) / n));
+    } else if (dark[at].x > 0) {
+        // The pixels around know what shadow there is.
+        float2 sum = 0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            int2 q = int2(g) + int2(x, y);
+            if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
+            float4 o = dark[q.y * w + q.x];
+            if (o.x > 0 && o.z > 0) sum += float2(saturate(1 - o.y / o.z), 1);
+        }
+        if (sum.y > 0) { float k = sum.x / sum.y; return half2(k, sqrt(max(k * (1 - k), 0.25f))); }
+    }
+    return 0;
+}
+
 // After this, `dark` has means as well.
 kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *lit [[buffer(1)]], device float4 *dark [[buffer(2)]],
     const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device Clean *to [[buffer(5)]], const device half4 *facing [[buffer(6)]],
@@ -1261,20 +1282,7 @@ kernel void trace_settle(uint2 g [[thread_position_in_grid]], constant Frame &f 
         float pass = float(paint[at].w) * n / hits;
         c.other.zw = half2(pass, sqrt(max(dark[at].w / hits - pass * pass, 0.0f) / hits));
     }
-    if (dark[at].x > 0 && dark[at].z > 0) {
-        float k = saturate(1 - dark[at].y / dark[at].z);
-        c.other.xy = half2(k, sqrt(max(k * (1 - k), 0.25 / n) / n));
-    } else if (dark[at].x > 0) {
-        // The pixels around know what shadow there is.
-        float2 sum = 0;
-        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-            int2 q = int2(g) + int2(x, y);
-            if (q.x < 0 || q.y < 0 || q.x >= w || q.y >= h) continue;
-            float4 o = dark[q.y * w + q.x];
-            if (o.x > 0 && o.z > 0) sum += float2(saturate(1 - o.y / o.z), 1);
-        }
-        if (sum.y > 0) { float k = sum.x / sum.y; c.other.xy = half2(k, sqrt(max(k * (1 - k), 0.25f))); }
-    }
+    c.other.xy = shadow_at(g, w, h, dark, n);
     dark[at].x /= n;
     float share = shown[at].w;
     guide[at] = {half4(half3(normalize(float3(facing[at].xyz) + float3(0, 0, 1e-6))), half(share)), depth[at] / max(hits, 1e-6f),
@@ -1370,14 +1378,26 @@ static float3 tone(float3 c) {
     return mix(c, float3(now), 1 - 1 / (0.15 * (peak - now) + 1));
 }
 
-kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device Clean *from [[buffer(1)]], const device float4 *dark [[buffer(2)]],
+kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f [[buffer(0)]], const device float4 *from [[buffer(1)]], const device float4 *dark [[buffer(2)]],
     const device half4 *shown [[buffer(3)]], const device half4 *paint [[buffer(4)]], device uchar4 *to [[buffer(5)]]) {
     uint dest = g.y * f.window.z + g.x;
     uint2 q = g - f.window.xy;
     if (any(q >= f.size.xy)) { to[dest] = uchar4(0); return; }
     uint at = q.y * f.size.x + q.x;
-    Clean c = from[at];
-    float hits = shown[at].w;
+    float hits = shown[at].w, floor_hits = dark[at].x;
+    Clean c = {};
+    if (f.more.w > 0) c = ((const device Clean *)from)[at];
+    else {
+        // Without filtering, resolve the sums here. Keep the same half-precision rounding as trace_settle.
+        float n = f.size.z, met = hits * n;
+        if (met > 0.5) {
+            float3 color = max(float3(paint[at].xyz) * n / met, 0.02);
+            c.light.xyz = half3(min(from[at].xyz / met / color, 6e4));
+            c.other.z = half(float(paint[at].w) * n / met);
+        }
+        c.other.x = shadow_at(q, f.size.x, f.size.y, dark, n).x;
+        floor_hits /= n;
+    }
     float4 out = 0;
     if (hits > 0) {
         float3 light = float3(c.light.xyz) * max(float3(paint[at].xyz) / hits, 0.02) * f.more.y;
@@ -1387,7 +1407,7 @@ kernel void trace_develop(uint2 g [[thread_position_in_grid]], constant Frame &f
         float whole = solid + (1 - solid) * saturate(power(light) - solid);
         if (whole > 1e-4) out = float4(to_frame(tone(light / whole) + float3(shown[at].xyz) / (hits * whole)), 1) * (whole * saturate(hits));
     }
-    float k = saturate(f.floor.y * dark[at].x * float(c.other.x));
+    float k = saturate(f.floor.y * floor_hits * float(c.other.x));
     out += float4(f.floor_color.xyz, 1) * k;
     to[dest] = uchar4(floor(saturate(out) * 255 + 0.5));
 }

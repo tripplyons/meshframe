@@ -29,14 +29,14 @@ pub const TRACE_SKY: u64 = 21
 /// How many samples each pixel gets.
 priv const TRACE_WANTED: u64 = 22
 /// Which pixels a run is for, and how many they are.
-priv const TRACE_LIST: u64 = 23
-priv const TRACE_COUNTS: u64 = 24
-/// What tells surfaces apart while noise is taken out.
-priv const TRACE_GUIDE: u64 = 25
-/// What tells which pixels need more samples.
-priv const TRACE_HINTS: u64 = 26
-priv const TRACE_SLOTS: u64 = 27
-priv const PIXEL_BYTES: [(u64, u64); 11] = [(TRACE_HINTS, 24), (TRACE_GUIDE, 16), (TRACE_WANTED, 2), (TRACE_LIST, 4), (TRACE_LIT, 16), (TRACE_DARK, 16), (TRACE_SHOWN, 8), (TRACE_PAINT, 8), (TRACE_FACING, 8), (TRACE_DEPTH, 4), (TRACE_CLEAN, 16)]
+priv const TRACE_COUNTS: u64 = 23
+/// The list and hints are finished before the denoiser writes the clean picture and guide.
+priv const TRACE_LIST: u64 = TRACE_CLEAN
+priv const TRACE_HINTS: u64 = 24
+priv const TRACE_GUIDE: u64 = TRACE_HINTS
+priv const TRACE_SLOTS: u64 = 25
+priv const PIXEL_BYTES: [(u64, u64); 4] = [(TRACE_LIT, 16), (TRACE_DARK, 16), (TRACE_SHOWN, 8), (TRACE_PAINT, 8)]
+priv const DENOISE_BYTES: [(u64, u64); 5] = [(TRACE_HINTS, 24), (TRACE_WANTED, 2), (TRACE_FACING, 8), (TRACE_DEPTH, 4), (TRACE_CLEAN, 16)]
 
 priv const TRACE_SETTLE: u64 = 0
 priv const TRACE_SPREAD: u64 = 1
@@ -473,8 +473,14 @@ priv fn Tracer.wait(mut t: Tracer) -> bool needs { mf.native.Metal } {
     done
 }
 
-priv fn Tracer.make_room(mut t: Tracer, w: i64, h: i64) -> bool needs { mf.native.Metal } {
+priv fn Tracer.make_room(mut t: Tracer, w: i64, h: i64, how: Tracing) -> bool needs { mf.native.Metal } {
     for p in PIXEL_BYTES { if !t.hold(p.0, (w * h).to_u64() * p.1, PRIVATE) { return false } }
+    for p in DENOISE_BYTES {
+        // Even unused arguments need a binding. Keep a larger buffer if another space still uses it.
+        if !how.denoise && t.buffer(p.0).is_some() { continue }
+        let pixels: u64 = if how.denoise { (w * h).to_u64() } else { 1 }
+        if !t.hold(p.0, pixels * p.1, PRIVATE) { return false }
+    }
     t.hold(TRACE_COUNTS, 64)
 }
 
@@ -483,7 +489,7 @@ priv fn Tracer.make_room(mut t: Tracer, w: i64, h: i64) -> bool needs { mf.nativ
 pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64, area: Bounds) -> Option<Surface> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
     // What the frame's own commands are done with is not free yet, as these here come before them.
-    let s: Option<Surface> = if t.make_room(area.x1 - area.x0, area.y1 - area.y0) { g.allocate(w, h) } else { .None }
+    let s: Option<Surface> = if t.make_room(area.x1 - area.x0, area.y1 - area.y0, how) { g.allocate(w, h) } else { .None }
     let .Some(out) = s else {
         let _ = t.wait()
         return .None
@@ -507,7 +513,7 @@ pub fn Tracer.draw_there(mut t: Tracer, mut g: Gpu, frame: Vec<u32>, has: u64, h
 /// Traces a picture of `w` x `h` pixels. `frame` has the words of the kernels' `Frame`, and `has` says what is in it. None when the GPU could not.
 pub fn Tracer.draw(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing, w: i64, h: i64, area: Bounds) -> Option<Image> needs { mf.native.Metal, mf.native.Mem } {
     if !(std.os.target() is .MacOs) { return .None }
-    let done = t.make_room(area.x1 - area.x0, area.y1 - area.y0) && t.hold(TRACE_IMAGE, (w * h * 4).to_u64())
+    let done = t.make_room(area.x1 - area.x0, area.y1 - area.y0, how) && t.hold(TRACE_IMAGE, (w * h * 4).to_u64())
     let pool = mf.native.Metal.pool_push()
     done = done && t.record_all(frame, has, how, w, h, area)
     done = t.wait() && done
@@ -572,7 +578,7 @@ priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing
             y += rows
         }
         first += count
-        if first == begin {
+        if first == begin && begin < how.samples {
             let commands = mf.native.Metal.command_buffer(queue) ?? return false
             let e = mf.native.Metal.encoder(commands) ?? return false
             mf.native.Metal.set_words(e, frame, frame.len() * 4, 0)
@@ -584,10 +590,11 @@ priv fn Tracer.record_all(mut t: Tracer, frame: Vec<u32>, has: u64, how: Tracing
     let commands = mf.native.Metal.command_buffer(queue) ?? return false
     let e = mf.native.Metal.encoder(commands) ?? return false
     mf.native.Metal.set_words(e, frame, frame.len() * 4, 0)
-    t.record(e, t.kernels[TRACE_SETTLE], [TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_CLEAN, TRACE_FACING, TRACE_DEPTH, TRACE_WANTED, TRACE_GUIDE], 1, w, h)
-    let from = TRACE_CLEAN
-    let to = TRACE_LIT
+    let from = TRACE_LIT
     if how.denoise {
+        t.record(e, t.kernels[TRACE_SETTLE], [TRACE_LIT, TRACE_DARK, TRACE_SHOWN, TRACE_PAINT, TRACE_CLEAN, TRACE_FACING, TRACE_DEPTH, TRACE_WANTED, TRACE_GUIDE], 1, w, h)
+        from = TRACE_CLEAN
+        let to = TRACE_LIT
         for i in 0..SPREADS {
             mf.native.Metal.set_words(e, [1u32 << i.to_u32()], 4, 8)
             t.record(e, t.kernels[TRACE_SPREAD], [from, to, TRACE_GUIDE], 1, w, h)
