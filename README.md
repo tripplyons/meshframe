@@ -23,7 +23,7 @@ meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true l
 ## Set up
 
 These steps are for Macs with Apple silicon, with Homebrew and
-[Blood](https://github.com/anomalyco/blood) 0.0.25. See
+[Blood](https://github.com/anomalyco/blood) 0.0.26. See
 [Building meshframe](docs/building.md) for details.
 
 ```sh
