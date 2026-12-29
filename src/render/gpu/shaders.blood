@@ -669,6 +669,55 @@ kernel void effect_image(device const uchar4* src [[buffer(0)]], device uchar4* 
     dst[index] = result;
 }
 
+struct GradeParams {
+    uint width, offset;
+    float balance[9], lift[3], power[3], gain[3];
+    float contrast, bias, saturation, cosine, sine, lightness, vibrance;
+};
+
+static float3 perceptualGrade(float3 rgb, constant GradeParams& g) {
+    if (g.saturation == 1 && g.cosine == 1 && g.sine == 0 && g.lightness == 0 && g.vibrance == 0) return rgb;
+    if (rgb.r == rgb.g && rgb.g == rgb.b) {
+        if (g.lightness == 0) return rgb;
+        float gray = sign(rgb.r) * pow(abs(rgb.r), 1.0f / 3) + g.lightness;
+        return float3(gray * gray * gray);
+    }
+    float3 cones = float3(dot(rgb, float3(0.41222147f, 0.53633254f, 0.05144599f)),
+                          dot(rgb, float3(0.21190350f, 0.68069955f, 0.10739696f)),
+                          dot(rgb, float3(0.08830246f, 0.28171884f, 0.62997870f)));
+    float3 root = sign(cones) * pow(abs(cones), 1.0f / 3);
+    float light = dot(root, float3(0.21045426f, 0.79361779f, -0.00407205f)) + g.lightness;
+    float2 ab = g.saturation * float2(dot(root, float3(1.97799850f, -2.42859221f, 0.45059371f)),
+                                     dot(root, float3(0.02590404f, 0.78277177f, -0.80867577f)));
+    float limit = 0.16f * light * light;
+    float boost = limit > 0 ? 1 + g.vibrance * saturate(1 - dot(ab, ab) / limit) : 1;
+    float2 uv = boost * (ab * g.cosine + float2(-ab.y, ab.x) * g.sine);
+    float3 c = light + float3(0.39633778f, -0.10556135f, -0.08948418f) * uv.x
+                     + float3(0.21580376f, -0.06385417f, -1.29148555f) * uv.y;
+    c = c * c * c;
+    return float3(dot(c, float3(4.07674166f, -3.30771159f, 0.23096993f)),
+                  dot(c, float3(-1.26843800f, 2.60975740f, -0.34131940f)),
+                  dot(c, float3(-0.00419609f, -0.70341861f, 1.70761470f)));
+}
+
+kernel void grade_image(device uchar4* img [[buffer(0)]], constant GradeParams& g [[buffer(1)]],
+                        uint2 tid [[thread_position_in_grid]]) {
+    uint2 xy = tid + corner(g.offset);
+    uint index = xy.y * g.width + xy.x;
+    uchar4 raw = img[index];
+    if (!raw.a) return;
+    float3 rgb = decodedRGB(float3(raw.rgb) / float(raw.a)), c;
+    for (uint i = 0; i < 3; ++i) {
+        constant float* row = g.balance + i * 3;
+        float v = dot(rgb, float3(row[0], row[1], row[2]));
+        float level = g.lift[i] + v * (g.gain[i] - g.lift[i]);
+        if (g.power[i] != 1) level = sign(level) * pow(abs(level), g.power[i]);
+        c[i] = g.contrast * level + g.bias;
+    }
+    float3 result = saturate(encodedRGB(perceptualGrade(c, g)));
+    img[index] = uchar4(uchar3(result * float(raw.a) + 0.5f), raw.a);
+}
+
 struct LutParams { uint4 sizes; float4 low; float4 scale; };
 // See lut_rows in lut.blood.
 kernel void lut_image(device uchar4* img [[buffer(0)]], device const ushort4* points [[buffer(1)]], constant LutParams& p [[buffer(2)]],

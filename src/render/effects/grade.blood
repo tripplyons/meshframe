@@ -1,0 +1,154 @@
+/// Primary color correction in linear Rec.709, with a final Oklab adjustment.
+/// See docs/third-party.md for the corresponding Bloodshot controls.
+namespace mf.render
+
+@derive(Copy)
+pub struct Grade {
+    pub balance: [f32; 9]
+    pub lift: [f32; 3]
+    pub power: [f32; 3]
+    pub gain: [f32; 3]
+    pub contrast: f32
+    pub bias: f32
+    pub saturation: f32
+    pub cosine: f32
+    pub sine: f32
+    pub lightness: f32
+    pub vibrance: f32
+}
+
+/// Planckian locus approximation by Kang et al. (2002).
+priv fn illuminant(k: f64) -> (f64, f64) {
+    let u = 1000.0 / k
+    let x = if k <= 4000.0 {
+        0.179910 + u * (0.8776956 - u * (0.2343589 + u * 0.2661239))
+    } else {
+        0.240390 + u * (0.2226347 + u * (2.1070379 - u * 3.0258469))
+    }
+    let y = if k <= 2222.0 {
+        -0.20219683 + x * (2.18555832 - x * (1.34811020 + x * 1.1063814))
+    } else if k <= 4000.0 {
+        -0.16748867 + x * (2.09137015 - x * (1.37418593 + x * 0.9549476))
+    } else {
+        -0.37001483 + x * (3.75112997 + x * (3.0817580 * x - 5.87338670))
+    }
+    (x, y)
+}
+
+/// Compose exposure and Bradford adaptation once, with 6500 K anchored to D65.
+priv fn camera_balance(k: f64, tint: f64, exposure: f64) -> [f32; 9] {
+    if k == 6500.0 && tint == 0.0 {
+        let e = exposure.to_f32()
+        return [e, 0.0, 0.0, 0.0, e, 0.0, 0.0, 0.0, e]
+    }
+    let warm = illuminant(k)
+    let neutral = illuminant(6500.0)
+    let x = 0.3127 + warm.0 - neutral.0
+    let y = 0.3290 + warm.1 - neutral.1
+    let green = y + 0.03 * tint
+    let scale = (1.0 - green) / ((1.0 - y) * green)
+    let a = x * scale
+    let b = (1.0 - x - y) * scale
+    let source: [f64; 3] = [0.8951 * a + 0.2664 - 0.1614 * b, -0.7502 * a + 1.7135 + 0.0367 * b, 0.0389 * a - 0.0685 + 1.0296 * b]
+    // Bradford multiplied by the Rec.709 to XYZ matrix, and its inverse.
+    let cones: [f64; 9] = [
+        0.4226580415, 0.4913566408, 0.0273644972, 0.0556908000, 0.9615562081, 0.0231893750, 0.0213792411, 0.0876439216, 0.9807434330
+    ]
+    let back: [f64; 9] = [
+        2.5384479738, -1.2934825680, -0.0402432469, -0.1460003651, 1.1166224074, -0.0223285198, -0.0422883756, -0.0715900700, 1.0225073096
+    ]
+    let matrix: [f32; 9] = [0.0; 9]
+    for i in 0..3u64 {
+        let white = cones[i * 3] + cones[i * 3 + 1] + cones[i * 3 + 2]
+        let response = exposure * white / source[i]
+        for row in 0..3u64 {
+            for col in 0..3u64 {
+                matrix[row * 3 + col] += (back[row * 3 + i] * response * cones[i * 3 + col]).to_f32()
+            }
+        }
+    }
+    matrix
+}
+
+fn read_grade(p: mf.core.Params) -> Option<Grade> {
+    let stops = mf.core.clamp(p.num("stops", 0.0), -16.0, 16.0)
+    let k = mf.core.clamp(p.num("kelvin", 6500.0), 1667.0, 25000.0)
+    let tint = mf.core.clamp(p.num("tint", 0.0), -1.0, 1.0)
+    let lift: [f32; 3] = [0.0; 3]
+    let power: [f32; 3] = [1.0; 3]
+    let gain: [f32; 3] = [1.0; 3]
+    let active = false
+    let names = ["R", "G", "B"]
+    for i in 0..3u64 {
+        lift[i] = mf.core.clamp(p.num("lift${names[i]}", 0.0), -2.0, 2.0).to_f32()
+        power[i] = (1.0 / mf.core.clamp(p.num("gamma${names[i]}", 1.0), 0.5, 4.0)).to_f32()
+        gain[i] = mf.core.clamp(p.num("gain${names[i]}", 1.0), 0.0, 8.0).to_f32()
+        active = active || lift[i] != 0.0 || power[i] != 1.0 || gain[i] != 1.0
+    }
+    let contrast = p.num("contrast", 1.0).to_f32()
+    let saturation = p.num("saturation", 1.0).to_f32()
+    let angle = p.num("hue", 0.0) % 360.0 * std.f64.PI / 180.0
+    let lightness = p.num("lightness", 0.0).to_f32()
+    let vibrance = p.num("vibrance", 0.0).to_f32()
+    if !active && stops == 0.0 && k == 6500.0 && tint == 0.0 && contrast == 1.0
+        && saturation == 1.0 && angle == 0.0 && lightness == 0.0 && vibrance == 0.0 { return .None }
+    .Some(Grade {
+        balance: camera_balance(k, tint, stops.exp2()), lift, power, gain, contrast
+        bias: (1.0 - contrast) * p.num("pivot", 0.18).to_f32(), saturation
+        cosine: angle.cos().to_f32(), sine: angle.sin().to_f32(), lightness, vibrance
+    })
+}
+
+@inline
+priv fn grade_cube(x: f32) -> f32 { x * x * x }
+
+/// Rotate chroma at fixed lightness. Vibrance favors colors whose chroma
+/// is small relative to their lightness, so it leaves saturated colors alone.
+priv fn Grade.perceptual(g: Grade, c: [f32; 3]) -> [f32; 3] {
+    if g.saturation == 1.0 && g.sine == 0.0 && g.cosine == 1.0 && g.vibrance == 0.0 && g.lightness == 0.0 { return c }
+    if c[0] == c[1] && c[1] == c[2] {
+        if g.lightness == 0.0 { return c }
+        let gray = grade_cube(c[0].cbrt() + g.lightness)
+        return [gray, gray, gray]
+    }
+    let l = (0.41222147 * c[0] + 0.53633254 * c[1] + 0.05144599 * c[2]).cbrt()
+    let m = (0.21190350 * c[0] + 0.68069955 * c[1] + 0.10739696 * c[2]).cbrt()
+    let s = (0.08830246 * c[0] + 0.28171884 * c[1] + 0.62997870 * c[2]).cbrt()
+    let light = 0.21045426 * l + 0.79361779 * m - 0.00407205 * s + g.lightness
+    let a = (1.97799850 * l - 2.42859221 * m + 0.45059371 * s) * g.saturation
+    let b = (0.02590404 * l + 0.78277177 * m - 0.80867577 * s) * g.saturation
+    let limit = 0.16 * light * light
+    let boost = if limit > 0.0 { 1.0 + g.vibrance * unit32(1.0 - (a * a + b * b) / limit) } else { 1.0 }
+    let u = (a * g.cosine - b * g.sine) * boost
+    let v = (a * g.sine + b * g.cosine) * boost
+    let x = grade_cube(light + 0.39633778 * u + 0.21580376 * v)
+    let y = grade_cube(light - 0.10556135 * u - 0.06385417 * v)
+    let z = grade_cube(light - 0.08948418 * u - 1.29148555 * v)
+    [4.07674166 * x - 3.30771159 * y + 0.23096993 * z,
+     -1.26843800 * x + 2.60975740 * y - 0.34131940 * z,
+     -0.00419609 * x - 0.70341861 * y + 1.70761470 * z]
+}
+
+fn grade_image(mut img: Image, g: Grade) needs { std.tasks.Tasks } {
+    if img.is_empty() { return }
+    let chunk = row_chunk(img.w, img.h)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { _, mut rows =>
+        for i in 0..rows.len() / 4 {
+            let at = i * 4
+            let alpha = rows[at + 3].to_f32()
+            if alpha == 0.0 { continue }
+            let red = decoded_channel(rows[at].to_f32() / alpha)
+            let green = decoded_channel(rows[at + 1].to_f32() / alpha)
+            let blue = decoded_channel(rows[at + 2].to_f32() / alpha)
+            let c: [f32; 3] = [0.0; 3]
+            for j in 0..3u64 {
+                let v = red * g.balance[j * 3] + green * g.balance[j * 3 + 1] + blue * g.balance[j * 3 + 2]
+                let level = g.lift[j] + v * (g.gain[j] - g.lift[j])
+                let value = if g.power[j] == 1.0 { level } else if level < 0.0 { -level.abs().pow(g.power[j]) } else { level.pow(g.power[j]) }
+                c[j] = g.contrast * value + g.bias
+            }
+            let rgb = g.perceptual(c)
+            for j in 0..3u64 { rows[at + j] = to_byte(unit32(encoded_channel(rgb[j])) * alpha) }
+        }
+    })
+}

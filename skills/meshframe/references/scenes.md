@@ -202,6 +202,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), [`turbulent_displace`](footage.md#turbulent-displacement) (looping noise with a ramp), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, [`fractal_noise`](footage.md#animated-noise), `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
+| Color correction | [`grade`](footage.md#primary-color-grade) (white balance, exposure, lift/gamma/gain, contrast, hue and vibrance) |
 | Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |
 | Footage | [`luma_key`](footage.md#key-by-brightness) (cuts by brightness), `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |
 | Light and focus | `blur`, `motion_blur` (`bias` from −1 to 1 aims the trail, `edge = 'clamp'` holds the border), `zoom_blur`, `glow`, `vignette`, `chromatic` |

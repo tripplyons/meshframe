@@ -120,6 +120,29 @@ are fractions of the layer width or height, measured from the left or top. Stren
 Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
 rate of change or leave it at `'smooth'` to ease both ends.
 
+## Primary color grade
+
+Balance the whole shot with `grade`, then use [selective color](#selective-color) for specific objects.
+
+```lua
+s:video(mf.import('street.mp4'), {enter = 'none', effects = {
+  {type = 'grade', stops = 0.25, kelvin = 7200, tint = 0.03,
+   liftB = 0.012, gainR = 1.04, contrast = 1.08, vibrance = 0.25},
+}})
+```
+
+The controls run in this order, with no clipping between them.
+
+1. `stops` adjusts linear exposure. +1 doubles the light. For white balance, raise `kelvin` above 6500 to
+   warm the result or lower it to cool it. Positive `tint` adds magenta, negative adds green.
+2. Set black and white levels per channel with `liftR`, `liftG`, `liftB` (default 0) and `gainR`, `gainG`,
+   `gainB` (default 1). Raise `gammaR`, `gammaG` or `gammaB` above 1 to brighten that channel's midtones.
+3. `contrast` scales distances from `pivot` in linear light. The defaults are 1 and 0.18.
+4. In Oklab, rotate `hue` in degrees, multiply `saturation` (0 for grayscale), add `lightness` and use
+   `vibrance` from −1 to 1 to affect muted colors more than saturated ones.
+
+The output returns to display RGB and keeps the original opacity. A neutral grade skips the effect.
+
 ## Selective color
 
 To keep a red coat in color and turn everything else gray, select the reds, then apply the correction outside.
