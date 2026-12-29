@@ -41,60 +41,23 @@ fn Stage.add_made(mut s: Stage, at: u64, m: MadeMesh, item: Item, face: Material
     s.add(.Made(at), m.mesh, m.mesh.places, m.mesh.normals, item.place, finishes, item.shadow && !soft)?
 }
 
-/// A smooth sheet through a grid of points, row by row from the upper left. With `both`, its back is a part of its own.
-/// `wet` says how wet each point is, which makes it darker.
-pub fn sheet_mesh(cols: u64, rows: u64, points: Vec<mf.physics.P3>, both: bool, wet: Vec<f32> = []) -> Mesh {
-    let fine: u64 = if points.len() < 1500 { 3 } else { 2 }
-    // Between the points of each row, and then between the rows.
-    let across = cols * fine + 1
-    let wide: Vec<V3> = Vec.with_capacity<V3>(across * (rows + 1))
-    for j in 0..rows + 1 {
-        for i in 0..across {
-            let k = std.num.min(i / fine, cols - 1)
-            let at = j * (cols + 1) + k
-            wide.push(through(narrow(points[if k > 0 { at - 1 } else { at }]), narrow(points[at]), narrow(points[at + 1]), narrow(points[if k + 2 <= cols { at + 2 } else { at + 1 }]), k == 0, k + 1 == cols, (i - k * fine).to_f32() / fine.to_f32()))
-        }
-    }
-    let down = rows * fine + 1
+/// A sheet keeps the same triangles and texture coordinates as it moves. Allocate the changing
+/// attributes once too, with room for the back when it has a separate material.
+priv fn sheet_grid(across: u64, down: u64, sides: u64) -> Mesh {
+    let count = across * down
     let m = Mesh.new()
+    m.places = Vec.filled(count * sides, v3(0.0, 0.0, 0.0))
+    m.normals = Vec.filled(count * sides, v3(0.0, 0.0, 0.0))
+    m.tangents = Vec.filled(count * sides, [0.0; 4])
+    m.uv = Vec.filled(count * sides, [0.0; 2])
     for j in 0..down {
-        let k = std.num.min(j / fine, rows - 1)
-        let share = (j - k * fine).to_f32() / fine.to_f32()
-        for i in 0..across {
-            let at = k * across + i
-            let p = through(wide[if k > 0 { at - across } else { at }], wide[at], wide[at + across], wide[if k + 2 <= rows { at + 2 * across } else { at + across }], k == 0, k + 1 == rows, share)
-            let _ = m.point(p, v3(0.0, 0.0, 1.0), i.to_f32() / (across - 1).to_f32(), j.to_f32() / (down - 1).to_f32())
-            if !wet.is_empty() {
-                let c = std.num.min(i / fine, cols - 1)
-                let x = (i - c * fine).to_f32() / fine.to_f32()
-                let q = k * (cols + 1) + c
-                let w = (wet[q] * (1.0 - x) + wet[q + 1] * x) * (1.0 - share) + (wet[q + cols + 1] * (1.0 - x) + wet[q + cols + 2] * x) * share
-                let dark = 1.0 - 0.55 * w
-                m.colors.push([dark, dark, dark, 1.0])
-            }
-        }
+        for i in 0..across { m.uv[j * across + i] = [i.to_f32() / (across - 1).to_f32(), j.to_f32() / (down - 1).to_f32()] }
     }
-    for j in 0..down {
-        for i in 0..across {
-            let at = j * across + i
-            let u = m.places[if i + 1 < across { at + 1 } else { at }].sub(m.places[if i > 0 { at - 1 } else { at }])
-            let v = m.places[if j + 1 < down { at + across } else { at }].sub(m.places[if j > 0 { at - across } else { at }])
-            m.normals[at] = v.cross(u).unit()
-            let t = u.unit()
-            m.tangents.push([t.x, t.y, t.z, 1.0])
-        }
-    }
+    if sides == 2 { m.uv.copy_within(count, 0, count) }
+    m.index = Vec.with_capacity<u32>(6 * (across - 1) * (down - 1) * sides)
     let line = across.to_u32()
-    for side in 0..2u32 {
-        if side == 1 && !both { break }
-        let base = m.places.len().to_u32() * side
-        if side == 1 {
-            for i in 0..across * down {
-                let _ = m.point(m.places[i], m.normals[i].mul(-1.0), m.uv[i][0], m.uv[i][1])
-                m.tangents.push(m.tangents[i])
-                if !wet.is_empty() { m.colors.push(m.colors[i]) }
-            }
-        }
+    for side in 0..sides {
+        let base = (count * side).to_u32()
         for j in 0..(down - 1).to_u32() {
             for i in 0..line - 1 {
                 let a = base + j * line + i
@@ -107,15 +70,87 @@ pub fn sheet_mesh(cols: u64, rows: u64, points: Vec<mf.physics.P3>, both: bool, 
                 }
             }
         }
-        m.close(side.to_u64())
+        m.close(side)
+    }
+    m
+}
+
+/// Insert the missing points between each pair of knots, first along each row (one point at
+/// a time) and then between rows (a whole row at a time). The knots stay where they are.
+priv fn between_knots(mut places: [V3], start: u64, segments: u64, stride: u64, fine: u64) {
+    let step = fine * stride
+    for i in 0..segments {
+        let b = start + i * step
+        let c = b + step
+        let a = if i == 0 { b } else { b - step }
+        let d = if i + 1 == segments { c } else { c + step }
+        for k in 1..fine {
+            let share = k.to_f32() / fine.to_f32()
+            let at = b + k * stride
+            for j in 0..stride {
+                places[at + j] = through(places[a + j], places[b + j], places[c + j], places[d + j], i == 0, i + 1 == segments, share)
+            }
+        }
+    }
+}
+
+/// A smooth sheet through a grid of points, row by row from the upper left. With `both`, its back is a part of its own.
+/// `wet` says how wet each point is, which makes it darker. `previous` can be a sheet made for an earlier moment.
+pub fn sheet_mesh(cols: u64, rows: u64, points: Vec<mf.physics.P3>, both: bool, wet: Vec<f32> = [], move previous: Option<Mesh> = .None) -> Mesh {
+    let fine: u64 = if points.len() < 1500 { 3 } else { 2 }
+    let across = cols * fine + 1
+    let down = rows * fine + 1
+    let count = across * down
+    let sides: u64 = if both { 2 } else { 1 }
+    let m = previous ?? Mesh.new()
+    // The second corner of the first triangle is one row down. Equal point counts alone
+    // cannot distinguish a wide grid from a tall one.
+    if m.parts.len() != sides || m.places.len() != count * sides || m.index[1] != across.to_u32() {
+        m = sheet_grid(across, down, sides)
+    }
+    for j in 0..rows + 1 {
+        let row = j * fine * across
+        for i in 0..cols + 1 { m.places[row + i * fine] = narrow(points[j * (cols + 1) + i]) }
+        between_knots(mut m.places, row, cols, 1, fine)
+    }
+    between_knots(mut m.places, 0, rows, across, fine)
+    if wet.is_empty() { m.colors = [] } else {
+        if m.colors.len() != count * sides { m.colors = Vec.filled(count * sides, [0.0; 4]) }
+        for j in 0..down {
+            let k = std.num.min(j / fine, rows - 1)
+            let share = (j - k * fine).to_f32() / fine.to_f32()
+            for i in 0..across {
+                let c = std.num.min(i / fine, cols - 1)
+                let x = (i - c * fine).to_f32() / fine.to_f32()
+                let q = k * (cols + 1) + c
+                let w = (wet[q] * (1.0 - x) + wet[q + 1] * x) * (1.0 - share) + (wet[q + cols + 1] * (1.0 - x) + wet[q + cols + 2] * x) * share
+                let dark = 1.0 - 0.55 * w
+                m.colors[j * across + i] = [dark, dark, dark, 1.0]
+            }
+        }
+    }
+    for j in 0..down {
+        for i in 0..across {
+            let at = j * across + i
+            let u = m.places[if i + 1 < across { at + 1 } else { at }].sub(m.places[if i > 0 { at - 1 } else { at }])
+            let v = m.places[if j + 1 < down { at + across } else { at }].sub(m.places[if j > 0 { at - across } else { at }])
+            m.normals[at] = v.cross(u).unit()
+            let t = u.unit()
+            m.tangents[at] = [t.x, t.y, t.z, 1.0]
+            if both { m.normals[count + at] = m.normals[at].mul(-1.0) }
+        }
+    }
+    if both {
+        m.places.copy_within(count, 0, count)
+        m.tangents.copy_within(count, 0, count)
+        if !wet.is_empty() { m.colors.copy_within(count, 0, count) }
     }
     m
 }
 
 /// A curve through `b` and `c`. At an end of the sheet it goes on as it came.
+@inline
 priv fn through(a: V3, b: V3, c: V3, d: V3, first: bool, last: bool, k: f32) -> V3 {
-    if k <= 0.0 { return b }
-    if k >= 1.0 { return c }
     let p = if first { b.mul(2.0).sub(c) } else { a }
     let q = if last { c.mul(2.0).sub(b) } else { d }
     let k2 = k * k

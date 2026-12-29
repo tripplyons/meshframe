@@ -315,6 +315,10 @@ cloth it stops settling as soon as a pass moves every drop less than one thousan
 It falls with one velocity until a floor, tank, body or sheet comes within reach. The simulation keeps
 this flag when saved. From the first possible contact on, and throughout a pour, each drop feels its neighbors.
 
+A sheet keeps its triangle indices, texture coordinates and vertex buffers from one moment to the next.
+The renderer writes the simulated points into the grid and fills the gaps with cubic curves along the rows
+and then between them. A pose still visible elsewhere in the picture keeps its own mesh.
+
 The skin of a liquid (`src/render/space/surface.blood`) can travel with the drops. The store keeps one initial
 mesh and translates it while every drop follows the same motion to within 1/500 of the spacing. It uses the
 first nonempty sample even on a seek, so the result is independent of draw order. Near a wall or when the shape

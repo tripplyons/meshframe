@@ -80,7 +80,11 @@ priv fn speck_look(n: Vec<f32>) -> (mf.space.SpeckLook, bool) {
 
 /// Gives a store the triangles of what simulations made for a space, and lets go of others.
 fn Evaluator.make_simulated(mut e: Evaluator, mut store: mf.space.SpaceStore, v: mf.space.Space) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock } {
-    store.made.retain { m => wants(v, m) }
+    // Never take a sheet that another item in this same picture still needs.
+    let sheets: Vec<mf.space.MadeMesh> = []
+    for m in move std.mem.replace(mut store.made, []) {
+        if wants(v, m) { store.made.push(m) } else if m.kind is .Sheet { sheets.push(m) }
+    }
     for item in v.items {
         let mf.space.Form.Simulated { id, part, time, look } = item.form else { continue }
         let known = false
@@ -96,7 +100,7 @@ fn Evaluator.make_simulated(mut e: Evaluator, mut store: mf.space.SpaceStore, v:
                 .Cloth(c) => {
                     kind = .Sheet
                     size = [c.motion.w.to_f32(), c.motion.h.to_f32()]
-                    sheet_of(c.motion, time, item.face != item.body)
+                    sheet_of(c.motion, time, item.face != item.body, mut sheets, id, part)
                 }
                 .Swarm(c) => {
                     let (own, glows) = speck_look(look)
@@ -110,7 +114,7 @@ fn Evaluator.make_simulated(mut e: Evaluator, mut store: mf.space.SpaceStore, v:
                 .Soak(c) => if !look.is_empty() && look[0] > 0.0 { store.liquid_at(c.liquid.motion, time) } else {
                     kind = .Sheet
                     size = [c.cloth.motion.w.to_f32(), c.cloth.motion.h.to_f32()]
-                    sheet_of(c.cloth.motion, time, item.face != item.body)
+                    sheet_of(c.cloth.motion, time, item.face != item.body, mut sheets, id, part)
                 }
             }
             store.made.push(mf.space.MadeMesh { id, part, time, look: look.clone(), mesh, kind, size })
@@ -123,4 +127,13 @@ priv fn wants(v: mf.space.Space, m: mf.space.MadeMesh) -> bool {
     false
 }
 
-priv fn sheet_of(m: mf.physics.ClothMotion, time: f64, both: bool) -> mf.space.Mesh { mf.space.sheet_mesh(m.cols, m.rows, m.at(time), both, m.wet_at(time)) }
+priv fn sheet_of(m: mf.physics.ClothMotion, time: f64, both: bool, mut sheets: Vec<mf.space.MadeMesh>, id: u64, part: u64) -> mf.space.Mesh {
+    let previous: Option<mf.space.Mesh> = .None
+    for i in 0..sheets.len() {
+        if sheets[i].id == id && sheets[i].part == part && !sheets[i].mesh.parts.is_empty() {
+            previous = .Some(std.mem.replace(mut sheets[i].mesh, mf.space.Mesh.new()))
+            break
+        }
+    }
+    mf.space.sheet_mesh(m.cols, m.rows, m.at(time), both, m.wet_at(time), previous)
+}
