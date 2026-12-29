@@ -1117,6 +1117,44 @@ kernel void key_image(device const uchar4* src [[buffer(0)]], device uchar4* dst
     dst[xy.y * size.x + xy.x] = pack(float4(mix(c.rgb, clean, p.two.w) * a, a));
 }
 
+// Each SIMD group reads the strip and its clamped halo just once. Uniform
+// strips (usually clear or opaque) need no convolution. Elsewhere each lane
+// writes two neighbors, preserving the order of the original Gaussian taps.
+kernel void feather_line(device const uchar* src [[buffer(0)]], device uchar* dst [[buffer(1)]],
+                         constant uint4& p [[buffer(2)]], constant float* weights [[buffer(3)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    threadgroup uchar samples[8][256];
+    bool along = (p.w & 2) != 0;
+    uint line = group.y * 8 + simd, start = group.x * 64;
+    if (line >= (along ? p.y : p.x)) return;
+    uint count = along ? p.x : p.y, stride = along ? 1 : p.x;
+    uint origin = along ? line * p.x : line;
+    uint lo = 255, hi = 0;
+    for (uint k = lane; k < 64 + 2 * p.z; k += 32) {
+        uint at = uint(clamp(int(start + k) - int(p.z), 0, int(count) - 1));
+        uchar v = src[origin + at * stride];
+        samples[simd][k] = v;
+        lo = min(lo, uint(v));
+        hi = max(hi, uint(v));
+    }
+    lo = simd_min(lo);
+    hi = simd_max(hi);
+    uchar2 result = uchar2(lo);
+    if (lo != hi) {
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        float2 sum = 0;
+        for (uint k = 0; k <= 2 * p.z; ++k) {
+            uint at = 2 * lane + k;
+            sum += float2(samples[simd][at], samples[simd][at + 1]) * weights[abs(int(k) - int(p.z))];
+        }
+        result = uchar2(clamp(sum + 0.5f, 0.0f, 255.0f));
+    }
+    uint at = start + 2 * lane;
+    if (at < count) dst[origin + at * stride] = result.x;
+    if (at + 1 < count) dst[origin + (at + 1) * stride] = result.y;
+}
+
 struct MatteParams {
     uint4 sizes;
     float4 props;
