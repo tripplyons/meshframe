@@ -403,8 +403,88 @@ priv fn disc_rows(s: Plane, rows: Plane, most: Plane, mut out: [u8], first: i64,
     }
 }
 
+/// Sixteen independent sums, in tap order. A step is a pixel across
+/// a padded row or one row down a strip sixteen pixels wide.
+@overflow(wrap)
+priv fn feather16(line: [f32], at: u64, step: u64, weights: [f32], mut out: [u8], pos: u64) {
+    let a = std.simd.f32x4.splat(0.0)
+    let b = a
+    let c = a
+    let d = a
+    let n = weights.len() - 1
+    for k in 0..2 * n + 1 {
+        let v = std.simd.f32x4.splat(weights[if k < n { n - k } else { k - n }])
+        let i = at + k * step
+        a = a + std.simd.f32x4.load_slice(line, i) * v
+        b = b + std.simd.f32x4.load_slice(line, i + 4) * v
+        c = c + std.simd.f32x4.load_slice(line, i + 8) * v
+        d = d + std.simd.f32x4.load_slice(line, i + 12) * v
+    }
+    let i = pos
+    for v in [a, b, c, d] {
+        for value in std.simd.f32x4.to_array(v) { out[i] = to_byte(value); i += 1 }
+    }
+}
+
+@overflow(wrap)
+priv fn feather_across(s: Plane, mut out: [u8], first: i64, weights: [f32]) {
+    let n = weights.len().to_i64() - 1
+    let w = s.w
+    let line: Vec<f32> = Vec.filled((w + 2 * n).to_u64(), 0.0)
+    for y in 0..out.len().to_i64() / w {
+        let src = (first + y) * w
+        for j in 0..w + 2 * n { line[j.to_u64()] = s.v[(src + clamp_i(j - n, 0, w - 1)).to_u64()].to_f32() }
+        let x = 0i64
+        while x < w {
+            x = std.num.min(x, w - 16)
+            let pos = (y * w + x).to_u64()
+            let v = std.simd.u8x16.splat(s.v[(src + x).to_u64()])
+            if same_alpha(s.v, src + std.num.max(0, x - n), src + std.num.min(w, x + 16 + n), v) {
+                std.simd.u8x16.store_slice(v, mut out, pos)
+            } else {
+                feather16(line, x.to_u64(), 1, weights, mut out, pos)
+            }
+            x += 16
+        }
+    }
+}
+
+/// Load and expand each byte once for a group of consecutive output rows.
+/// A column that stays constant throughout the halo needs no arithmetic.
+@overflow(wrap)
+priv fn feather_down(s: Plane, mut out: [u8], first: i64, weights: [f32]) {
+    let n = weights.len().to_i64() - 1
+    let rows = out.len().to_i64() / s.w
+    let line: Vec<f32> = Vec.filled(((rows + 2 * n) * 16).to_u64(), 0.0)
+    let x = 0i64
+    while x < s.w {
+        x = std.num.min(x, s.w - 16)
+        let lo = std.num.max(0, first - n)
+        let hi = std.num.min(s.h, first + rows + n)
+        let v = std.simd.u8x16.load_slice(s.v, (lo * s.w + x).to_u64())
+        let flat = true
+        for y in lo + 1..hi {
+            if std.simd.boolx16.any(std.simd.u8x16.load_slice(s.v, (y * s.w + x).to_u64()) != v) { flat = false; break }
+        }
+        if flat {
+            for y in 0..rows { std.simd.u8x16.store_slice(v, mut out, (y * s.w + x).to_u64()) }
+        } else {
+            for j in 0..rows + 2 * n {
+                let src = (clamp_i(first + j - n, 0, s.h - 1) * s.w + x).to_u64()
+                for k in 0..16u64 { line[j.to_u64() * 16 + k] = s.v[src + k].to_f32() }
+            }
+            for y in 0..rows { feather16(line, y.to_u64() * 16, 16, weights, mut out, (y * s.w + x).to_u64()) }
+        }
+        x += 16
+    }
+}
+
 @overflow(wrap)
 priv fn feather_rows(s: Plane, mut out: [u8], first: i64, weights: Vec<f32>, along: bool) {
+    if s.w >= 16 {
+        if along { feather_across(s, mut out, first, weights) } else { feather_down(s, mut out, first, weights) }
+        return
+    }
     let n = weights.len().to_i64() - 1
     for i in 0..out.len() {
         let me = (first * s.w).to_u64() + i
