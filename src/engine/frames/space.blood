@@ -207,6 +207,15 @@ fn StillSpace.self_contained(held: StillSpace) -> bool {
     true
 }
 
+/// Only the dimensions of a picture affect the 3D view. Position, turn,
+/// opacity and clipping are applied later, when the picture is composited.
+/// Align the placement on the owned cache key, leaving the drawing intact.
+priv fn same_view(mut key: mf.space.Space, v: mf.space.Space) -> bool {
+    if key.at.w != v.at.w || key.at.h != v.at.h { return false }
+    key.at = v.at
+    key == v
+}
+
 /// The current exposure has already decided which views to keep. Move the
 /// matching pictures over, leaving their lifetime with one renderer only.
 fn FrameRenderer.reuse_spaces(mut r: FrameRenderer, mut fixed: Vec<StillSpace>) {
@@ -214,8 +223,8 @@ fn FrameRenderer.reuse_spaces(mut r: FrameRenderer, mut fixed: Vec<StillSpace>) 
         if r.still_spaces.is_empty() { break }
         if fixed[i].surface.is_some() || fixed[i].image.is_some() { continue }
         for j in 0..r.still_spaces.len() {
-            let last: view StillSpace = r.still_spaces[j]
-            if last.clip == fixed[i].clip && last.zoom == fixed[i].zoom && last.space == fixed[i].space {
+            if r.still_spaces[j].clip != fixed[i].clip || r.still_spaces[j].zoom != fixed[i].zoom { continue }
+            if same_view(mut r.still_spaces[j].space, fixed[i].space) {
                 if (try r.still_spaces.remove(j)).ok() is .Some(held) { fixed[i] = held }
                 break
             }
@@ -223,11 +232,11 @@ fn FrameRenderer.reuse_spaces(mut r: FrameRenderer, mut fixed: Vec<StillSpace>) 
     }
 }
 
-priv fn contains_space(cmds: Vec<mf.render.DrawCmd>, v: mf.space.Space) -> bool {
+priv fn contains_space(cmds: Vec<mf.render.DrawCmd>, mut v: mf.space.Space) -> bool {
     for cmd in cmds {
-        if cmd is .Space(s) && s == v { return true }
-        if cmd is .Group { cmds: inner, .. } && contains_space(inner, v) { return true }
-        if cmd is .Treated(t) && contains_space(t.cmds, v) { return true }
+        if cmd is .Space(s) && same_view(mut v, s) { return true }
+        if cmd is .Group { cmds: inner, .. } && contains_space(inner, mut v) { return true }
+        if cmd is .Treated(t) && contains_space(t.cmds, mut v) { return true }
     }
     false
 }
@@ -237,29 +246,36 @@ priv fn StillSpace.pixels(held: StillSpace) -> f64 {
     (held.space.at.w.to_f64() * held.zoom).ceil() * (held.space.at.h.to_f64() * held.zoom).ceil()
 }
 
-priv fn keep_still(cmds: Vec<mf.render.DrawCmd>, other: Vec<mf.render.DrawCmd>, clip: u64, zoom: f64, mut fixed: Vec<StillSpace>) {
-    for cmd in cmds {
-        if fixed.len() >= 8 { return }
-        if cmd is .Group { cmds: inner, .. } { keep_still(inner, other, clip, zoom, mut fixed) }
-        if cmd is .Treated(t) { keep_still(t.cmds, other, clip, zoom, mut fixed) }
-        // A screen can name images or paint overrides outside the space.
-        if cmd is .Space(v) && v.screens.is_empty() && contains_space(other, v) {
-            let held = StillSpace { space: v.clone(), clip, zoom }
-            let pixels = held.pixels()
-            for old in fixed { pixels += old.pixels() }
-            if pixels <= 8388608.0 { fixed.push(held) }
+/// Consume the endpoint probe so even a large mesh can become a key
+/// without a deep copy. Bound the number of searches in a busy drawing.
+priv fn keep_still(move probe: Vec<mf.render.DrawCmd>, cmds: Vec<mf.render.DrawCmd>, clip: u64, zoom: f64, mut fixed: Vec<StillSpace>, mut left: u64) {
+    for cmd in move probe {
+        if left == 0 || fixed.len() >= 8 { return }
+        match move cmd {
+            .Group { cmds: inner, .. } => keep_still(inner, cmds, clip, zoom, mut fixed, mut left)
+            .Treated(t) => keep_still(t.cmds, cmds, clip, zoom, mut fixed, mut left)
+            .Space(v) => {
+                // A screen can name images or paint overrides outside the space.
+                if !v.screens.is_empty() { continue }
+                left -= 1
+                if !contains_space(cmds, mut v) { continue }
+                let held = StillSpace { space: v, clip, zoom }
+                let pixels = held.pixels()
+                for old in fixed { pixels += old.pixels() }
+                if pixels <= 8388608.0 { fixed.push(held) }
+            }
+            _ => ()
         }
     }
 }
 
 /// Check the whole space at each moment, even when both ends agreed.
 /// A movement in the middle still gets its own picture.
-priv fn Evaluator.still_at(e: Evaluator, v: mf.space.Space, zoom: f64, clip: Option<u64> = .None) -> Option<u64> {
+priv fn Evaluator.still_at(mut e: Evaluator, v: mf.space.Space, zoom: f64, clip: Option<u64> = .None) -> Option<u64> {
     if v.parts > 1 { return .None }
     for i in 0..e.still_spaces.len() {
-        let held: view StillSpace = e.still_spaces[i]
-        if clip is .Some(id) && id != held.clip { continue }
-        if held.zoom == zoom && held.space == v { return .Some(i) }
+        if clip is .Some(id) && id != e.still_spaces[i].clip { continue }
+        if e.still_spaces[i].zoom == zoom && same_view(mut e.still_spaces[i].space, v) { return .Some(i) }
     }
     .None
 }
@@ -277,32 +293,34 @@ fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>,
     let run = ((time ^ time >> 32) & 0x7fffffff | 1) << 32 | (clip & 0xffffff) << 8
     let known: Option<bool> = .None
     for m in e.moving { if m.0 == clip { known = .Some(m.1) } }
-    if known is .Some(moves) { return if moves { split_samples(cmds, e, clip, zoom, mut run) } else { cmds } }
+    if known is .Some(moves) { return if moves { split_samples(cmds, mut e, clip, zoom, mut run) } else { cmds } }
     let moves = false
     for t in [e.moments[0], e.moments[n - 1]] {
         if t == now || moves { continue }
         e.set_time(t)
-        let other = try e.draw_generator(clip)
-        if other is .Ok(list) {
+        if (try e.draw_generator(clip)) is .Ok(list) {
             moves = list != cmds
-            if moves && e.moment == 0 { keep_still(cmds, list, clip, zoom, mut e.still_spaces) }
+            if moves && e.moment == 0 {
+                let left = 8u64
+                keep_still(list, cmds, clip, zoom, mut e.still_spaces, mut left)
+            }
         } else { moves = true }
     }
     e.set_time(now)
     e.moving.push((clip, moves))
     // Drawing a list leaves notes that belong to it.
     let again = (try e.draw_generator(clip)).ok() ?? cmds
-    if moves { split_samples(again, e, clip, zoom, mut run) } else { again }
+    if moves { split_samples(again, mut e, clip, zoom, mut run) } else { again }
 }
 
-priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, e: Evaluator, clip_id: u64, zoom: f64, mut run: u64) -> Vec<mf.render.DrawCmd> {
+priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, mut e: Evaluator, clip_id: u64, zoom: f64, mut run: u64) -> Vec<mf.render.DrawCmd> {
     let out: Vec<mf.render.DrawCmd> = []
     for cmd in move cmds {
         match move cmd {
-            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, e, clip_id, zoom, mut run), opacity, clip })
+            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, mut e, clip_id, zoom, mut run), opacity, clip })
             .Treated(t) => {
                 let inner = std.mem.replace(mut t.cmds, [])
-                t.cmds = split_samples(inner, e, clip_id, zoom, mut run)
+                t.cmds = split_samples(inner, mut e, clip_id, zoom, mut run)
                 out.push(.Treated(t))
             }
             .Space(v) => {

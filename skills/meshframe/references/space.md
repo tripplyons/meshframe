@@ -15,6 +15,8 @@ end)
 
 - `s:model` shows one file, `s:space` whatever its function draws, and `g:space({x, y, w, h, opacity, ...}, fn)` does the
   same inside `s:draw`, from its left upper corner.
+- To slide or fade a still 3D panel, animate the `x`, `y`, or `opacity` of `g:space` and keep `w` and `h` fixed.
+  With motion blur, Meshframe can reuse a screenless view even while the labels around it move.
 - `x` goes right, `y` **up**, and `z` towards the viewer. Lengths are units, not pixels. Most things are about 1
   unit large and stand around `{0, 0, 0}`, where the camera looks from 5 units away.
 - **Every number, place, and color can be a function.** It gets the seconds since the element appeared, and `t` is the

@@ -236,6 +236,12 @@ in `frame` and `sheet` are. Metal takes about 340 MB for itself as soon as a ker
 however small the space is. Both give the same picture but for rounding, a few pixels on edges, and some more at narrow
 edges of glass.
 
+During motion blur, a generator can move labels or slide a 3D picture around while the view itself stays still.
+`src/engine/frames/space.blood` checks the two ends of the exposure and every moment that uses the picture.
+The compositor handles position, rotation, clipping and opacity separately. A change of dimensions or zoom requires
+new pixels. A drawing can keep up to eight screenless views within a 32 MiB pixel budget per rendering path.
+Only views independent of files, fonts and simulations carry over to the next frame.
+
 Spaces with `traced` are drawn by the GPU, for `frame` and `export` with the same kernels and so the same pixels. In a
 frame that the GPU draws they stay there, and nobody waits for them: up to three pictures are under way, each with its
 own copy of what the CPU writes, on the same queue as the frame. `src/render/space/trace.blood` writes down what is in
@@ -266,8 +272,9 @@ Light is only followed as far as it shows:
 - The first samples of 8 x 8 pixels lie evenly together, which leaves less for the denoiser to do. The second coordinate of
   each Sobol point takes five shifts and masks, folding all 32 bits of the index together.
 - After the first samples, only pixels that want more are in the lists that the kernel runs over, those of glass apart.
-- Of all lights, each sample takes one that matters there, by weighing a few of them. Paths that carry little end early,
-  and from the third surface on, the sky that is hidden is stood in for by the color of the surface.
+- Each sample weighs several possible light directions and follows one shadow ray. With denoising and at least eight
+  moments, a primary hit takes one proposal from each half of the light distribution. Other primary hits take four.
+  Paths that carry little light end early. From the third surface on the surface color stands in for the hidden sky.
 - The first glass splits a path into what goes through, always, and what it mirrors, now and then. In a group of
   paths the first follows light further from what is seen through the glass. When the checkerboard pass leaves
   glass for later, the second takes the faint reflection. This keeps neighboring GPU lanes working together.
@@ -300,9 +307,9 @@ while the GPU draws the next and the CPU prepares the one after. In scenes with 
 as the CPU and the encoder, so more frames under way would only take memory.
 
 What an export keeps in memory follows what it uses. Buffers of the GPU serve again as soon as it is done with them; with
-motion blur it gets a frame in parts for that. `Gpu.expose` adds up to four moments at once, two at 4K and one
-for a canvas over 32 MiB. The last group writes the mean into one of its canvases, rounding just once for the
-whole frame. Decoded frames have a quarter of their 256 MB until one is asked for that was dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
+motion blur it gets a frame in parts for that. For eight moments on canvases up to 8 MiB each, `Gpu.expose` adds all
+eight in registers. Otherwise it adds up to four moments at once, two above 10 MiB and one above 32 MiB.
+The last group writes the mean into one of its canvases, rounding just once for the whole frame. Decoded frames have a quarter of their 256 MB until one is asked for that was dropped. Decoders that no frame has used for 60 frames are closed, and layers go after 30.
 
 ## Simulations
 
