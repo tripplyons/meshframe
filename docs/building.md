@@ -238,6 +238,8 @@ edges of glass.
 
 During motion blur, a generator can move labels or slide a 3D picture around while the view itself stays still.
 `src/engine/frames/space.blood` checks the two ends of the exposure and every moment that uses the picture.
+The renderer saves the first draw list and its SVG and Lottie paint overrides while checking the other endpoint.
+Generator callbacks can run out of time order, so animations should use the time passed to them.
 The compositor handles position, rotation, clipping and opacity separately. A change of dimensions or zoom requires
 new pixels. A drawing can keep up to eight screenless views within a 32 MiB pixel budget per rendering path.
 Only views independent of files, fonts and simulations carry over to the next frame.

@@ -471,8 +471,9 @@ s:clip{shape = 'ellipse', width = f, height = f, fill = '#ff4b1f', strokeWidth =
 
 To grow a shape by a lot, animate `width` and `height` rather than `scale`, so that edges stay sharp.
 
-`s:draw` is the most useful element. It draws the whole frame again for each frame, and is quick
-for hundreds of shapes:
+Use `s:draw` for hundreds of shapes at once. Compute the picture from the time `u` passed to the function.
+Motion blur can check the end of the shutter interval before drawing the middle and reuse a drawing it already
+has. A counter advanced on each call will give inconsistent motion.
 
 ```lua
 s:draw(function(g, u)          -- u: seconds since it appeared
