@@ -120,6 +120,21 @@ are fractions of the layer width or height, measured from the left or top. Stren
 Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
 rate of change or leave it at `'smooth'` to ease both ends.
 
+## Halation
+
+Give a brightly lit window or neon sign a warm film edge. A softened copy of the highlights
+spills into darker neighbors, strongest in red. The bright core, flat fields and alpha stay intact.
+Apply this to the composited shot so the effect has a surface to fall on.
+
+```lua
+mf.look{halation = {intensity = 0.45, radius = 18, threshold = 0.62, green = 0.19}}
+```
+
+- `threshold` selects bright areas by display luma. Lower it for a darker source.
+- `radius` sets the spread in pixels. `green` shifts the fringe from red at 0 toward yellow at 1.
+- Use `mf.look{halation = 0.4}` to set intensity alone. For a single layer or drawing, add
+  `{type = 'halation', intensity = 0.4}` to the effect chain. Use `glow` to spill into transparency.
+
 ## Levels
 
 Set the black and white points of a shot, then move the midtones. This example takes a washed-out

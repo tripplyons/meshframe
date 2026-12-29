@@ -236,6 +236,8 @@ pub struct Bloom {
     pub threshold: f32
     pub blur: i64
     pub gain: f32
+    pub halation: bool = false
+    pub green: f32 = 0.0
 }
 
 /// Extract light in independent strips. With the threshold off, keep
@@ -265,6 +267,27 @@ priv fn bright_rows(mut dst: [u8], src: [u8], threshold: f32) {
     }
 }
 
+/// Backscatter is strongest in the red layer. Only light arriving from
+/// brighter neighbors contributes. Keep solid colors, whites and alpha.
+@overflow(wrap)
+priv fn halo_rows(mut rows: [u8], light: [u8], b: Bloom) {
+    let i: u64 = 0
+    while i + 3 < rows.len() {
+        let a = rows[i + 3].to_f32()
+        if a > 0.0 {
+            let level = luma(rows[i].to_f32(), rows[i + 1].to_f32(), rows[i + 2].to_f32())
+            let gate: f32 = if b.threshold == 0.0 { 1.0 } else { unit32((level / a - b.threshold) / (1.001 - b.threshold)) }
+            let spread = luma(light[i].to_f32(), light[i + 1].to_f32(), light[i + 2].to_f32())
+            let edge = unit32((spread - level * gate) * b.gain / 255.0)
+            let red = rows[i].to_f32()
+            let green = rows[i + 1].to_f32()
+            rows[i] = to_byte(red + edge * (a - red))
+            rows[i + 1] = to_byte(green + b.green * edge * (a - green))
+        }
+        i += 4
+    }
+}
+
 @overflow(wrap)
 fn bloom_image(mut img: Image, b: Bloom) needs { std.tasks.Tasks } {
     if img.is_empty() { return }
@@ -277,6 +300,10 @@ fn bloom_image(mut img: Image, b: Bloom) needs { std.tasks.Tasks } {
     blur(mut light, b.blur)
     std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows =>
         let at = ci * chunk
+        if b.halation {
+            halo_rows(mut rows, light.px[at..at + rows.len()], b)
+            return
+        }
         let k: u64 = 0
         while k + 3 < rows.len() {
             for c in 0..3u64 { rows[k + c] = to_byte(rows[k + c].to_f32() + light.px[at + k + c].to_f32() * b.gain) }
