@@ -206,6 +206,32 @@ meshframe-cli clip.motion ball start=3 end=4
 - What moves only in parts, such as letters of a reveal, or by effects, stands still for this. A drawing is `measured` by the box
   of what it draws. `sheet mode=onion clip=NAME` gives the same numbers as `motion`.
 
+## Video scopes
+
+Measure a still image or a frame at a time in the project. Give a PNG path for four charts.
+For a close look at skin tones or a backdrop, use `crop=x,y,width,height` in whole pixels
+from the top left. The crop applies after any project frame resizing.
+
+```sh
+meshframe-cli scopes still.png chart.png                 # no project needed
+meshframe-cli --project video.mfproj scopes 2.5 shot.png width=1280
+meshframe-cli --project video.mfproj scopes 45f crop=120,100,400,240 histogram=true
+```
+
+- **Luma waveform** plots display brightness against horizontal position. A flat line at 255
+  can indicate clipped highlights. The **RGB parade** splits the same view by channel.
+- **Vectorscope** plots Rec. 709 Cb horizontally and Cr vertically, with boxes for 75% color
+  bars. Neutral pixels gather at the center. Greater distance means stronger chroma.
+- **Histograms** show RGB counts in color and luma in white on a logarithmic scale.
+  `histogram=true` also returns all 256 counts for each channel.
+- The report gives the mean, range and percentiles of each channel and luma in 8-bit display
+  codes. `contrast.rms` is the population standard deviation of luma. `clip` gives fractions
+  from 0 to 1 for pure black and white, any channel at 0 or 255, and luma at 0–2 or 253–255.
+  Only fully opaque pixels count. An entirely transparent or translucent area gives an error.
+
+To adjust a shot, use [levels](footage.md#levels) or [curves](footage.md#color-curves) and
+check the same frame again. Their default inputs are in linear light, while scopes use display codes.
+
 ## Comparing pictures
 
 `compare A B [PATH]` tells how much two pictures differ. Each side is a picture file or a time of the project:
@@ -360,7 +386,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:

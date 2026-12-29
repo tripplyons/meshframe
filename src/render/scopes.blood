@@ -1,0 +1,226 @@
+/// Display-referred Rec.709 scopes. Ignore translucent pixels so padding
+/// and soft edges do not register as crushed shadows.
+namespace mf.render
+
+pub struct Scopes {
+    pub pixels: i64 = 0
+    pub black: i64 = 0
+    pub white: i64 = 0
+    pub low: i64 = 0
+    pub high: i64 = 0
+    /// Luma, red, green and blue, each indexed by display code.
+    pub bins: Vec<Vec<i64>>
+    /// Optional 512-column waveform, 3 x 170 parade and 256-square vectorscope.
+    traces: Vec<u32>
+}
+
+priv const PARADE: u64 = 512 * 256
+priv const CHROMA: u64 = PARADE * 2
+
+/// The horizontal axis on a waveform is position in the measured area.
+pub fn read_scopes(img: Image, x0: i64, y0: i64, width: i64, height: i64, plots: bool) -> Scopes {
+    let s = Scopes { bins: [], traces: Vec.filled(if plots { CHROMA + 65536 } else { 0 }, 0) }
+    for _ in 0..4 { s.bins.push(Vec.filled(256, 0)) }
+    for y in y0..y0 + height {
+        for x in x0..x0 + width {
+            let i = img.at(x, y)
+            if img.px[i + 3] != 255 { continue }
+            let r = img.px[i].to_i64()
+            let g = img.px[i + 1].to_i64()
+            let b = img.px[i + 2].to_i64()
+            let weighted = 2126 * r + 7152 * g + 722 * b
+            let luma = (weighted + 5000) / 10000
+            s.pixels += 1
+            s.bins[0][luma.to_u64()] += 1
+            s.bins[1][r.to_u64()] += 1
+            s.bins[2][g.to_u64()] += 1
+            s.bins[3][b.to_u64()] += 1
+            if r + g + b == 0 { s.black += 1 }
+            if r + g + b == 765 { s.white += 1 }
+            if r == 0 || g == 0 || b == 0 { s.low += 1 }
+            if r == 255 || g == 255 || b == 255 { s.high += 1 }
+            if !plots { continue }
+            let wave_x = ((2 * (x - x0) + 1) * 256 / width).to_u64()
+            let px = ((2 * (x - x0) + 1) * 85 / width).to_u64()
+            s.traces[luma.to_u64() * 512 + wave_x] += 1
+            s.traces[PARADE + r.to_u64() * 512 + px] += 1
+            s.traces[PARADE + g.to_u64() * 512 + px + 171] += 1
+            s.traces[PARADE + b.to_u64() * 512 + px + 342] += 1
+            // Full-range Cb and Cr. Bias before integer division so both
+            // ends round symmetrically and the origin is at (128,128).
+            let cb = (b * 10000 - weighted + 128 * 18556) / 18556
+            let cr = (r * 10000 - weighted + 128 * 15748) / 15748
+            s.traces[CHROMA + cr.to_u64() * 256 + cb.to_u64()] += 1
+        }
+    }
+    s
+}
+
+pub fn Scopes.percentile(s: Scopes, c: u64, percent: i64) -> i64 {
+    let rank = std.num.max(1, (percent * s.pixels + 99) / 100)
+    for i in 0..256u64 {
+        rank -= s.bins[c][i]
+        if rank <= 0 { return i.to_i64() }
+    }
+    255
+}
+
+pub fn Scopes.mean(s: Scopes, c: u64) -> f64 {
+    let total: i64 = 0
+    for i in 0..256u64 { total += s.bins[c][i] * i.to_i64() }
+    total.to_f64() / s.pixels.to_f64()
+}
+
+pub fn Scopes.rms_contrast(s: Scopes) -> f64 {
+    let mean = s.mean(0)
+    let total: f64 = 0.0
+    for i in 0..256u64 {
+        let d = i.to_f64() - mean
+        total += s.bins[0][i].to_f64() * d * d
+    }
+    (total / s.pixels.to_f64()).sqrt()
+}
+
+priv fn trace_dot(mut out: Image, x: i64, y: i64, color: [u8; 3], t: f64) {
+    let i = out.at(x, y)
+    for c in 0..3u64 { out.px[i + c] = std.num.max(out.px[i + c], (color[c].to_f64() * t).to_u8()) }
+}
+
+priv fn plot_traces(mut out: Image, s: Scopes, x: i64, y: i64, offset: u64) {
+    let w: u64 = if offset == CHROMA { 256 } else { 512 }
+    let peak: u32 = 1
+    for i in offset..offset + w * 256 { peak = std.num.max(peak, s.traces[i]) }
+    let scale = 0.7 / (peak.to_f64() + 1.0).ln()
+    for v in 0..256u64 {
+        for u in 0..w {
+            let n = s.traces[offset + v * w + u]
+            if n == 0 { continue }
+            let value = 0.3 + scale * (n.to_f64() + 1.0).ln()
+            let color: [u8; 3] = if offset == 0 { [160, 244, 248] }
+                else if offset == CHROMA { [255, 225, 154] }
+                else if u < 171 { [255, 101, 104] }
+                else if u < 342 { [104, 244, 166] } else { [104, 168, 255] }
+            trace_dot(mut out, x + u.to_i64(), y + 255 - v.to_i64(), color, value)
+        }
+    }
+}
+
+priv fn plot_histograms(mut out: Image, s: Scopes, x: i64, y: i64) {
+    let peak: i64 = 1
+    for b in s.bins { for n in b { peak = std.num.max(peak, n) } }
+    let scale = 255.0 / (1.0 + peak.to_f64()).ln()
+    let colors: [[u8; 3]; 4] = [[232, 243, 255], [255, 84, 90], [77, 235, 142], [78, 150, 255]]
+    for c in 0..4u64 {
+        for u in 0..256u64 {
+            let n = s.bins[c][u]
+            if n == 0 { continue }
+            let h = ((n.to_f64() + 1.0).ln() * scale).round().to_i64()
+            let bx = x + 2 * u.to_i64()
+            let by = y + 255 - h
+            if c > 0 {
+                for j in by + 1..y + 256 {
+                    trace_dot(mut out, bx, j, colors[c], 0.52)
+                    trace_dot(mut out, bx + 1, j, colors[c], 0.52)
+                }
+            }
+            trace_dot(mut out, bx, by, colors[c], 1.0)
+            trace_dot(mut out, bx + 1, by, colors[c], 1.0)
+        }
+    }
+}
+
+pub fn draw_scopes(s: Scopes, mut fonts: Fonts) -> Image needs { mf.native.Ft } {
+    let out = Image.new(1184, 768)
+    let paper = mf.core.Color { r: 0.046, g: 0.063, b: 0.086 }
+    let panel = mf.core.Color { r: 0.077, g: 0.101, b: 0.133 }
+    let grid = mf.core.Color { r: 0.15, g: 0.2, b: 0.25 }
+    let ink = mf.core.Color { r: 0.91, g: 0.95, b: 1.0 }
+    let muted = mf.core.Color { r: 0.58, g: 0.68, b: 0.76 }
+    let accent = mf.core.Color { r: 0.49, g: 0.92, b: 0.89 }
+    paint_box(mut out, 0, 0, out.w, out.h, paper)
+    for p in [(56i64, 100i64), (640, 100), (640, 440)] {
+        let x = p.0
+        let y = p.1
+        paint_box(mut out, x, y, x + 512, y + 256, panel)
+        for i in 0i64..5 {
+            let row = y + 255 - (255 * i + 2) / 4
+            paint_box(mut out, x, row, x + 512, row + 1, grid)
+        }
+        let n: i64 = if x == 640 && y == 100 { 3 } else { 4 }
+        for i in 1..n {
+            let col = x + i * 512 / n
+            paint_box(mut out, col, y, col + 1, y + 256, grid)
+        }
+    }
+    paint_box(mut out, 56, 440, 312, 696, panel)
+    for i in 0i64..256 {
+        for j in 0i64..256 {
+            let r = ((i - 128) * (i - 128) + (j - 127) * (j - 127)).to_f64().sqrt()
+            if i == 128 || j == 127 || (r - 120.0).abs() < 0.6 || (r - 60.0).abs() < 0.5 {
+                trace_dot(mut out, 56 + i, 440 + j, [44, 65, 80], 1.0)
+            }
+        }
+    }
+    plot_traces(mut out, s, 56, 100, 0)
+    plot_traces(mut out, s, 640, 100, PARADE)
+    plot_traces(mut out, s, 56, 440, CHROMA)
+    plot_histograms(mut out, s, 640, 440)
+    let .Some(id) = fonts.sans() else { return out }
+    draw_text(mut out, mut fonts, id, "VIDEO SCOPES", 56.0, 17.0, 18.0, accent, 1.6)
+    draw_text(mut out, mut fonts, id, "Rec. 709    /    8-bit display    /    ${s.pixels} opaque pixels", 640.0, 19.0, 15.0, muted)
+    paint_box(mut out, 56, 55, 1152, 56, grid)
+    for item in [("Luma waveform", 56.0f32, 68.0f32), ("RGB parade", 640.0, 68.0), ("Vectorscope", 56.0, 408.0), ("Histograms", 640.0, 408.0)] {
+        draw_text(mut out, mut fonts, id, item.0, item.1, item.2, 18.0, ink)
+    }
+    for i in 0i64..5 {
+        let v = (255 * i + 2) / 4
+        for x in [56i64, 640] {
+            let tw = fonts.measure(id, "$v", 13.0)
+            draw_text(mut out, mut fonts, id, "$v", x.to_f32() - tw - 9.0, (346 - v).to_f32(), 13.0, muted)
+        }
+        let label_x = 640.0 + i.to_f32() * (512.0 - fonts.measure(id, "$v", 13.0)) / 4.0
+        draw_text(mut out, mut fonts, id, "$v", label_x, 704.0, 13.0, muted)
+    }
+    for item in [("Red", 710.0f32), ("Green", 874.0), ("Blue", 1048.0)] {
+        draw_text(mut out, mut fonts, id, item.0, item.1, 364.0, 14.0, muted)
+    }
+    draw_text(mut out, mut fonts, id, "Horizontal position", 246.0, 364.0, 14.0, muted)
+    draw_text(mut out, mut fonts, id, "RGB fill, luma in white   /   log count", 912.0, 411.0, 14.0, muted)
+    // 75% Rec.709 color bar targets, Cb horizontal and Cr vertical.
+    for mark in [("R", 162i64, 472i64), ("Y", 88, 559), ("G", 110, 654), ("C", 205, 663), ("B", 279, 576), ("M", 257, 481)] {
+        let x = mark.1
+        let y = mark.2
+        for d in [-4i64, 4] {
+            paint_box(mut out, x - 4, y + d, x + 5, y + d + 1, muted)
+            paint_box(mut out, x + d, y - 4, x + d + 1, y + 5, muted)
+        }
+        draw_text(mut out, mut fonts, id, mark.0, (x + 8).to_f32(), (y - 9).to_f32(), 13.0, ink)
+    }
+    draw_text(mut out, mut fonts, id, "75% color targets", 120.0, 704.0, 14.0, muted)
+    let rows = [
+        ("Median luma", "${s.percentile(0, 50)}"),
+        ("P10 to P90", "${s.percentile(0, 10)} – ${s.percentile(0, 90)}"),
+        ("RMS contrast", mf.core.fixed(s.rms_contrast(), 1)),
+        ("Pure black", "${mf.core.fixed(100.0 * s.black.to_f64() / s.pixels.to_f64(), 2)}%"),
+        ("Pure white", "${mf.core.fixed(100.0 * s.white.to_f64() / s.pixels.to_f64(), 2)}%")
+    ]
+    for i in 0..rows.len() {
+        let y = 450 + i.to_i64() * 50
+        draw_text(mut out, mut fonts, id, rows[i].0, 344.0, y.to_f32(), 15.0, muted)
+        let value = rows[i].1
+        let x = 568.0 - fonts.measure(id, value, 16.0)
+        draw_text(mut out, mut fonts, id, value, x, y.to_f32(), 16.0, ink)
+        if i < 4 { paint_box(mut out, 344, y + 34, 568, y + 35, grid) }
+    }
+    out
+}
+
+test "video scopes ignore fractional alpha and keep both ends of the code range" {
+    let img = Image { w: 4, h: 1, px: [0,0,0,255, 255,255,255,255, 128,0,0,128, 0,0,0,0] }
+    let s = read_scopes(img, 0, 0, 4, 1, true)
+    assert s.pixels == 2 && s.black == 1 && s.white == 1
+    assert s.percentile(0, 50) == 0 && s.percentile(0, 90) == 255
+    assert s.rms_contrast() == 127.5 && s.mean(0) == 127.5
+    assert s.traces[CHROMA + 128 * 256 + 128] == 2
+    assert read_scopes(img, 2, 0, 2, 1, false).pixels == 0
+}

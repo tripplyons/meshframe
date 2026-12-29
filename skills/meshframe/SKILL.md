@@ -164,7 +164,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 
 ## Look closer
 
-Most draw one picture. All but `build`, `frames`, `schema`, and `compare` of two files need `--project video.mfproj` or `MESHFRAME_PROJECT`.
+Most draw one picture. All but `build`, `frames`, `schema`, `scopes` on a file and `compare` of two files need `--project video.mfproj` or `MESHFRAME_PROJECT`.
 
 | To judge | Run |
 | --- | --- |
@@ -175,6 +175,7 @@ Most draw one picture. All but `build`, `frames`, `schema`, and `compare` of two
 | If text can be read on a phone | `sheet a.png mode=phone` |
 | Fine detail | `frame a.png 3.2 crop=600,300,400,225 zoom=3`, or `clip=NAME` for the part around an element |
 | What is what, and which line drew it | `frame a.png 3.2 ids=true` |
+| Exposure and color | [`scopes 3.2 levels.png`](references/commands.md#video-scopes) measures a frame or still, with waveform, parade, vectorscope and histograms |
 | What a change did | `compare before.png 3.2 diff.png` scores a picture and a frame, or two of either, and shows what differs |
 | The finished file | `frames video.mp4 a.png time=3.2`: its real frames with their times, over the sound |
 | What there is for an idea | `schema search='torn paper'` names the few effects, elements, and commands that fit |

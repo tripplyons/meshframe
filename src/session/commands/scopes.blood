@@ -1,0 +1,85 @@
+/// Display code statistics for stills and project frames.
+namespace mf.session
+
+priv fn channel_report(reading: mf.render.Scopes, c: u64) -> mf.core.Json {
+    let j = obj([("mean", .Num(round_to(reading.mean(c), 1000.0)))])
+    for pair in [("min", 0i64), ("p01", 1), ("p10", 10), ("p50", 50), ("p90", 90), ("p99", 99), ("max", 100)] {
+        j.put_int(pair.0, reading.percentile(c, pair.1))
+    }
+    j
+}
+
+priv fn scopes_report(reading: mf.render.Scopes, histogram: bool) -> mf.core.Json {
+    let count = reading.pixels.to_f64()
+    let j = obj([("pixels", .Int(reading.pixels)), ("alpha", .Text("opaque_only"))])
+    let names = ["luma", "red", "green", "blue"]
+    let bins = mf.core.Json.object()
+    for c in 0..4u64 {
+        j.set(names[c], channel_report(reading, c))
+        if histogram { bins.set(names[c], .List([.Int(n) for n in reading.bins[c]])) }
+    }
+    if histogram { j.set("histogram", bins) }
+    let y = reading.bins[0]
+    let clip = mf.core.Json.object()
+    for v in [
+        ("black", reading.black), ("white", reading.white), ("anyLow", reading.low), ("anyHigh", reading.high),
+        ("dark", y[0] + y[1] + y[2]), ("light", y[253] + y[254] + y[255])
+    ] { clip.put_num(v.0, round_to(v.1.to_f64() / count, 1e9)) }
+    j.set("clip", clip)
+    j.set("contrast", obj([
+        ("rms", .Num(round_to(reading.rms_contrast(), 1000.0))),
+        ("p90MinusP10", .Int(reading.percentile(0, 90) - reading.percentile(0, 10)))
+    ]))
+    j
+}
+
+fn Session.scopes(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    let path = png_path(a, "")?
+    let errors = mf.core.Json.list()
+    let image = if arg(a, "source")? is .Text(source) {
+        let file = source.clone()
+        if a.has("width") { fail bad("width applies only to project frames") }
+        if !path.is_empty() {
+            let dst = (try std.sys.Fs.resolve(path)).ok() ?? absolute_path(path)
+            let src = (try std.sys.Fs.resolve(file)).ok() ?? absolute_path(file)
+            if dst == src { fail bad("choose a different path for the scopes PNG") }
+        }
+        load_picture(file)?
+    } else {
+        s.sync()
+        let t = arg_num(a, "source")
+        let st = s.evaluator.project.settings
+        if t < 0.0 || t >= s.evaluator.project.duration() - 1e-6 { fail bad("there is no frame at ${seconds(t)}") }
+        let w = if a.has("width") { checked_width(a, 1280)? } else { st.width }
+        let h = scaled(w, st.height, st.width)
+        if w > 16384 || h > 16384 { fail bad("frame size too large") }
+        let frame = s.render_frame(t, w, h)
+        s.note_errors(t, mut errors)
+        frame
+    }
+    let rect = [0i64, 0, image.w, image.h]
+    if a.get("crop") is .Some(v) {
+        let words = split_names(plain(v).replace("[", "").replace("]", ""))
+        if words.len() != 4 { fail bad("crop needs x,y,width,height in pixels") }
+        for i in 0..4u64 {
+            let n = mf.core.parse_number(words[i].trim().clone()) ?? -1.0
+            if !(n >= 0.0 && n <= 1e8 && n == n.floor()) { fail bad("crop needs whole pixel coordinates") }
+            rect[i] = n.to_i64()
+        }
+        if rect[2] < 1 || rect[3] < 1 || rect[0] + rect[2] > image.w || rect[1] + rect[3] > image.h {
+            fail bad("crop must fit inside ${image.w}x${image.h} pixels with positive width and height")
+        }
+    }
+    let reading = mf.render.read_scopes(image, rect[0], rect[1], rect[2], rect[3], !path.is_empty())
+    if reading.pixels == 0 { fail bad("there are no opaque pixels to measure in this area") }
+    let j = scopes_report(reading, a.bool_or("histogram", false))
+    j.put_int("width", image.w)
+    j.put_int("height", image.h)
+    j.set("crop", .List([.Int(n) for n in rect]))
+    j.set("errors", errors)
+    if !path.is_empty() {
+        write_png(path, mf.render.draw_scopes(reading, mut s.evaluator.fonts))?
+        j.put_text("path", path)
+    }
+    j
+}
