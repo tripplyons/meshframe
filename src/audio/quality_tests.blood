@@ -1,0 +1,46 @@
+namespace mf.audio
+
+test "audio quality measures signed DC, stereo polarity and bass across chunks" {
+    let scan = QualityScan.new(48000.0, 3.0)
+    let samples: Vec<f32> = []
+    for i in 0..48000 {
+        let v = (0.4 * (2.0 * std.f64.PI * i.to_f64() / 800.0).sin()).to_f32()
+        samples.push(0.01 + v)
+        samples.push(-0.01 - v)
+    }
+    scan.push(samples[0..8000])
+    scan.push(samples[8000..])
+    let r = scan.finish()
+    assert (r.dc[0] - 0.01).abs() < 1e-6 && (r.dc[1] + 0.01).abs() < 1e-6
+    assert (r.correlation ?? 0.0) < -0.999 && r.mid < 1e-6 && r.side > 0.28 && r.bass_side > 0.23
+    assert r.click_count == 0 && r.step_count == 0
+    let silence = QualityScan.new(48000.0, 0.0)
+    silence.push([0.0, 0.0])
+    let q = silence.finish()
+    assert q.correlation.is_none() && q.crest.is_none() && q.first == 0.0 && q.last == 0.0
+}
+
+test "audio quality locates clicks at a block edge and quiet hiss changes in source time" {
+    let cut = QualityScan.new(48000.0, 2.0)
+    cut.push([0.0, 0.0, 0.0, 0.0])
+    cut.push([0.4, 0.3])
+    cut.push([0.4, 0.3, 0.4, 0.3])
+    let c = cut.finish()
+    assert c.click_count == 1 && (c.clicks[0] - 2.0 - 2.0 / 48000.0).abs() < 1e-6
+    let samples: Vec<f32> = []
+    for i in 0..48000 {
+        let a: f64 = if i < 24000 { 0.0002 } else { 0.01 }
+        let v = (a * (2.0 * std.f64.PI * i.to_f64() / 6.0).sin()).to_f32()
+        samples.push(v)
+        samples.push(v)
+    }
+    let scan = QualityScan.new(48000.0, 1.0)
+    scan.push(samples)
+    let r = scan.finish()
+    assert r.steps.len() == 1 && r.steps[0].time == 1.5 && r.steps[0].after > r.steps[0].before + 6.0
+    assert (r.correlation ?? 0.0) > 0.999 && r.side == 0.0 && r.bass_side == 0.0
+    // Two quiet windows of a louder sound are too few to establish a new floor.
+    let short = QualityScan.new(48000.0, 0.0)
+    short.push(samples[0..67200])
+    assert short.finish().step_count == 0
+}

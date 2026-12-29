@@ -1,0 +1,155 @@
+/// Streaming diagnostics for the chosen audio range. Thresholds for hiss
+/// and DC follow Bloodshot's audio_qa. See docs/third-party.md.
+namespace mf.audio
+
+@derive(Copy)
+pub struct FloorStep {
+    pub time: f64
+    pub before: f64
+    pub after: f64
+}
+
+pub struct AudioQuality {
+    /// Signed mean level per channel.
+    pub dc: [f64; 2] = [0.0, 0.0]
+    pub correlation: Option<f64> = .None
+    pub mid: f64 = 0.0
+    pub side: f64 = 0.0
+    pub bass_side: f64 = 0.0
+    pub crest: Option<f64> = .None
+    pub first: f64 = 0.0
+    pub last: f64 = 0.0
+    pub click_count: i64 = 0
+    pub clicks: Vec<f64> = []
+    pub step_count: i64 = 0
+    pub steps: Vec<FloorStep> = []
+}
+
+struct QualityScan {
+    rate: f64
+    start: f64
+    frames: i64 = 0
+    sum_l: f64 = 0.0
+    sum_r: f64 = 0.0
+    energy_l: f64 = 0.0
+    energy_r: f64 = 0.0
+    cross: f64 = 0.0
+    peak: f64 = 0.0
+    bass_alpha: f64
+    bass: f64 = 0.0
+    bass_sum: f64 = 0.0
+    hf_alpha: f64
+    smoothed_l: f64 = 0.0
+    smoothed_r: f64 = 0.0
+    window: i64
+    filled: i64 = 0
+    energy: f64 = 0.0
+    hiss: f64 = 0.0
+    steady: [f64; 6] = [0.0; 6]
+    quiet: i64 = 0
+    prev_l: f64 = 0.0
+    prev_r: f64 = 0.0
+    previous: f64 = 0.0
+    candidate: f64 = 0.0
+    last_click: i64 = -1000000
+    out: AudioQuality = AudioQuality {}
+}
+
+fn QualityScan.new(rate: f64, start: f64) -> QualityScan {
+    QualityScan {
+        rate, start, window: std.num.max(1, mf.core.lround(rate / 10.0))
+        bass_alpha: 1.0 - (-2.0 * std.f64.PI * 120.0 / rate).exp()
+        hf_alpha: 1.0 - (-2.0 * std.f64.PI * std.f64.min(4000.0, rate * 0.4) / rate).exp()
+    }
+}
+
+/// Only compare two steady blocks of quiet sound. A speech or music
+/// transient breaks the run. Very low levels share a -60 dBFS floor.
+priv fn QualityScan.background(mut q: QualityScan) {
+    let n = 2.0 * q.window.to_f64()
+    let level = db_of((q.energy / n).sqrt())
+    let high = std.f64.max(-60.0, db_of((q.hiss / n).sqrt()))
+    q.energy = 0.0
+    q.hiss = 0.0
+    q.filled = 0
+    if level > -38.0 {
+        q.quiet = 0
+        return
+    }
+    for i in 0..5u64 { q.steady[i] = q.steady[i + 1] }
+    q.steady[5] = high
+    q.quiet += 1
+    if q.quiet < 6 { return }
+    let means: [f64; 2] = [0.0, 0.0]
+    for i in 0..2u64 {
+        let a = q.steady[i * 3]
+        let b = q.steady[i * 3 + 1]
+        let c = q.steady[i * 3 + 2]
+        if std.f64.max(a, std.f64.max(b, c)) - std.f64.min(a, std.f64.min(b, c)) > 4.0 { return }
+        means[i] = (a + b + c) / 3.0
+    }
+    if (means[1] - means[0]).abs() <= 6.0 { return }
+    q.out.step_count += 1
+    if q.out.steps.len() < 64 {
+        let time = q.start + (q.frames - 3 * q.window).to_f64() / q.rate
+        q.out.steps.push(FloorStep { time, before: means[0], after: means[1] })
+    }
+}
+
+fn QualityScan.push(mut q: QualityScan, stereo: [f32]) {
+    for i in 0..stereo.len() / 2 {
+        let l = stereo[i * 2].to_f64()
+        let r = stereo[i * 2 + 1].to_f64()
+        q.sum_l += l
+        q.sum_r += r
+        q.energy_l += l * l
+        q.energy_r += r * r
+        q.cross += l * r
+        q.bass += q.bass_alpha * (0.5 * (l - r) - q.bass)
+        q.bass_sum += q.bass * q.bass
+        let peak = std.f64.max(l.abs(), r.abs())
+        if q.frames == 0 { q.out.first = peak }
+        q.out.last = peak
+        q.peak = std.f64.max(q.peak, peak)
+        // A large step with much smaller differences on both sides. Report
+        // a stereo event once and group neighboring clicks within 1 ms.
+        let step = std.f64.max((l - q.prev_l).abs(), (r - q.prev_r).abs())
+        if q.frames >= 3 && q.candidate >= 0.25 && q.candidate > 8.0 * std.f64.max(step, q.previous)
+            && (q.frames - 1 - q.last_click).to_f64() >= q.rate * 0.001 {
+            q.last_click = q.frames - 1
+            q.out.click_count += 1
+            if q.out.clicks.len() < 64 { q.out.clicks.push(q.start + q.last_click.to_f64() / q.rate) }
+        }
+        q.previous = q.candidate
+        q.candidate = step
+        q.prev_l = l
+        q.prev_r = r
+        q.smoothed_l += q.hf_alpha * (l - q.smoothed_l)
+        q.smoothed_r += q.hf_alpha * (r - q.smoothed_r)
+        let hl = l - q.smoothed_l
+        let hr = r - q.smoothed_r
+        q.hiss += hl * hl + hr * hr
+        q.energy += l * l + r * r
+        q.frames += 1
+        q.filled += 1
+        if q.filled == q.window { q.background() }
+    }
+}
+
+fn QualityScan.finish(move scan: QualityScan) -> AudioQuality {
+    let q = scan
+    let n = std.num.max(1, q.frames).to_f64()
+    q.out.dc = [q.sum_l / n, q.sum_r / n]
+    let left = q.energy_l - q.sum_l * q.out.dc[0]
+    let right = q.energy_r - q.sum_r * q.out.dc[1]
+    if left > n * 1e-12 && right > n * 1e-12 {
+        let covariance = q.cross - q.sum_l * q.out.dc[1]
+        q.out.correlation = .Some(mf.core.clamp(covariance / (left * right).sqrt(), -1.0, 1.0))
+    }
+    let energy = q.energy_l + q.energy_r
+    q.out.mid = (std.f64.max(0.0, energy + 2.0 * q.cross) / (4.0 * n)).sqrt()
+    q.out.side = (std.f64.max(0.0, energy - 2.0 * q.cross) / (4.0 * n)).sqrt()
+    q.out.bass_side = (q.bass_sum / n).sqrt()
+    if energy > 0.0 { q.out.crest = .Some(db_of(q.peak / (energy / (2.0 * n)).sqrt())) }
+    q.out
+}

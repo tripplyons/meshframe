@@ -178,6 +178,8 @@ The [Bloodshot effects](https://github.com/anomalyco/bloodshot/tree/48259814a9de
 also informed the luminance key, secondary color correction, directional blur controls, fractal noise and turbulent displacement.
 The primary grade adapts the white balance and perceptual controls in
 [Bloodshot's color library](https://github.com/anomalyco/bloodshot/tree/48259814a9def00a0a72f287b1041cd8f30ebab5/src/core/color).
+The audio checks in `src/audio/quality.blood` use the DC offset and noise-floor criteria from
+[`audio_qa.blood`](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/audio/audio_qa.blood).
 The patch comparison in `src/render/pops.blood` adapts the method and thresholds from
 [`flicker_qa.blood`](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/picture/flicker_qa.blood).
 

@@ -110,6 +110,9 @@ The waveform shows level over time. The [spectrogram](../skills/meshframe/refere
 shows which frequencies carry that energy. Both can use a range such as `start=3 end=6` or an imported file
 such as `media=interview`.
 
+Add [`audioQuality=true`](../skills/meshframe/references/commands.md#audio-quality) to `audio.analyze` for stereo,
+DC offset and edit diagnostics. Run `check audioQuality=true` to flag possible problems in the whole mix.
+
 ## Before you publish
 
 ```sh

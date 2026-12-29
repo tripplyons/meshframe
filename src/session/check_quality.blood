@@ -1,0 +1,57 @@
+/// Optional mix checks. A range can begin or end mid-sound, so audio.analyze
+/// only returns measurements. The project check interprets the endpoints.
+namespace mf.session
+
+fn quality_json(q: mf.audio.AudioQuality) -> mf.core.Json {
+    let steps = mf.core.Json.list()
+    for step in q.steps {
+        steps.push(obj([("time", micros(step.time)), ("beforeDbfs", db_json(.Some(step.before))), ("afterDbfs", db_json(.Some(step.after)))]))
+    }
+    let correlation: mf.core.Json = if q.correlation is .Some(v) { .Num(round_to(v, 10000.0)) } else { .Null }
+    obj([
+        ("dcLeft", .Num(round_to(q.dc[0], 1e6))), ("dcRight", .Num(round_to(q.dc[1], 1e6))),
+        ("correlation", correlation), ("crestDb", db_json(q.crest)),
+        ("midDbfs", db_json(.Some(mf.audio.db_of(q.mid)))), ("sideDbfs", db_json(.Some(mf.audio.db_of(q.side)))),
+        ("bassSideDbfs", db_json(.Some(mf.audio.db_of(q.bass_side)))),
+        ("firstPeak", .Num(round_to(q.first, 1e6))), ("lastPeak", .Num(round_to(q.last, 1e6))),
+        ("clickCount", .Int(q.click_count)), ("clicks", .List([micros(t) for t in q.clicks])),
+        ("noiseStepCount", .Int(q.step_count)), ("noiseSteps", steps),
+    ])
+}
+
+fn quality_issues(q: mf.audio.AudioQuality, end: f64, loops: bool, mut issues: Vec<Issue>) {
+    if std.f64.max(q.dc[0].abs(), q.dc[1].abs()) > 0.005 {
+        issues.push(Issue {
+            severity: "warning", kind: "dc-offset", end
+            message: "the mix has a DC offset (left ${mf.core.fixed(q.dc[0], 4)}, right ${mf.core.fixed(q.dc[1], 4)}). Check the source or high-pass the affected track"
+        })
+    }
+    if q.correlation is .Some(c) && c < -0.15 && q.side > 0.0001 {
+        issues.push(Issue {
+            severity: "warning", kind: "phase-cancellation", end
+            message: "left and right are negatively correlated (${mf.core.fixed(c, 2)}). Listen in mono for sounds that disappear"
+        })
+    }
+    if !loops {
+        for (peak, time, place) in [(q.first, 0.0f64, "start"), (q.last, end, "end")] {
+            if peak > 0.05 {
+                issues.push(Issue {
+                    severity: "warning", kind: "audio-edge", start: time, end: time
+                    message: "the $place of the mix jumps between silence and ${mf.core.fixed(peak, 3)}. Check the cut or add a short fade"
+                })
+            }
+        }
+    }
+    for time in q.clicks {
+        issues.push(Issue {
+            severity: "warning", kind: "audio-click", start: time, end: time
+            message: "a sudden step between adjacent samples may click. Check the edit or add a short crossfade"
+        })
+    }
+    for step in q.steps {
+        issues.push(Issue {
+            severity: "warning", kind: "noise-step", start: step.time, end: step.time
+            message: "the high-frequency background changes from ${mf.core.fixed(step.before, 1)} to ${mf.core.fixed(step.after, 1)} dBFS. Check the room tone across this edit"
+        })
+    }
+}

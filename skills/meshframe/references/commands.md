@@ -360,7 +360,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -459,6 +459,7 @@ Notes:
 | `missing-glyph` | No installed font has a character, or the font that a text names lacks it. It says which font has it | element, scene |
 | `pop` | An element appears or vanishes at once in the middle of a scene. Cuts from one thing to another, elements in an even rhythm or three at once, and those on the beat of `mf.music` are fine | element, scene |
 | `hidden` | An opaque full-frame clip covers another for its whole length | element, scene |
+| `dc-offset`, `phase-cancellation`, `audio-edge`, `audio-click`, `noise-step` | With `audioQuality=true`, suspect levels or edits in the mix. See [Audio quality](#audio-quality) |
 | `frame-pop` | With `pops=true`, a patch of the rendered image changes for just one frame. See [One-frame glitches](#one-frame-glitches) |
 | `flash`, `red-flash` | With `flashes=true`: flashes that can set off seizures. See [Flashes and loops](#flashes-and-loops) | |
 | `loop-jump`, `loop-rest`, `loop-click`, `loop-level` | With `loop=true`: the end does not lead back to the start | |
@@ -471,6 +472,31 @@ on `mf.clip` too. The reply counts them in `ignored`.
 s:text('barely there', {color = '#eee', check = {'contrast'}})
 mf.scene({name = 'hold', duration = 5, check = {'still'}}, function(s) ... end)
 ```
+
+## Audio quality
+
+```sh
+meshframe-cli check audioQuality=true
+meshframe-cli audio.analyze media=interview audioQuality=true spectrogram=room.png
+```
+
+Both commands return an `audioQuality` object when there is audio. Use `audio.analyze` to measure
+a source or range. Times are relative to the source or project, including the range's start time.
+Use `check` for warnings about the whole mix. These are places to listen, since a deliberate edit
+or a synthetic sound can also trigger them.
+
+| Measurement | How to read it |
+| --- | --- |
+| `dcLeft`, `dcRight` | Signed channel means. `dc-offset` when either exceeds 0.005 in absolute value. |
+| `correlation` | Pearson correlation from −1 to 1. Null for a constant or silent channel. `phase-cancellation` below −0.15 with audible side energy. Check the mono mix. |
+| `midDbfs`, `sideDbfs`, `bassSideDbfs` | RMS of half the sum, half the difference and the difference signal after a 120 Hz low-pass. |
+| `crestDb` | Sample peak above stereo RMS in dB. Null for silence. |
+| `firstPeak`, `lastPeak` | Maximum absolute sample across channels at the two endpoints. `audio-edge` above 0.05. With `loop=true` the separate loop checks take over. |
+| `clickCount`, `clicks` | Abrupt sample steps of at least 0.25 and over eight times the differences on either side. `audio-click` reports their times. |
+| `noiseStepCount`, `noiseSteps` | Changes over 6 dB in high-frequency background level between two steady, quiet 300 ms stretches. `noise-step` reports the edit with before and after levels. |
+
+The report keeps the first 64 click times and 64 noise changes. Noise analysis uses a 4 kHz high-pass,
+a −60 dBFS floor, and 100 ms windows below −38 dBFS. Each side must be steady within 4 dB.
 
 ## Spectrogram
 
