@@ -1,0 +1,102 @@
+/// Exact channel errors and a ranked list of the worst parts of an image.
+namespace mf.render
+
+@derive(Copy)
+pub struct TileError {
+    pub rect: Bounds
+    pub largest: i64 = 0
+    pub mean: f64 = 0.0
+    pub bias: [i64; 4] = [0; 4]
+}
+
+pub struct ErrorDetail {
+    pub bias: [i64; 4] = [0; 4]
+    pub absolute: [i64; 4] = [0; 4]
+    pub squares: i64 = 0
+    pub channels: i64 = 3
+    pub histogram: Vec<i64>
+    pub worst: Vec<TileError> = []
+}
+
+/// Every pixel casts one vote, for its largest channel error.
+pub fn ErrorDetail.percentile(e: ErrorDetail, percent: i64) -> i64 {
+    let total: i64 = 0
+    for n in e.histogram { total += n }
+    let rank = (total * percent + 99) / 100
+    for i in 0..e.histogram.len() {
+        rank -= e.histogram[i]
+        if rank <= 0 { return i.to_i64() }
+    }
+    255
+}
+
+/// Rank by average absolute error per channel, with earlier tiles
+/// winning ties. A diagram with a transparent border includes alpha.
+@overflow(wrap)
+pub fn error_detail(a: Image, b: Image) -> ErrorDetail {
+    let out = ErrorDetail { histogram: Vec.filled(256, 0) }
+    let across = std.num.min(a.w, 8)
+    let down = std.num.min(a.h, 8)
+    for row in 0..down {
+        for col in 0..across {
+            let rect = Bounds {
+                x0: col * a.w / across, x1: (col + 1) * a.w / across
+                y0: row * a.h / down, y1: (row + 1) * a.h / down
+            }
+            let tile = TileError { rect }
+            let sum: i64 = 0
+            for y in rect.y0..rect.y1 {
+                for x in rect.x0..rect.x1 {
+                    let i = a.at(x, y)
+                    let peak: i64 = 0
+                    if a.px[i + 3] != 255 || b.px[i + 3] != 255 { out.channels = 4 }
+                    for c in 0..4u64 {
+                        let d = b.px[i + c].to_i64() - a.px[i + c].to_i64()
+                        let e = d.abs()
+                        tile.bias[c] += d
+                        out.absolute[c] += e
+                        out.squares += e * e
+                        sum += e
+                        peak = std.num.max(peak, e)
+                    }
+                    out.histogram[peak.to_u64()] += 1
+                    tile.largest = std.num.max(tile.largest, peak)
+                }
+            }
+            if sum == 0 { continue }
+            for c in 0..4u64 { out.bias[c] += tile.bias[c] }
+            tile.mean = sum.to_f64() / ((rect.x1 - rect.x0) * (rect.y1 - rect.y0)).to_f64()
+            let pos = out.worst.len()
+            if pos == 5 && tile.mean <= out.worst[4].mean { continue }
+            if pos < 5 { out.worst.push(tile) } else { pos = 4 }
+            while pos > 0 && out.worst[pos - 1].mean < tile.mean {
+                out.worst[pos] = out.worst[pos - 1]
+                pos -= 1
+            }
+            out.worst[pos] = tile
+        }
+    }
+    for i in 0..out.worst.len() { out.worst[i].mean /= out.channels.to_f64() }
+    out
+}
+
+test "comparison details rank changed tiles and count one peak error per pixel" {
+    let a = Image.new(16, 16)
+    let b = Image.new(16, 16)
+    for i in 0..256u64 {
+        a.px[i * 4 + 3] = 255
+        b.px[i * 4 + 3] = 255
+        a.px[i * 4] = 50
+        b.px[i * 4] = if i < 16 { 91 } else { 47 }
+    }
+    b.px[252 * 4 + 2] = 240
+    let d = error_detail(a, b)
+    assert d.channels == 3 && d.percentile(90) == 3 && d.percentile(95) == 41
+    assert d.histogram[3] == 239 && d.histogram[240] == 1
+    assert d.worst.len() == 5 && d.worst[0].rect.x0 == 12 && d.worst[0].rect.y0 == 14
+    assert d.worst[1].rect.x0 == 0 && d.worst[2].rect.x0 == 2
+    assert d.absolute[0] == 16 * 41 + 240 * 3 && d.bias[0] == 16 * 41 - 240 * 3
+    assert d.worst[0].mean == 21.0
+    let t = error_detail(Image.new(1, 1), Image.new(1, 1))
+    assert t.channels == 4 && t.worst.is_empty() && t.percentile(99) == 0
+}

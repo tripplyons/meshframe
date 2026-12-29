@@ -243,13 +243,27 @@ meshframe-cli compare 3.2 4.7 width=960                # two times of one projec
 meshframe-cli compare old.png new.png                  # two files need no project
 ```
 
-- `identical` is true when every byte is the same. `psnr` is in dB, higher when more alike and null when identical: above 45
-  nobody sees a difference. `ssim` is 1 for the same picture and falls as shapes and texture change.
+- `identical` is true when every byte is the same. `psnr` is in dB, higher when more alike and null when identical: a high score can still hide a small local change. `ssim` is 1 for the same picture and falls as shapes and texture change.
 - `largest` is the largest difference of a color channel, 0 to 255, with its place and both colors. `changed` is the share of pixels that
   differ by more than 2, which is what rounding makes, and `area` the box around them.
 - The picture shows A in dark gray, and what differs from violet (little) over red to yellow (much), with that box.
 - A frame is drawn as large as the file on the other side. Files of different sizes are an error unless `scale=true`, which
   stretches B to the size of A and says so.
+
+### Locate a difference
+
+For example, `compare before.png after.png patch.png crop=100,80,300,200 details=true`
+compares only the selected patch. Use whole pixels in the first picture after any resizing.
+The output PNG, reported width and height, error coordinates and alignment all refer to that
+crop. Omit `crop` to measure the full picture.
+
+- `details=true` returns `p50`, `p90`, `p95` and `p99` of the largest absolute channel
+  difference at each pixel. A low median and high p99 can indicate a localized change.
+- `bias` gives signed channel averages of B minus A and `meanAbsolute` gives their absolute
+  errors. Both arrays use premultiplied red, green, blue, alpha order. `rmse` is the root
+  mean squared channel error. Like `meanDifference`, it omits alpha for two opaque pictures.
+- `worstTiles` divides the picture into up to 8 by 8 tiles and lists the five changed tiles
+  with the highest mean absolute error. Right and bottom bounds are exclusive.
 
 ### Find a shift
 
@@ -400,7 +414,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [crop] [details] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:

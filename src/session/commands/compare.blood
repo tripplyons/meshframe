@@ -91,6 +91,29 @@ fn png_path(a: mf.core.Json, hint: str) -> str fails { mf.model.EditError } {
     fail bad("path must end in .png, got '$word'${if hint.is_empty() { "" } else { "$hint$word" }}")
 }
 
+priv fn detail_report(one: mf.render.Image, two: mf.render.Image) -> mf.core.Json {
+    let e = mf.render.error_detail(one, two)
+    let pixels = (one.w * one.h).to_f64()
+    let worst = mf.core.Json.list()
+    for tile in e.worst {
+        let r = tile.rect
+        let count = ((r.x1 - r.x0) * (r.y1 - r.y0)).to_f64()
+        worst.push(obj([
+            ("left", .Int(r.x0)), ("top", .Int(r.y0)), ("right", .Int(r.x1)), ("bottom", .Int(r.y1)),
+            ("meanDifference", .Num(round_to(tile.mean, 1e5))), ("largest", .Int(tile.largest)),
+            ("bias", .List([.Num(round_to(v.to_f64() / count, 1e5)) for v in tile.bias]))
+        ]))
+    }
+    obj([
+        ("p50", .Int(e.percentile(50))), ("p90", .Int(e.percentile(90))),
+        ("p95", .Int(e.percentile(95))), ("p99", .Int(e.percentile(99))),
+        ("rmse", .Num(round_to((e.squares.to_f64() / (pixels * e.channels.to_f64())).sqrt(), 1e5))),
+        ("bias", .List([.Num(round_to(v.to_f64() / pixels, 1e5)) for v in e.bias])),
+        ("meanAbsolute", .List([.Num(round_to(v.to_f64() / pixels, 1e5)) for v in e.absolute])),
+        ("worstTiles", worst)
+    ])
+}
+
 fn Session.compare(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
     let path = png_path(a, "")?
     let align = a.int_or("align", 0)
@@ -147,6 +170,13 @@ fn Session.compare(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.n
         if !scale { fail bad("the pictures have different sizes: a is ${one.w}x${one.h} and b is ${two.w}x${two.h}; add scale=true to stretch b to the size of a") }
         two = mf.render.resized(two, one.w, one.h)
     }
+    let rect = pixel_crop(a, one)?
+    let full = (one.w, one.h)
+    if a.has("crop") {
+        let box = mf.render.Bounds { x0: rect[0], y0: rect[1], x1: rect[0] + rect[2], y1: rect[1] + rect[3] }
+        one = mf.render.cut_out(one, box)
+        two = mf.render.cut_out(two, box)
+    }
     let r = mf.render.compare_images(one, two)
     let j = obj([
         ("width", .Int(one.w)), ("height", .Int(one.h)), ("identical", .Bool(r.largest == 0)), ("psnr", if r.psnr is .Some(v) { .Num(round_to(v, 100.0)) } else { .Null })
@@ -154,6 +184,8 @@ fn Session.compare(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.n
         ("ssim", .Num(if r.largest == 0 { 1.0 } else { (r.ssim * 1e5).floor() / 1e5 })), ("meanDifference", .Num(round_to(r.mean, 1000.0))), ("changed", .Num(round_to(r.changed, 1e5))), ("errors", errors),
     ])
     for k in 0..2u64 { j.set(sides[k], if times[k] is .Some(t) { obj([("time", micros(t))]) } else { obj([("file", text(arg_text(a, sides[k])))]) }) }
+    if a.has("crop") { j.set("crop", .List([.Int(n) for n in rect])) }
+    if a.bool_or("details", false) { j.set("details", detail_report(one, two)) }
     if align > 0 {
         let shift = mf.render.align_images(one, two, align)
         j.set("alignment", obj([
@@ -162,7 +194,7 @@ fn Session.compare(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.n
             ("improvement", .Num(round_to(shift.before - shift.after, 1e5)))
         ]))
     }
-    if stretched { j.set("scaled", obj([("from", .List([.Int(own_size.0), .Int(own_size.1)])), ("to", .List([.Int(one.w), .Int(one.h)]))])) }
+    if stretched { j.set("scaled", obj([("from", .List([.Int(own_size.0), .Int(own_size.1)])), ("to", .List([.Int(full.0), .Int(full.1)]))])) }
     if r.largest > 0 {
         j.set("largest", obj([("difference", .Int(r.largest)), ("x", .Int(r.x)), ("y", .Int(r.y)), ("a", .Text(hex_at(one, r.x, r.y))), ("b", .Text(hex_at(two, r.x, r.y)))]))
     }

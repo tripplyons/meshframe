@@ -179,6 +179,7 @@ Most draw one picture. All but `build`, `frames`, `schema`, `scopes` on a file a
 | Fine detail | `frame a.png 3.2 crop=600,300,400,225 zoom=3`, or `clip=NAME` for the part around an element |
 | What is what, and which line drew it | `frame a.png 3.2 ids=true` |
 | Exposure and color | [`scopes 3.2 levels.png`](references/commands.md#video-scopes) measures a frame or still, with waveform, parade, vectorscope and histograms |
+| Where pictures differ | [`compare a.png b.png details=true align=12`](references/commands.md#locate-a-difference) ranks local errors and estimates a shift. Add `crop=x,y,w,h` to inspect a patch |
 | What a change did | `compare before.png 3.2 diff.png` scores a picture and a frame, or two of either, and shows what differs |
 | The finished file | `frames video.mp4 a.png time=3.2`: its real frames with their times, over the sound |
 | What there is for an idea | `schema search='torn paper'` names the few effects, elements, and commands that fit |
