@@ -202,6 +202,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
+| Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |
 | Footage | [`luma_key`](footage.md#key-by-brightness) (cuts by brightness), `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |
 | Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
 

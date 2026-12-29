@@ -1,0 +1,85 @@
+/// Select a range in HSL and exposure, then blend a correction in linear light.
+namespace mf.render
+
+@derive(Copy)
+pub struct Secondary {
+    pub center: f32
+    pub radius: f32
+    pub feather: f32
+    pub sat_min: f32
+    pub sat_max: f32
+    pub sat_feather: f32
+    pub ev_min: f32
+    pub ev_max: f32
+    pub ev_feather: f32
+    pub hue: f32
+    pub saturation: f32
+    pub gain: f32
+    pub outside: bool
+    pub mask: bool
+}
+
+priv fn secondary(p: mf.core.Params) -> Option<Secondary> {
+    let mask = p.text("view") == "mask"
+    let shift = p.num("hue", 0.0).to_f32() / 360.0
+    let saturation = p.num("saturation", 1.0).to_f32()
+    let gain = p.num("stops", 0.0).to_f32().exp2()
+    if !mask && shift == shift.floor() && saturation == 1.0 && gain == 1.0 { return .None }
+    let lo = p.num("satMin", 0.15).to_f32()
+    let hi = p.num("satMax", 1.0).to_f32()
+    let low = p.num("evMin", -24.0).to_f32()
+    let high = p.num("evMax", 24.0).to_f32()
+    .Some(Secondary {
+        center: p.num("center", 0.0).to_f32() / 360.0, radius: p.num("radius", 18.0).to_f32(), feather: p.num("feather", 12.0).to_f32()
+        sat_min: std.f32.min(lo, hi), sat_max: std.f32.max(lo, hi), sat_feather: p.num("satFeather", 0.08).to_f32()
+        ev_min: std.f32.min(low, high), ev_max: std.f32.max(low, high), ev_feather: p.num("evFeather", 0.5).to_f32()
+        hue: shift, saturation, gain, outside: p.text("select") == "outside", mask
+    })
+}
+
+@inline
+priv fn encoded_channel(x: f32) -> f32 {
+    if x <= 0.0031308 { x * 12.92 } else { 1.055 * unit32(x).pow(1.0 / 2.4) - 0.055 }
+}
+
+@inline
+priv fn shifted_channel(h: f32, mid: f32, chroma: f32, gain: f32, original: f32, amount: f32) -> f32 {
+    let wave = unit32(((h - h.floor()) * 6.0 - 3.0).abs() - 1.0)
+    let v = mid + chroma * (wave - 0.5)
+    encoded_channel(original + amount * (v * v * gain - original))
+}
+
+pub fn Secondary.adjust(s: Secondary, r: f32, g: f32, b: f32) -> [f32; 3] {
+    let red = decoded_channel(r)
+    let green = decoded_channel(g)
+    let blue = decoded_channel(b)
+    // HSL on square-root light keeps the hue wheel close to display RGB.
+    let x = red.sqrt()
+    let y = green.sqrt()
+    let z = blue.sqrt()
+    let hi = std.f32.max(x, std.f32.max(y, z))
+    let lo = std.f32.min(x, std.f32.min(y, z))
+    let width = 1.0 - (hi + lo - 1.0).abs()
+    let delta = hi - lo
+    let sat = if width > 0.0 { unit32(delta / width) } else { 0.0 }
+    let hue = if delta == 0.0 { 0.0 } else if hi == x { (y - z) / delta }
+        else if hi == y { 2.0 + (z - x) / delta } else { 4.0 + (x - y) / delta }
+    let turn = hue / 6.0 - s.center
+    let distance = (turn - (turn + 0.5).floor()).abs() * 360.0
+    let k = qualifier(distance - s.radius, s.feather)
+    k *= qualifier(std.f32.max(s.sat_min - sat, sat - s.sat_max), s.sat_feather)
+    if s.ev_min > -24.0 || s.ev_max < 24.0 {
+        let ev = std.f32.max(luma(red, green, blue) / 0.18, 1e-10).log2()
+        if s.ev_min > -24.0 { k *= qualifier(s.ev_min - ev, s.ev_feather) }
+        if s.ev_max < 24.0 { k *= qualifier(ev - s.ev_max, s.ev_feather) }
+    }
+    if s.outside { k = 1.0 - k }
+    if s.mask { return [k, k, k] }
+    if k == 0.0 { return [r, g, b] }
+    let h = hue / 6.0 + s.hue
+    let mid = (hi + lo) * 0.5
+    let chroma = width * unit32(sat * s.saturation)
+    [shifted_channel(h, mid, chroma, s.gain, red, k),
+     shifted_channel(h + 2.0 / 3.0, mid, chroma, s.gain, green, k),
+     shifted_channel(h + 1.0 / 3.0, mid, chroma, s.gain, blue, k)]
+}

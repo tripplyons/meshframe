@@ -80,6 +80,27 @@ measures that track alone and sets its static `gain` and peak `limit`
   the first and last words of the part to keep, then `clip.split` and
   `clip.trim` at those times.
 
+## Selective color
+
+To keep a red coat in color and turn everything else gray, select the reds, then apply the correction outside.
+
+```lua
+s:video(mf.import('street.mp4'), {enter = 'none', effects = {
+  {type = 'hsl_secondary', center = 0, radius = 18, feather = 12, select = 'outside', saturation = 0},
+}})
+```
+
+- First set `view = 'mask'` to see where the correction applies. White gets the full change, gray a fraction,
+  black none. Source opacity stays the same. Switch back to `view = 'result'` to see the grade.
+- `center`, `radius` and `feather` are degrees on the hue wheel (red 0, green 120, blue 240). A selection
+  around 0 wraps across 360. A radius of 180 includes every hue.
+- Narrow the selection by saturation (`satMin = 0.15`, `satMax = 1`, `satFeather = 0.08`) or by stops
+  above 18% linear gray (`evMin = -24`, `evMax = 24`, `evFeather = 0.5`). The default exposure limits
+  are off. To include neutral grays, set `satMin = 0` and `radius = 180`.
+- `select = 'inside'` is the default. Rotate the hue by `hue` degrees, multiply `saturation` or adjust exposure
+  with `stops`. For example `hue = 120` shifts red to green. Hue and saturation use HSL on the square root
+  of linear RGB. The correction blends in linear light and clips at display white.
+
 ## Key by brightness
 
 To put sparks filmed against black on top of another shot, put the sparks on the higher layer and remove

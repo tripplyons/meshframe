@@ -522,9 +522,39 @@ static float qualifier(float d, float feather) {
     return 1 - t * t * (3 - 2 * t);
 }
 
+static float3 encodedRGB(float3 c) {
+    return select(1.055f * pow(saturate(c), 1.0f / 2.4f) - 0.055f, c * 12.92f, c <= 0.0031308f);
+}
+
+// p0 = hue selection and shift, p1 = saturation range and multiplier,
+// color = exposure range and gain. The high bits of the type carry the two switches.
+static float3 secondaryColor(float3 c, constant EffectParams& p) {
+    float3 original = decodedRGB(c), v = sqrt(original);
+    float hi = max(v.r, max(v.g, v.b)), lo = min(v.r, min(v.g, v.b));
+    float width = 1 - abs(hi + lo - 1), delta = hi - lo;
+    float sat = width > 0 ? saturate(delta / width) : 0;
+    float hue = delta == 0 ? 0 : hi == v.r ? (v.g - v.b) / delta :
+                hi == v.g ? 2 + (v.b - v.r) / delta : 4 + (v.r - v.g) / delta;
+    float turn = hue / 6 - p.p0.x;
+    float k = qualifier(abs(turn - floor(turn + 0.5f)) * 360 - p.p0.y, p.p0.z);
+    k *= qualifier(max(p.p1.x - sat, sat - p.p1.y), p.p1.z);
+    if (p.color.x > -24 || p.color.y < 24) {
+        float ev = log2(max(dot(original, float3(0.2126f, 0.7152f, 0.0722f)) / 0.18f, 1e-10f));
+        if (p.color.x > -24) k *= qualifier(p.color.x - ev, p.color.z);
+        if (p.color.y < 24) k *= qualifier(ev - p.color.y, p.color.z);
+    }
+    if (p.sizes.z & 256u) k = 1 - k;
+    if (p.sizes.z & 512u) return float3(k);
+    if (k == 0) return c;
+    float3 h = hue / 6 + p.p0.w + float3(0, 2.0f / 3, 1.0f / 3);
+    float3 wave = saturate(abs(fract(h) * 6 - 3) - 1);
+    float3 corrected = (hi + lo) * 0.5f + width * saturate(sat * p.p1.w) * (wave - 0.5f);
+    return encodedRGB(mix(original, corrected * corrected * p.color.w, k));
+}
+
 __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, constant EffectParams& p) {
     uchar4 result = raw;
-    uint type = p.sizes.z;
+    uint type = p.sizes.z & 255u;
     float2 pos = float2(xy) + 0.5f;
     if (type == 9) {
         if (raw.a != 0) {
@@ -577,6 +607,7 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
                       float t = clamp((d - p.p0.y) / (1 - p.p0.y + 1e-6f), 0.0f, 1.0f);
                       float f = 1 - p.p0.x * t * t * (3 - 2 * t);
                       if (f != 1) c *= f; changed = f != 1; break; }
+            case 15: c = secondaryColor(c, p); break;
             case 14: {
                 float y = dot(decodedRGB(c), float3(0.2126f, 0.7152f, 0.0722f));
                 float keep = 1 - p.p0.w * qualifier(abs(y - p.p0.x) - p.p0.y, p.p0.z);
