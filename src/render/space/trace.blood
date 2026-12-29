@@ -557,25 +557,59 @@ priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, box: Box
     (TraceBounds { ball, box, solid: mesh.solid, glow, count: glows.len(), sum }, lights)
 }
 
-/// For a pinhole camera the eight corners bound the projection of a
-/// box in front of it. Include even the objects that cast no shadows.
-fn View.trace_area(v: View, space: Space, box: Box3, w: i64, h: i64) -> mf.render.Bounds {
-    let full = mf.render.Bounds { x1: w, y1: h }
-    let c = space.camera
-    if space.floor.is_some() || space.fog.is_some() || (c.focus > 0.0 && c.aperture > 0.0) { return full }
-    let b = mf.render.Bounds { x0: w, y0: h }
-    // Four denoising passes reach 2 * (1 + 2 + 4 + 8) pixels.
-    // Leave a few more for estimating noise and rounding the camera rays.
-    let margin: f64 = 36.0
-    for x in [box.lo.x, box.hi.x] { for y in [box.lo.y, box.hi.y] { for z in [box.lo.z, box.hi.z] {
-        let q = v.place(v3(x, y, z))
-        if !(q.near > 0.0) || !q.x.is_finite() || !q.y.is_finite() { return full }
-        b.x0 = std.num.min(b.x0, (q.x - margin).floor().to_i64())
-        b.y0 = std.num.min(b.y0, (q.y - margin).floor().to_i64())
-        b.x1 = std.num.max(b.x1, (q.x + margin).ceil().to_i64())
-        b.y1 = std.num.max(b.y1, (q.y + margin).ceil().to_i64())
+/// The projection from any point of the lens lies between the projections from its two extremes
+/// on each axis. For a fixed lens point the extremes of a box in front of the eye are at its corners.
+priv fn View.trace_box(v: View, box: Box3, c: Camera, full: mf.render.Bounds, margin: f64, ground: bool) -> mf.render.Bounds {
+    let radius = if c.focus > 0.0 && c.aperture > 0.0 { c.aperture.to_f64() * 0.5 } else { 0.0 }
+    let b = mf.render.Bounds { x0: full.x1, y0: full.y1 }
+    let behind: Vec<V3> = []
+    let heights: u64 = if ground { 1 } else { 2 }
+    for x in [box.lo.x, box.hi.x] { for i in 0..heights { for z in [box.lo.z, box.hi.z] {
+        let p = v3(x, if i == 0 { box.lo.y } else { box.hi.y }, z)
+        let q = v.place(p)
+        if !(q.near > 0.0) {
+            if !ground || !(q.depth < 0.0) { return full }
+            behind.push(p.sub(v.eye))
+            continue
+        }
+        let blur = if radius > 0.0 { v.k * radius * (1.0 / c.focus.to_f64() - 1.0 / q.depth.to_f64()).abs() } else { 0.0 }
+        let pad = margin + blur
+        if !(q.x.abs() + q.y.abs() + pad < 1e18) { return full }
+        b.x0 = std.num.min(b.x0, (q.x - pad).floor().to_i64())
+        b.y0 = std.num.min(b.y0, (q.y - pad).floor().to_i64())
+        b.x1 = std.num.max(b.x1, (q.x + pad).ceil().to_i64())
+        b.y1 = std.num.max(b.y1, (q.y + pad).ceil().to_i64())
     } } }
-    b = b.meet(full)
+    if behind.len() == 4 { return mf.render.Bounds {} }
+    // A large floor often extends behind the camera. Check each side of the viewing pyramid
+    // without dividing by depth. If a corner lies outside, leave that side open to the frame edge.
+    for d in behind {
+        let depth = 0.0 - d.dot(v.back).to_f64()
+        let x = v.k * d.dot(v.right).to_f64()
+        let y = 0.0 - v.k * d.dot(v.up).to_f64()
+        let pad = if radius > 0.0 { v.k * radius * (1.0 - depth / c.focus.to_f64()) } else { 0.0 }
+        if x - pad <= (b.x0.to_f64() - v.cx) * depth { b.x0 = 0 }
+        if x + pad >= (b.x1.to_f64() - v.cx) * depth { b.x1 = full.x1 }
+        if y - pad <= (b.y0.to_f64() - v.cy) * depth { b.y0 = 0 }
+        if y + pad >= (b.y1.to_f64() - v.cy) * depth { b.y1 = full.y1 }
+    }
+    b.meet(full)
+}
+
+/// Include the mesh even where it casts no shadows, and the whole disk that can catch one.
+fn View.trace_area(v: View, space: Space, bounds: TraceBounds, w: i64, h: i64, floor: Option<f32>, denoise: bool) -> mf.render.Bounds {
+    let full = mf.render.Bounds { x1: w, y1: h }
+    if space.fog.is_some() { return full }
+    // Four denoising passes reach 2 * (1 + 2 + 4 + 8) pixels. Leave a few more for estimating noise,
+    // borrowing nearby shadows and rounding the camera rays.
+    let margin: f64 = if denoise { 36.0 } else { 3.0 }
+    let b = v.trace_box(bounds.box, space.camera, full, margin, false)
+    if floor is .Some(y) {
+        let ball = bounds.ball
+        let r = ball.r * FLOOR_REACH
+        let disk = Box3 { lo: v3(ball.at.x - r, y, ball.at.z - r), hi: v3(ball.at.x + r, y, ball.at.z + r) }
+        b = b.with(v.trace_box(disk, space.camera, full, margin, true))
+    }
     // Half-width runs visit alternating pixels on successive rows.
     b.x0 = b.x0 / 2 * 2
     b.y0 = b.y0 / 2 * 2
@@ -625,7 +659,7 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let materials: Vec<u32> = Vec.with_capacity<u32>(stage.finishes.len() * MATERIAL_WORDS)
     for i in 0..stage.finishes.len() { stage.finishes[i].traced(stage.looks, shelf, if sum > 0.0 { (shines[i].to_f64() / sum).to_f32() } else { 0.0 }, mut materials) }
     let view3 = View.new(space.camera, w, h, ball.r)
-    let area = view3.trace_area(space, bounds.box, w, h)
+    let area = view3.trace_area(space, bounds, w, h, floor, how.denoise)
     if area.is_empty() { return .None }
     // A ray may meet a prism behind the first surface it sees.
     let dispersion = false

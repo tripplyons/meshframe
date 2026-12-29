@@ -79,13 +79,13 @@ test "cropped traces keep the rays and noise of a full frame at the edge and in 
             let got = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
             let .Some(g) = std.mem.replace(mut s.tracer.geometry, .None) else { assert false; return }
             let v = View.new(a.camera, w, h, g.bounds.ball.r)
-            let area = v.trace_area(a, g.bounds.box, w, h)
+            let area = v.trace_area(a, g.bounds, w, h, .None, how.denoise)
             assert area.x0 > 0 && area.y0 > 0 && !area.is_empty()
             assert got != mf.render.Image.new(w, h)
             // Enlarge just the projection box through the eye plane to
             // force the full frame. Nothing about the rays has changed.
             g.bounds.box.hi.z = 6.0
-            assert v.trace_area(a, g.bounds.box, w, h) == mf.render.Bounds { x1: w, y1: h }
+            assert v.trace_area(a, g.bounds, w, h, .None, how.denoise) == mf.render.Bounds { x1: w, y1: h }
             s.tracer.geometry = .Some(g)
             let full = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
             assert got == full
@@ -93,6 +93,37 @@ test "cropped traces keep the rays and noise of a full frame at the edge and in 
         a.items[0].place.at.x = -30.0
         assert s.store.trace(mut s.tracer, a, mf.render.Tracing {}, mut s.fonts, [], w, h)? == mf.render.Image.new(w, h)
         s.close()
+    }
+}
+
+test "cropped traces with a wide lens and a floor keep the full shadows and blur" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
+        let s = Studio.new()
+        if !s.tracer.ready() { return }
+        defer s.close()
+        let w: i64 = 431
+        let h: i64 = 267
+        let a = scene_of([stand(solid_cube(0.8), 0.4, -0.3, 0.0, 0)], [Material { color: v3(0.9, 0.3, 0.1) }])
+        a.camera.eye = v3(0.0, 0.5, 4.0)
+        a.camera.aperture = 0.31
+        a.camera.focus = 2.0
+        for roll in [0.0f32, 0.18, 1.57, 3.14, -1.57] {
+            a.camera.roll = roll
+            let floor: Option<f32> = if roll == 0.0 { .None } else { .Some(-0.7) }
+            if floor is .Some(y) { a.floor = .Some(Floor { y: .Some(y), strength: 0.8, color: mf.core.Color { a: 1.0 } }) }
+            let how = mf.render.Tracing { samples: 4, part: 3, moments: 8, denoise: roll >= 0.0 }
+            let got = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
+            let .Some(g) = std.mem.replace(mut s.tracer.geometry, .None) else { assert false; return }
+            let v = View.new(a.camera, w, h, g.bounds.ball.r)
+            let area = v.trace_area(a, g.bounds, w, h, floor, how.denoise)
+            assert !area.is_empty() && (area.x1 - area.x0 < w || area.y1 - area.y0 < h)
+            // Force all rows and columns to run, without moving the floor or changing any rays.
+            g.bounds.box.hi.z = 6.0
+            s.tracer.geometry = .Some(g)
+            let full = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
+            assert got != mf.render.Image.new(w, h) && got == full
+            s.tracer.geometry = .None
+        }
     }
 }
 
