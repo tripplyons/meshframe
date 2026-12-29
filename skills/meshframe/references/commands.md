@@ -251,6 +251,20 @@ meshframe-cli compare old.png new.png                  # two files need no proje
 - A frame is drawn as large as the file on the other side. Files of different sizes are an error unless `scale=true`, which
   stretches B to the size of A and says so.
 
+### Find a shift
+
+Use `compare before.png after.png align=16` to estimate how far to move the **second** image
+to match the first. Positive `alignment.dx` moves it right and positive `dy` moves it down.
+The normal scores and difference PNG always show the original comparison.
+
+- The search is approximate and covers integer translations. Give a limit of 1–256 pixels.
+  Each axis is capped at a quarter of its length. Use the smallest useful limit.
+- `alignment.before` and `after` give the mean absolute difference over four premultiplied
+  RGBA channels, measured on the same interior pixels. The search margin on each side is
+  omitted so that moving content off the canvas cannot improve the score.
+- A large `improvement` suggests framing accounts for much of the difference. Repeating
+  textures and blank backgrounds can give ambiguous answers. Ties favor smaller shifts.
+
 ## Looking at a finished file
 
 `frames FILE [PATH]` reads a video file itself, not the project that made it. It needs no project:
@@ -386,7 +400,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:

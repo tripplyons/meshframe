@@ -1,0 +1,96 @@
+/// Estimate a whole-pixel translation without changing the comparison itself.
+namespace mf.render
+
+@derive(Copy)
+pub struct Alignment {
+    /// Shift B right/down to match A. Errors cover the same part of A.
+    pub dx: i64 = 0
+    pub dy: i64 = 0
+    pub before: f64 = 0.0
+    pub after: f64 = 0.0
+    pub pixels: i64 = 0
+}
+
+/// Search on a constant interior so no candidate can win simply by
+/// pushing a difference outside the frame. Count alpha as a channel.
+@overflow(wrap)
+priv fn offset_cost(a: Image, b: Image, mx: i64, my: i64, dx: i64, dy: i64, step: i64) -> i64 {
+    let score: i64 = 0
+    let y = my
+    while y < a.h - my {
+        let x = mx
+        while x < a.w - mx {
+            let i = a.at(x, y)
+            let j = b.at(x - dx, y - dy)
+            for c in 0..4u64 { score += (a.px[i + c].to_i64() - b.px[j + c].to_i64()).abs() }
+            x += step
+        }
+        y += step
+    }
+    score
+}
+
+priv fn find_offset(a: Image, b: Image, mx: i64, my: i64) -> (i64, i64) {
+    let cx: i64 = 0
+    let cy: i64 = 0
+    let radius = std.num.max(mx, my)
+    if radius > 5 {
+        let w = (a.w + 1) / 2
+        let h = (a.h + 1) / 2
+        let smaller = find_offset(resized(a, w, h), resized(b, w, h), mx / 2, my / 2)
+        cx = smaller.0 * 2
+        cy = smaller.1 * 2
+        radius = 2
+    }
+    // Bound candidate sampling for large stills. Report exact errors below.
+    let step = std.num.max(1i64, ((a.w * a.h).to_f64() / 250000.0).sqrt().to_i64())
+    let best = offset_cost(a, b, mx, my, 0, 0, step)
+    let bx: i64 = 0
+    let by: i64 = 0
+    for dy in std.num.max(0 - my, cy - radius)..std.num.min(my, cy + radius) + 1 {
+        for dx in std.num.max(0 - mx, cx - radius)..std.num.min(mx, cx + radius) + 1 {
+            let score = offset_cost(a, b, mx, my, dx, dy, step)
+            if score < best || (score == best && dx * dx + dy * dy < bx * bx + by * by) {
+                best = score
+                bx = dx
+                by = dy
+            }
+        }
+    }
+    (bx, by)
+}
+
+pub fn align_images(a: Image, b: Image, limit: i64) -> Alignment {
+    let mx = std.num.clamp(limit, 0, a.w / 4)
+    let my = std.num.clamp(limit, 0, a.h / 4)
+    let (dx, dy) = find_offset(a, b, mx, my)
+    let pixels = (a.w - 2 * mx) * (a.h - 2 * my)
+    let scale = 1.0 / (4 * pixels).to_f64()
+    let before = offset_cost(a, b, mx, my, 0, 0, 1).to_f64() * scale
+    let after = offset_cost(a, b, mx, my, dx, dy, 1).to_f64() * scale
+    if after >= before { return Alignment { pixels, before, after: before } }
+    Alignment { dx, dy, pixels, before, after }
+}
+
+test "picture alignment recovers positive and negative shifts and resolves ties at zero" {
+    let a = Image.new(231, 157)
+    for y in 52i64..94 { for x in 76i64..144 {
+        let i = a.at(x, y)
+        a.px[i] = 200
+        a.px[i + 3] = 255
+    } }
+    for move_by in [(13i64, -18i64), (-9, 7), (0, 0), (32, 24), (-32, -32)] {
+        let b = Image.new(a.w, a.h)
+        for y in 52i64..94 { for x in 76i64..144 {
+            let i = b.at(x + move_by.0, y + move_by.1)
+            b.px[i] = 200
+            b.px[i + 3] = 255
+        } }
+        let result = align_images(a, b, 32)
+        assert result.dx == 0 - move_by.0 && result.dy == 0 - move_by.1
+        assert result.after == 0.0 && result.pixels == 167 * 93
+    }
+    let tiny = Image.new(1, 2)
+    let t = align_images(tiny, tiny, 256)
+    assert t.dx == 0 && t.dy == 0 && t.pixels == 2 && t.after == 0.0
+}
