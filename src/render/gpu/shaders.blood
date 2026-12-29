@@ -1167,6 +1167,41 @@ kernel void feather_line(device const uchar* src [[buffer(0)]], device uchar* ds
     if (at + 1 < count) dst[origin + (at + 1) * stride] = result.y;
 }
 
+// Across consecutive windows the left edge loses one value per lane,
+// and the right edge gains one. Combine a suffix and a prefix with the
+// common middle. Complementing the byte turns a minimum into a maximum.
+kernel void extreme_line(device const uchar* src [[buffer(0)]], device const uchar* other [[buffer(1)]],
+                         device uchar* dst [[buffer(2)]], constant uint4& p [[buffer(3)]],
+                         uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                         uint simd [[simdgroup_index_in_threadgroup]]) {
+    bool along = (p.w & 2) != 0;
+    uint line = group.y * 8 + simd, block = min(32u, 2 * p.z), start = group.x * block;
+    if (line >= (along ? p.y : p.x)) return;
+    uint count = along ? p.x : p.y, stride = along ? 1 : p.x, origin = along ? line * p.x : line;
+    uint flip = (p.w & 1) ? 0 : 255;
+    uint x = start + min(lane, block - 1);
+    uint left = src[origin + (x - min(x, p.z)) * stride] ^ flip;
+    uint right = src[origin + min(x + p.z, count - 1) * stride] ^ flip;
+    uint mid = lane == 0 ? right : lane == block - 1 ? left : 0;
+    for (uint i = block + lane; i < 2 * p.z; i += 32) {
+        uint at = uint(clamp(int(start + i) - int(p.z), 0, int(count) - 1));
+        mid = max(mid, src[origin + at * stride] ^ flip);
+    }
+    mid = simd_max(mid);
+    if (simd_max(max(left, right)) > mid) {
+        #pragma unroll
+        for (uint k = 1; k < 32; k *= 2) {
+            left = max(left, simd_shuffle(left, ushort(min(31u, lane + k))));
+            right = max(right, simd_shuffle(right, ushort(lane - min(lane, k))));
+        }
+        mid = max(mid, max(left, right));
+    }
+    if (lane >= block || x >= count) return;
+    uint index = origin + x * stride;
+    if (p.w & 4) mid = min(mid, other[index] ^ flip);
+    dst[index] = uchar(mid ^ flip);
+}
+
 struct MatteParams {
     uint4 sizes;
     float4 props;
