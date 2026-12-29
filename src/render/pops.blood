@@ -1,0 +1,165 @@
+/// One-frame changes in small patches of the rendered picture. The midpoint
+/// test and thresholds follow Bloodshot's flicker_qa. Keep only two neighbors
+/// and, for a loop, the first two grids. Full-resolution frames can be reused.
+namespace mf.render
+
+@derive(Copy)
+pub struct FramePop {
+    pub frame: i64
+    pub patches: i64
+    /// Bounds of the strongest patch, normalized to the picture.
+    pub box: [f64; 4]
+    pub delta: f64
+    pub ratio: f64
+}
+
+pub struct Pops {
+    pub frames: i64 = 0
+    pub count: i64 = 0
+    pub found: Vec<FramePop> = []
+}
+
+pub struct PopScan {
+    w: i64
+    h: i64
+    cols: i64
+    rows: i64
+    loops: bool
+    first: Vec<f64> = []
+    second: Vec<f64> = []
+    prev: Vec<f64> = []
+    curr: Vec<f64> = []
+    report: Pops = Pops {}
+}
+
+pub fn PopScan.new(w: i64, h: i64, loops: bool = false) -> PopScan {
+    // Keep cells roughly square, including in a vertical video.
+    let scale = std.f64.min(1.0, 32.0 / std.num.max(w, h).to_f64())
+    PopScan {
+        w, h, loops
+        cols: std.num.max(1, (w.to_f64() * scale).round().to_i64())
+        rows: std.num.max(1, (h.to_f64() * scale).round().to_i64())
+    }
+}
+
+/// Average premultiplied RGB in each cell. In a video encoder, take luma
+/// and the corresponding subsampled chroma directly from the 4:2:0 planes.
+@overflow(wrap)
+priv fn PopScan.grid(s: PopScan, px: [u8], planes: bool) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity((s.cols * s.rows * 3).to_u64())
+    let area = s.w * s.h
+    for row in 0..s.rows {
+        let y0 = row * s.h / s.rows
+        let y1 = (row + 1) * s.h / s.rows
+        for col in 0..s.cols {
+            let x0 = col * s.w / s.cols
+            let x1 = (col + 1) * s.w / s.cols
+            let a: i64 = 0
+            let b: i64 = 0
+            let c: i64 = 0
+            for y in y0..y1 {
+                if planes {
+                    let uv = area + (y / 2) * (s.w / 2)
+                    for x in x0..x1 {
+                        a += px[(y * s.w + x).to_u64()].to_i64()
+                        b += px[(uv + x / 2).to_u64()].to_i64()
+                        c += px[(uv + area / 4 + x / 2).to_u64()].to_i64()
+                    }
+                } else {
+                    let i = ((y * s.w + x0) * 4).to_u64()
+                    for _ in x0..x1 {
+                        a += px[i].to_i64()
+                        b += px[i + 1].to_i64()
+                        c += px[i + 2].to_i64()
+                        i += 4
+                    }
+                }
+            }
+            let n = ((x1 - x0) * (y1 - y0)).to_f64()
+            if planes {
+                let light = (a.to_f64() / n - 16.0) / 219.0
+                let u = (b.to_f64() / n - 128.0) / 224.0
+                let v = (c.to_f64() / n - 128.0) / 224.0
+                out.push(mf.core.clamp(light + 1.5748 * v, 0.0, 1.0))
+                out.push(mf.core.clamp(light - 0.1873 * u - 0.4681 * v, 0.0, 1.0))
+                out.push(mf.core.clamp(light + 1.8556 * u, 0.0, 1.0))
+            } else {
+                for sum in [a, b, c] { out.push(sum.to_f64() / (n * 255.0)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn pop_change(r: f64, g: f64, b: f64) -> f64 {
+    std.f64.max((0.2126 * r + 0.7152 * g + 0.0722 * b).abs(), (r.abs() + g.abs() + b.abs()) / 3.0)
+}
+
+/// Measure an isolated excursion against the drift between its neighbors.
+/// A hard cut or a steady fade alone should not trip the test.
+priv fn PopScan.judge(mut s: PopScan, next: Vec<f64>, frame: i64) {
+    let patches: i64 = 0
+    let best: f64 = 0.0
+    let ratio: f64 = 0.0
+    let at: i64 = 0
+    for cell in 0..s.cols * s.rows {
+        let i = (cell * 3).to_u64()
+        let dr = next[i] - s.prev[i]
+        let dg = next[i + 1] - s.prev[i + 1]
+        let db = next[i + 2] - s.prev[i + 2]
+        let delta = pop_change(
+            s.curr[i] - s.prev[i] - dr * 0.5,
+            s.curr[i + 1] - s.prev[i + 1] - dg * 0.5,
+            s.curr[i + 2] - s.prev[i + 2] - db * 0.5
+        )
+        let score = delta / (0.01 + 0.5 * pop_change(dr, dg, db))
+        if delta < 0.04 || score < 3.0 { continue }
+        patches += 1
+        if delta > best {
+            at = cell
+            best = delta
+            ratio = score
+        }
+    }
+    if patches == 0 { return }
+    s.report.count += 1
+    let col = at % s.cols
+    let row = at / s.cols
+    let x = col * s.w / s.cols
+    let y = row * s.h / s.rows
+    let w = (col + 1) * s.w / s.cols - x
+    let h = (row + 1) * s.h / s.rows - y
+    let place = [x.to_f64() / s.w.to_f64(), y.to_f64() / s.h.to_f64(), w.to_f64() / s.w.to_f64(), h.to_f64() / s.h.to_f64()]
+    let pop = FramePop { frame, patches, box: place, delta: best, ratio }
+    // Bound the report even if a whole film alternates every frame.
+    if s.report.found.len() < 64 { s.report.found.push(pop) } else {
+        let least: u64 = 0
+        for k in 1..s.report.found.len() {
+            if s.report.found[k].delta < s.report.found[least].delta { least = k }
+        }
+        if best > s.report.found[least].delta { s.report.found[least] = pop }
+    }
+}
+
+pub fn PopScan.add(mut s: PopScan, px: [u8], planes: bool = false) {
+    let next = s.grid(px, planes)
+    let n = s.report.frames
+    if n >= 2 { s.judge(next, n - 1) }
+    if s.loops && n == 0 { s.first = next.clone() }
+    if s.loops && n == 1 { s.second = next.clone() }
+    s.prev = std.mem.replace(mut s.curr, next)
+    s.report.frames += 1
+}
+
+pub fn PopScan.finish(mut s: PopScan) -> Pops {
+    let n = s.report.frames
+    if s.loops && n >= 2 {
+        let first = std.mem.replace(mut s.first, [])
+        let second = std.mem.replace(mut s.second, [])
+        s.judge(first, n - 1)
+        s.prev = std.mem.replace(mut s.curr, first)
+        s.judge(second, 0)
+    }
+    s.report.found.sort_by { a, b => if a.frame < b.frame { .Less } else if a.frame > b.frame { .Greater } else { .Equal } }
+    std.mem.replace(mut s.report, Pops {})
+}

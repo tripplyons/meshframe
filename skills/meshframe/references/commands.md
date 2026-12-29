@@ -360,7 +360,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -459,6 +459,7 @@ Notes:
 | `missing-glyph` | No installed font has a character, or the font that a text names lacks it. It says which font has it | element, scene |
 | `pop` | An element appears or vanishes at once in the middle of a scene. Cuts from one thing to another, elements in an even rhythm or three at once, and those on the beat of `mf.music` are fine | element, scene |
 | `hidden` | An opaque full-frame clip covers another for its whole length | element, scene |
+| `frame-pop` | With `pops=true`, a patch of the rendered image changes for just one frame. See [One-frame glitches](#one-frame-glitches) |
 | `flash`, `red-flash` | With `flashes=true`: flashes that can set off seizures. See [Flashes and loops](#flashes-and-loops) | |
 | `loop-jump`, `loop-rest`, `loop-click`, `loop-level` | With `loop=true`: the end does not lead back to the start | |
 
@@ -470,6 +471,32 @@ on `mf.clip` too. The reply counts them in `ignored`.
 s:text('barely there', {color = '#eee', check = {'contrast'}})
 mf.scene({name = 'hold', duration = 5, check = {'still'}}, function(s) ... end)
 ```
+
+## One-frame glitches
+
+```sh
+meshframe-cli --project video.mfproj check pops=true
+meshframe-cli --project loop.mfproj check pops=true loop=true
+meshframe-cli --project video.mfproj export video.mp4 wait=true motionBlur=8 pops=true
+```
+
+Use `pops=true` when a texture, subtitle or part of a simulation appears to flicker. This looks at
+the **rendered picture**, including imported footage. The ordinary `pop` check looks at how clips enter or leave.
+
+- `check` renders every frame at up to 512 pixels on the longer side. It adds a `frame-pop` warning.
+  With `loop=true` it checks across the join too. Use `ignore=frame-pop` to omit these warnings.
+- `export` checks frames after motion blur and before encoding. GIFs include the loop join. Both commands
+  can also run `flashes=true` in the same pass.
+- Read `pops.count` for how many frames changed sharply. `pops.found` lists up to 64 of the strongest,
+  in time order. Each gives a zero-based `frame` within the scan, project times `start` and `end`, the number
+  of affected `patches` and the strongest patch's `box` as `[x, y, width, height]` in project pixels.
+- The detector divides the long side into up to 32 cells. It compares each cell's average color with
+  the midpoint of its neighbors in time. `delta` is the larger of the brightness change and mean absolute
+  RGB change on a 0–1 scale. `ratio` is that change divided by half the difference between the neighbors
+  plus 0.01. It flags a cell when `delta` reaches 0.04 and `ratio` reaches 3.
+- Review the three frames together. A fast object crossing a small patch or an intentional flash can
+  trigger a warning. A tiny change may average away. This check looks for isolated changes, so use
+  `flashes=true` separately for repeated flashes.
 
 ## Flashes and loops
 

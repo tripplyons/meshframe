@@ -262,6 +262,7 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
 - `to look at` lists possible problems: text that is faint, covered, off the frame or too brief to read,
   overlaps, elements that pop up, still stretches, loudness. `meshframe-cli --project video.mfproj check` lists all of them.
   Judge each, and say what is meant: `check = {'off-frame'}` on the element or scene.
+- For a one-frame glitch, run [`check pops=true`](references/commands.md#one-frame-glitches). Inspect the reported box and its neighboring frames.
 - Before you deliver: `export ... flashes=true` finds flashes that can set off seizures, and `check loop=true` jumps and clicks
   where a loop starts again. See [Flashes and loops](references/commands.md#flashes-and-loops).
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.

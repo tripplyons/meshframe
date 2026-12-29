@@ -1,4 +1,4 @@
-/// Looks for flashes in every frame of a project, without a file.
+/// Frame-by-frame checks, shared by preview scans and exports.
 namespace mf.engine
 
 /// Flashes in frames that start at a time of the project.
@@ -11,20 +11,60 @@ pub struct FlashReport {
 /// When a frame of the report starts.
 pub fn FlashReport.time(r: FlashReport, frame: i64) -> f64 { r.start + frame.to_f64() / r.fps }
 
+pub struct PopReport {
+    pub start: f64
+    pub fps: f64
+    pub scan: mf.render.Pops
+}
+
+pub fn PopReport.time(r: PopReport, frame: i64) -> f64 { r.start + frame.to_f64() / r.fps }
+
+/// Feed both detectors in one pass over the timeline.
+struct FrameChecks {
+    flashes: Option<mf.render.FlashScan> = .None
+    pops: Option<mf.render.PopScan> = .None
+}
+
+fn FrameChecks.new(w: i64, h: i64, fps: f64, loops: bool, flashes: bool, pops: bool) -> FrameChecks {
+    FrameChecks {
+        flashes: if flashes { .Some(mf.render.FlashScan.new(w, h, fps, loops)) } else { .None }
+        pops: if pops { .Some(mf.render.PopScan.new(w, h, loops)) } else { .None }
+    }
+}
+
+fn FrameChecks.add(mut checks: FrameChecks, px: [u8], planes: bool = false) {
+    if std.mem.replace(mut checks.flashes, .None) is .Some(s) {
+        s.add(px, planes)
+        checks.flashes = .Some(s)
+    }
+    if std.mem.replace(mut checks.pops, .None) is .Some(s) {
+        s.add(px, planes)
+        checks.pops = .Some(s)
+    }
+}
+
+fn FrameChecks.finish(mut checks: FrameChecks, start: f64, fps: f64) -> (Option<FlashReport>, Option<PopReport>) {
+    let flashes: Option<FlashReport> = .None
+    let pops: Option<PopReport> = .None
+    if std.mem.replace(mut checks.flashes, .None) is .Some(s) { flashes = .Some(FlashReport { start, fps, scan: s.finish() }) }
+    if std.mem.replace(mut checks.pops, .None) is .Some(s) { pops = .Some(PopReport { start, fps, scan: s.finish() }) }
+    (flashes, pops)
+}
+
 /// The longer side of the frames, which are looked at in at most 128 cells along it.
 priv const FLASH_SIDE: f64 = 512.0
 
 /// Frames in a time, at least one, as an export counts them.
 pub fn frame_count(seconds: f64, fps: f64) -> i64 { std.num.max(1, (seconds * fps).round().to_i64()) }
 
-/// Draws all frames of a project small, at its own rate, and looks for flashes.
-pub fn find_flashes(mut e: Evaluator, mut cache: mf.media.MediaCache, loops: bool) -> FlashReport needs { mf.native.Machine } {
+/// Draws all frames of a project small, at its own rate, and checks for flashes and one-frame pops.
+pub fn check_frames(mut e: Evaluator, mut cache: mf.media.MediaCache, loops: bool, flashes: bool, pops: bool) -> (Option<FlashReport>, Option<PopReport>) needs { mf.native.Machine } {
     let st = e.project.settings
     let fps = st.fps
     let unit = std.f64.min(1.0, FLASH_SIDE / std.num.max(st.width, st.height).to_f64())
     let w = std.num.max(2, (st.width.to_f64() * unit).round().to_i64())
     let h = std.num.max(2, (st.height.to_f64() * unit).round().to_i64())
-    let scan = mf.render.FlashScan.new(w, h, fps, loops)
+    let scan = FrameChecks.new(w, h, fps, loops, flashes, pops)
     let r = FrameRenderer.new()
     r.prepare()
     let frames = if e.project.duration() > 0.0 { frame_count(e.project.duration(), fps) } else { 0 }
@@ -39,5 +79,5 @@ pub fn find_flashes(mut e: Evaluator, mut cache: mf.media.MediaCache, loops: boo
         scan.add(r.finish(mut e, mut cache, first).px)
     }
     r.clear()
-    FlashReport { start: 0.0, fps, scan: scan.finish() }
+    scan.finish(0.0, fps)
 }

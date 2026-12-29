@@ -38,6 +38,7 @@ struct CheckOptions {
     most: i64
     /// Looks for flashes in every frame.
     flashes: bool = false
+    pops: bool = false
     /// Compares the end with the start.
     loops: bool = false
 }
@@ -115,7 +116,7 @@ fn Session.check(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.nat
     let o = CheckOptions {
         step: a.num_or("step", 0.5), lufs: a.num_or("lufs", -14.0), true_peak: a.num_or("truePeak", -1.0),
         ignore: if a.get("ignore") is .Some(v) { name_list(v, "ignore")? } else { [] },
-        most: a.int_or("most", 8), flashes: a.bool_or("flashes", false), loops: a.bool_or("loop", false),
+        most: a.int_or("most", 8), flashes: a.bool_or("flashes", false), pops: a.bool_or("pops", false), loops: a.bool_or("loop", false),
     }
     let kinds = [k.name.clone() for k in mf.model.check_kinds()]
     for rule in o.ignore {
@@ -171,7 +172,11 @@ fn Session.check_project(mut s: Session, o: CheckOptions) -> mf.core.Json needs 
         let sound = fork { hear(p, known, o.loops) }
         let seen = s.look(o)
         if o.loops { seen.join = s.look_at_loop() }
-        if o.flashes { seen.flashes = .Some(mf.engine.find_flashes(mut s.evaluator, mut s.cache, o.loops)) }
+        if o.flashes || o.pops {
+            let (flashes, pops) = mf.engine.check_frames(mut s.evaluator, mut s.cache, o.loops, o.flashes, o.pops)
+            seen.flashes = flashes
+            seen.pops = pops
+        }
         s.report_issues(o, seen, sound.join_ok())
     }
 }
@@ -181,6 +186,7 @@ struct Seen {
     issues: Vec<Issue>
     samples: u64
     flashes: Option<mf.engine.FlashReport> = .None
+    pops: Option<mf.engine.PopReport> = .None
     join: Option<LoopPicture> = .None
 }
 
@@ -210,6 +216,7 @@ fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Op
     let issues = seen.issues
     let sound = if heard is .Some(h) { h.join } else { Option<mf.audio.LoopSound>.None }
     let join = if o.loops { loop_issues(p, seen.join, sound, mut issues) } else { mf.core.Json.Null }
+    if seen.pops is .Some(r) { pop_issues(r, mut issues) }
     if seen.flashes is .Some(r) { flash_issues(r, mut issues) }
     s.check_sound(heard, o, mut issues)
     issues.sort_by { x, y =>
@@ -261,6 +268,7 @@ fn Session.report_issues(s: Session, o: CheckOptions, move seen: Seen, heard: Op
         ("ignored", .Int(skipped)),
         ("more", .Int(more)),
     ])
+    if seen.pops is .Some(r) { j.set("pops", pop_json(r, p.settings)) }
     if seen.flashes is .Some(r) { j.set("flashes", flash_json(r, p.settings)) }
     if o.loops { j.set("loop", join) }
     j

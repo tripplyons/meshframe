@@ -32,6 +32,8 @@ pub struct ExportOptions {
     pub shutter: f64 = 0.5
     /// Looks for flashes that can set off seizures in every frame of the file.
     pub flashes: bool = false
+    /// Looks for isolated one-frame changes in patches of the image.
+    pub pops: bool = false
 }
 
 pub struct ExportError { pub message: str }
@@ -77,8 +79,7 @@ priv struct Video {
     next: i64
     ahead: Vec<NextFrame>
     audio_done: i64
-    /// Looks for flashes, when asked to.
-    scan: Option<mf.render.FlashScan>
+    scan: FrameChecks = FrameChecks {}
 }
 
 /// A loudness pass, and the gain it measures with. Pass 0 has no gain or limit.
@@ -118,6 +119,7 @@ pub struct ExportJob {
     pub encoder: str = ""
     /// The flashes in the file once it is done, when `options` ask for them.
     pub flashes: Option<FlashReport> = .None
+    pub pops: Option<PopReport> = .None
     /// The keys and messages of all of them.
     met: std.Map<str, bool> = std.Map.new()
     /// How many exports have been started.
@@ -153,6 +155,7 @@ pub fn ExportJob.start(mut j: ExportJob, p: mf.model.Project, move o: ExportOpti
     j.codec = ""
     j.encoder = ""
     j.flashes = .None
+    j.pops = .None
     j.met = std.Map.new()
     j.started += 1
     j.measured_lufs = std.f64.NAN
@@ -408,7 +411,9 @@ priv fn ExportJob.advance(mut j: ExportJob, mut e: Evaluator) -> bool needs { mf
                 let (sink, why) = std.mem.replace(mut m.sink, Sink.Images).finish()
                 m.sink = sink
                 error = why
-                if std.mem.replace(mut m.scan, .None) is .Some(scan) { j.flashes = .Some(FlashReport { start: j.start_at, fps: m.fps, scan: scan.finish() }) }
+                let (flashes, pops) = m.scan.finish(j.start_at, m.fps)
+                j.flashes = flashes
+                j.pops = pops
             }
             j.stage = .Video(m)
             if !error.is_empty() { fail ExportError { message: error } }
@@ -481,14 +486,14 @@ priv fn ExportJob.open(mut j: ExportJob, mut e: Evaluator) -> Stage needs { mf.n
     }
     let fps = j.rate(e)
     let m = Video {
-        sink: .Images, fps, planes: false, chunk: 0, w, h, frames: frame_count(j.end_at - j.start_at, fps), index: 0, next: 0, ahead: [], audio_done: 0, scan: .None
+        sink: .Images, fps, planes: false, chunk: 0, w, h, frames: frame_count(j.end_at - j.start_at, fps), index: 0, next: 0, ahead: [], audio_done: 0
     }
     if j.output.kind is .Movie {
         m.w = w / 2 * 2
         m.h = h / 2 * 2
     }
     // A GIF plays again and again.
-    if j.options.flashes { m.scan = .Some(mf.render.FlashScan.new(m.w, m.h, fps, j.output.kind is .Gif)) }
+    m.scan = FrameChecks.new(m.w, m.h, fps, j.output.kind is .Gif, j.options.flashes, j.options.pops)
     let path = mf.native.c_text(j.options.path)
     let err = Vec.zeroed_u8(512)
     if j.output.kind is .Images {
@@ -625,13 +630,6 @@ priv fn add_to(mut m: mf.media.Movie, chunk: i64, index: i64, image: VideoFrame,
     }
 }
 
-/// Looks for flashes in the next frame of the file.
-priv fn Video.look(mut m: Video, image: VideoFrame) {
-    let .Some(s) = std.mem.replace(mut m.scan, .None) else { return }
-    s.add(image.px, image.planes)
-    m.scan = .Some(s)
-}
-
 /// Encodes one frame while later ones render. Returns whether more remain.
 priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -> bool needs { mf.native.Machine } fails { ExportError } {
     if m.ahead.is_empty() { j.produce(mut e, mut m) }
@@ -649,7 +647,7 @@ priv fn ExportJob.video_step(mut j: ExportJob, mut e: Evaluator, mut m: Video) -
         let task = fork { held.with { mut sink => encode(mut sink, chunk, index, image, audio, path, shape) } }
         while m.next < m.frames && m.ahead.len() < AHEAD { j.produce(mut e, mut m) }
         // The encoder is at work on the same frame meanwhile.
-        if j.options.flashes { m.look(image) }
+        if j.options.flashes || j.options.pops { m.scan.add(image.px, image.planes) }
         task.join_ok()
     }
     m.sink = std.sync.Mutex.into_inner(move held)

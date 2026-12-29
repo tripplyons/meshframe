@@ -174,6 +174,11 @@ to fit:
 | `src/track/pyramid.blood`, `corners.blood`, `estimate.blood`, `klt.blood` and the first tests in `track_tests.blood` | `src/stage/tracking/pyramid.blood`, `corners.blood`, `estimate.blood`, `klt.blood` |
 | `src/render/compare.blood` | `src/host/measure/measure_metrics.blood` |
 
+The [Bloodshot effects](https://github.com/anomalyco/bloodshot/tree/48259814a9def00a0a72f287b1041cd8f30ebab5/src/stage/effects)
+also informed the luminance key, secondary color correction, directional blur controls, fractal noise and turbulent displacement.
+The patch comparison in `src/render/pops.blood` adapts the method and thresholds from
+[`flicker_qa.blood`](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/picture/flicker_qa.blood).
+
 ```text
 MIT License
 
