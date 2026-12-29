@@ -49,6 +49,14 @@ priv fn draw_screens(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.spa
 /// The image of a space, `zoom` pixels for each project pixel. None when it cannot be drawn, which is reported.
 fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Option<mf.render.Image> needs { mf.native.Machine } {
     if !(v.at.w > 0.0) || !(v.at.h > 0.0) || !(v.at.opacity > 0.0) { return .None }
+    let fixed = e.still_at(v, zoom)
+    if fixed is .Some(i) && e.still_spaces[i].image is .Some(img) { return .Some(img.clone()) }
+    let made = draw_view(mut e, mut cache, v, zoom)?
+    if fixed is .Some(i) { e.still_spaces[i].image = .Some(made.clone()) }
+    .Some(made)
+}
+
+priv fn draw_view(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Space, zoom: f64) -> Option<mf.render.Image> needs { mf.native.Machine } {
     read_models(mut e, mut cache, v)
     let screens = draw_screens(mut e, mut cache, v, zoom)
     let w = std.num.max(1, (v.at.w.to_f64() * zoom).round().to_i64())
@@ -76,6 +84,14 @@ fn draw_space(mut e: Evaluator, mut cache: mf.media.MediaCache, v: mf.space.Spac
 /// or no memory, after which the frame is not finished.
 fn draw_space_there(mut e: Evaluator, mut cache: mf.media.MediaCache, mut gpu: mf.render.Gpu, v: mf.space.Space, zoom: f64) -> Option<mf.render.Surface> needs { mf.native.Machine } {
     if !(v.at.w > 0.0) || !(v.at.h > 0.0) || !(v.at.opacity > 0.0) { return .None }
+    let fixed = e.still_at(v, zoom)
+    if fixed is .Some(i) && e.still_spaces[i].surface is .Some(s) { return gpu.try_duplicate(s) }
+    let made = draw_view_there(mut e, mut cache, mut gpu, v, zoom)?
+    if fixed is .Some(i) { e.still_spaces[i].surface = gpu.try_duplicate(made) }
+    .Some(made)
+}
+
+priv fn draw_view_there(mut e: Evaluator, mut cache: mf.media.MediaCache, mut gpu: mf.render.Gpu, v: mf.space.Space, zoom: f64) -> Option<mf.render.Surface> needs { mf.native.Machine } {
     read_models(mut e, mut cache, v)
     if v.traced is .Some(how) {
         let screens = draw_screens(mut e, mut cache, v, zoom)
@@ -171,47 +187,106 @@ fn has_space(cmds: Vec<mf.render.DrawCmd>) -> bool {
     false
 }
 
+/// The layer cache already handles a drawing that stays entirely still.
+/// Keep a space separately when the text or other drawings around it move.
+struct StillSpace {
+    space: mf.space.Space
+    clip: u64
+    zoom: f64
+    image: Option<mf.render.Image> = .None
+    surface: Option<mf.render.Surface> = .None
+}
+
+priv fn contains_space(cmds: Vec<mf.render.DrawCmd>, v: mf.space.Space) -> bool {
+    for cmd in cmds {
+        if cmd is .Space(s) && s == v { return true }
+        if cmd is .Group { cmds: inner, .. } && contains_space(inner, v) { return true }
+        if cmd is .Treated(t) && contains_space(t.cmds, v) { return true }
+    }
+    false
+}
+
+/// Reserve at most 32 MiB of pictures for each rendering path.
+priv fn StillSpace.pixels(held: StillSpace) -> f64 {
+    (held.space.at.w.to_f64() * held.zoom).ceil() * (held.space.at.h.to_f64() * held.zoom).ceil()
+}
+
+priv fn keep_still(cmds: Vec<mf.render.DrawCmd>, other: Vec<mf.render.DrawCmd>, clip: u64, zoom: f64, mut fixed: Vec<StillSpace>) {
+    for cmd in cmds {
+        if fixed.len() >= 8 { return }
+        if cmd is .Group { cmds: inner, .. } { keep_still(inner, other, clip, zoom, mut fixed) }
+        if cmd is .Treated(t) { keep_still(t.cmds, other, clip, zoom, mut fixed) }
+        // A screen can name images or paint overrides outside the space.
+        if cmd is .Space(v) && v.screens.is_empty() && contains_space(other, v) {
+            let held = StillSpace { space: v.clone(), clip, zoom }
+            let pixels = held.pixels()
+            for old in fixed { pixels += old.pixels() }
+            if pixels <= 8388608.0 { fixed.push(held) }
+        }
+    }
+}
+
+/// Check the whole space at each moment, even when both ends agreed.
+/// A movement in the middle still gets its own picture.
+priv fn Evaluator.still_at(e: Evaluator, v: mf.space.Space, zoom: f64, clip: Option<u64> = .None) -> Option<u64> {
+    if v.parts > 1 { return .None }
+    for i in 0..e.still_spaces.len() {
+        let held: view StillSpace = e.still_spaces[i]
+        if clip is .Some(id) && id != held.clip { continue }
+        if held.zoom == zoom && held.space == v { return .Some(i) }
+    }
+    .None
+}
+
 /// Lets the moments of a frame share the work on its spaces: the samples of those that are traced, and the places that light
 /// comes from. What stands still from the first to the last is drawn once, with all of it. Only the frame's own moments tell, so that frames look the
 /// same in any order.
-fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
+fn share_samples(mut e: Evaluator, clip: u64, move cmds: Vec<mf.render.DrawCmd>, zoom: f64) -> Vec<mf.render.DrawCmd> needs { mf.native.Machine } {
     let now = e.time
     let n = e.moments.len()
     // A trail shows other times.
     if e.moments[e.moment] != now { return cmds }
-    let key = (clip, e.moments[0], e.moments[n - 1])
     // The frame in the upper half, and the space in the lower one.
     let time = std.f64.to_bits(e.moments[0])
     let run = ((time ^ time >> 32) & 0x7fffffff | 1) << 32 | (clip & 0xffffff) << 8
     let known: Option<bool> = .None
-    for m in e.moving { if m.0 == key { known = .Some(m.1) } }
-    if known is .Some(moves) { return if moves { split_samples(cmds, n.to_u32(), e.moment.to_u32(), mut run) } else { cmds } }
+    for m in e.moving { if m.0 == clip { known = .Some(m.1) } }
+    if known is .Some(moves) { return if moves { split_samples(cmds, e, clip, zoom, mut run) } else { cmds } }
     let moves = false
     for t in [e.moments[0], e.moments[n - 1]] {
         if t == now || moves { continue }
         e.set_time(t)
         let other = try e.draw_generator(clip)
-        moves = if other is .Ok(list) { list != cmds } else { true }
+        if other is .Ok(list) {
+            moves = list != cmds
+            if moves && e.moment == 0 { keep_still(cmds, list, clip, zoom, mut e.still_spaces) }
+        } else { moves = true }
     }
     e.set_time(now)
-    e.moving.retain { m => m.0.1 == key.1 }
-    e.moving.push((key, moves))
+    e.moving.push((clip, moves))
     // Drawing a list leaves notes that belong to it.
     let again = (try e.draw_generator(clip)).ok() ?? cmds
-    if moves { split_samples(again, n.to_u32(), e.moment.to_u32(), mut run) } else { again }
+    if moves { split_samples(again, e, clip, zoom, mut run) } else { again }
 }
 
-priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, n: u32, part: u32, mut run: u64) -> Vec<mf.render.DrawCmd> {
+priv fn split_samples(move cmds: Vec<mf.render.DrawCmd>, e: Evaluator, clip_id: u64, zoom: f64, mut run: u64) -> Vec<mf.render.DrawCmd> {
     let out: Vec<mf.render.DrawCmd> = []
     for cmd in move cmds {
         match move cmd {
-            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, n, part, mut run), opacity, clip })
+            .Group { cmds: inner, opacity, clip } => out.push(.Group { cmds: split_samples(inner, e, clip_id, zoom, mut run), opacity, clip })
             .Treated(t) => {
                 let inner = std.mem.replace(mut t.cmds, [])
-                t.cmds = split_samples(inner, n, part, mut run)
+                t.cmds = split_samples(inner, e, clip_id, zoom, mut run)
                 out.push(.Treated(t))
             }
             .Space(v) => {
+                if e.still_at(v, zoom, .Some(clip_id)).is_some() {
+                    out.push(.Space(v))
+                    run += 1
+                    continue
+                }
+                let n = e.moments.len().to_u32()
+                let part = e.moment.to_u32()
                 if v.traced is .Some(how) {
                     let own = how
                     own.samples = (how.samples + n - 1) / n
