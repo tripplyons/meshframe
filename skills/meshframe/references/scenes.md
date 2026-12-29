@@ -204,7 +204,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
 | Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |
 | Footage | [`luma_key`](footage.md#key-by-brightness) (cuts by brightness), `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |
-| Light and focus | `blur`, `motion_blur`, `zoom_blur`, `glow`, `vignette`, `chromatic` |
+| Light and focus | `blur`, `motion_blur` (`bias` from −1 to 1 aims the trail, `edge = 'clamp'` holds the border), `zoom_blur`, `glow`, `vignette`, `chromatic` |
 
 `meshframe-cli schema videoEffects` has every setting with its range.
 

@@ -5,7 +5,7 @@ namespace mf.render
 pub enum WarpKind {
     /// Red and blue pull apart by (p0, p1).
     Split
-    /// The mean of p2 samples along (p0, p1).
+    /// The mean of p2 samples along (p0, p1), shifted by p3 times half that vector. p4 holds the edge.
     Streak
     /// The mean of p3 samples toward (p0, p1), reaching p2 of the way.
     Zoom
@@ -134,7 +134,11 @@ fn Warp.reach(w: Warp, b: Reach) -> Option<Reach> {
     match w.kind {
         .Matte | .Stipple | .Relief => .Some(b)
         .Split => .Some(b.grown(p[0].abs() + 1.0, p[1].abs() + 1.0))
-        .Streak => .Some(b.grown(p[0].abs() / 2.0 + 1.0, p[1].abs() / 2.0 + 1.0))
+        .Streak => {
+            // Used for both the source and destination bounds, so allow travel either way.
+            let k = (1.0 + p[3].abs()) / 2.0
+            .Some(b.grown(p[0].abs() * k + 1.0, p[1].abs() * k + 1.0))
+        }
         .Outline => .Some(b.grown(p[0] + 1.0, p[0] + 1.0))
         .Extrude => .Some(b.with(b.moved(p[0] * p[2], p[1] * p[2])).grown(1.0, 1.0))
         .Move => .Some(turned(b, p[4], p[5], p[0], p[1], 0.0, 0.0))
@@ -179,7 +183,9 @@ fn Warp.needs(w: Warp, b: Reach) -> Option<Reach> {
 pub fn warp_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> f64 {
     match kind {
         "chromatic" => p.num("amount", 6.0).abs() * unit
-        "motion_blur" => p.num("length", 40.0).abs() * unit / 2.0
+        "motion_blur" => if p.text("edge") == "clamp" { 0.0 } else {
+            p.num("length", 40.0).abs() * unit * (1.0 + mf.core.clamp(p.num("bias", 0.0).abs(), 0.0, 1.0)) / 2.0
+        }
         "zoom_blur" => 0.0
         "glitch" => p.num("amount", 40.0).abs() * unit * 1.25
         "wave" => p.num("amount", 10.0).abs() * unit
@@ -239,7 +245,10 @@ fn read_distance(w: Warp) -> Option<(f64, f64)> {
     let n = w.p[2].to_f64().abs()
     match w.kind {
         .Split | .Relief => .Some((a, b))
-        .Streak => .Some((a / 2.0, b / 2.0))
+        .Streak => {
+            let k = (1.0 + w.p[3].to_f64().abs()) / 2.0
+            .Some((a * k, b * k))
+        }
         .Glitch => .Some((a * 1.2, 0.0))
         .Wave => .Some((a, 0.0))
         .Extrude => .Some((a * n, b * n))
@@ -276,7 +285,9 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, ori
         if length.abs() < 0.5 { return .None }
         let a = p.num("angle", 0.0) * std.f64.PI / 180.0
         let n = mf.core.clamp((length.abs() / 2.0).ceil(), 4.0, 48.0)
-        return .Some(warp(.Streak, [(length * a.cos()).to_f32(), (length * a.sin()).to_f32(), n.to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+        let bias = mf.core.clamp(p.num("bias", 0.0), -1.0, 1.0).to_f32()
+        let hold: f32 = if p.text("edge") == "clamp" { 1.0 } else { 0.0 }
+        return .Some(warp(.Streak, [(length * a.cos()).to_f32(), (length * a.sin()).to_f32(), n.to_f32(), bias, hold, 0.0, 0.0, 0.0, 0.0]))
     }
     if kind == "zoom_blur" {
         let amount = mf.core.clamp(p.num("amount", 0.2), -0.95, 0.95)
