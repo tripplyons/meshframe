@@ -1,15 +1,19 @@
--- One ball. It starts flat, as a circle among words, columns and dots. Then the picture gets depth, and it is water that
+-- One ball. It starts flat, as a circle among words, columns and dots, then the sun over a lake. Then the picture gets depth, and it is water that
 -- falls into silk, breaks a word, carves marble and turns to glass. Every scene shows the line that does it.
 --
 --   meshframe-cli build examples/one-ball.lua
 --   meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true lufs=-14 motionBlur=8
 
+local stock = mf.param('stock', 'original', {
+  choices = {'original', '35mm', 'vintage', 'warm-print', 'cool-print', 'super16'},
+  about = 'Film look for the Afterglow scene',
+})
 local RED, YELLOW, BLUE, PINK, SKY, INK, WHITE = '#f23b22', '#ffc42e', '#2257e6', '#ffa9c3', '#a5d5ea', '#14203a', '#f2f3ef'
 mf.project{width = 1920, height = 1080, fps = 30}
 mf.theme('studio', {bg = WHITE, ink = INK, accent = RED, accent2 = YELLOW, accent3 = SKY, panel = WHITE, heading = 'Futura ExtraBold, sans', font = 'Futura Medium, sans', mono = 'Menlo Bold, monospace'})
 mf.texture('grain', {strength = 0.22, shadow = 0.25})
 mf.music{style = 'upbeat', bpm = 120, key = 'D major', sections = {
-  {'intro', 2}, {'build', 2}, {'drop', 4}, {'build', 2, rest = 1}, {'drop', 8}, {'break', 4, rest = 1}, {'drop', 8}, {'outro', 3}}}
+  {'intro', 2}, {'build', 2}, {'drop', 4}, {'break', 3}, {'build', 2, rest = 1}, {'drop', 8}, {'break', 4, rest = 1}, {'drop', 8}, {'outro', 3}}}
 
 local FONT = 'Futura ExtraBold'
 local SUN = {{kind = 'sun', from = {-3, 5, 4}, strength = 1.4, soft = 0.12}}
@@ -132,8 +136,115 @@ mf.scene({name = 'dots', bars = 2, color = RED, transition = {'iris', x = 280, y
   line(s, "for i = 1, 6000 do g:circle(x, y, r, color) end", {color = 'panel'})
 end)
 
--- 5. The same picture, seen through a lens so long that it is flat. Then the camera walks around it, and it never was.
-mf.scene({name = 'depth', bars = 2, color = PINK, transition = {'iris', x = 0, y = 0}, camera = false}, function(s)
+-- 5. Afterglow. The ball of dots opens onto a sunset for three bars.
+do
+  local width, height, water, duration = 1280, 720, 436, 6
+  local sunX, sunY, radius = 846, 303, 119
+  local wind = {octaves = 5, seed = 24, cycle = 2}
+
+  -- The same silhouettes appear below the water, compressed vertically.
+  local function ridge(g, line, color, mirror)
+    local points = {}
+    for i = 1, #line, 2 do
+      local y = line[i+1]
+      points[i], points[i+1] = line[i], mirror and water + (water-y)*0.8 or y
+    end
+    points[#points+1], points[#points+2] = width, water
+    points[#points+1], points[#points+2] = 0, water
+    g:poly(points, color)
+  end
+
+  local function coast(g, mirror)
+    ridge(g, {0,202, 146,272, 260,261, 390,318, 442,310, 609,373, 708,350, 771,385,
+      850,409, 999,351, 1080,358, 1280,268}, '#c66469', mirror)
+    ridge(g, {0,248, 147,290, 212,285, 324,346, 473,341, 582,396, 746,421, 824,436,
+      867,436, 974,406, 1040,374, 1127,356, 1192,312, 1280,286}, '#824969', mirror)
+    ridge(g, {0,310, 88,300, 167,331, 219,325, 389,395, 516,415, 568,436,
+      992,436, 1128,397, 1189,390, 1280,339}, '#422e53', mirror)
+    ridge(g, {0,343, 113,369, 187,403, 297,420, 384,436, 1104,436, 1237,420, 1280,404},
+      '#201e3e', mirror)
+  end
+
+  local function sailboat(g, x, y)
+    g:poly({x-52,y-8, x+54,y-8, x+35,y+4, x-39,y+4}, '#141832')
+    g:line(x,y-112, x,y-6, 3, '#211833')
+    g:poly({x-4,y-108, x-54,y-19, x-4,y-12}, '#271b39')
+    g:poly({x+5,y-94, x+45,y-22, x+5,y-13}, '#ffcb88')
+    g:poly({x,y-112, x-23,y-108, x,y-102}, '#fa5b44')
+  end
+
+  local function lake(g, seconds)
+    local phase = seconds / duration
+    local angle = phase * 2 * math.pi
+    local evolution = phase * wind.cycle
+    g:gradient('#271f54', '#f87d62', 90, 0, 0, width, 325)
+    g:gradient('#f87d62', '#ffc777', 90, 0, 325, width, water-325)
+    g:glow(sunX, sunY, 448, '#ff783888')
+    g:circle(sunX, sunY, radius, '#fff4b4')
+
+    -- Map the noise to a translucent ink so the sun still shines through.
+    g:at(0, 0, {opacity = 0.22}, function()
+      g:effects({
+        {type = 'fractal_noise', scaleX = 350, scaleY = 40, octaves = wind.octaves,
+         evolution = evolution, cycle = wind.cycle, seed = wind.seed},
+        {type = 'levels', inputBlack = 0.18, inputWhite = 0.75},
+        {type = 'gradient_map', dark = '#512451', mid = '#f77761', light = '#fff1a6'},
+      }, function() g:rect(0, 0, width, water, '#ffffff') end)
+    end)
+    coast(g, false)
+    for i, bird in ipairs({{340, 179, 16}, {298, 205, 10}, {395, 157, 12}}) do
+      -- Sample the cloud field at each bird's home position for a shared updraft.
+      local lift = mf.fbm(bird[1]/350, bird[2]/40, evolution, wind)
+      local x, y, r = bird[1] + 9*math.sin(angle), bird[2] + 26*(0.5-lift), bird[3]
+      local tip = y - r*(0.32 + 0.36*math.sin(angle*4+i))
+      g:poly({x-r,tip, x-r*0.38,y-3, x,y, x+r*0.38,y-3, x+r,tip,
+              x+r*0.36,y, x,y+4, x-r*0.36,y}, '#331d40')
+    end
+
+    -- Confine the reflection to the lake, even when the glow crosses the shore.
+    g:rect(0, water, width, height-water, '#201e3e')
+    g:clip(0, water, width, height-water)
+    g:effects({
+      {type = 'turbulent_displace', scaleX = 92, scaleY = 7, dx = 126, dy = 13,
+       evolution = phase*3, cycle = 3, seed = 42, ramp = 'y', rampStart = 0, rampEnd = 0.86},
+    }, function()
+      g:gradient('#fd9464', '#312148', 90, 0, water-16, width, height-water+16)
+      g:glow(sunX, water+140, 275, '#ff872fa0')
+      g:circle(sunX, water+(water-sunY)*0.8, radius, '#ffe18e')
+      coast(g, true)
+      for i = 1, 48 do
+        local z = i/48
+        local y = water + z*z*284
+        local span = 46 + 146*z
+        g:line(sunX-span, y, sunX+span, y, 1 + 6*z, '#a5425d95')
+      end
+    end)
+    g:unclip()
+    g:line(0, water, width, water, 2, '#ffbc73')
+    local x, y = 552 + 5*math.sin(angle), 506 + 2*math.cos(angle*2)
+    for i = 1, 10 do
+      local dx = 10*math.sin(i*8 + angle*2)
+      local half = (11-i)*(4 + math.sin(i*2 + angle))
+      g:line(x+dx-half, y+i*6, x+dx+half, y+i*6, 4, '#311f44aa')
+    end
+    sailboat(g, x, y)
+  end
+
+  mf.scene({name = 'Afterglow', bars = 3, camera = false, transition = {'iris', x = 0, y = 0},
+    look = stock == 'original' and {
+      curves = {master = {{0, 0}, {0.22, 0.19}, {0.68, 0.75}, {1, 1}}},
+      grain = {amount = 0.024, size = 1.2, speed = 0},
+    } or {stock = stock, grain = {speed = 0}}}, function(s)
+    s:draw(function(g, u)
+      g:at(0, 0, {scale = g.w / width}, function() lake(g, u) end)
+    end)
+    s:rect{x = -548, y = 462, w = 688, h = 70, fill = '#211832dc', enter = 'none'}
+    line(s, "mf.fbm(x, y, evolution, wind)", {color = '#fff4d7'})
+  end)
+end
+
+-- 6. The same picture, seen through a lens so long that it is flat. Then the camera walks around it, and it never was.
+mf.scene({name = 'depth', bars = 2, color = PINK, transition = {'iris', x = 309, y = -86}, camera = false}, function(s)
   local function k(u) return ease('ease-in-out-cubic', (u - 1.85) / 1.45) end
   local function fov(u) return lerp(3, 34, k(u)) end
   -- Flat colors, as printed, until there is light.
@@ -158,11 +269,11 @@ mf.scene({name = 'depth', bars = 2, color = PINK, transition = {'iris', x = 0, y
   for i = 0, 3 do s:sfx('pop', i * 0.5, {gain = -6}) end
   s:sfx('riser', 1.9, {gain = -6})
   s:sfx('swish', 3.45)
-  s:mono('camera = {fov = 3}', {x = -860, y = 462, size = 36, align = 'left', color = 'ink', at = 0.1, hold = 1.8, enter = 'fade', exit = false})
-  s:mono('camera = {fov = 34, orbit = {-34, 16}}', {x = -860, y = 462, size = 36, align = 'left', color = 'ink', at = 1.9, enter = 'none'})
+  s:mono('camera = {fov = 3}', {x = -860, y = 462, size = 36, align = 'left', color = 'ink', at = 0.1, hold = 1.7, enter = 'fade', exit = false})
+  s:mono('camera = {fov = 34, orbit = {-34, 16}}', {x = -860, y = 462, size = 36, align = 'left', color = 'ink', at = 1.8, enter = 'none'})
 end)
 
--- 6. The drop of the music: water falls into silk. Each feels the other, and the light goes through the one onto the other.
+-- 7. The drop of the music: water falls into silk. Each feels the other, and the light goes through the one onto the other.
 local silk = mf.physics({seconds = 3.2, floor = {y = 0}}, function(w)
   w:cloth{name = 'silk', w = 3.4, h = 3.4, detail = 100, at = {0, 1.9, 0}, turn = {-90, 0, 0}, pins = 'all', stiffness = 0.1, weight = 0.8,
     color = '#c4122f', roughness = 0.5, sheen = {strength = 0.25, color = '#ff5a5a'}, side = {color = '#a00f28', roughness = 0.5}}
@@ -185,7 +296,7 @@ mf.scene({name = 'silk', bars = 4, color = '#0d1115', camera = false}, function(
   s:mono("w:liquid{shape = 'ball', cloth = 'silk'}", {x = -860, y = -414, size = 36, align = 'left', color = 'panel', at = 0.5, enter = 'fade'})
 end)
 
--- 7. It falls among its own letters.
+-- 8. It falls among its own letters.
 local drop = mf.physics({seconds = 4.4, bounce = 0.35}, function(w)
   w:text('DROP', {font = FONT, size = 2.3, depth = 0.6, bevel = 0.03, at = {0, 0.83, 0}, color = 'ink', side = 'accent', bounce = 0.2, density = 0.4})
   w:sphere{name = 'ball', r = 0.7, at = {-0.35, 5.2, 0.05}, velocity = {0.4, -7, 0}, density = 9, material = 'gloss', color = RED}
@@ -204,7 +315,7 @@ mf.scene({name = 'drop', bars = 2, color = 'accent2', camera = false}, function(
   line(s, "w:sphere{velocity = {0.4, -7, 0}, density = 9}")
 end)
 
--- 8. It goes through a word, and time nearly stops while it does.
+-- 9. It goes through a word, and time nearly stops while it does.
 local smash = mf.physics({seconds = 3, gravity = 7}, function(w)
   w:text('BREAK', {font = FONT, size = 2.5, depth = 0.55, at = {0, 0.9, 0}, color = 'accent2', friction = 1, each = function(i) return {breaks = {pieces = 26, inside = 'accent', push = 1.2, speed = 1}} end})
   w:sphere{name = 'ball', r = 0.6, at = {function(u) return -5.5 + 9 * u end, 1.15, function(u) return 0.12 * sin(u * 5) end}, turn = {0, 0, function(u) return -500 * u end}, material = 'gloss', color = RED}
@@ -218,7 +329,7 @@ mf.scene({name = 'break', bars = 2, color = BLUE, camera = false}, function(s)
   line(s, "w:text('BREAK', {breaks = {pieces = 26, inside = 'accent'}})", {color = 'panel'})
 end)
 
--- 9. A new material on every beat.
+-- 10. A new material on every beat.
 local STUFF = {{'wood', '#c17a3a', PINK}, {'marble', '#eceae4', INK}, {'leather', '#8a3b1f', SKY}, {'brushed', '#c9ced6', RED}, {'fabric', BLUE, YELLOW}, {'ceramic', '#1b8f8a', '#ffe1c9'}, {'velvet', '#c2154a', '#f7a08c'}, {'gold', nil, INK}}
 mf.scene({name = 'materials', bars = 2, color = PINK, camera = false}, function(s)
   local function now(u) return STUFF[clamp(floor(u / 0.5) + 1, 1, #STUFF)] end
@@ -236,7 +347,7 @@ mf.scene({name = 'materials', bars = 2, color = PINK, camera = false}, function(
   end
 end)
 
--- 10. It carves a block; beside it a vase is turned and a knot is drawn.
+-- 11. It carves a block; beside it a vase is turned and a knot is drawn.
 mf.scene({name = 'shape', bars = 2, color = WHITE, transition = {'push', dir = 'left'}, camera = false}, function(s)
   word(s, 'Shape')
   local function bx(u) return mf.tween(u, {{0, -3}, {1, -0.62, 'ease-out-cubic'}, {1.5, -0.62}, {2, 0.55, 'ease-in-out-cubic'}, {4, 0.55}}) end
@@ -256,7 +367,7 @@ mf.scene({name = 'shape', bars = 2, color = WHITE, transition = {'push', dir = '
   line(s, "v:solid{parts = {{'box'}, {'sphere', op = 'cut', at = ball}}}")
 end)
 
--- 11. Glass, with light that is traced.
+-- 12. Glass, with light that is traced.
 mf.scene({name = 'bend', bars = 2, color = '#a9c1f5', transition = {'glass', pattern = 'ribs'}, camera = false}, function(s)
   s:space({traced = {samples = 40, bounces = 5}, camera = {distance = 8, orbit = {function(u) return lerp(8, -8, u / 4) end, 4}, target = {0, 0, 0}, fov = 30}, light = 'studio', lights = SUN, floor = {y = -1.5, shadow = 0.4, color = INK}}, function(v)
     for i = -4, 4 do v:box{w = 1.1, h = 5, d = 0.12, at = {i * 2.2, 0, -4}, color = i % 2 == 0 and 'accent' or 'accent2'} end
@@ -266,7 +377,7 @@ mf.scene({name = 'bend', bars = 2, color = '#a9c1f5', transition = {'glass', pat
   line(s, "v:sphere{material = 'crystal', dispersion = 0.5}")
 end)
 
--- 12. The lamps are the only light, and each lights the others.
+-- 13. The lamps are the only light, and each lights the others.
 mf.scene({name = 'glow', bars = 2, color = '#0c1326', camera = false}, function(s)
   s:space({traced = {samples = 48, bounces = 5}, camera = {distance = 9, orbit = {function(u) return lerp(-20, 14, ease('ease-in-out-cubic', u / 4)) end, 12}, target = {0, 0.95, 0}, fov = 30}, light = {'night', strength = 0.12}}, function(v)
     v:box{w = 60, h = 0.2, d = 40, at = {0, -0.1, -8}, color = '#1a2440', roughness = 0.22}
@@ -279,7 +390,7 @@ mf.scene({name = 'glow', bars = 2, color = '#0c1326', camera = false}, function(
   line(s, "s:space({traced = true}, ...)", {color = 'panel'})
 end)
 
--- 13. It leaves one screen and enters the next.
+-- 14. It leaves one screen and enters the next.
 local CODE = {"v:laptop{screen = function(g, u)", "  g:text(line, 90, y, 58, INK)", "  g:shade{x = x, y = y, r = 90}", "end}", "v:phone{screen = same}"}
 mf.scene({name = 'screens', bars = 2, color = BLUE, transition = 'push', camera = false}, function(s)
   -- Four hops over the laptop, then four on the phone, twice as many as beats.
@@ -309,7 +420,7 @@ mf.scene({name = 'screens', bars = 2, color = BLUE, transition = 'push', camera 
   line(s, "v:laptop{screen = draw}  v:phone{screen = draw}", {color = 'panel'})
 end)
 
--- 14. Seconds to export, before and after, measured on an M3 Max on 27 December 2026.
+-- 15. Seconds to export, before and after, measured on an M3 Max on 27 December 2026.
 local TIMES = {{'3D', 1.39, 0.17}, {'3D, lens, blur', 4.93, 1.39}, {'dots, blur', 5.64, 0.66}}
 mf.scene({name = 'fast', bars = 2, color = YELLOW, transition = {'push', dir = 'up'}, camera = false}, function(s)
   local function high(i, u) local a = i * 1.0; return lerp(TIMES[i][2], TIMES[i][3], ease('ease-out-expo', (u - a) / 0.45)) * 0.46 end
@@ -339,7 +450,7 @@ mf.scene({name = 'fast', bars = 2, color = YELLOW, transition = {'push', dir = '
   line(s, 'Short test clips on an M3 Max, before and now')
 end)
 
--- 15. The name, and the ball is its full stop.
+-- 16. The name, and the ball is its full stop.
 mf.scene({name = 'name', bars = 3, color = SKY, camera = false, check = {'still'}}, function(s)
   local NAME, SIZE = 'meshframe', 2.0
   -- Each letter where it stands in the word, in units.

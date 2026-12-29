@@ -1,6 +1,6 @@
 # meshframe
 
-https://github.com/user-attachments/assets/6ca0bb7d-c3b2-4a52-8c1e-03893ec9efd0
+https://github.com/user-attachments/assets/f92aa066-7063-4a75-9643-68e978785690
 
 meshframe edits video and vector animation from the command line, built on
 reactive values. Every property is a constant, a keyframe curve, or a Lua
@@ -20,18 +20,19 @@ meshframe-cli build examples/one-ball.lua
 meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true lufs=-14 motionBlur=8
 ```
 
-[Afterglow](examples/afterglow.lua) is a six-second silent loop. Its clouds and reflections
-use animated noise, turbulent displacement and color curves. The birds sample the cloud
-field with [`mf.fbm`](skills/meshframe/references/footage.md#sample-noise-in-lua).
+**Afterglow** starts at **0:16**, when the ball becomes the sun over a lake.
+The birds sample the same [noise field](skills/meshframe/references/footage.md#sample-noise-in-lua)
+as the clouds. [Turbulent displacement](skills/meshframe/references/footage.md#turbulent-displacement)
+ripples the reflections. At **0:22**, the sun opens into the 3D sequence.
+
 Inspect the sunset with [video scopes](skills/meshframe/references/commands.md#video-scopes),
 try one of five [film looks](skills/meshframe/references/footage.md#film-looks), or
 [compare the boat](skills/meshframe/references/commands.md#comparing-pictures) at two times.
 
 ```sh
-meshframe-cli build examples/afterglow.lua
-meshframe-cli --project examples/afterglow.mfproj scopes 1 scopes.png
-meshframe-cli --project examples/afterglow.mfproj frame vintage.png 1 params='stock=vintage'
-meshframe-cli --project examples/afterglow.mfproj compare 0.1 1.9 crop=485,363,140,160 details=true align=8
+meshframe-cli --project examples/one-ball.mfproj scopes 17 scopes.png
+meshframe-cli --project examples/one-ball.mfproj frame vintage.png 17 params='stock=vintage'
+meshframe-cli --project examples/one-ball.mfproj compare 16.5 17.9 crop=728,545,210,240 details=true align=12
 ```
 
 ## Set up
