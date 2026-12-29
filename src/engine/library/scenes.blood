@@ -1778,6 +1778,52 @@ end
 
 ---------------------------------------------------------------- finish
 
+-- Film-inspired starting points in Meshframe's display pipeline. Keep the
+-- settings editable and scale the optical effects with the short side.
+local STOCKS = {
+  ['35mm'] = {
+    distortion = 0.009, halo = 0.28, radius = 14, grain = 0.027, size = 1.6, vignette = 0.10,
+    grade = {contrast = 1.08, vibrance = 0.12, gainR = 1.025, gainB = 0.96},
+    curve = '0:0.003 0.025:0.023 0.18:0.19 0.75:0.78 1:0.98',
+  },
+  vintage = {
+    distortion = 0.026, halo = 0.55, radius = 27, grain = 0.046, size = 2.4, vignette = 0.25,
+    grade = {saturation = 0.86, gainR = 1.065, gainB = 0.82, liftG = 0.008, liftR = 0.006},
+    curve = '0:0.008 0.04:0.041 0.18:0.22 0.72:0.79 1:0.95',
+  },
+  ['warm-print'] = {
+    distortion = 0.006, halo = 0.34, radius = 18, grain = 0.022, size = 1.4, vignette = 0.12,
+    grade = {contrast = 1.12, gainR = 1.07, gainB = 0.89, liftB = 0.006, vibrance = 0.16},
+    curve = '0:0.001 0.035:0.026 0.18:0.2 0.7:0.79 1:0.99',
+  },
+  ['cool-print'] = {
+    distortion = 0.006, halo = 0.18, radius = 16, grain = 0.023, size = 1.4, vignette = 0.15,
+    grade = {contrast = 1.1, gainR = 0.93, gainB = 1.06, liftB = 0.009, liftG = 0.004, saturation = 0.94},
+    curve = '0:0.002 0.04:0.03 0.18:0.18 0.75:0.81 1:0.98',
+  },
+  super16 = {
+    distortion = 0.032, halo = 0.48, radius = 30, grain = 0.072, size = 3.2, vignette = 0.28,
+    grade = {contrast = 1.1, saturation = 0.92, liftB = 0.008, gainB = 0.94},
+    curve = '0:0.004 0.035:0.025 0.18:0.21 0.72:0.81 1:0.96',
+  },
+}
+local function film_defaults(name)
+  if not name then return {} end
+  local f = STOCKS[name]
+  local scale = min(mf.width, mf.height) / 1080
+  return {
+    distortion = f.distortion, vignette = f.vignette,
+    halation = {intensity = f.halo, radius = max(1, f.radius * scale), threshold = 0.63},
+    grade = copy(f.grade), curves = {master = f.curve},
+    grain = {amount = f.grain, size = max(0.5, f.size * scale), color = 0.28, speed = 24},
+  }
+end
+local function override(v, w, key)
+  if w == nil then return v end
+  if not v or w == false then return w end
+  return copy(type(v) == 'table' and v or {[key] = v}, type(w) == 'table' and w or {[key] = w})
+end
+
 -- A grade over the whole video, all off unless given. Each is one number, or a table of the effect's
 -- settings: mf.look{grain = 0.05} or mf.look{grain = {amount = 0.05, size = 2, speed = 12}}. effects
 -- adds any others, in order.
@@ -1789,33 +1835,43 @@ local GRADES = {{'distortion', 'lens_distortion', 'amount'}, {'halation', 'halat
 read_look = function(o, where)
   if o == false then return false end
   if type(o) ~= 'table' then fail(where .. ' is a table, such as {grain = 0.03}, or false') end
-  local ok = {effects = true, letterbox = where == 'mf.look' or nil}
+  if o.stock ~= nil and o.stock ~= false and not STOCKS[o.stock] then
+    fail(where .. " needs a stock name: 35mm, vintage, warm-print, cool-print, super16 or false")
+  end
+  local ok = {stock = true, effects = true, letterbox = where == 'mf.look' or nil}
   for _, g in ipairs(GRADES) do ok[g[1]] = true end
-  for k in pairs(o) do if not ok[k] then fail(where .. " has no option '" .. tostring(k) .. "'; use grain, vignette, distortion, halation, bloom, chromatic, contrast, saturation, levels, grade, curves, lut, " .. (ok.letterbox and 'letterbox, ' or '') .. 'effects') end end
+  for k in pairs(o) do if not ok[k] then fail(where .. " has no option '" .. tostring(k) .. "'; use grain, vignette, stock, distortion, halation, bloom, chromatic, contrast, saturation, levels, grade, curves, lut, " .. (ok.letterbox and 'letterbox, ' or '') .. 'effects') end end
   return copy(o)
 end
 function mf.look(o) look = read_look(o or {}, 'mf.look') or {} end
 -- The effects of the video's look with a scene's over it.
-local function grade(over)
+local function grade(over, base)
   local fx = {}
   if over == false then return fx end
-  local base = look or {}
-  over = over or {}
+  base, over = base or look or {}, over or {}
+  local stock = over.stock
+  if stock == nil then stock = base.stock end
+  local defaults = film_defaults(stock)
   for _, g in ipairs(GRADES) do
-    local v, w = base[g[1]], over[g[1]]
-    if w ~= nil and v and w then
-      v = copy(type(v) == 'table' and v or {[g[3]] = v}, type(w) == 'table' and w or {[g[3]] = w})
-    elseif w ~= nil then v = w end
+    local v = override(defaults[g[1]], base[g[1]], g[3])
+    v = override(v, over[g[1]], g[3])
     -- 0 is off, but for contrast and saturation 1 changes nothing and 0 is gray.
     if v and (v ~= 0 or g[1] == 'contrast' or g[1] == 'saturation') then
       local e = copy({type = g[2]}, g[4])
-      if g[2] == 'glow' then e.radius = e.radius * unit end
+      if g[2] == 'glow' then e.radius = e.radius * min(mf.width, mf.height) / 1080 end
       if type(v) == 'table' then e = copy(e, v) else e[g[3]] = v end
       fx[#fx + 1] = e
     end
   end
   for _, e in ipairs(over.effects or base.effects or {}) do fx[#fx + 1] = e end
   return fx
+end
+-- A fresh effect chain for a shot, with no global look mixed in.
+function mf.stock(name, options)
+  if not STOCKS[name] then fail('mf.stock needs 35mm, vintage, warm-print, cool-print or super16') end
+  if options ~= nil and type(options) ~= 'table' then fail('mf.stock options must be a table') end
+  if options and options.stock ~= nil then fail('pass the stock name as the first argument to mf.stock') end
+  return grade(read_look(copy(options, {stock = name}), 'mf.stock'), {})
 end
 function mf.duration() return cursor end
 function mf.scenes()

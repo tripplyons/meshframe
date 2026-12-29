@@ -120,6 +120,34 @@ are fractions of the layer width or height, measured from the left or top. Stren
 Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
 rate of change or leave it at `'smooth'` to ease both ends.
 
+## Film looks
+
+Start with a film-inspired grade, then adjust the components. These are creative approximations
+for display RGB. Each combines lens distortion, halation, color grading, curves, vignette and grain.
+
+| Stock | Starting point |
+| --- | --- |
+| `35mm` | Warm highlights, fine grain, gentle contrast |
+| `vintage` | Lifted blacks, amber highlights, broad red fringes |
+| `warm-print` | Gold highlights and cooler shadows, stronger contrast |
+| `cool-print` | Blue highlights, restrained saturation |
+| `super16` | Large grain, more lens curvature and darker corners |
+
+```lua
+mf.look{stock = '35mm', grain = {speed = 12}, grade = {stops = 0.25}}
+mf.scene({duration = 3, look = {stock = 'vintage', distortion = false}}, function(s)
+  s:title('Intermission')
+end)
+```
+
+The scene's stock replaces the global stock. Explicit video settings still apply, then the
+scene's own overrides. `stock = false` drops just the preset. `look = false` removes the
+whole grade. Use `grain = {speed = 0}` for a still grain pattern in a loop.
+
+For one layer, pass `effects = mf.stock('cool-print', {grain = false})`. Every call returns
+a fresh effect list. A whole-video grade still applies on top. To keep titles clean, apply
+the stock only to the footage or 3D group behind them.
+
 ## Lens distortion
 
 Bend the entire shot around its optical center. Try `mf.look{distortion = 0.025}` for a hint of

@@ -35,6 +35,9 @@ A typeface is a name with an optional weight, then fallbacks: `'Helvetica Neue B
 sans'`. `meshframe-cli fonts` lists families and weights. It can also be a font file, by a path from the
 script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `font` option takes both.
 
+Use [`stock = '35mm'`](footage.md#film-looks) inside `mf.look` or a scene's `look` for a film preset.
+Override settings individually, for example `mf.look{stock = 'vintage', grain = false}`.
+
 `mf.look` grades the whole video, all off by default: `grain`, `vignette`, [`distortion`](footage.md#lens-distortion), [`halation`](footage.md#halation), `bloom`, `chromatic`,
 `contrast`, `saturation`, [`levels`](footage.md#levels), [`grade`](footage.md#primary-color-grade), [`curves`](footage.md#color-curves), `lut`, `letterbox`.
 Use `grade = {stops = 0.25, tint = 0.1}` or `curves = {master = {{0,0}, {0.5,0.6}, {1,1}}}`.

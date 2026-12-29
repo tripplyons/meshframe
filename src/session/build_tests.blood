@@ -625,6 +625,8 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layer = {}}}}", "layers")
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layers = {{'kick', form = 2}}}}}", "from, at, line")
             ("mf.sfx('knok', 0)", "knock")
+            ("mf.look{stock = 'missing'}", "35mm")
+            ("mf.stock('super16', true)", "options must be a table")
             ("mf.look{grian = 0.1}", "use grain")
             ("mf.scene({duration = 1}, function(s)\ns:hero('a', {effects = {{type = 'trail', blend = 'add'}}}) end)", "a trail takes no mix or blend")
             ("mf.scene({duration = 1}, function(s)\ns:adjust({{type = 'trail'}}) end)", "a trail works in the effects of an element, a group or a scene")
@@ -739,6 +741,38 @@ end)
         assert img.px[a] == 0 && img.px[a + 1] == 0 && img.px[a + 2] == 188
         assert img.px[b] == 188 && img.px[b + 1] == 0 && img.px[b + 2] == 188
         assert same_on_gpu(mut s, 0.5, img)
+        s.close()
+    }
+}
+
+test "film stocks give independent Lua chains and scene overrides preserve explicit settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let r = build_text(mut s, r#"
+mf.project{width=320, height=180, fps=30}
+mf.sound(false)
+mf.look{stock='vintage', grain=false, grade={stops=-1}}
+for _, name in ipairs({'35mm', 'vintage', 'warm-print', 'cool-print', 'super16'}) do
+  local fx = mf.stock(name, {grain={speed=12}, grade={gainG=0.9}})
+  assert(#fx == 6 and fx[1].type == 'lens_distortion' and fx[6].speed == 12)
+  assert(fx[6].size >= 0.5 and fx[6].amount > 0 and fx[3].gainG == 0.9)
+  fx[3].gainG = 2
+  assert(mf.stock(name)[3].gainG == nil)
+  assert(#mf.stock(name, {halation=false, distortion=false, grain=false}) == 3)
+end
+for _, look in ipairs({{stock='cool-print'}, {stock='warm-print'}, {stock=false}, false}) do
+  mf.scene({duration=1, look=look, camera=false, color='#ffffff'}, function(s) end)
+end
+"#)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        let cool = s.render_frame(0.5, 320, 180)
+        let warm = s.render_frame(1.5, 320, 180)
+        let plain = s.render_frame(2.5, 320, 180)
+        let off = s.render_frame(3.5, 320, 180)
+        let k = cool.at(160, 90)
+        assert cool.px[k] < cool.px[k + 2] && warm.px[k] > warm.px[k + 2]
+        assert plain.px[k] == 188 && off.px[k] == 255
+        assert same_on_gpu(mut s, 0.5, cool)
         s.close()
     }
 }

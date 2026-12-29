@@ -147,6 +147,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | [`turbulent_displace`](references/footage.md#turbulent-displacement) | Bend a reflection or make heat shimmer. Ramp the movement away from a still horizon |
 | [`fractal_noise`](references/footage.md#animated-noise) | Animate clouds inside a shape, recolor them with `gradient_map` and loop them with `cycle` |
 | `motion_blur` | A directional trail. `bias = 1` spreads along the angle, `-1` against it, `0` both ways. Use `edge = 'clamp'` for full-frame footage |
+| [`mf.stock`](references/footage.md#film-looks) | Apply a film look to a layer, or set `mf.look{stock = '35mm'}` for a whole video |
 | [`lens_distortion`](references/footage.md#lens-distortion) | Bend straight lines across the whole shot, with optional automatic framing |
 | [`halation`](references/footage.md#halation) | Add a warm fringe where bright highlights meet darker areas |
 | [`curves`](references/footage.md#color-curves) | Draw a tone curve with points, together for RGB or per channel. Also works in `mf.look` |
