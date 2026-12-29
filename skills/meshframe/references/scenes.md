@@ -200,7 +200,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief` (from its own shape or light, or a map), `drop_shadow` |
 | Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope), `trail` |
 | Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
-| Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
+| Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, [`fractal_noise`](footage.md#animated-noise), `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
 | Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |
 | Footage | [`luma_key`](footage.md#key-by-brightness) (cuts by brightness), `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |

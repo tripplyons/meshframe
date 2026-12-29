@@ -144,6 +144,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | [`mf.music`](references/scenes.md#music) | Writes music in seven styles, with sections, layers, stabs, fills, and rests; or plays the user's song and finds its tempo |
 | `mf.hit`, `mf.last`, `mf.notes`, `mf.pulse`, `mf.level` | Tell the picture what plays right now, note by note, or how loud a song or voice is |
 | [`mf.sfx`, `s:sfx`](references/scenes.md#sounds) | 20 sounds, such as `whoosh`, `impact`, `riser`, `click`, `knock`, for what lands, clicks, and passes |
+| [`fractal_noise`](references/footage.md#animated-noise) | Animate clouds inside a shape, recolor them with `gradient_map` and loop them with `cycle` |
 | `motion_blur` | A directional trail. `bias = 1` spreads along the angle, `-1` against it, `0` both ways. Use `edge = 'clamp'` for full-frame footage |
 | [`hsl_secondary`](references/footage.md#selective-color) | Shift one color or mute everything around it |
 | [`luma_key`](references/footage.md#key-by-brightness) | Remove a black background from sparks or white paper from ink |

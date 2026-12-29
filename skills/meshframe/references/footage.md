@@ -80,6 +80,26 @@ measures that track alone and sets its static `gain` and peak `limit`
   the first and last words of the part to keep, then `clip.split` and
   `clip.trim` at those times.
 
+## Animated noise
+
+`fractal_noise` mixes smooth grayscale noise into the existing picture in linear light.
+It keeps the layer's alpha, so put it on a solid shape or text. This example makes blue clouds.
+
+```lua
+s:draw(function(g, u)
+  g:effects({
+    {type = 'fractal_noise', scaleX = 180, scaleY = 80, octaves = 6, seed = 24, evolution = u * 3, cycle = 3},
+    {type = 'gradient_map', dark = '#081629', mid = '#246498', at = 0.7, light = '#ffefcc'},
+  }, function() g:rect(0, 0, 640, 360, '#ffffff') end)
+end)
+```
+
+- `scaleX` and `scaleY` set the coarsest cells in pixels. Each octave adds detail at half the size and weight.
+  Choose 1–8 `octaves` (default 4). Zero disables the effect. Change `seed` for a different field.
+- `evolution` moves continuously through the field. For a loop set `cycle` to an integer such as 3 and animate
+  `evolution` from 0 to that value. The default `cycle = 0` leaves time open-ended.
+- `amount = 1` replaces the color. Lower it to mix the texture into the source.
+
 ## Selective color
 
 To keep a red coat in color and turn everything else gray, select the reds, then apply the correction outside.

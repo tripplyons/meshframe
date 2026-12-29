@@ -512,6 +512,28 @@ float grained(float t, float2 q, float size, float strength, uint seed) {
     return clamp(t + (fineGrain(q, size, seed) - 0.5f) * strength * 8 * t * (1 - t), 0.0f, 1.0f);
 }
 
+// Smooth value noise on successive time slices, optionally wrapping in time.
+static float noiseField(float2 q, float z, uint seed, uint octaves, uint cycle) {
+    float total = 0, weights = 0, weight = 1;
+    for (uint i = 0; i < octaves; ++i) {
+        float f = fract(z);
+        f = f * f * (3 - 2 * f);
+        int slice = int(floor(z));
+        if (cycle) slice = (slice % int(cycle) + int(cycle)) % int(cycle);
+        uint next = cycle && uint(slice + 1) == cycle ? 0u : uint(slice + 1);
+        float a = softNoise(q, seed + uint(slice));
+        float b = softNoise(q, seed + next);
+        total += weight * mix(a, b, f);
+        weights += weight;
+        weight *= 0.5f;
+        q *= 2;
+        z *= 2;
+        cycle *= 2;
+        seed += 7919u;
+    }
+    return total / weights;
+}
+
 static float3 decodedRGB(float3 c) {
     return select(pow((saturate(c) + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
 }
@@ -607,6 +629,12 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
                       float t = clamp((d - p.p0.y) / (1 - p.p0.y + 1e-6f), 0.0f, 1.0f);
                       float f = 1 - p.p0.x * t * t * (3 - 2 * t);
                       if (f != 1) c *= f; changed = f != 1; break; }
+            case 16: {
+                float value = noiseField((pos - p.p1.zw) / p.p0.xy, p.p0.z, as_type<uint>(p.p0.w),
+                                         as_type<uint>(p.p1.x), as_type<uint>(p.p1.y));
+                c = encodedRGB(mix(decodedRGB(c), float3(value), p.color.x));
+                break;
+            }
             case 15: c = secondaryColor(c, p); break;
             case 14: {
                 float y = dot(decodedRGB(c), float3(0.2126f, 0.7152f, 0.0722f));
