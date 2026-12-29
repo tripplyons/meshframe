@@ -255,17 +255,22 @@ priv fn extreme_line(s: Plane, mut out: [u8], first: i64, r: i64, up: bool, alon
     }
 }
 
-priv fn extreme(s: Plane, r: i64, up: bool) -> Plane needs { std.tasks.Tasks } {
-    let half = s.blank()
-    std.tasks.par_for_chunks_mut(mut half.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_line(s, mut out, ci.to_i64() * s.rows(), r, up, true) })
-    let all = s.blank()
-    std.tasks.par_for_chunks_mut(mut all.v, (half.rows() * half.w).to_u64(), { ci, mut out => extreme_line(half, mut out, ci.to_i64() * half.rows(), r, up, false) })
-    all
+priv fn extreme_axis(s: Plane, r: i64, up: bool, along: bool) -> Plane needs { std.tasks.Tasks } {
+    let result = s.blank()
+    std.tasks.par_for_chunks_mut(mut result.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_line(s, mut out, ci.to_i64() * s.rows(), r, up, along) })
+    result
 }
+
+priv fn extreme(s: Plane, r: i64, up: bool) -> Plane needs { std.tasks.Tasks } {
+    extreme_axis(extreme_axis(s, r, up, true), r, up, false)
+}
+
+@inline
+priv fn coverage(v: u8, up: bool) -> f32 { (if up { v } else { 255 - v }).to_f32() }
 
 /// Grows or shrinks by `r` pixels, round at the corners. `most` has what a square of that size around each pixel holds.
 @overflow(wrap)
-priv fn disc_rows(s: Plane, most: Plane, mut out: [u8], first: i64, r: f32, up: bool) {
+priv fn disc_rows(s: Plane, rows: Plane, most: Plane, mut out: [u8], first: i64, r: f32, up: bool) {
     let n = r.ceil().to_i64()
     for i in 0..out.len() {
         let me = (first * s.w).to_u64() + i
@@ -273,11 +278,23 @@ priv fn disc_rows(s: Plane, most: Plane, mut out: [u8], first: i64, r: f32, up: 
         if most.v[me] == s.v[me] { continue }
         let x = me.to_i64() % s.w
         let y = me.to_i64() / s.w
-        let best: f32 = 0.0
-        for dy in std.num.max(0 - n, 0 - y)..std.num.min(n, s.h - 1 - y) + 1 {
+        let top = coverage(most.v[me], up)
+        let best = coverage(s.v[me], up)
+        // Keep the horizontal pass of the square: it bounds each row of
+        // the disc. Try the middle first, then work out towards its rim.
+        for k in 0..2 * n + 1 {
+            if best >= top { break }
+            let dy = if k % 2 == 0 { k / 2 } else { 0 - (k + 1) / 2 }
+            if y + dy < 0 || y + dy >= s.h { continue }
+            let at = (y + dy) * s.w + x
+            let limit = coverage(rows.v[at.to_u64()], up)
+            if limit <= best { continue }
+            if dy == 0 && n.to_f32() == r { best = limit; continue }
             for dx in std.num.max(0 - n, 0 - x)..std.num.min(n, s.w - 1 - x) + 1 {
-                let v = s.v[((y + dy) * s.w + x + dx).to_u64()].to_f32()
-                best = std.f32.max(best, (if up { v } else { 255.0 - v }) * disc_weight(r, dx, dy))
+                let v = coverage(s.v[(at + dx).to_u64()], up)
+                if v <= best { continue }
+                best = std.f32.max(best, v * disc_weight(r, dx, dy))
+                if best >= limit { break }
             }
         }
         out[i] = to_byte(if up { best } else { 255.0 - best })
@@ -320,9 +337,10 @@ priv fn cleaned(img: Image, c: Cleanup) -> Plane needs { std.tasks.Tasks } {
     if c.shrink != 0.0 {
         let up = c.shrink < 0.0
         let r = c.shrink.abs()
-        let most = extreme(a, r.ceil().to_i64(), up)
+        let rows = extreme_axis(a, r.ceil().to_i64(), up, true)
+        let most = extreme_axis(rows, r.ceil().to_i64(), up, false)
         let out = a.blank()
-        std.tasks.par_for_chunks_mut(mut out.v, (a.rows() * a.w).to_u64(), { ci, mut rows => disc_rows(a, most, mut rows, ci.to_i64() * a.rows(), r, up) })
+        std.tasks.par_for_chunks_mut(mut out.v, (a.rows() * a.w).to_u64(), { ci, mut part => disc_rows(a, rows, most, mut part, ci.to_i64() * a.rows(), r, up) })
         a = out
     }
     if c.feather > 0.0 {

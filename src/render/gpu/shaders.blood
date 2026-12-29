@@ -1180,18 +1180,6 @@ kernel void matte_image(device const uchar* src [[buffer(0)]], device const ucha
         }
         if (kind == 2) now = up ? min(now, other[index]) : max(now, other[index]);
     } else if (kind == 3) {
-        if (other[index] != was) {
-            int n = int(ceil(p.props.x));
-            int2 lo = max(xy - n, 0), hi = min(xy + n, size - 1);
-            float best = 0;
-            for (int y = lo.y; y <= hi.y; ++y) for (int x = lo.x; x <= hi.x; ++x) {
-                int2 d = int2(x, y) - xy;
-                float v = float(src[y * size.x + x]);
-                best = max(best, (up ? v : 255 - v) * clamp(p.props.x + 1 - sqrt(float(d.x * d.x + d.y * d.y)), 0.0f, 1.0f));
-            }
-            now = uchar((up ? best : 255 - best) + 0.5f);
-        }
-    } else if (kind == 4) {
         int n = int(p.props.x);
         float sum = 0;
         for (int k = -n; k <= n; ++k) {
@@ -1202,6 +1190,34 @@ kernel void matte_image(device const uchar* src [[buffer(0)]], device const ucha
     }
     dst[index] = now;
 }
+// A round dilation or erosion cannot pass the square's extreme or the
+// extreme of any of its rows. The middle row often settles it on its own.
+kernel void round_matte(device const uchar* src [[buffer(0)]], device const uchar* rows [[buffer(1)]],
+                        device const uchar* most [[buffer(2)]], device uchar* dst [[buffer(3)]],
+                        constant uint4& p [[buffer(4)]], uint2 tid [[thread_position_in_grid]]) {
+    int2 size = int2(p.xy), xy = int2(tid);
+    int index = xy.y * size.x + xy.x;
+    uchar was = src[index], bound = most[index];
+    if (was == bound) { dst[index] = was; return; }
+    float r = as_type<float>(p.z);
+    int n = int(ceil(r)), left = max(-n, -xy.x), right = min(n, size.x - 1 - xy.x);
+    bool up = p.w != 0;
+    float top = up ? bound : 255 - bound, best = up ? was : 255 - was;
+    for (int k = 0; k <= 2 * n && best < top; ++k) {
+        int dy = (k & 1) ? -(k + 1) / 2 : k / 2;
+        if (xy.y + dy < 0 || xy.y + dy >= size.y) continue;
+        int at = index + dy * size.x;
+        float limit = up ? rows[at] : 255 - rows[at];
+        if (limit <= best) continue;
+        if (dy == 0 && float(n) == r) { best = limit; continue; }
+        for (int dx = left; dx <= right && best < limit; ++dx) {
+            float v = up ? src[at + dx] : 255 - src[at + dx];
+            if (v > best) best = max(best, v * clamp(r + 1 - sqrt(float(dx * dx + dy * dy)), 0.0f, 1.0f));
+        }
+    }
+    dst[index] = uchar((up ? best : 255 - best) + 0.5f);
+}
+
 kernel void matte_apply(device uchar4* img [[buffer(0)]], device const uchar* alpha [[buffer(1)]], device const uchar4* rows [[buffer(2)]],
                         constant uint4& p [[buffer(3)]], uint2 xy [[thread_position_in_grid]]) {
     uint index = xy.y * p.x + xy.x;
