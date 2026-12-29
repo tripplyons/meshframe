@@ -208,7 +208,7 @@ For noise displacement with cells of at least 12 pixels, Metal can compute the r
 animation once per lattice point at both frequencies. Each pixel then gets its displacement by smooth
 interpolation and samples the original at full resolution.
 
-The chroma key first tests the colors in an 8 × 4 tile and the pixels around it. When every filtered pixel must
+The chroma key tests each tile (8 × 4 on Metal, 16 × 8 on the CPU) and the pixels around it. When every pixel must
 disappear or every one must pass through unchanged, it skips the weighted averages. Matte cleanup keeps only one
 byte of alpha per pixel between passes. Only pixels that become more opaque need a color from their neighbors.
 

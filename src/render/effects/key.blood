@@ -98,10 +98,58 @@ priv fn key_image(mut img: Image, k: Key) needs { std.tasks.Tasks } {
     std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut rows => key_rows(mut rows, ci.to_i64() * chunk_rows, w, h, hues, k) })
 }
 
+/// The key uses positive weights. If both differences exceed the cutoff
+/// everywhere in a tile and its halo, every weighted mean clears it (bit 0).
+/// If the same difference stays nonpositive throughout (bits 1 and 2),
+/// no screen color can bleed into the tile, even with spill removal.
+@overflow(wrap)
+priv fn key_tile(hues: [f32], w: i64, left: i64, right: i64, top: i64, bottom: i64, gone: f32) -> u8 {
+    let flags = 7u8
+    for y in top..bottom {
+        let i = ((y * w + left) * 4).to_u64()
+        for x in left..right {
+            let a = hues[i + 3]
+            let u = hues[i]
+            let v = hues[i + 1]
+            i += 4
+            if a == 0.0 {
+                if u != 0.0 || v != 0.0 { return 0 }
+                continue
+            }
+            if std.f32.min(u, v) <= a * (gone + 0.0001) { flags &= 6 }
+            if u > 0.0 { flags &= 5 }
+            if v > 0.0 { flags &= 3 }
+            if flags == 0 { return 0 }
+        }
+    }
+    flags
+}
+
+@overflow(wrap)
+priv fn key_rows(mut p: [u8], y_first: i64, w: i64, h: i64, hues: [f32], k: Key) {
+    let n = k.reach.to_i64()
+    let tiles: Vec<u8> = Vec.zeroed_u8(((w + 15) / 16).to_u64())
+    let rows = p.len().to_i64() / (w * 4)
+    let y = 0i64
+    while y < rows {
+        let end = std.num.min(rows, y + 8)
+        if n > 0 {
+            let top = std.num.max(0, y_first + y - n)
+            let bottom = std.num.min(h, y_first + end + n)
+            for i in 0..tiles.len() {
+                let x = i.to_i64() * 16
+                tiles[i] = key_tile(hues, w, std.num.max(0, x - n), std.num.min(w, x + 16 + n), top, bottom, k.gone)
+            }
+        }
+        key_strip(mut p[(y * w * 4).to_u64()..(end * w * 4).to_u64()], y_first + y, w, h, hues, k, tiles)
+        y = end
+    }
+}
+
 /// Video keeps color at half the size of its light, so an edge has the hue of both sides in blocks of 2 x 2 pixels. The
 /// hue that says how much stays is therefore a mean of those near by that are about as light.
 @overflow(wrap)
-priv fn key_rows(mut p: [u8], y_first: i64, w: i64, h: i64, hues: [f32], k: Key) {
+priv fn key_strip(mut p: [u8], y_first: i64, w: i64, h: i64, hues: [f32], k: Key, tiles: [u8]) {
     let n = k.reach.to_i64()
     let size = (k.reach + 1.0) * (k.reach + 1.0)
     let i: u64 = 0
@@ -110,7 +158,19 @@ priv fn key_rows(mut p: [u8], y_first: i64, w: i64, h: i64, hues: [f32], k: Key)
         for x in 0..w {
             let at = i
             i += 4
-            if p[at + 3] == 0 { continue }
+            let alpha = p[at + 3]
+            if alpha == 0 { continue }
+            let tile = tiles[x.to_u64() / 16]
+            if tile & 1 != 0 {
+                for c in 0..3u64 { p[at + c] = 0 }
+                if !k.mask { p[at + 3] = 0 }
+                continue
+            }
+            // Additive pixels brighter than their alpha still need clamping.
+            if tile != 0 && (k.mask || (p[at] <= alpha && p[at + 1] <= alpha && p[at + 2] <= alpha)) {
+                if k.mask { for c in 0..3u64 { p[at + c] = alpha } }
+                continue
+            }
             let me = ((y * w + x) * 4).to_u64()
             let a = hues[me + 3]
             let light = hues[me + 2] / a
