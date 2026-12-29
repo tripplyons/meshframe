@@ -18,7 +18,7 @@ struct Frame {
     float4 more;                                      // focus, exposure, radius of what shines
     float4 falls[9];
     uint4 size;                                       // width, height, all samples, bounces
-    uint4 count;                                      // boxes, lamps, triangles that shine, whether shadows may pass
+    uint4 count;                                      // boxes, lamps, triangles that shine, whether glass can part colors
     uint4 seed;                                       // seed, first of the sequence, moments that share a frame, samples that every pixel gets
     SoftBox boxes[6];
     Lamp lamps[8];
@@ -114,8 +114,10 @@ constant ushort UNSEEN = 0x8000;
 // What is clear, or haze, is not smooth. It waits until it is known how many samples it wants, and gets all of them then.
 constant ushort WAITS = 0x4000, WANTED = 0x3fff;
 
-// Samples for what is seen through glass: as many red as green and blue.
-static uint through_glass(constant Frame &f) { return min(f.size.z, 3 * max((7 + f.seed.z) / f.seed.z, (f.size.z + 5) / 6)); }
+// With enough moments, plain glass can take its indirect light and reflection in a pair.
+// Keep triplets if even one surface can split light into red, green and blue.
+static uint glass_group(constant Frame &f) { return f.count.w == 0 && f.seed.z >= 8 && f.seed.w == 1 ? 2 : 3; }
+static uint through_glass(constant Frame &f) { return min(f.size.z, glass_group(f) * max((7 + f.seed.z) / f.seed.z, (f.size.z + 5) / 6)); }
 
 // ---- Small things.
 
@@ -937,12 +939,13 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                     float often = clamp(back * 3, 0.25f, 1.0f);
                     float3 to = reflect(d, h);
                     if (dot(to, out) <= 0) to = reflect(d, out);
-                    // In each triplet let the second path take the faint reflection and the first take
-                    // indirect light. Neighboring lanes then finish together. Strong reflections get more.
+                    // The first path takes indirect light and the second the faint reflection.
+                    // Neighboring lanes then finish together. Strong reflections get more.
                     float reflect_pick = which.x;
-                    if (deferred && glass_samples % 3 == 0) {
-                        often = max(often, 1.0f / 3);
-                        reflect_pick = (float((before + n + 2) % 3) + which.x) / 3;
+                    uint group = glass_group(f);
+                    if (deferred && glass_samples % group == 0) {
+                        often = max(often, 1.0f / group);
+                        reflect_pick = (float((before + n + group - 1) % group) + which.x) / group;
                     }
                     if (reflect_pick < often) {
                         waits = true;
@@ -1090,9 +1093,9 @@ kernel void trace_light(uint2 g [[thread_position_in_grid]], primitive_accelerat
                 if (last) break;
                 if (HAS_CLEAR && straight && split) {
                     // Few of the many samples that glass gets go on from what is seen through it, and neighbors do so together.
-                    uint all = glass_samples;
-                    if ((before + n) % 3 != 0) break;
-                    left *= float(all) / float((all + 2) / 3);
+                    uint all = glass_samples, group = glass_group(f);
+                    if ((before + n) % group != 0) break;
+                    left *= float(all) / float((all + group - 1) / group);
                 }
                 straight = false; lost = false; soft_sky = false;
                 bounce++;
@@ -1211,9 +1214,9 @@ kernel void trace_judge(uint2 g [[thread_position_in_grid]], constant Frame &f [
     float noise = max(off.x, off.y) / ROUGHLY, need = noise * noise * first / moments;
     if (edge) need = max(need, 16 / moments);
     if (all) need = through_glass(f);
-    // Eight moments already give a smooth patch 24 paths, evenly divided among the three colors.
-    // Only change the count for deferred glass: none of its paths have taken a weight yet.
-    if (moments >= 8 && smooth_glass && !edge && (wanted[at] & WAITS)) need = 3;
+    // One group per moment suffices on smooth patches. Only change the count for
+    // deferred glass: none of its paths have taken a weight yet.
+    if (moments >= 8 && smooth_glass && !edge && (wanted[at] & WAITS)) need = glass_group(f);
     wanted[at] = (wanted[at] & ~WANTED) | ushort(clamp(ceil(need), first, float(f.size.z)));
 }
 

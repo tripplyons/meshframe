@@ -264,11 +264,12 @@ Light is only followed as far as it shows:
 - After the first samples, only pixels that want more are in the lists that the kernel runs over, those of glass apart.
 - Of all lights, each sample takes one that matters there, by weighing a few of them. Paths that carry little end early,
   and from the third surface on, the sky that is hidden is stood in for by the color of the surface.
-- The first glass splits a path into what goes through, always, and what it mirrors, now and then. Every third path
-  follows light further from what is seen through the glass. When the checkerboard pass leaves glass for later, the
-  next path takes the faint reflection. This keeps neighboring GPU lanes working together.
-- With eight or more moments, a patch of glass whose normals agree across 3 x 3 pixels needs only one set of three
-  paths per moment, one for each color if the glass splits them. Edges and spray keep the larger share.
+- The first glass splits a path into what goes through, always, and what it mirrors, now and then. In a group of
+  paths the first follows light further from what is seen through the glass. When the checkerboard pass leaves
+  glass for later, the second takes the faint reflection. This keeps neighboring GPU lanes working together.
+- With eight or more moments, a patch of glass whose normals agree across 3 x 3 pixels needs only one group per
+  moment. Edges and spray get more. The checkerboard pass uses pairs unless some glass in the space can split
+  colors, in which case it keeps groups of three, one path per color.
 - `trace_light` is compiled for what a space has (`TRACE_HAS_...`), as code that never runs makes it slower, too. A new kind
   of space takes a moment for that, once on each machine.
 - Triangles that let no light through come first and are marked, so that the GPU ends shadows there by itself.
