@@ -100,6 +100,16 @@ meshframe-cli export 'frames/%04d.png' alpha=true wait=true  # numbered images
 `meshframe-cli settings background=none`. The skill's
 [command reference](../skills/meshframe/references/commands.md#what-export-writes) has the details.
 
+## Inspect the mix
+
+```sh
+meshframe-cli audio.analyze waveform=wave.png spectrogram=frequency.png
+```
+
+The waveform shows level over time. The [spectrogram](../skills/meshframe/references/commands.md#spectrogram)
+shows which frequencies carry that energy. Both can use a range such as `start=3 end=6` or an imported file
+such as `media=interview`.
+
 ## Before you publish
 
 ```sh

@@ -66,8 +66,16 @@ pub fn draw_waveform(a: mf.audio.Analysis, height: i64, marks: Vec<WaveMark>, mu
             draw_text(mut out, mut fonts, id, m.name, (x + 4).to_f32(), 6.0 + px * 0.15, px, mf.core.Color.gray(0.05))
         }
     }
+    time_axis(mut out, mut fonts, 0, w, h, start, scale)
+    out
+}
+
+priv fn time_axis(mut out: Image, mut fonts: Fonts, left: i64, w: i64, h: i64, start: f64, scale: f64) needs { mf.native.Ft } {
+    let axis = out.h - h
+    let face = fonts.sans()
+    let px: f32 = 12.0
     // Labeled ticks about 100 px apart.
-    paint_box(mut out, 0, h, w, h + 1, mf.core.Color.gray(0.3))
+    paint_box(mut out, left, h, left + w, h + 1, mf.core.Color.gray(0.3))
     let step = TICKS[17]
     for s in TICKS {
         if s / scale * w.to_f64() >= 100.0 {
@@ -77,15 +85,79 @@ pub fn draw_waveform(a: mf.audio.Analysis, height: i64, marks: Vec<WaveMark>, mu
     }
     let t = (start / step).ceil() * step
     while t <= start + scale + 1e-9 {
-        let x = wave_x(t, start, scale, w)
+        let x = left + wave_x(t, start, scale, w)
         paint_box(mut out, x, h, x + 1, h + axis / 3, mf.core.Color.gray(0.5))
-        if face is .Some(id) && x + 3 < w {
+        if face is .Some(id) && x + 3 < left + w {
             let whole = t.to_i64()
             let label = if step < 1.0 { mf.core.fixed(t, 2) } else { "${whole / 60}:${mf.core.pad2(whole % 60)}" }
             draw_text(mut out, mut fonts, id, label, (x + 3).to_f32(), (h + 2).to_f32(), px, mf.core.Color.gray(0.7))
         }
         t += step
     }
+}
+
+/// Graph margins also determine the number of bins requested from the analyzer.
+pub const SPECTRUM_LEFT: i64 = 60
+pub const SPECTRUM_TOP: i64 = 32
+pub const SPECTRUM_BOTTOM: i64 = 22
+
+/// Dark violet to pale yellow, sampled along the magma palette.
+priv fn heat_color(level: u64) -> [u8; 3] {
+    let stops: [[i64; 3]; 9] = [
+        [0, 0, 4], [28, 16, 68], [81, 18, 124], [131, 38, 129], [183, 55, 121],
+        [230, 81, 100], [252, 137, 97], [254, 194, 135], [252, 253, 191]
+    ]
+    let lo = std.num.min(7, level * 8 / 255)
+    let u = (level * 8 - lo * 255).to_i64()
+    let c: [u8; 3] = [0; 3]
+    for i in 0..3u64 { c[i] = ((stops[lo][i] * (255 - u) + stops[lo + 1][i] * u + 127) / 255).to_u8() }
+    c
+}
+
+pub fn draw_spectrogram(graph: mf.audio.Spectrogram, start: f64, duration: f64, mut fonts: Fonts) -> Image needs { mf.native.Ft } {
+    let o = graph.options
+    let left = SPECTRUM_LEFT
+    let top = SPECTRUM_TOP
+    let w = o.width + left
+    let h = top + o.height
+    let out = Image.new(w, h + SPECTRUM_BOTTOM)
+    paint_box(mut out, 0, 0, w, out.h, mf.core.Color { r: 0.062, g: 0.055, b: 0.09 })
+    let colors = [heat_color(i) for i in 0..256u64]
+    for y in 0..o.height {
+        for x in 0..o.width {
+            let c = colors[graph.values[(x * o.height + y).to_u64()].to_u64()]
+            let i = out.at(left + x, top + y)
+            out.px[i] = c[0]
+            out.px[i + 1] = c[1]
+            out.px[i + 2] = c[2]
+        }
+    }
+    if fonts.sans() is .Some(id) {
+        let ink = mf.core.Color.gray(0.85)
+        draw_text(mut out, mut fonts, id, "Hz", 12.0, 8.0, 12.0, ink)
+        let right = w - 62
+        let span = std.num.min(170, w - 176)
+        for i in 0..span {
+            let c = colors[(i * 255 / (span - 1)).to_u64()]
+            let color = mf.core.Color { r: c[0].to_f32() / 255.0, g: c[1].to_f32() / 255.0, b: c[2].to_f32() / 255.0 }
+            paint_box(mut out, right - span + i, 12, right - span + i + 1, 20, color)
+        }
+        let floor = mf.core.fixed(o.floor_db, 0)
+        draw_text(mut out, mut fonts, id, floor, (right - span - 37).to_f32(), 8.0, 12.0, ink)
+        draw_text(mut out, mut fonts, id, "0 dBFS", (right + 7).to_f32(), 8.0, 12.0, ink)
+        let last = h + 30
+        for hz in [10i64, 20, 30, 50, 80, 100, 150, 200, 300, 500, 800, 1000, 1500, 2000, 3000, 5000, 8000, 10000, 15000, 20000, 30000, 50000, 80000] {
+            if hz.to_f64() < o.low || hz.to_f64() > o.high { continue }
+            let y = top + ((o.high / hz.to_f64()).ln() * (o.height - 1).to_f64() / (o.high / o.low).ln()).round().to_i64()
+            if last - y < 19 { continue }
+            last = y
+            let label = "$hz"
+            let tw = fonts.measure(id, label, 12.0)
+            draw_text(mut out, mut fonts, id, label, left.to_f32() - tw - 11.0, (y - 8).to_f32(), 12.0, ink)
+            paint_box(mut out, left - 7, y, left, y + 1, mf.core.Color.gray(0.5))
+        }
+    }
+    time_axis(mut out, mut fonts, left, o.width, h, start, duration)
     out
 }
 

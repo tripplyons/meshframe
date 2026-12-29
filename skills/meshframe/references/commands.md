@@ -126,7 +126,7 @@ argument with its type and description. Add `--json` for the same as JSON.
      `start` and `end` for part of the mix, or `media=NAME` to measure an
      imported file before you place it (times are then source times).
      `waveform=PATH` also draws a PNG with silence shaded, clipping in red,
-     and markers labeled. Values in dB are null for silence. Common targets:
+     and markers labeled. Add [`spectrogram=PATH`](#spectrogram) for a frequency view. Values in dB are null for silence. Common targets:
      about -14 LUFS for online video, true peak below -1 dBTP.
    - `levels` shows audio meters at the current time. `errors` lists script,
      expression, and render errors at the current frame.
@@ -360,7 +360,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [width]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [waveform] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -471,6 +471,24 @@ on `mf.clip` too. The reply counts them in `ignored`.
 s:text('barely there', {color = '#eee', check = {'contrast'}})
 mf.scene({name = 'hold', duration = 5, check = {'still'}}, function(s) ... end)
 ```
+
+## Spectrogram
+
+```sh
+meshframe-cli audio.analyze start=2 end=5 waveform=wave.png spectrogram=detail.png width=1200 height=480
+meshframe-cli audio.analyze media=interview spectrogram=bass.png minHz=30 maxHz=500 floorDb=-75
+```
+
+Time runs to the right. Frequency increases upward on a logarithmic scale. Bright parts are loud.
+A steady hum makes a horizontal line. A click makes a short vertical stripe across many frequencies.
+The analysis uses overlapping 4096-sample Hann windows. Stereo power includes both channels even
+if they have opposite polarity. Each pixel keeps the strongest level that falls in its time and frequency range.
+
+- Defaults are 1200 × 480 pixels, 30 Hz to the lower of 20 kHz and half the sample rate, and −90 to 0 dBFS.
+- `width` (240–8192) also sets the waveform width. `height` (128–2048) applies only to the spectrogram.
+- Set `minHz` and `maxHz` to zoom in, and `floorDb` (−160 to −1) to set the darkest level.
+- Use two different paths when requesting both PNGs. `clip` chooses that clip's range of the mix.
+  For just the source, use `media` with optional source times.
 
 ## One-frame glitches
 
