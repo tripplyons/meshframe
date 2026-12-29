@@ -74,6 +74,54 @@ fn Cells.new(places: Vec<simd<f32, 4>>, size: f32) -> Cells {
     g
 }
 
+@inline
+priv fn Cells.squares(g: Cells, q: u64, px: simd<f32, 4>, py: simd<f32, 4>, pz: simd<f32, 4>) -> simd<f32, 4> {
+    let dx = std.simd.f32x4.load_slice(g.x, q) - px
+    let dy = std.simd.f32x4.load_slice(g.y, q) - py
+    let dz = std.simd.f32x4.load_slice(g.z, q) - pz
+    dx * dx + dy * dy + dz * dz
+}
+
+/// Only the closest corner is needed to find which part of a sheet a drop can touch.
+/// Tighten the search as we go, keeping the first in cell order for equal distances.
+fn Cells.nearest(g: Cells, p: simd<f32, 4>, places: Vec<simd<f32, 4>>) -> Option<u64> {
+    let v = std.simd.f32x4.to_array(p)
+    let (px, py, pz) = (std.simd.f32x4.splat(v[0]), std.simd.f32x4.splat(v[1]), std.simd.f32x4.splat(v[2]))
+    let x = cell_of(v[0], g.size) - 1
+    let y = cell_of(v[1], g.size) - 1
+    let z = cell_of(v[2], g.size) - 1
+    let limit = g.size * g.size
+    let far = std.simd.f32x4.splat(limit)
+    let best: f32 = 1e30
+    let first: Option<u64> = .None
+    for c in 0..9i64 {
+        let s = slot_of(x, y + c % 3, z + c / 3, g.mask)
+        let q = g.start[s].to_u64()
+        let end = g.start[s + 3].to_u64()
+        while q < end {
+            let hits = (g.squares(q, px, py, pz) < far).bitmask()
+            if hits != 0 {
+                hits &= (1u32 << std.num.min(4, end - q).to_u32()) - 1
+                while hits != 0 {
+                    let at = g.list[q + std.u32.trailing_zeros(hits).to_u64()].to_u64()
+                    hits &= hits - 1
+                    // Keep the same horizontal sum as the contact solver. The four-at-once
+                    // sum can add in a different order, so allow for rounding when pruning.
+                    let d = square_of(places[at] - p)
+                    if d < best {
+                        best = d
+                        first = .Some(at)
+                        if d == 0.0 { return first }
+                        far = std.simd.f32x4.splat(std.f32.min(limit, d * (1.0 + 4.0 * std.f32.EPSILON) + std.f32.MIN_POSITIVE))
+                    }
+                }
+            }
+            q += 4
+        }
+    }
+    first
+}
+
 /// Writes the numbers of the places closer than `size` to one, which is number `i` itself, from `out[from]` on, until
 /// `most` are found. Returns how many. It may write up to four more, which count for nothing.
 fn Cells.close(g: Cells, p: simd<f32, 4>, i: u32, mut out: [u32], from: u64, most: u64) -> u64 {
@@ -91,10 +139,7 @@ fn Cells.close(g: Cells, p: simd<f32, 4>, i: u32, mut out: [u32], from: u64, mos
         let q = g.start[s].to_u64()
         let end = g.start[s + 3].to_u64()
         while q < end {
-            let dx = std.simd.f32x4.load_slice(g.x, q) - px
-            let dy = std.simd.f32x4.load_slice(g.y, q) - py
-            let dz = std.simd.f32x4.load_slice(g.z, q) - pz
-            let hits = (dx * dx + dy * dy + dz * dz < far).bitmask()
+            let hits = (g.squares(q, px, py, pz) < far).bitmask()
             if hits != 0 {
                 // Keep a full group of four even at the end of a row.
                 // Advance only on hits, masking off padding and the point itself.

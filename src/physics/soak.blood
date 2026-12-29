@@ -106,23 +106,17 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
     let v: view Vec<simd<f32, 4>> = t.v
     let g: view Cells = grid
     let friction = t.friction
-    let found: Vec<Rests> = Vec.filled(was.len(), NO_REST)
+    // A contact holds the whole surface. Reuse the storage and only clear its tag
+    // for drops in the air. A jet may add a few more drops between steps.
+    let found = std.mem.replace(mut t.touch, [])
+    found.truncate(std.num.min(found.len(), was.len()))
+    while found.len() < was.len() { found.push(NO_REST) }
     std.tasks.par_for_chunks_mut(mut found, 256, { ci, mut out =>
-        let near: Vec<u32> = Vec.filled(count + 8, 0u32)
         for j in 0..out.len() {
+            out[j].there = false
             let here = was[ci * 256 + j]
             if (here < low).bitmask() != 0 || (here > high).bitmask() != 0 { continue }
-            let n = g.close(here, 0xffffffff, mut near, 0, count)
-            if n == 0 { continue }
-            let first: u64 = 0
-            let far: f32 = 1e30
-            for q in 0..n {
-                let d = square_of(x[near[q].to_u64()] - here)
-                if d < far {
-                    far = d
-                    first = near[q].to_u64()
-                }
-            }
+            let .Some(first) = g.nearest(here, x) else { continue }
             let p = wide(here)
             let best = reach
             let closest: Option<(u64, u64, u64, f64, f64, f64, P3)> = .None
@@ -157,11 +151,12 @@ fn Sheet.feel(mut t: Sheet, was: Vec<simd<f32, 4>>, reach: f64) needs { std.task
         }
     })
     t.touch = found
-    t.pushed = Vec.filled(was.len(), 0.0f32)
+    t.pushed.clear()
+    for _ in 0..was.len() { t.pushed.push(0.0f32) }
 }
 
 /// Gives the sheet the push of the drops, as a change of its speed, and lets it go on for a part of a step.
-fn Sheet.answer(mut t: Sheet, x: Vec<simd<f32, 4>>, step: f64, heavy: f64, h: f64, free: Vec<bool>, mut gained: Vec<P3>) {
+fn Sheet.answer(mut t: Sheet, step: f64, heavy: f64, h: f64, free: Vec<bool>, mut gained: Vec<P3>) {
     if t.x.is_empty() { return }
     if t.touch.is_empty() {
         for i in 0..t.x.len() { if free[i] { t.x[i] = t.x[i] + times(t.v[i], h.to_f32()) } }
@@ -205,37 +200,70 @@ fn Sheet.settle(t: Sheet, mut x: Vec<simd<f32, 4>>, gap: f64) {
     }
 }
 
+/// Wetness spreads from four neighbors in the middle. The hem has fewer.
+fn spread(before: Vec<f32>, line: u64, mut wet: Vec<f32>) {
+    let amount = (SPREADS / RATE).to_f32()
+    let fourth = std.simd.f32x4.splat(0.25)
+    let rate = std.simd.f32x4.splat(amount)
+    let count = before.len()
+    for row in 0..count / line {
+        let start = row * line
+        let end = start + line
+        let i = start
+        while i < end {
+            if start > 0 && end < count && i > start && i + 4 < end {
+                let sum = std.simd.f32x4.load_slice(before, i - 1) + std.simd.f32x4.load_slice(before, i + 1)
+                        + std.simd.f32x4.load_slice(before, i - line) + std.simd.f32x4.load_slice(before, i + line)
+                let own = std.simd.f32x4.load_slice(before, i)
+                std.simd.f32x4.store_slice(std.simd.f32x4.max(own, own + (sum * fourth - own) * rate), mut wet, i)
+                i += 4
+                continue
+            }
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            if i > start { sum += before[i - 1]; n += 1.0 }
+            if i + 1 < end { sum += before[i + 1]; n += 1.0 }
+            if start > 0 { sum += before[i - line]; n += 1.0 }
+            if end < count { sum += before[i + line]; n += 1.0 }
+            wet[i] = std.f32.max(before[i], before[i] + (sum / n - before[i]) * amount)
+            i += 1
+        }
+    }
+}
+
 /// Goes on until so many steps are done.
 fn SoakRun.go_on(mut r: SoakRun, world: WorldSpec, motion: Motion, wind: Wind, c: ClothSpec, s: LiquidSpec, until: u64) needs { std.tasks.Tasks } {
     let steps = steps_of(world.seconds)
     let line = c.cols + 1
     let count = line * (c.rows + 1)
     let heavy = c.w / c.cols.to_f64() * (c.h / c.rows.to_f64()) * (LAYER * c.weight + s.step * 0.1)
+    if until <= r.cloth.step { return }
+    let sheet = Sheet { x: [f4(p) for p in r.cloth.s.x], v: Vec.filled(count, f4(ZERO)), line, friction: (c.friction * 0.3).sqrt(), touch: [], pushed: [] }
+    let gained: Vec<P3> = Vec.filled(count, ZERO)
+    let next: Vec<f32> = Vec.filled(count, 0.0f32)
+    let dry = true
+    for value in r.wet { if value > 0.0 { dry = false; break } }
     for k in r.cloth.step..until {
-        let sheet = Sheet { x: [f4(p) for p in r.cloth.s.x], v: [f4(p) for p in r.cloth.s.v], line, friction: (c.friction * 0.3).sqrt(), touch: [], pushed: [] }
-        let gained: Vec<P3> = Vec.filled(count, ZERO)
+        // settle left the sheet at the cloth's new positions. Only its speeds need refreshing.
+        for i in 0..count {
+            sheet.v[i] = f4(r.cloth.s.v[i])
+            gained[i] = ZERO
+        }
         r.liquid.step_with(world, motion, s, k, mut sheet, heavy, r.cloth.s.free, mut gained)
         // How wet it gets: at once where drops lie, and slowly around them.
-        let before = r.wet.clone()
-        for i in 0..count {
-            let sum: f32 = 0.0
-            let n: f32 = 0.0
-            for (there, o) in [(i % line > 0, i.to_i64() - 1), (i % line + 1 < line, i.to_i64() + 1), (i >= line, i.to_i64() - line.to_i64()), (i + line < count, i.to_i64() + line.to_i64())] {
-                if there {
-                    sum += before[o.to_u64()]
-                    n += 1.0
-                }
-            }
-            r.wet[i] = std.f32.max(before[i], before[i] + (sum / n - before[i]) * (SPREADS / RATE).to_f32())
+        if !dry {
+            spread(r.wet, line, mut next)
+            std.mem.swap(mut r.wet, mut next)
         }
         for i in 0..sheet.touch.len() {
             let q = sheet.touch[i]
             if !q.there || q.surface.gap > s.step * 0.8 { continue }
+            dry = false
             for (at, share) in [(q.a, q.u), (q.b, q.v), (q.c, q.w)] { r.wet[at.to_u64()] = std.f32.min(1.0, r.wet[at.to_u64()] + share * (1.0 / RATE / SOAKS).to_f32()) }
         }
         for i in 0..count { if r.cloth.s.free[i] { r.cloth.s.v[i] = r.cloth.s.v[i].add(gained[i]) } }
         r.cloth.go_on(world, motion, wind, c, k + 1)
-        if (k + 1) % KEEP == 0 || k + 1 == steps { for v in r.wet { r.cloth.motion.wet.push(v) } }
+        if (k + 1) % KEEP == 0 || k + 1 == steps { r.cloth.motion.wet.append_copy(r.wet) }
         for i in 0..count { sheet.x[i] = f4(r.cloth.s.x[i]) }
         sheet.settle(mut r.liquid.d.x, s.step * 0.5)
         r.liquid.finish(k, steps)
