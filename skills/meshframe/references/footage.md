@@ -80,6 +80,23 @@ measures that track alone and sets its static `gain` and peak `limit`
   the first and last words of the part to keep, then `clip.split` and
   `clip.trim` at those times.
 
+## Key by brightness
+
+To put sparks filmed against black on top of another shot, put the sparks on the higher layer and remove
+the darkest pixels. For black ink on white paper use `level = 1` to remove the paper.
+
+```lua
+s:video(mf.import('sparks.mp4'), {enter = 'none', effects = {
+  {type = 'luma_key', level = 0, tolerance = 0.008, feather = 0.04, strength = 1},
+}})
+```
+
+`level` is linear Rec.709 luminance between 0 and 1. An sRGB gray of 128 is about 0.216, even at half
+opacity. Pixels within `tolerance` (default 0.02) of the level disappear. Over the next `feather`
+(default 0.08) they fade smoothly back in. Set it to zero for a hard cut. `strength` (default 1) blends
+the cut with the original. To inspect it, add `view = 'mask'` for white where kept and black where
+removed, preserving the layer's original opacity. Switch back to `'result'` before compositing.
+
 ## Green screens
 
 Three effects, in this order, put a person in front of anything:

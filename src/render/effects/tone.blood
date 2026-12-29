@@ -11,6 +11,7 @@ pub enum Tone {
     Invert(f32)
     Tint { r: f32, g: f32, b: f32, amount: f32 }
     Vignette { cx: f32, cy: f32, max: f32, inner: f32, amount: f32 }
+    LumaKey { level: f32, tolerance: f32, feather: f32, strength: f32, mask: bool }
     Threshold(f32)
     /// Noise that changes with `seed`.
     /// `size` is that of a grain, and `color` how much red, green and blue differ.
@@ -24,6 +25,21 @@ pub enum Tone {
 
 @inline
 fn luma(r: f32, g: f32, b: f32) -> f32 { 0.2126 * r + 0.7152 * g + 0.0722 * b }
+
+/// Linear Rec.709 luminance starts with straight sRGB, regardless of layer opacity.
+@inline
+priv fn decoded_channel(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { ((unit32(x) + 0.055) / 1.055).pow(2.4) }
+}
+
+/// Full selection through the boundary, with a smooth falloff beyond it.
+@inline
+priv fn qualifier(distance: f32, feather: f32) -> f32 {
+    if distance <= 0.0 { return 1.0 }
+    if distance >= feather { return 0.0 }
+    let t = distance / feather
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
 
 /// For independent channels the existing byte conversion is a complete
 /// transfer function at any one alpha. Opaque pixels cover most footage.
@@ -121,6 +137,17 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone, table: [u8]) {
                     let o = if color > 0.0 { n + (film_grain(gx, gy, size, seed + 202) - n) * color } else { n }
                     g += m * amount
                     b += o * amount
+                }
+                .LumaKey { level, tolerance, feather, strength, mask } => {
+                    let light = luma(decoded_channel(r), decoded_channel(g), decoded_channel(b))
+                    let keep = 1.0 - strength * qualifier((light - level).abs() - tolerance, feather)
+                    if mask {
+                        let v = to_byte(alpha.to_f32() * keep)
+                        for j in 0..3u64 { p[at + j] = v }
+                    } else {
+                        for j in 0..4u64 { p[at + j] = to_byte(p[at + j].to_f32() * keep) }
+                    }
+                    continue
                 }
                 .Threshold(level) => {
                     let v: f32 = if luma(r, g, b) >= level { 1.0 } else { 0.0 }

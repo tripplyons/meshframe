@@ -144,6 +144,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | [`mf.music`](references/scenes.md#music) | Writes music in seven styles, with sections, layers, stabs, fills, and rests; or plays the user's song and finds its tempo |
 | `mf.hit`, `mf.last`, `mf.notes`, `mf.pulse`, `mf.level` | Tell the picture what plays right now, note by note, or how loud a song or voice is |
 | [`mf.sfx`, `s:sfx`](references/scenes.md#sounds) | 20 sounds, such as `whoosh`, `impact`, `riser`, `click`, `knock`, for what lands, clicks, and passes |
+| [`luma_key`](references/footage.md#key-by-brightness) | Remove a black background from sparks or white paper from ink |
 | `chroma_key`, `matte_cleanup`, `light_wrap` | A person from a green screen in front of anything. See the [recipe](references/footage.md#green-screens) |
 | `duck`, `denoise` | Music that makes way for a voice, and a voice without noise. See [references/footage.md](references/footage.md), also for transcripts, captions, and cutting by what is said |
 

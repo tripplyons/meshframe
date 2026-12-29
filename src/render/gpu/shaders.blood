@@ -512,6 +512,16 @@ float grained(float t, float2 q, float size, float strength, uint seed) {
     return clamp(t + (fineGrain(q, size, seed) - 0.5f) * strength * 8 * t * (1 - t), 0.0f, 1.0f);
 }
 
+static float3 decodedRGB(float3 c) {
+    return select(pow((saturate(c) + 0.055f) / 1.055f, 2.4f), c / 12.92f, c <= 0.04045f);
+}
+static float qualifier(float d, float feather) {
+    if (d <= 0) return 1;
+    if (d >= feather) return 0;
+    float t = d / feather;
+    return 1 - t * t * (3 - 2 * t);
+}
+
 __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, constant EffectParams& p) {
     uchar4 result = raw;
     uint type = p.sizes.z;
@@ -567,6 +577,12 @@ __attribute__((always_inline)) inline uchar4 effectPixel(uchar4 raw, uint2 xy, c
                       float t = clamp((d - p.p0.y) / (1 - p.p0.y + 1e-6f), 0.0f, 1.0f);
                       float f = 1 - p.p0.x * t * t * (3 - 2 * t);
                       if (f != 1) c *= f; changed = f != 1; break; }
+            case 14: {
+                float y = dot(decodedRGB(c), float3(0.2126f, 0.7152f, 0.0722f));
+                float keep = 1 - p.p0.w * qualifier(abs(y - p.p0.x) - p.p0.y, p.p0.z);
+                uchar4 keyed = uchar4(float4(raw) * keep + 0.5f);
+                return as_type<uint>(p.p1.x) != 0 ? uchar4(uchar3(keyed.a), raw.a) : keyed;
+            }
             case 10: c += (p.color.rgb - c) * p.p0.x; break;
             case 11: c = floor(clamp(c, 0.0f, 1.0f) * p.p0.x + 0.5f) / p.p0.x; break;
             case 12: { float l = clamp(dot(c, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
