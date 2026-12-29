@@ -20,6 +20,15 @@ meshframe-cli build examples/one-ball.lua
 meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true lufs=-14 motionBlur=8
 ```
 
+[Afterglow](examples/afterglow.lua) is a six-second silent loop. Its clouds and reflections
+use animated noise, turbulent displacement and color curves. Inspect a frame with
+[video scopes](skills/meshframe/references/commands.md#video-scopes).
+
+```sh
+meshframe-cli build examples/afterglow.lua
+meshframe-cli --project examples/afterglow.mfproj scopes 1 scopes.png
+```
+
 ## Set up
 
 These steps are for Macs with Apple silicon, with Homebrew and
