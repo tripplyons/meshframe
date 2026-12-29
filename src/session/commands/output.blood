@@ -242,15 +242,56 @@ fn Session.audio_analyze(mut s: Session, a: mf.core.Json) -> mf.core.Json needs 
             width: width - mf.render.SPECTRUM_LEFT, height: height - mf.render.SPECTRUM_TOP - mf.render.SPECTRUM_BOTTOM, low, high, floor_db: floor
         })
     }
+    let loops = a.bool_or("loop", false) || a.has("seam")
+    let ends = mf.audio.LoopEnds.new(if loops { rate } else { 0 })
+    let ms = a.num_or("seamMs", 20.0)
+    if a.has("seamMs") && !a.has("seam") { fail bad("seamMs needs a seam PNG path") }
+    if a.has("seam") {
+        let width = a.int_or("width", 1200)
+        if width < 320 || width > 8192 { fail bad("seam width must be 320 to 8192") }
+        if ms < 1.0 || ms > 1000.0 { fail bad("seamMs must be 1 to 1000") }
+        let seam = arg_text(a, "seam")
+        if extension(seam) != ".png" { fail bad("seam needs a .png path") }
+        for name in ["waveform", "spectrogram"] {
+            if a.has(name) && arg_text(a, name) == seam { fail bad("give $name and seam different paths") }
+        }
+    }
     let result = if buffer is .Some(i) {
         let samples: [f32] = s.cache.buffer(i).samples
         let analyzer = mf.audio.Analyzer.new(rate, first.to_f64() / rate.to_f64(), frames, o)
-        analyzer.push(samples[(first * 2).to_u64()..((first + frames) * 2).to_u64()])
+        let selected = samples[(first * 2).to_u64()..((first + frames) * 2).to_u64()]
+        analyzer.push(selected)
+        if loops {
+            // A file may arrive in one large slice. Retain only the ends.
+            let keep = (rate * 2).to_u64()
+            if selected.len() > keep * 2 {
+                ends.push(selected[0..keep])
+                ends.push(selected[selected.len() - keep..])
+            } else { ends.push(selected) }
+        }
         analyzer.finish()
     } else {
-        s.analyze_mix(start, end, o)
+        measure_mix(mut s.evaluator, mut s.cache, s.project, start, end, o, mut ends)
     }
     let j = analysis_json(result)
+    if loops {
+        let q = ends.judge(rate)
+        let report = obj([
+            ("click", .Num(round_to(q.click, 1000.0))), ("levelJump", .Bool(q.level_jump)),
+            ("beforeDbfs", .Num(round_to(q.before, 10.0))), ("afterDbfs", .Num(round_to(q.after, 10.0)))
+        ])
+        if a.has("seam") {
+            let path = arg_text(a, "seam")
+            let n = std.num.min(ends.head.len() / 2, std.num.max(1i64, mf.core.lround(rate.to_f64() * ms / 1000.0)).to_u64())
+            if n == 0 { fail bad("no audio samples to draw at the seam") }
+            let shown = n.to_f64() * 1000.0 / rate.to_f64()
+            let wave = mf.render.draw_seam(ends, n, shown, a.int_or("width", 1200), mut s.evaluator.fonts)
+            write_png(path, wave)?
+            report.put_num("seamMs", round_to(shown, 1000.0))
+            j.put_text("seam", path)
+        }
+        j.set("loop", report)
+    }
     if result.quality is .Some(q) { j.set("audioQuality", quality_json(q)) }
     j.put_text("source", if buffer.is_some() { "media" } else { "mix" })
     if a.has("waveform") {

@@ -386,7 +386,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -523,6 +523,25 @@ or a synthetic sound can also trigger them.
 
 The report keeps the first 64 click times and 64 noise changes. Noise analysis uses a 4 kHz high-pass,
 a −60 dBFS floor, and 100 ms windows below −38 dBFS. Each side must be steady within 4 dB.
+
+## Audio loop joins
+
+Check how a selection would sound on repeat without exporting or moving the clips.
+Use `loop=true` to measure the join. Add `seam=PATH` for a PNG, which also turns on the measurement.
+
+```sh
+meshframe-cli audio.analyze start=1.2 end=4.7 seam=join.png seamMs=8 width=960
+meshframe-cli audio.analyze media=ambience loop=true
+```
+
+- The chart shows the end in blue on the left and the start in green on the right. The
+  orange line is where they meet. The two rows show left and right at the same full scale.
+- `seamMs` shows 1–1000 milliseconds on **each** side, default 20. Shorter selections show
+  at most one full play on each side. The image is 320–8192 pixels wide and 336 high.
+- `loop.click` estimates a discontinuity as a fraction of full scale, with 0 for no detected
+  click. Compare `beforeDbfs` and `afterDbfs` for a level change. `levelJump` flags changes
+  larger than those nearby. Use [`check loop=true`](#flashes-and-loops) to test the final
+  project with its picture.
 
 ## Octave bands
 
