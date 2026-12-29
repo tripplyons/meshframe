@@ -199,7 +199,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | --- | --- |
 | Solid and cut-out things | `extrude` (a solid side), `outline` (`keep = 'outline'` for the line alone), `relief` (from its own shape or light, or a map), `drop_shadow` |
 | Copies | `repeat` (`count`, and the `x`, `y`, `scale`, `rotation`, `fade` from one to the next), `transform`, `mirror` (`count` above 1 is a kaleidoscope), `trail` |
-| Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
+| Bending | `ripple`, `lens`, `twist`, `displace` (soft noise, or a map), [`turbulent_displace`](footage.md#turbulent-displacement) (looping noise with a ramp), `glass` (`ribs`, `tiles`, `drops`), `wave`, `tilt` |
 | Ink | `fill`, `gradient_map` (`dark`, `mid`, `light`), `posterize`, `halftone`, `stipple`, `grain`, [`fractal_noise`](footage.md#animated-noise), `threshold`, `lut` (`file`, `amount`: a `.cube` table) |
 | Part of the picture | `mask`, `fade` (to nothing along an angle or from a point), `matte`, `crop` |
 | Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |

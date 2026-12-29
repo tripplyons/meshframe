@@ -47,6 +47,10 @@ pub enum WarpKind {
     /// Noise p1 wide moves pixels up to p0. p2 is how much fine noise there is, p3 the moment, p4 the
     /// seed, p5 and p6 the middle.
     Displace
+    /// Independent noise offsets p0, p1. Scale p2, p3, time p4, seed p5.
+    /// p6 packs octaves + 16 * cycle (negative for transparent edges).
+    /// Layer origin p7, p8. Signed ramp axis p9, start p10 and reciprocal length p11.
+    Turbulence
     /// Pixels move by up to p0 along the slopes of the light of a map, taken over p1 to each side.
     Push
     /// Pattern p0 of lenses p1 wide, along the angle with cosine p2 and sine p3, each showing up to p4
@@ -229,6 +233,10 @@ pub fn move_margin(kind: str, p: mf.core.Params, unit: f64, w: f64, h: f64) -> (
         }
         "extrude" => (p.num("length", 80.0) * unit, false)
         "outline" => (p.num("width", 8.0) * unit, false)
+        "turbulent_displace" => {
+            let reach = std.f64.max(p.num("dx", 20.0).abs(), p.num("dy", 20.0).abs())
+            (if p.text("edge") == "transparent" { reach * unit } else { 0.0 }, false)
+        }
         "displace" => (p.num("amount", 20.0).abs() * unit, true)
         "glass" => (p.num("amount", 40.0).abs() * unit, true)
         "ripple" => (p.num("amount", 24.0).abs() * unit, true)
@@ -252,6 +260,7 @@ fn read_distance(w: Warp) -> Option<(f64, f64)> {
         .Glitch => .Some((a * 1.2, 0.0))
         .Wave => .Some((a, 0.0))
         .Extrude => .Some((a * n, b * n))
+        .Turbulence => .Some((a, b))
         .Mosaic | .Halftone | .Outline | .Displace | .Push => .Some((a, a))
         .Glass => .Some((w.p[4].to_f64().abs() * 1.5, w.p[4].to_f64().abs() * 1.5))
         .Lens => {
@@ -279,6 +288,22 @@ pub fn read_warp(kind: str, p: mf.core.Params, unit: f64, content: PixelBox, ori
         if amount == 0.0 { return .None }
         let a = p.num("angle", 0.0) * std.f64.PI / 180.0
         return .Some(warp(.Split, [(amount * a.cos()).to_f32(), (amount * a.sin()).to_f32(), 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    }
+    if kind == "turbulent_displace" {
+        let f = noise_field(p, unit, content)
+        let dx = (p.num("dx", 20.0) * unit).to_f32()
+        let dy = (p.num("dy", 20.0) * unit).to_f32()
+        if f.octaves == 0 || (dx == 0.0 && dy == 0.0) { return .None }
+        let code = (f.octaves + 16 * f.cycle).to_f32()
+        if p.text("edge") == "transparent" { code = -code }
+        let axis: f32 = match p.text("ramp") { "x" => 1.0, "y" => 2.0, _ => 0.0 }
+        let size = if axis == 1.0 { bw } else { bh }
+        let start = p.num("rampStart", 0.0) * size
+        let length = p.num("rampEnd", 1.0) * size - start
+        if p.text("curve") != "linear" { axis = -axis }
+        let inv: f32 = 0.0
+        if length.abs() > 1e-6 { inv = (1.0 / length).to_f32() } else { axis = 0.0 }
+        return .Some(warp(.Turbulence, [dx, dy, f.sx, f.sy, f.evolution, f.seed.to_f32(), code, f.x, f.y], axis, start.to_f32(), inv))
     }
     if kind == "motion_blur" {
         let length = p.num("length", 40.0) * unit

@@ -100,6 +100,26 @@ end)
   `evolution` from 0 to that value. The default `cycle = 0` leaves time open-ended.
 - `amount = 1` replaces the color. Lower it to mix the texture into the source.
 
+## Turbulent displacement
+
+To ripple a reflection, keep the top half still and increase the displacement below the waterline.
+
+```lua
+g:effects({
+  {type = 'turbulent_displace', scaleX = 96, scaleY = 12, dx = 14, dy = 3,
+   evolution = 2 * u, cycle = 2, ramp = 'y', rampStart = 0.5, rampEnd = 1},
+}, drawReflection)
+```
+
+`dx` and `dy` bound the signed offsets in pixels. Each axis uses a different pattern with the
+[animated noise](#animated-noise) controls, including `seed` and `octaves`. The image and its alpha move together.
+`edge = 'clamp'` holds the last pixel. Use `'transparent'` to pull in clear pixels from outside.
+
+The default `ramp = 'off'` applies full strength everywhere. With `'x'` or `'y'`, `rampStart` and `rampEnd`
+are fractions of the layer width or height, measured from the left or top. Strength runs from zero to full.
+Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
+rate of change or leave it at `'smooth'` to ease both ends.
+
 ## Selective color
 
 To keep a red coat in color and turn everything else gray, select the reds, then apply the correction outside.
