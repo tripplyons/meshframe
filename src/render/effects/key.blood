@@ -234,7 +234,7 @@ priv fn Plane.rows(p: Plane) -> i64 { std.num.max(8, p.h / 48 + 1) }
 @inline
 priv fn higher(a: u8, b: u8, up: bool) -> u8 { if (a > b) == up { a } else { b } }
 
-/// The highest or lowest of the values up to `r` pixels away along rows or columns. Past the edges is nothing.
+/// Short windows vectorize directly along a row. Also handles narrow images.
 @overflow(wrap)
 priv fn extreme_line(s: Plane, mut out: [u8], first: i64, r: i64, up: bool, along: bool) {
     let w = s.w
@@ -244,6 +244,7 @@ priv fn extreme_line(s: Plane, mut out: [u8], first: i64, r: i64, up: bool, alon
         let me = (y * w).to_u64()
         for x in 0..w.to_u64() { out[d + x] = s.v[me + x] }
         for k in 0 - r..r + 1 {
+            if k == 0 { continue }
             if along {
                 let lo = std.num.max(0, 0 - k)
                 for x in lo..std.num.max(lo, std.num.min(w, w - k)) { out[d + x.to_u64()] = higher(out[d + x.to_u64()], s.v[(y * w + x + k).to_u64()], up) }
@@ -255,9 +256,110 @@ priv fn extreme_line(s: Plane, mut out: [u8], first: i64, r: i64, up: bool, alon
     }
 }
 
+/// Whether a strip, including its halo, is all this value. At least 16 bytes.
+@overflow(wrap)
+priv fn same_alpha(src: [u8], lo: i64, hi: i64, v: simd<u8, 16>) -> bool {
+    let at = lo
+    while at < hi - 16 {
+        if std.simd.boolx16.any(std.simd.u8x16.load_slice(src, at.to_u64()) != v) { return false }
+        at += 16
+    }
+    !std.simd.boolx16.any(std.simd.u8x16.load_slice(src, (hi - 16).to_u64()) != v)
+}
+
+/// A block of 2r+1 consecutive output windows shares its middle pixel.
+/// Shorter blocks share a whole interval. Start there, accumulate to the
+/// left into the output, then combine with a running extreme to the right.
+/// This takes linear work whatever the radius and no extra plane.
+@overflow(wrap)
+priv fn extreme_across(s: Plane, mut out: [u8], first: i64, r: i64, up: bool) {
+    for row in 0..out.len().to_i64() / s.w {
+        let src = (first + row) * s.w
+        let dst = row * s.w
+        let x: i64 = 0
+        while x < s.w {
+            let last = std.num.min(x + 2 * r, s.w - 1)
+            let lo = std.num.max(0, last - r)
+            let hi = std.num.min(x + r, s.w - 1)
+            let shared = s.v[(src + lo).to_u64()]
+            for i in lo + 1..hi + 1 { shared = higher(shared, s.v[(src + i).to_u64()], up) }
+            // One winning value in the common interval or a uniform
+            // neighborhood settles the entire block.
+            if last - x >= 15 {
+                let v = std.simd.u8x16.splat(shared)
+                if shared == (if up { 255 } else { 0 }) || same_alpha(s.v, src + std.num.max(0, x - r), src + std.num.min(s.w, last + r + 1), v) {
+                    while x <= last - 15 { std.simd.u8x16.store_slice(v, mut out, (dst + x).to_u64()); x += 16 }
+                    if x <= last { std.simd.u8x16.store_slice(v, mut out, (dst + last - 15).to_u64()) }
+                    x = last + 1
+                    continue
+                }
+            }
+            let left = shared
+            let i = last
+            while i >= x {
+                if i < last && i >= r { left = higher(left, s.v[(src + i - r).to_u64()], up) }
+                out[(dst + i).to_u64()] = left
+                i -= 1
+            }
+            let right = shared
+            for j in x + 1..last + 1 {
+                if j + r < s.w { right = higher(right, s.v[(src + j + r).to_u64()], up) }
+                let at = (dst + j).to_u64()
+                out[at] = higher(out[at], right, up)
+            }
+            x = last + 1
+        }
+    }
+}
+
+@inline
+priv fn higher16(a: simd<u8, 16>, b: simd<u8, 16>, up: bool) -> simd<u8, 16> {
+    if up { std.simd.u8x16.max(a, b) } else { std.simd.u8x16.min(a, b) }
+}
+
+/// As above, with one block of rows per task and sixteen independent
+/// columns per vector. At the right edge it is fine to write a column twice.
+@overflow(wrap)
+priv fn extreme_down(s: Plane, mut out: [u8], first: i64, r: i64, up: bool) {
+    let w = s.w
+    let last = first + out.len().to_i64() / w - 1
+    let lo = std.num.max(0, last - r)
+    let hi = std.num.min(first + r, s.h - 1)
+    let x: i64 = 0
+    while x < w {
+        x = std.num.min(x, w - 16)
+        let shared = std.simd.u8x16.load_slice(s.v, (lo * w + x).to_u64())
+        for y in lo + 1..hi + 1 {
+            shared = higher16(shared, std.simd.u8x16.load_slice(s.v, (y * w + x).to_u64()), up)
+        }
+        let above = shared
+        let y = last
+        while y >= first {
+            if y < last && y >= r { above = higher16(above, std.simd.u8x16.load_slice(s.v, ((y - r) * w + x).to_u64()), up) }
+            std.simd.u8x16.store_slice(above, mut out, ((y - first) * w + x).to_u64())
+            y -= 1
+        }
+        let below = shared
+        for j in first + 1..last + 1 {
+            if j + r < s.h { below = higher16(below, std.simd.u8x16.load_slice(s.v, ((j + r) * w + x).to_u64()), up) }
+            let at = ((j - first) * w + x).to_u64()
+            let v = higher16(std.simd.u8x16.load_slice(out, at), below, up)
+            std.simd.u8x16.store_slice(v, mut out, at)
+        }
+        x += 16
+    }
+}
+
 priv fn extreme_axis(s: Plane, r: i64, up: bool, along: bool) -> Plane needs { std.tasks.Tasks } {
     let result = s.blank()
-    std.tasks.par_for_chunks_mut(mut result.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_line(s, mut out, ci.to_i64() * s.rows(), r, up, along) })
+    if r < 8 || s.w < 16 {
+        std.tasks.par_for_chunks_mut(mut result.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_line(s, mut out, ci.to_i64() * s.rows(), r, up, along) })
+    } else if along {
+        std.tasks.par_for_chunks_mut(mut result.v, (s.rows() * s.w).to_u64(), { ci, mut out => extreme_across(s, mut out, ci.to_i64() * s.rows(), r, up) })
+    } else {
+        let n = 2 * r + 1
+        std.tasks.par_for_chunks_mut(mut result.v, (n * s.w).to_u64(), { ci, mut out => extreme_down(s, mut out, ci.to_i64() * n, r, up) })
+    }
     result
 }
 
