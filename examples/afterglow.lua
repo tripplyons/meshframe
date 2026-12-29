@@ -1,13 +1,24 @@
 -- A six-second loop drawn entirely in Lua. Build with
 -- meshframe-cli build examples/afterglow.lua
+-- Preview another film look with params='stock=vintage'.
+local stock = mf.param('stock', 'original', {
+  choices = {'original', '35mm', 'vintage', 'warm-print', 'cool-print', 'super16'},
+  about = 'Film look for the entire scene',
+})
 local width, height, water, duration = 1280, 720, 436, 6
 local sunX, sunY, radius = 846, 303, 119
 mf.project{width = width, height = height, fps = 30}
 mf.sound(false)
-mf.look{
-  curves = {master = {{0, 0}, {0.22, 0.19}, {0.68, 0.75}, {1, 1}}},
-  grain = {amount = 0.024, size = 1.2, speed = 0},
-}
+if stock == 'original' then
+  mf.look{
+    curves = {master = {{0, 0}, {0.22, 0.19}, {0.68, 0.75}, {1, 1}}},
+    grain = {amount = 0.024, size = 1.2, speed = 0},
+  }
+else
+  -- Hold grain still so there is no random change at the loop boundary.
+  mf.look{stock = stock, grain = {speed = 0}}
+end
+local wind = {octaves = 5, seed = 24, cycle = 2}
 
 -- The same silhouettes appear below the water, compressed vertically.
 local function ridge(g, line, color, mirror)
@@ -52,15 +63,17 @@ mf.scene({name = 'Afterglow', duration = duration, camera = false}, function(s)
     -- Map the noise to a translucent ink so the sun still shines through.
     g:at(0, 0, {opacity = 0.22}, function()
       g:effects({
-        {type = 'fractal_noise', scaleX = 350, scaleY = 40, octaves = 5,
-         evolution = phase*2, cycle = 2, seed = 24},
+        {type = 'fractal_noise', scaleX = 350, scaleY = 40, octaves = wind.octaves,
+         evolution = phase*wind.cycle, cycle = wind.cycle, seed = wind.seed},
         {type = 'levels', inputBlack = 0.18, inputWhite = 0.75},
         {type = 'gradient_map', dark = '#512451', mid = '#f77761', light = '#fff1a6'},
       }, function() g:rect(0, 0, width, water, '#ffffff') end)
     end)
     coast(g, false)
     for i, bird in ipairs({{340, 179, 16}, {298, 205, 10}, {395, 157, 12}}) do
-      local x, y, r = bird[1] + 9*math.sin(angle), bird[2] + 4*math.cos(angle+i), bird[3]
+      -- Sample the cloud field at each bird's home position for a shared updraft.
+      local lift = mf.fbm(bird[1]/350, bird[2]/40, phase*wind.cycle, wind)
+      local x, y, r = bird[1] + 9*math.sin(angle), bird[2] + 26*(0.5-lift), bird[3]
       local tip = y - r*(0.32 + 0.36*math.sin(angle*4+i))
       g:poly({x-r,tip, x-r*0.38,y-3, x,y, x+r*0.38,y-3, x+r,tip,
               x+r*0.36,y, x,y+4, x-r*0.36,y}, '#331d40')

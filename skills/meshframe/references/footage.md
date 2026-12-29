@@ -100,6 +100,30 @@ end)
   `evolution` from 0 to that value. The default `cycle = 0` leaves time open-ended.
 - `amount = 1` replaces the color. Lower it to mix the texture into the source.
 
+### Sample noise in Lua
+
+Use `mf.fbm(x, y, evolution, options)` to place individual marks or drive a property with
+the same field. This draws a ribbon of dots whose heights repeat every six seconds.
+
+```lua
+local field = {seed = 24, octaves = 4, cycle = 3}
+s:draw(function(g, seconds)
+  for i = 0, 80 do
+    local x = g.w * i / 80
+    local n = mf.fbm(x / 180, 0, seconds * 0.5, field)
+    g:circle(x, g.h * (0.2 + 0.6 * n), 4, '#f7bc61')
+  end
+end)
+```
+
+- Coordinates are in cells. Evolution defaults to 0. The optional table takes `seed`
+  (default 0), `octaves` (1–8, default 4) and `cycle` (0–256, default 0 for no repeat).
+- The result runs from 0 to 1. To follow a `fractal_noise` layer at full resolution, use
+  `(x + 0.5) / scaleX` and `(y + 0.5) / scaleY` for pixel indices starting at zero.
+  The effect converts this linear value to display RGB. Lua and renderer precision can
+  differ slightly, especially at very large coordinates.
+- For a texture covering the whole frame, use the effect directly.
+
 ## Turbulent displacement
 
 To ripple a reflection, keep the top half still and increase the displacement below the waterline.

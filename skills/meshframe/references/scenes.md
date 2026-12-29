@@ -927,5 +927,5 @@ within a second. Sound effects stay as loud as they are.
 - `mf.mix(a, b, x)`, `mf.alpha(color, a)`, `mf.color('accent')`, `mf.contrast(a, b)`.
 - `mf.spread(n, gap)`: `n` evenly spaced centers. `mf.grid(cols, rows, w, h)`: cells as `{x, y, col, row}`.
 - `mf.beat(n)`, `mf.bar(n)`, `mf.duration()`, `mf.scenes()`.
-- `lerp`, `clamp`, `smoothstep`, `round`, `hash(n)` (the same random number each time), `noise(x)`.
+- `lerp`, `clamp`, `smoothstep`, `round`, `hash(n)` (the same random number each time), `noise(x)`, [`mf.fbm(x, y, evolution, options)`](footage.md#sample-noise-in-lua).
 - `mf.signal('name', fn)` then `sig.name`, for a value that several things share.

@@ -625,6 +625,8 @@ test "build names the line of a mistake and what would have been right" {
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layer = {}}}}", "layers")
             ("mf.music{style = 'minimal', sections = {{'drop', 2, layers = {{'kick', form = 2}}}}}", "from, at, line")
             ("mf.sfx('knok', 0)", "knock")
+            ("mf.fbm(0, 1, 2, {octaves = 10})", "octaves")
+            ("mf.fbm(0, 1, 2, {cycles = 4})", "cycles")
             ("mf.look{stock = 'missing'}", "35mm")
             ("mf.stock('super16', true)", "options must be a table")
             ("mf.look{grian = 0.1}", "use grain")
@@ -773,6 +775,42 @@ end
         assert cool.px[k] < cool.px[k + 2] && warm.px[k] > warm.px[k + 2]
         assert plain.px[k] == 188 && off.px[k] == 255
         assert same_on_gpu(mut s, 0.5, cool)
+        s.close()
+    }
+}
+
+test "Lua fractal samples track the rendered noise field through a loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let s = Session.new()
+        let r = build_text(mut s, r#"
+mf.project{width=320, height=180, fps=30}
+mf.sound(false)
+local options = {octaves=6, seed=12345678, cycle=3}
+local a = mf.fbm(-3.2, -6.1, -0.25, options)
+assert(a >= 0 and a <= 1 and math.abs(a - mf.fbm(-3.2,-6.1,2.75,options)) < 1e-9)
+assert(mf.fbm(1, 2) ~= mf.fbm(1, 2, 1))
+mf.scene({duration=2, camera=false}, function(s)
+  s:draw(function(g, u)
+    g:effects({{type='fractal_noise', scaleX=32, scaleY=16, evolution=u, seed=options.seed,
+      octaves=options.octaves, cycle=options.cycle}}, function() g:rect(0,0,320,180,'#ffffff') end)
+    for i=0,9 do
+      local x = 16 + 32*i
+      local v = mf.fbm((x+0.5)/32, 48.5/16, u, options)
+      local grayValue = v <= 0.0031308 and v*12.92 or 1.055*v^(1/2.4)-0.055
+      g:rect(x-10,120,20,20,gray(grayValue))
+    end
+  end)
+end)
+"#)
+        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
+        for t in [0.25f64, 1.5] {
+            let img = s.render_frame(t, 320, 180)
+            for i in 0i64..10 {
+                let x = 16 + i * 32
+                let v = img.px[img.at(x, 130)]
+                assert (img.px[img.at(x, 48)].to_i64() - v.to_i64()).abs() <= 1 && v != 0 && v != 255
+            }
+        }
         s.close()
     }
 }

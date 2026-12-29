@@ -2163,6 +2163,58 @@ function noise(x)
   local u = f * f * (3 - 2 * f)
   return lerp(hash(i), hash(i + 1), u) * 2 - 1
 end
+-- The lattice in render/effects/noise.blood. Lua numbers are doubles.
+-- Split one factor so the low 32 bits of every product stay exact.
+local band, bxor, rshift, lshift, word = bit.band, bit.bxor, bit.rshift, bit.lshift, bit.tobit
+local function product(a, b)
+  return word(band(a, 65535) * b + lshift(rshift(a, 16) * band(b, 65535), 16))
+end
+local function lattice(n)
+  n = product(bxor(n, rshift(n, 13)), 1274126177)
+  return band(bxor(n, rshift(n, 16)), 65535) / 65535
+end
+local function plane(n, u, v)
+  local top = lerp(lattice(n), lattice(n + 374761393), u)
+  local bottom = lerp(lattice(n + 668265263), lattice(n + 1043026656), u)
+  return lerp(top, bottom, v)
+end
+local function field_arg(v, name, low, high)
+  if type(v) ~= 'number' or not (v >= low and v <= high) then
+    error('mf.fbm ' .. name .. ' needs a number from ' .. low .. ' to ' .. high, 3)
+  end
+  return v
+end
+function mf.fbm(x, y, evolution, options)
+  if options ~= nil and type(options) ~= 'table' then error('mf.fbm options must be a table', 2) end
+  local o = options or {}
+  for k in pairs(o) do
+    if k ~= 'seed' and k ~= 'octaves' and k ~= 'cycle' then
+      error('mf.fbm has no option ' .. tostring(k) .. ', use seed, octaves or cycle', 2)
+    end
+  end
+  x = field_arg(x, 'x', -16777216, 16777216)
+  y = field_arg(y, 'y', -16777216, 16777216)
+  local z = field_arg(evolution or 0, 'evolution', -65536, 65536)
+  local seed = floor(field_arg(o.seed or 0, 'seed', 0, 16777215))
+  local octaves = round(field_arg(o.octaves or 4, 'octaves', 1, 8))
+  local cycle = round(field_arg(o.cycle or 0, 'cycle', 0, 256))
+  local total, weight, weights = 0, 1, 0
+  for i = 1, octaves do
+    local ix, iy, slice = floor(x), floor(y), floor(z)
+    local u, v, w = x - ix, y - iy, z - slice
+    u, v, w = u*u*(3-2*u), v*v*(3-2*v), w*w*(3-2*w)
+    if cycle > 0 then slice = slice % cycle end
+    local following = slice + 1
+    if cycle > 0 and following == cycle then following = 0 end
+    local base = product(ix, 374761393) + product(iy, 668265263)
+    local a = plane(base + product(seed + slice, 1442695041), u, v)
+    local b = plane(base + product(seed + following, 1442695041), u, v)
+    total, weights = total + weight * lerp(a, b, w), weights + weight
+    x, y, z, cycle = x*2, y*2, z*2, cycle*2
+    weight, seed = weight/2, seed + 7919
+  end
+  return total / weights
+end
 function osc(freq, phase) return sin((t * freq + (phase or 0)) * 2 * pi) end
 ]], '=prelude')), base)()
 D.begin_script()
