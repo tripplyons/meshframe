@@ -180,6 +180,13 @@ The primary grade adapts the white balance and perceptual controls in
 [Bloodshot's color library](https://github.com/anomalyco/bloodshot/tree/48259814a9def00a0a72f287b1041cd8f30ebab5/src/core/color).
 The audio checks in `src/audio/quality.blood` use the DC offset and noise-floor criteria from
 [`audio_qa.blood`](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/audio/audio_qa.blood).
+The [audio section reports](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/audio/audio_sections.blood) and
+[seam plots](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/audio/audio_spec.blood) guided the octave-band analysis and loop waveform.
+The display-code statistics follow [Bloodshot's scopes](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/project/render/scopes.blood).
+The image probes, alignment and tile reports draw on the
+[measurement tools](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/measure/compare.blood) and [translation search](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/measure/measure_align.blood).
+The [cinema stocks](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/shading/grade/cinema_stocks.blood) inspired Meshframe's display-referred
+film looks, lens distortion and halation.
 The patch comparison in `src/render/pops.blood` adapts the method and thresholds from
 [`flicker_qa.blood`](https://github.com/anomalyco/bloodshot/blob/48259814a9def00a0a72f287b1041cd8f30ebab5/src/verify/picture/flicker_qa.blood).
 

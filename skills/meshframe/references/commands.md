@@ -427,7 +427,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [probe] [radius] [histogram] [width] [params]`, `compare A B [PATH] [crop] [details] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [probe] [radius] [histogram] [width] [params]`, `compare A B [PATH] [crop] [details] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [pops] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -564,6 +564,17 @@ or a synthetic sound can also trigger them.
 
 The report keeps the first 64 click times and 64 noise changes. Noise analysis uses a 4 kHz high-pass,
 a −60 dBFS floor, and 100 ms windows below −38 dBFS. Each side must be steady within 4 dB.
+
+To investigate a click in a loop, run all four analyses over the same range.
+
+```sh
+meshframe-cli audio.analyze start=0 end=2 audioQuality=true bands=true step=0.25 spectrogram=mix.png seam=join.png seamMs=8 width=960
+```
+
+Look at `audioQuality.clicks` for the time of an abrupt change inside the clip. Check the
+[spectrogram](#spectrogram) and [octave bands](#octave-bands) at that time. If you hear a click
+only on repeat, check `loop.click` and the two traces in [the join chart](#audio-loop-joins).
+The two measurements can disagree because the transition from end to start only happens on repeat.
 
 ## Audio loop joins
 

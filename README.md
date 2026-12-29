@@ -21,12 +21,17 @@ meshframe-cli --project examples/one-ball.mfproj export one-ball.mp4 wait=true l
 ```
 
 [Afterglow](examples/afterglow.lua) is a six-second silent loop. Its clouds and reflections
-use animated noise, turbulent displacement and color curves. Inspect a frame with
-[video scopes](skills/meshframe/references/commands.md#video-scopes).
+use animated noise, turbulent displacement and color curves. The birds sample the cloud
+field with [`mf.fbm`](skills/meshframe/references/footage.md#sample-noise-in-lua).
+Inspect the sunset with [video scopes](skills/meshframe/references/commands.md#video-scopes),
+try one of five [film looks](skills/meshframe/references/footage.md#film-looks), or
+[compare the boat](skills/meshframe/references/commands.md#comparing-pictures) at two times.
 
 ```sh
 meshframe-cli build examples/afterglow.lua
 meshframe-cli --project examples/afterglow.mfproj scopes 1 scopes.png
+meshframe-cli --project examples/afterglow.mfproj frame vintage.png 1 params='stock=vintage'
+meshframe-cli --project examples/afterglow.mfproj compare 0.1 1.9 crop=485,363,140,160 details=true align=8
 ```
 
 ## Set up
