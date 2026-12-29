@@ -3,6 +3,7 @@ namespace mf.session
 
 priv fn channel_report(reading: mf.render.Scopes, c: u64) -> mf.core.Json {
     let j = obj([("mean", .Num(round_to(reading.mean(c), 1000.0)))])
+    j.put_num("stdDev", round_to(reading.deviation(c), 1000.0))
     for pair in [("min", 0i64), ("p01", 1), ("p10", 10), ("p50", 50), ("p90", 90), ("p99", 99), ("max", 100)] {
         j.put_int(pair.0, reading.percentile(c, pair.1))
     }
@@ -19,6 +20,15 @@ priv fn scopes_report(reading: mf.render.Scopes, histogram: bool) -> mf.core.Jso
         if histogram { bins.set(names[c], .List([.Int(n) for n in reading.bins[c]])) }
     }
     if histogram { j.set("histogram", bins) }
+    let r = reading.mean(1)
+    let g = reading.mean(2)
+    let b = reading.mean(3)
+    let low = std.f64.min(r, std.f64.min(g, b))
+    let high = std.f64.max(r, std.f64.max(g, b))
+    let color = mf.core.Color { r: (r / 255.0).to_f32(), g: (g / 255.0).to_f32(), b: (b / 255.0).to_f32() }
+    j.put_text("meanColor", mf.core.format_color(color))
+    j.put_num("saturation", if high > 0.0 { round_to((high - low) / high, 1e6) } else { 0.0 })
+    j.set("tint", obj([("redMinusGreen", .Num(round_to(r - g, 1000.0))), ("blueMinusGreen", .Num(round_to(b - g, 1000.0)))]))
     let y = reading.bins[0]
     let clip = mf.core.Json.object()
     for v in [
@@ -50,7 +60,25 @@ fn pixel_crop(a: mf.core.Json, image: mf.render.Image) -> [i64; 4] fails { mf.mo
     rect
 }
 
+/// Use normalized positions so the same probe works on proxy and full-size frames.
+priv fn probe_center(v: mf.core.Json, w: i64, h: i64) -> [i64; 2] fails { mf.model.EditError } {
+    let words = split_names(plain(v).replace("[", "").replace("]", ""))
+    if words.len() != 2 { fail bad("probe needs two fractions from the top left, such as probe=0.5,0.5") }
+    let center = [0i64, 0]
+    for i in 0..2u64 {
+        let n = mf.core.parse_number(words[i].trim().clone()) ?? -1.0
+        if !(n >= 0.0 && n <= 1.0) { fail bad("probe coordinates must be between 0 and 1") }
+        let size = if i == 0 { w } else { h }
+        center[i] = std.num.min(size - 1, (n * size.to_f64()).to_i64())
+    }
+    center
+}
+
 fn Session.scopes(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.native.Machine } fails { mf.model.EditError } {
+    if a.has("crop") && a.has("probe") { fail bad("choose either crop or probe") }
+    if a.has("radius") && !a.has("probe") { fail bad("radius needs probe=x,y") }
+    let radius = a.int_or("radius", 0)
+    if radius < 0 || radius > 16384 { fail bad("probe radius must be 0 to 16384 pixels") }
     let path = png_path(a, "")?
     let errors = mf.core.Json.list()
     let image = if arg(a, "source")? is .Text(source) {
@@ -75,9 +103,17 @@ fn Session.scopes(mut s: Session, a: mf.core.Json) -> mf.core.Json needs { mf.na
         frame
     }
     let rect = pixel_crop(a, image)?
+    let center = [0i64, 0]
+    if a.get("probe") is .Some(v) {
+        center = probe_center(v.clone(), image.w, image.h)?
+        let left = std.num.max(0, center[0] - radius)
+        let top = std.num.max(0, center[1] - radius)
+        rect = [left, top, std.num.min(image.w, center[0] + radius + 1) - left, std.num.min(image.h, center[1] + radius + 1) - top]
+    }
     let reading = mf.render.read_scopes(image, rect[0], rect[1], rect[2], rect[3], !path.is_empty())
     if reading.pixels == 0 { fail bad("there are no opaque pixels to measure in this area") }
     let j = scopes_report(reading, a.bool_or("histogram", false))
+    if a.has("probe") { j.set("probe", obj([("x", .Int(center[0])), ("y", .Int(center[1])), ("radius", .Int(radius))])) }
     j.put_int("width", image.w)
     j.put_int("height", image.h)
     j.set("crop", .List([.Int(n) for n in rect]))

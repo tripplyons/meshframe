@@ -178,6 +178,7 @@ Most draw one picture. All but `build`, `frames`, `schema`, `scopes` on a file a
 | If text can be read on a phone | `sheet a.png mode=phone` |
 | Fine detail | `frame a.png 3.2 crop=600,300,400,225 zoom=3`, or `clip=NAME` for the part around an element |
 | What is what, and which line drew it | `frame a.png 3.2 ids=true` |
+| Sample a color | [`scopes still.png probe=0.5,0.5 radius=3`](references/commands.md#sample-a-color) returns the mean hex color and variation at the center |
 | Exposure and color | [`scopes 3.2 levels.png`](references/commands.md#video-scopes) measures a frame or still, with waveform, parade, vectorscope and histograms |
 | Where pictures differ | [`compare a.png b.png details=true align=12`](references/commands.md#locate-a-difference) ranks local errors and estimates a shift. Add `crop=x,y,w,h` to inspect a patch |
 | What a change did | `compare before.png 3.2 diff.png` scores a picture and a frame, or two of either, and shows what differs |

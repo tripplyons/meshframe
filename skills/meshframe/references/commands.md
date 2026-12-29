@@ -232,6 +232,19 @@ meshframe-cli --project video.mfproj scopes 45f crop=120,100,400,240 histogram=t
 To adjust a shot, use [levels](footage.md#levels) or [curves](footage.md#color-curves) and
 check the same frame again. Their default inputs are in linear light, while scopes use display codes.
 
+### Sample a color
+
+To pick a color from a still, run `meshframe-cli scopes still.png probe=0.25,0.5 radius=3`.
+The two fractions go from 0 to 1 across and down. Here the center is a quarter of the way
+across and halfway down. The same probe works on a project frame at a different size.
+
+- The default radius of zero samples one pixel. A radius of 3 takes a 7 by 7 square,
+  clipped at the picture edges. Choose either a probe or a crop.
+- `meanColor` gives a hex swatch. `saturation` is the HSV saturation of that mean color.
+  Each channel's `stdDev` measures local variation. `tint` shows the red and blue offsets
+  from green, useful for checking what should be a neutral surface.
+- Read `probe.x` and `probe.y` for the center pixel and `crop` for the sampled bounds.
+
 ## Comparing pictures
 
 `compare A B [PATH]` tells how much two pictures differ. Each side is a picture file or a time of the project:
@@ -414,7 +427,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [histogram] [width] [params]`, `compare A B [PATH] [crop] [details] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [loop] [seam] [seamMs] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `scopes SOURCE [PATH] [crop] [probe] [radius] [histogram] [width] [params]`, `compare A B [PATH] [crop] [details] [align] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
