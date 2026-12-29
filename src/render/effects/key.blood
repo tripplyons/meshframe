@@ -322,10 +322,16 @@ priv fn feather_rows(s: Plane, mut out: [u8], first: i64, weights: Vec<f32>, alo
 priv fn cleaned(img: Image, c: Cleanup) -> Plane needs { std.tasks.Tasks } {
     let a = Plane { w: img.w, h: img.h, v: Vec.zeroed_u8(img.px.len() / 4) }
     let span = c.white - c.black
-    for i in 0..a.v.len() {
-        let v = img.px[i * 4 + 3].to_f32() / 255.0
-        a.v[i] = to_byte((if span < 0.004 { if v > c.black { 1.0f32 } else { 0.0 } } else { unit32((v - c.black) / span) }) * 255.0)
+    let values: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let v = i.to_f32() / 255.0
+        values[i] = to_byte((if span < 0.004 { if v > c.black { 1.0f32 } else { 0.0 } } else { unit32((v - c.black) / span) }) * 255.0)
     }
+    let chunk = row_chunk(img.w, img.h) / 4
+    std.tasks.par_for_chunks_mut(mut a.v, chunk, { ci, mut part =>
+        let from = ci * chunk * 4
+        for i in 0..part.len() { part[i] = values[img.px[from + i * 4 + 3].to_u64()] }
+    })
     // What is left of a speck after shrinking is nothing, so growing far again does not reach it. That only says
     // what stays: the shape itself keeps its edge.
     for turn in 0..2u64 {
@@ -372,47 +378,59 @@ priv fn clean_image(mut img: Image, c: Cleanup) needs { std.tasks.Tasks } {
 
 /// Makes every pixel with a color opaque, so that rounding does not change the color of faint ones as they spread on.
 @overflow(wrap)
-priv fn make_solid(mut img: Image) {
+priv fn make_solid(mut px: [u8]) {
     let i: u64 = 0
-    while i + 3 < img.px.len() {
-        let a = img.px[i + 3]
+    while i + 3 < px.len() {
+        let a = px[i + 3]
         if a > 0 && a < 255 {
-            for c in 0..3u64 { img.px[i + c] = to_byte(img.px[i + c].to_f32() * 255.0 / a.to_f32()) }
-            img.px[i + 3] = 255
+            for c in 0..3u64 { px[i + c] = to_byte(px[i + c].to_f32() * 255.0 / a.to_f32()) }
+            px[i + 3] = 255
         }
         i += 4
     }
 }
 
-@overflow(wrap)
-priv fn clean_whole(mut img: Image, c: Cleanup) needs { std.tasks.Tasks } {
-    let a = cleaned(img, c)
-    if c.mask {
-        for i in 0..a.v.len() {
-            for k in 0..3u64 { img.px[i * 4 + k] = a.v[i] }
-            img.px[i * 4 + 3] = 255
-        }
-        return
-    }
+/// Only pixels gaining alpha need a color from nearby. Eroding a mask or
+/// removing specks leaves every kept pixel with a color of its own.
+priv fn new_colors(img: Image, c: Cleanup) -> Image needs { std.tasks.Tasks } {
+    if c.mask || !c.can_grow() { return Image.new(0, 0) }
     let near = Image.new(img.w, img.h)
     let donor = Image.new(img.w, img.h)
     blur_rows(img, mut near, c.donor())
-    make_solid(mut near)
+    std.tasks.par_for_chunks_mut(mut near.px, row_chunk(img.w, img.h), { _, mut part => make_solid(mut part) })
     blur_cols(near, mut donor, c.donor())
-    for i in 0..a.v.len() {
+    donor
+}
+
+@overflow(wrap)
+priv fn apply_alpha(mut px: [u8], from: u64, alpha: [u8], donor: [u8], mask: bool) {
+    for i in 0..px.len() / 4 {
         let at = i * 4
-        let was = img.px[at + 3].to_f32()
-        let now = a.v[i].to_f32()
-        if now == was { continue }
-        if now < was {
-            for k in 0..3u64 { img.px[at + k] = to_byte(img.px[at + k].to_f32() * now / was) }
-        } else {
-            // Nothing near by has a color to give.
-            if donor.px[at + 3] == 0 { continue }
-            for k in 0..3u64 { img.px[at + k] = to_byte(std.f32.min(now, img.px[at + k].to_f32() + (now - was) * donor.px[at + k].to_f32() / donor.px[at + 3].to_f32())) }
+        let a = alpha[from / 4 + i]
+        if mask {
+            for k in 0..3u64 { px[at + k] = a }
+            px[at + 3] = 255
+            continue
         }
-        img.px[at + 3] = a.v[i]
+        if a == px[at + 3] { continue }
+        let was = px[at + 3].to_f32()
+        let now = a.to_f32()
+        if now < was {
+            for k in 0..3u64 { px[at + k] = to_byte(px[at + k].to_f32() * now / was) }
+        } else {
+            let color = from + at
+            if donor.is_empty() || donor[color + 3] == 0 { continue }
+            for k in 0..3u64 { px[at + k] = to_byte(std.f32.min(now, px[at + k].to_f32() + (now - was) * donor[color + k].to_f32() / donor[color + 3].to_f32())) }
+        }
+        px[at + 3] = a
     }
+}
+
+priv fn clean_whole(mut img: Image, c: Cleanup) needs { std.tasks.Tasks } {
+    let a = cleaned(img, c)
+    let donor = new_colors(img, c)
+    let chunk = row_chunk(img.w, img.h)
+    std.tasks.par_for_chunks_mut(mut img.px, chunk, { ci, mut part => apply_alpha(mut part, ci * chunk, a.v, donor.px, c.mask) })
 }
 
 /// Light of what is below that spills over the edges.
