@@ -35,7 +35,7 @@ A typeface is a name with an optional weight, then fallbacks: `'Helvetica Neue B
 sans'`. `meshframe-cli fonts` lists families and weights. It can also be a font file, by a path from the
 script's folder: `mf.theme('studio', {heading = 'fonts/Display.otf'})`. Every `font` option takes both.
 
-`mf.look` grades the whole video, all off by default: `grain`, `vignette`, [`halation`](footage.md#halation), `bloom`, `chromatic`,
+`mf.look` grades the whole video, all off by default: `grain`, `vignette`, [`distortion`](footage.md#lens-distortion), [`halation`](footage.md#halation), `bloom`, `chromatic`,
 `contrast`, `saturation`, [`levels`](footage.md#levels), [`grade`](footage.md#primary-color-grade), [`curves`](footage.md#color-curves), `lut`, `letterbox`.
 Use `grade = {stops = 0.25, tint = 0.1}` or `curves = {master = {{0,0}, {0.5,0.6}, {1,1}}}`.
 The short forms take gamma for `levels`, exposure stops for `grade` or an input:output string for `curves`. A value is a strength, or a table of that effect's settings
@@ -207,7 +207,7 @@ s:hero('Tide', {effects = {{type = 'extrude', length = 90, angle = 40, color = '
 | Color correction | [`levels`](footage.md#levels), [`grade`](footage.md#primary-color-grade) (white balance, exposure, lift/gamma/gain, contrast, hue and vibrance), [`curves`](footage.md#color-curves) |
 | Color selection | [`hsl_secondary`](footage.md#selective-color) (qualify by hue, saturation and exposure, then adjust the selection) |
 | Footage | [`luma_key`](footage.md#key-by-brightness) (cuts by brightness), `chroma_key` (takes a green screen or any other color out), `matte_cleanup` (moves, softens and fills the edge of alpha), `light_wrap` (light from below over the edges). See the [recipe](footage.md#green-screens) |
-| Light and focus | [`halation`](footage.md#halation), `blur`, `motion_blur` (`bias` from −1 to 1 aims the trail, `edge = 'clamp'` holds the border), `zoom_blur`, `glow`, `vignette`, `chromatic` |
+| Light and focus | [`lens_distortion`](footage.md#lens-distortion), [`halation`](footage.md#halation), `blur`, `motion_blur` (`bias` from −1 to 1 aims the trail, `edge = 'clamp'` holds the border), `zoom_blur`, `glow`, `vignette`, `chromatic` |
 
 `meshframe-cli schema videoEffects` has every setting with its range.
 

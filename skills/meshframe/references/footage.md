@@ -120,6 +120,19 @@ are fractions of the layer width or height, measured from the left or top. Stren
 Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
 rate of change or leave it at `'smooth'` to ease both ends.
 
+## Lens distortion
+
+Bend the entire shot around its optical center. Try `mf.look{distortion = 0.025}` for a hint of
+barrel distortion, or `mf.look{distortion = {amount = -0.12, x = 30}}` for pincushion distortion
+centered 30 pixels right of the frame center.
+
+- `amount` runs from −0.3 to 0.6. Zero bypasses the effect. The distortion grows with the square
+  of distance from the center. `x` and `y` move that center in pixels.
+- The default `edge = 'auto'` reframes a barrel warp to avoid empty corners. Choose `'clamp'`
+  to extend edge pixels or `'transparent'` to reveal the layer below without reframing.
+- In an effect chain, use `{type = 'lens_distortion', amount = 0.2}`. For a magnifying glass
+  that acts only inside a circle, use `lens`.
+
 ## Halation
 
 Give a brightly lit window or neon sign a warm film edge. A softened copy of the highlights
