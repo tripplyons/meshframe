@@ -270,6 +270,7 @@ entrances, and one or two transitions, it is still a draft: take the weakest sce
   where a loop starts again. See [Flashes and loops](references/commands.md#flashes-and-loops).
 - You cannot hear the mix, so measure it: `audio.analyze` gives loudness, peaks, and silent ranges.
   Run [`check audioQuality=true`](references/commands.md#audio-quality) to catch possible clicks, stereo cancellation and changes in room tone.
+  Use [`bands=true`](references/commands.md#octave-bands) to compare bass, mids and highs per step.
   Add [`spectrogram=detail.png`](references/commands.md#spectrogram) to locate hum, clicks and changes in tone.
 - Noise behind recorded speech (fans, hiss, a room) goes with one word: `s:video('talk.mp4', {denoise = true})`,
   or `denoise = true` on `mf.clip`. It needs no setup.

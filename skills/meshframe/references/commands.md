@@ -360,7 +360,7 @@ Run `meshframe-cli help NAME` for exact arguments.
 | Reactive | `signal.set NAME value=V` or `expr=E`, `signal.remove NAME`, `script.get`, `script.set [SOURCE] [file=PATH] [files=LIST]`, `eval CODE [TIME]`, `graph [TIME]`, `errors`, `params [FILE]` |
 | Transport | `play`, `pause`, `toggle`, `seek TIME`, `time` |
 | History | `undo`, `redo`, `history`, `batch COMMANDS [LABEL]`, `diff SINCE`, `wait [since] [timeout]` |
-| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
+| Output | `check [step] [lufs] [truePeak] [ignore] [audioQuality] [flashes] [pops] [loop] [params] [rows]`, `audio.analyze [start] [end] [clip] [media] [step] [silence] [audioQuality] [waveform] [bands] [spectrogram] [width] [height] [minHz] [maxHz] [floorDb]`, `frame PATH [TIME] [WIDTH] [HEIGHT] [crop] [clip] [zoom] [ids] [params]`, `sheet PATH [start] [end] [count] [every] [clip] [width] [columns] [mode] [scene] [camera] [page] [params] [rows] [time]`, `compare A B [PATH] [scale] [width] [params]`, `frames FILE [PATH] [time] [count] [every] [width] [columns]`, `glb PATH [TIME] [space] [params]`, `export PATH [width] [height] [start] [end] [fps] [alpha] [codec] [encoder] [crf] [overwrite] [wait] [lufs] [peak] [motionBlur] [shutter] [flashes] [params] [rows] [only] [ignoreColumns] [skipExisting] [manifest]`, `export.status`, `export.cancel`, `levels`, `log [SINCE]` |
 | Selection | `select [clips] [track] [media] [effect] [transition] [prop]` |
 
 Notes:
@@ -497,6 +497,24 @@ or a synthetic sound can also trigger them.
 
 The report keeps the first 64 click times and 64 noise changes. Noise analysis uses a 4 kHz high-pass,
 a −60 dBFS floor, and 100 ms windows below −38 dBFS. Each side must be steady within 4 dB.
+
+## Octave bands
+
+Use `bands=true` to see which frequencies change as a mix gets louder or quieter.
+
+```sh
+meshframe-cli audio.analyze start=2 end=8 bands=true step=0.25
+```
+
+- `bandCentersHz` lists the ten nominal centers from 31.5 Hz through 16 kHz. Each entry in
+  `steps` has a matching `bandsDbfs` array. Index 0 measures the deepest bass, index 5 the octave
+  around 1 kHz. Silence and bands entirely above half the sample rate read as null.
+- Values measure stereo RMS power in dBFS, without loudness weighting. The channels contribute
+  equally even if their waveforms cancel when mixed to mono. A full-scale sine on both channels
+  near a band center reads about −3 dBFS.
+- The 4096-sample transforms overlap within each step. Use `step=0.5` (the default) or longer
+  for bass. Shorter steps down to 0.05 seconds help locate quick changes. The last step may
+  be shorter. Use the [spectrogram](#spectrogram) for individual tones.
 
 ## Spectrogram
 

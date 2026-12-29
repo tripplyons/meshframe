@@ -1,0 +1,57 @@
+/// Stereo mean-square energy in octave bands for each loudness step.
+namespace mf.audio
+
+/// Display names. The exact centers are powers of two either side of 1 kHz.
+pub const OCTAVES: [f64; 10] = [31.5, 63.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0]
+
+struct OctaveScan {
+    fft: StereoFFT
+    weights: Vec<(u64, u64, f64)>
+    energy: [f64; 10] = [0.0; 10]
+    frames: u64 = 0
+}
+
+fn OctaveScan.new(rate: i64) -> OctaveScan {
+    let fft = StereoFFT.new()
+    // With half-window hops the two squared sine windows add to one.
+    // Even samples right on a step boundary keep their full weight.
+    for i in 0..WINDOW { fft.hann[i] = fft.hann[i].sqrt() }
+    let weights: Vec<(u64, u64, f64)> = []
+    let low = 31.25 * WINDOW.to_f64() / (2.0f64.sqrt() * rate.to_f64())
+    for band in 0..10u64 {
+        let high = low * 2.0
+        for i in std.num.max(1, low.round().to_u64())..std.num.min(HALF_WINDOW, high.round().to_u64()) + 1 {
+            let bin = i.to_f64()
+            let part = std.f64.min(bin + 0.5, high) - std.f64.max(bin - 0.5, low)
+            // Nyquist has no distinct negative-frequency partner.
+            if part > 0.0 { weights.push((band, i, if i == HALF_WINDOW { part * 0.5 } else { part })) }
+        }
+        low = high
+    }
+    OctaveScan { fft, weights }
+}
+
+fn OctaveScan.add(mut s: OctaveScan, left: f32, right: f32) {
+    s.fft.ring[s.frames % WINDOW] = [left, right]
+    s.frames += 1
+    if s.frames % HALF_WINDOW != 0 { return }
+    s.fft.transform(s.frames % WINDOW)
+    for w in s.weights { s.energy[w.0] += w.2 * s.fft.power(w.1).to_f64() }
+}
+
+/// Zero-pad the last two overlapping windows. No samples from the next
+/// section enter these transforms, even for a step shorter than a hop.
+fn OctaveScan.end_step(mut s: OctaveScan) -> [f64; 10] {
+    let frames = s.frames
+    let end = ((frames + HALF_WINDOW - 1) / HALF_WINDOW + 1) * HALF_WINDOW
+    while s.frames < end { s.add(0.0, 0.0) }
+    let result = s.energy
+    for i in 0..10u64 { result[i] /= 2.0 * frames.to_f64() * WINDOW.to_f64() }
+    // Only the last half-window remains live for the next transform.
+    if s.frames % WINDOW != 0 {
+        for i in HALF_WINDOW..WINDOW { s.fft.ring[i] = [0.0, 0.0] }
+    }
+    s.energy = [0.0; 10]
+    s.frames = 0
+    result
+}

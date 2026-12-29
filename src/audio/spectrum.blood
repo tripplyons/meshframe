@@ -26,15 +26,38 @@ struct SpectrumScan {
     received: i64 = 0
     windows: i64
     next: i64 = 0
+    fft: StereoFFT
+    bands: Vec<(u64, u64)>
+}
+
+fn SpectrumScan.new(rate: i64, frames: i64, o: SpectrumOptions) -> SpectrumScan {
+    let n = WINDOW.to_f64()
+    let bands: Vec<(u64, u64)> = []
+    let ratio = (o.low / o.high).ln() / o.height.to_f64()
+    for y in 0..o.height {
+        let top = o.high * (ratio * y.to_f64()).exp() * n / rate.to_f64()
+        let bottom = o.high * (ratio * (y + 1).to_f64()).exp() * n / rate.to_f64()
+        let lo = std.num.clamp(bottom.round().to_u64(), 1, HALF_WINDOW)
+        let hi = std.num.clamp(top.round().to_u64(), lo, HALF_WINDOW)
+        bands.push((lo, hi))
+    }
+    let count = (frames + HALF_WINDOW.to_i64() - 1) / HALF_WINDOW.to_i64()
+    SpectrumScan {
+        graph: Spectrogram { options: o, values: Vec.zeroed_u8((o.width * o.height).to_u64()) }
+        total: frames, windows: std.num.max(count, o.width)
+        fft: StereoFFT.new(), bands
+    }
+}
+
+struct StereoFFT {
     ring: Vec<[f32; 2]>
     work: Vec<[f32; 2]>
     twiddles: Vec<[f32; 2]>
     hann: Vec<f32>
     reversed: Vec<u64>
-    bands: Vec<(u64, u64)>
 }
 
-fn SpectrumScan.new(rate: i64, frames: i64, o: SpectrumOptions) -> SpectrumScan {
+fn StereoFFT.new() -> StereoFFT {
     let n = WINDOW.to_f64()
     let twiddles: Vec<[f32; 2]> = []
     let hann: Vec<f32> = []
@@ -52,29 +75,16 @@ fn SpectrumScan.new(rate: i64, frames: i64, o: SpectrumOptions) -> SpectrumScan 
         }
         index ^= bit
     }
-    let bands: Vec<(u64, u64)> = []
-    let ratio = (o.low / o.high).ln() / o.height.to_f64()
-    for y in 0..o.height {
-        let top = o.high * (ratio * y.to_f64()).exp() * n / rate.to_f64()
-        let bottom = o.high * (ratio * (y + 1).to_f64()).exp() * n / rate.to_f64()
-        let lo = std.num.clamp(bottom.round().to_u64(), 1, HALF_WINDOW)
-        let hi = std.num.clamp(top.round().to_u64(), lo, HALF_WINDOW)
-        bands.push((lo, hi))
-    }
-    let count = (frames + HALF_WINDOW.to_i64() - 1) / HALF_WINDOW.to_i64()
-    SpectrumScan {
-        graph: Spectrogram { options: o, values: Vec.zeroed_u8((o.width * o.height).to_u64()) }
-        total: frames, windows: std.num.max(count, o.width)
+    StereoFFT {
         ring: Vec.filled(WINDOW, [0.0, 0.0]), work: Vec.filled(WINDOW, [0.0, 0.0])
-        twiddles, hann, reversed, bands
+        twiddles, hann, reversed
     }
 }
 
 /// Pack left and right as real and imaginary parts. The sum of powers
 /// at opposite frequencies measures both channels even in opposite phase.
 @overflow(wrap)
-priv fn SpectrumScan.column(mut s: SpectrumScan, x: i64) {
-    let begin = s.received.to_u64() % WINDOW
+fn StereoFFT.transform(mut s: StereoFFT, begin: u64) {
     for i in 0..WINDOW {
         let v = s.ring[(begin + i) % WINDOW]
         s.work[s.reversed[i]] = [v[0] * s.hann[i], v[1] * s.hann[i]]
@@ -97,14 +107,24 @@ priv fn SpectrumScan.column(mut s: SpectrumScan, x: i64) {
         }
         half *= 2
     }
+}
+
+@inline
+fn StereoFFT.power(s: StereoFFT, i: u64) -> f32 {
+    let a = s.work[i]
+    let b = s.work[WINDOW - i]
+    a[0] * a[0] + a[1] * a[1] + b[0] * b[0] + b[1] * b[1]
+}
+
+@overflow(wrap)
+priv fn SpectrumScan.column(mut s: SpectrumScan, x: i64) {
+    s.fft.transform(s.received.to_u64() % WINDOW)
     let o = s.graph.options
     for y in 0..s.bands.len() {
         let band = s.bands[y]
         let peak: f32 = 0.0
         for i in band.0..band.1 + 1 {
-            let a = s.work[i]
-            let b = s.work[WINDOW - i]
-            let energy = a[0] * a[0] + a[1] * a[1] + b[0] * b[0] + b[1] * b[1]
+            let energy = s.fft.power(i)
             peak = std.f32.max(peak, if i == HALF_WINDOW { energy * 0.25 } else { energy })
         }
         if peak <= 0.0 { continue }
@@ -118,7 +138,7 @@ priv fn SpectrumScan.column(mut s: SpectrumScan, x: i64) {
 /// At least one window per column, with at most a half-window hop so
 /// the spaces between columns cannot hide a short transient.
 priv fn SpectrumScan.sample(mut s: SpectrumScan, l: f32, r: f32) {
-    s.ring[s.received.to_u64() % WINDOW] = [l, r]
+    s.fft.ring[s.received.to_u64() % WINDOW] = [l, r]
     s.received += 1
     while s.next < s.windows {
         let pos = (s.next.to_f64() + 0.5) / s.windows.to_f64()

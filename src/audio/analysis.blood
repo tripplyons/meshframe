@@ -47,6 +47,7 @@ pub struct Analysis {
     pub clipping: Vec<ClipRange> = []
     pub steps: Vec<LoudnessStep> = []
     pub quality: Option<AudioQuality> = .None
+    pub octaves: Vec<[f64; 10]> = []
     pub spectrum: Option<Spectrogram> = .None
     pub columns: Vec<Column> = []
 }
@@ -59,6 +60,7 @@ pub struct AnalysisOptions {
     pub silence_db: f64 = -50.0
     pub min_silence: f64 = 0.3
     pub quality: bool = false
+    pub bands: bool = false
     pub spectrum: Option<SpectrumOptions> = .None
     /// Waveform columns, 0 for none.
     pub columns: i64 = 0
@@ -131,6 +133,7 @@ pub fn Biquad.right(mut q: Biquad, x: f64) -> f64 {
 /// Measures interleaved stereo pushed in order.
 pub struct Analyzer {
     quality: Option<QualityScan> = .None
+    octaves: Option<OctaveScan> = .None
     spectrum: Option<SpectrumScan> = .None
     rate: f64
     start: f64
@@ -191,6 +194,7 @@ pub fn Analyzer.new(rate: i64, start: f64, frames: i64, options: AnalysisOptions
     let columns: Vec<Column> = Vec.filled(std.num.max(options.columns, 0).to_u64(), Column { lo: std.f32.MAX, hi: std.f32.MIN })
     Analyzer {
         quality: if options.quality { .Some(QualityScan.new(fs, start)) } else { .None }
+        octaves: if options.bands { .Some(OctaveScan.new(rate)) } else { .None }
         spectrum: if options.spectrum is .Some(o) { .Some(SpectrumScan.new(rate, frames, o)) } else { .None }
         rate: fs, start, total: frames, options
         out: Analysis { start, duration: frames.to_f64() / fs, columns }
@@ -215,6 +219,13 @@ pub fn Analyzer.push(mut a: Analyzer, stereo: [f32]) {
     if std.mem.replace(mut a.spectrum, .None) is .Some(scan) {
         scan.push(stereo)
         a.spectrum = .Some(scan)
+    }
+    if std.mem.replace(mut a.octaves, .None) is .Some(scan) {
+        for i in 0..stereo.len() / 2 {
+            scan.add(stereo[2 * i], stereo[2 * i + 1])
+            if scan.frames == a.step_len.to_u64() { a.out.octaves.push(scan.end_step()) }
+        }
+        a.octaves = .Some(scan)
     }
     let columns = a.out.columns.len()
     for i in 0..stereo.len() / 2 {
@@ -347,6 +358,9 @@ pub fn Analyzer.finish(move m: Analyzer) -> Analysis {
     let a = m
     if std.mem.replace(mut a.quality, .None) is .Some(q) { a.out.quality = .Some(q.finish()) }
     if std.mem.replace(mut a.spectrum, .None) is .Some(scan) { a.out.spectrum = .Some(scan.finish()) }
+    if std.mem.replace(mut a.octaves, .None) is .Some(scan) {
+        if scan.frames > 0 { a.out.octaves.push(scan.end_step()) }
+    }
     if a.win_fill > 0 { a.end_window(a.done) }
     if a.silent_since >= 0 { a.end_silence(a.done) }
     if a.step_fill > 0 { a.end_step(a.done) }

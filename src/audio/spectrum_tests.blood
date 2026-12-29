@@ -38,3 +38,42 @@ test "a spectrogram keeps transients between columns and pads silence at both en
     let silent = short.finish()
     assert silent.values == Vec.zeroed_u8(320)
 }
+
+test "octave bands recover stereo RMS and isolate adjacent steps including a short tail" {
+    let samples: Vec<f32> = []
+    for i in 0..8192 {
+        let v = (0.5 * (2.0 * std.f64.PI * i.to_f64() / 32.0).sin()).to_f32()
+        samples.push(v)
+        samples.push(-v)
+    }
+    for _ in 0..8192 { samples.push(0.0); samples.push(0.0) }
+    for i in 0..988 {
+        samples.push((2.0 * std.f64.PI * i.to_f64() / 8.0).sin().to_f32())
+        samples.push(0.0)
+    }
+    let a = Analyzer.new(32768, 2.0, samples.len().to_i64() / 2, AnalysisOptions { bands: true, step: 0.25 })
+    a.push(samples[0..826])
+    a.push(samples[826..17202])
+    a.push(samples[17202..])
+    let r = a.finish()
+    assert r.steps.len() == 3 && r.octaves.len() == 3
+    assert (db_of(r.octaves[0][5].sqrt()) + 9.03).abs() < 0.05
+    for v in r.octaves[1] { assert v == 0.0 }
+    assert (db_of(r.octaves[2][7].sqrt()) + 6.02).abs() < 0.05
+    assert r.octaves[2][5] < 0.001
+}
+
+test "octave bands keep boundary impulses and omit frequencies beyond Nyquist" {
+    let scan = OctaveScan.new(8000)
+    for position in [0u64, 2047, 2048, 4199] {
+        for i in 0..4200 {
+            let v: f32 = if i == position { 1.0 } else { 0.0 }
+            scan.add(v, v)
+        }
+        let result = scan.end_step()
+        let energy = 0.0
+        for v in result { energy += v }
+        assert energy * 4200.0 > 0.99 && energy * 4200.0 < 1.0
+        assert result[8] == 0.0 && result[9] == 0.0
+    }
+}
