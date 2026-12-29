@@ -121,6 +121,8 @@ priv struct Below {
 pub struct FrameRenderer {
     /// Most recent first.
     layers: Vec<CachedLayer>
+    /// Self-contained views inside a moving drawing, from the previous exposure.
+    still_spaces: Vec<StillSpace> = []
     /// How many frames have begun.
     frame: u64
     /// Room for the planes of a frame, from one that is done with.
@@ -154,6 +156,7 @@ pub fn FrameRenderer.new() -> FrameRenderer {
 /// Forgets every kept layer.
 pub fn FrameRenderer.clear(mut r: FrameRenderer) {
     while r.drop_layer(0) {}
+    r.drop_spaces()
     r.room = []
 }
 
@@ -241,6 +244,7 @@ pub fn FrameRenderer.prepare(mut r: FrameRenderer) needs { mf.native.Machine } {
 pub fn FrameRenderer.begin(mut r: FrameRenderer, mut e: Evaluator, mut cache: mf.media.MediaCache, move moments: Vec<f64>, w: i64, h: i64, planes: bool = false) -> PendingFrame needs { mf.native.Machine } {
     r.frame += 1
     r.drop_unused()
+    if moments.len() == 1 { r.drop_spaces() }
     cache.next_turn()
     if !needs_cpu(e) && r.gpu.begin() {
         let drawn = r.draw_moments(mut e, mut cache, moments, w, h)
@@ -281,11 +285,19 @@ priv fn FrameRenderer.draw_moments(mut r: FrameRenderer, mut e: Evaluator, mut c
     sum
 }
 
-/// A failed GPU frame can be drawn again on the CPU. Neither its decisions
-/// about motion nor its pictures belong to the next exposure.
+priv fn FrameRenderer.drop_spaces(mut r: FrameRenderer) {
+    for held in r.still_spaces { if held.surface is .Some(s) { r.gpu.retire(s) } }
+    r.still_spaces.clear()
+}
+
+/// Keep only pictures used by this exposure. On failure, clear() drops them
+/// alongside the other layers before the CPU draws the frame again.
 priv fn FrameRenderer.forget_moments(mut r: FrameRenderer, mut e: Evaluator) {
-    for held in e.still_spaces { if held.surface is .Some(s) { r.gpu.retire(s) } }
-    e.still_spaces.clear()
+    r.drop_spaces()
+    for held in move std.mem.replace(mut e.still_spaces, []) {
+        if held.self_contained() { r.still_spaces.push(held) }
+        else if held.surface is .Some(s) { r.gpu.retire(s) }
+    }
     e.moving.clear()
     e.moments = []
 }
