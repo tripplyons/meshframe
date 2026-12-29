@@ -147,6 +147,7 @@ Read all of it before you plan. Names are exact, and the links lead to the optio
 | [`turbulent_displace`](references/footage.md#turbulent-displacement) | Bend a reflection or make heat shimmer. Ramp the movement away from a still horizon |
 | [`fractal_noise`](references/footage.md#animated-noise) | Animate clouds inside a shape, recolor them with `gradient_map` and loop them with `cycle` |
 | `motion_blur` | A directional trail. `bias = 1` spreads along the angle, `-1` against it, `0` both ways. Use `edge = 'clamp'` for full-frame footage |
+| [`curves`](references/footage.md#color-curves) | Draw a tone curve with points, together for RGB or per channel. Also works in `mf.look` |
 | [`grade`](references/footage.md#primary-color-grade) | Balance the shot with exposure, temperature and tint. Shape shadows, highlights and color in a single grade |
 | [`hsl_secondary`](references/footage.md#selective-color) | Shift one color or mute everything around it |
 | [`luma_key`](references/footage.md#key-by-brightness) | Remove a black background from sparks or white paper from ink |

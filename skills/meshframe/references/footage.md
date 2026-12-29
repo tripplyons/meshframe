@@ -143,6 +143,33 @@ The controls run in this order, with no clipping between them.
 
 The output returns to display RGB and keeps the original opacity. A neutral grade skips the effect.
 
+## Color curves
+
+Set points in the script to shape contrast or shift specific channel levels. This lifts the darkest
+blues and adds an S curve to the whole video.
+
+```lua
+mf.look{
+  grade = {stops = 0.2, kelvin = 6800},
+  curves = {
+    master = {{0, 0}, {0.2, 0.14}, {0.7, 0.78}, {1, 1}},
+    blue = {{0, 0.025}, {0.3, 0.3}, {1, 1}},
+    amount = 0.8,
+  },
+}
+```
+
+- Put `{input, output}` pairs in increasing input order. Each curve takes 2–256 points.
+  Inputs run from 0 to 1. Outputs can run from −4 to 4. The result clips to display RGB.
+- Use `master` for all channels, followed by `red`, `green` or `blue` for individual channels.
+  The smooth curve stays between each pair of points and continues the end slopes outside them.
+  An omitted curve leaves that channel alone.
+- Default `space = 'linear'` works in linear light. With `space = 'srgb'`, 0.5 is a middle display value.
+  Animate `amount` to blend the result with the input.
+- The same effect works in a chain as `{type = 'curves', red = '0:0 0.5:0.6 1:1'}`.
+  In the CLI, run `effect.add title curves`, then use the returned effect ID in
+  `prop.set 7 master '0:0 0.5:0.6 1:1'` (here the ID is 7).
+
 ## Selective color
 
 To keep a red coat in color and turn everything else gray, select the reds, then apply the correction outside.

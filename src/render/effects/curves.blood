@@ -1,0 +1,137 @@
+/// Inline color curves. Fit a shape-preserving Hermite spline in the
+/// chosen color space, then bake to the same 1-D table as a .cube file.
+namespace mf.render
+
+@derive(Copy)
+priv struct ControlPoint {
+    x: f64
+    y: f64
+    slope: f64 = 0.0
+}
+
+priv fn edge_slope(w: f64, next: f64, m: f64, other: f64) -> f64 {
+    let estimate = m + w * (m - other) / (w + next)
+    if estimate * m <= 0.0 { return 0.0 }
+    if estimate.abs() > 3.0 * m.abs() { return 3.0 * m }
+    estimate
+}
+
+priv fn read_points(name: str, source: str) -> Vec<ControlPoint> fails { FileError } {
+    let points: Vec<ControlPoint> = []
+    for word in source.split_whitespace() {
+        if points.len() == 256 { fail FileError { message: "curves.$name accepts up to 256 points" } }
+        let pair = word.split(":")
+        if pair.len() != 2 { fail FileError { message: "curves.$name needs input:output pairs such as 0:0 0.5:0.7 1:1" } }
+        let x = mf.core.parse_number(pair[0]) ?? -1.0
+        let y = mf.core.parse_number(pair[1]) ?? -5.0
+        if !(x >= 0.0 && x <= 1.0 && y >= -4.0 && y <= 4.0) {
+            fail FileError { message: "curves.$name point '$word' needs input 0 to 1 and output -4 to 4" }
+        }
+        if !points.is_empty() && x - points[points.len() - 1].x < 1e-8 {
+            fail FileError { message: "curves.$name inputs must increase at '$word'" }
+        }
+        points.push(ControlPoint { x, y })
+    }
+    let n = points.len()
+    if n == 0 { return points }
+    if n < 2 { fail FileError { message: "curves.$name needs at least two points" } }
+    let widths: Vec<f64> = []
+    let slopes: Vec<f64> = []
+    for i in 1..n {
+        let h = points[i].x - points[i - 1].x
+        widths.push(h)
+        slopes.push((points[i].y - points[i - 1].y) / h)
+    }
+    if n == 2 {
+        points[0].slope = slopes[0]
+        points[1].slope = slopes[0]
+        return points
+    }
+    points[0].slope = edge_slope(widths[0], widths[1], slopes[0], slopes[1])
+    points[n - 1].slope = edge_slope(widths[n - 2], widths[n - 3], slopes[n - 2], slopes[n - 3])
+    for i in 1..n - 1 {
+        // Stop at a turning point or plateau. Otherwise use the weighted
+        // harmonic mean, including when the knots are unevenly spaced.
+        if slopes[i - 1] * slopes[i] <= 0.0 { continue }
+        let a = widths[i - 1] + 2.0 * widths[i]
+        let b = 2.0 * widths[i - 1] + widths[i]
+        points[i].slope = (a + b) / (a / slopes[i - 1] + b / slopes[i])
+    }
+    points
+}
+
+priv fn curve_at(points: Vec<ControlPoint>, x: f64) -> f64 {
+    if points.is_empty() { return x }
+    let lo: u64 = 0
+    let hi = points.len() - 1
+    if x <= points[lo].x { return points[lo].y + (x - points[lo].x) * points[lo].slope }
+    if x >= points[hi].x { return points[hi].y + (x - points[hi].x) * points[hi].slope }
+    while hi - lo > 1 {
+        let mid = (hi + lo) / 2
+        if x < points[mid].x { hi = mid } else { lo = mid }
+    }
+    let left = points[lo]
+    let right = points[hi]
+    let w = right.x - left.x
+    let t = (x - left.x) / w
+    let ramp = t * t * (3.0 - 2.0 * t)
+    left.y + ramp * (right.y - left.y) + w * t * (1.0 - t) * ((1.0 - t) * left.slope - t * right.slope)
+}
+
+priv fn curve_table(keys: Vec<str>) -> mf.core.Cube fails { FileError } {
+    let master = read_points("master", keys[0])?
+    let channels = [read_points("red", keys[1])?, read_points("green", keys[2])?, read_points("blue", keys[3])?]
+    let linear = keys[4] != "srgb"
+    let n: i64 = 4097
+    let bytes: Vec<u8> = Vec.with_capacity((n * 8).to_u64())
+    for i in 0..n {
+        let u = i.to_f64() / (n - 1).to_f64()
+        let v = curve_at(master, if linear { decoded_channel(u.to_f32()).to_f64() } else { u })
+        for c in 0..3u64 {
+            let y = mf.core.clamp(curve_at(channels[c], v), 0.0, 1.0)
+            let encoded = if linear { encoded_channel(y.to_f32()).to_f64() } else { y }
+            let sample = (encoded * 65535.0).round().to_u64()
+            bytes.push((sample & 255).to_u8())
+            bytes.push((sample >> 8).to_u8())
+        }
+        bytes.push(0)
+        bytes.push(0)
+    }
+    mf.core.Cube { size: n, curves: true, low: [0.0; 3], scale: [1.0; 3], points: bytes }
+}
+
+pub fn Luts.curves(mut l: Luts, p: mf.core.Params) -> Option<mf.core.Cube> fails { FileError } {
+    let keys: Vec<str> = []
+    let used = false
+    for name in ["master", "red", "green", "blue"] {
+        let value = if p.get(name) is .Text(s) { s.clone() } else { "" }
+        used = used || !value.is_empty()
+        keys.push(value)
+    }
+    if !used { return .None }
+    keys.push(p.text("space"))
+    for saved in l.curves_kept { if saved.0 == keys { return .Some(saved.1.clone()) } }
+    let cube = curve_table(keys)?
+    if l.curves_kept.len() >= 8 { let _ = try l.curves_kept.remove(0) }
+    l.curves_kept.push((keys, cube.clone()))
+    .Some(cube)
+}
+
+test "inline curves hold flat segments and never overshoot between uneven knots" {
+    let points = read_points("master", "0:0 0.15:0.5 0.25:0.5 0.9:0.1 1:0.8")?
+    for i in 1..points.len() {
+        let left = points[i - 1]
+        let right = points[i]
+        for j in 0..101 {
+            let u = j.to_f64() / 100.0
+            let y = curve_at(points, left.x + (right.x - left.x) * u)
+            assert y >= std.f64.min(left.y, right.y) - 1e-8 && y <= std.f64.max(left.y, right.y) + 1e-8
+        }
+    }
+    let line = read_points("red", "0.2:0.3 0.4:0.5")?
+    assert (curve_at(line, 0.0) - 0.1).abs() < 1e-6 && (curve_at(line, 0.75) - 0.85).abs() < 1e-6
+    for bad in ["1:0", "0:0 0:1", "0.3:1 0:0", "0:0 1:bad", "0:0 5:1", "0:0 0.5"] {
+        let result = try read_points("green", bad)
+        assert result.err().is_some()
+    }
+}
