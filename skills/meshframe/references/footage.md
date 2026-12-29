@@ -120,6 +120,25 @@ are fractions of the layer width or height, measured from the left or top. Stren
 Swap the endpoints to reverse the ramp. Equal endpoints disable it. Use `curve = 'linear'` for a constant
 rate of change or leave it at `'smooth'` to ease both ends.
 
+## Levels
+
+Set the black and white points of a shot, then move the midtones. This example takes a washed-out
+shot with little detail above 85% linear light, expands the tonal range and lifts the midtones.
+
+```lua
+mf.look{levels = {inputBlack = 0.01, inputWhite = 0.85, gamma = 1.15}}
+```
+
+- Each channel maps from `inputBlack` through `inputWhite` to 0 through 1 in linear light.
+  Values beyond these points clip. Keep the white point above black. If they meet or cross,
+  the effect switches off.
+- `gamma` runs from 0.1 to 10. Values above 1 lighten midtones. The default is 1.
+  The short form `mf.look{levels = 1.15}` sets just gamma.
+- `outputBlack` and `outputWhite` set the final range. Both pairs of points default to 0 and 1.
+  To fade the blacks, try `outputBlack = 0.005`. Reverse the output points to invert the image.
+- Animate all five controls in an effect chain, for example
+  `{type = 'levels', gamma = 1 + 0.3 * u}`. Alpha stays the same.
+
 ## Primary color grade
 
 Balance the whole shot with `grade`, then use [selective color](#selective-color) for specific objects.

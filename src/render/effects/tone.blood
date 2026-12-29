@@ -7,6 +7,7 @@ namespace mf.render
 /// A color change applied to straight-alpha pixels.
 pub enum Tone {
     Contrast { bright: f32, contrast: f32 }
+    Levels { black: f32, scale: f32, power: f32, low: f32, span: f32 }
     Saturation(f32)
     Invert(f32)
     Tint { r: f32, g: f32, b: f32, amount: f32 }
@@ -34,6 +35,13 @@ priv fn decoded_channel(x: f32) -> f32 {
     if x <= 0.04045 { x / 12.92 } else { ((unit32(x) + 0.055) / 1.055).pow(2.4) }
 }
 
+/// Level points and gamma act on unassociated, linear-light values.
+@inline
+priv fn level_channel(x: f32, black: f32, scale: f32, power: f32, low: f32, span: f32) -> f32 {
+    let t = unit32((decoded_channel(x) - black) * scale)
+    encoded_channel(low + span * (if power == 1.0 { t } else { t.pow(power) }))
+}
+
 /// Full selection through the boundary, with a smooth falloff beyond it.
 @inline
 priv fn qualifier(distance: f32, feather: f32) -> f32 {
@@ -48,7 +56,7 @@ priv fn qualifier(distance: f32, feather: f32) -> f32 {
 /// Also try the first pixel's alpha for graphics on a translucent backing.
 priv fn tone_table(img: Image, tone: Tone) -> Vec<u8> {
     if img.px.len() < 16384 { return [] }
-    if !(tone is .Contrast { .. } || tone is .Invert(_) || tone is .Fill { .. } || tone is .Posterize(_)) { return [] }
+    if !(tone is .Contrast { .. } || tone is .Levels { .. } || tone is .Invert(_) || tone is .Fill { .. } || tone is .Posterize(_)) { return [] }
     let other = img.px[3]
     let n: u64 = if other > 0 && other < 255 { 512 } else { 256 }
     let table = Vec.zeroed_u8(n * 4)
@@ -101,6 +109,11 @@ priv fn tone_rows(mut p: [u8], y_first: i64, w: i64, tone: Tone, table: [u8]) {
                     r = (r - 0.5) * contrast + 0.5 + bright
                     g = (g - 0.5) * contrast + 0.5 + bright
                     b = (b - 0.5) * contrast + 0.5 + bright
+                }
+                .Levels { black, scale, power, low, span } => {
+                    r = level_channel(r, black, scale, power, low, span)
+                    g = level_channel(g, black, scale, power, low, span)
+                    b = level_channel(b, black, scale, power, low, span)
                 }
                 .Saturation(amount) => {
                     let l = luma(r, g, b)
