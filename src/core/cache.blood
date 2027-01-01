@@ -1,0 +1,45 @@
+namespace mf.core
+
+@derive(Copy)
+pub enum CacheLimit { Files(u64), Bytes(u64) }
+
+/// Remove the oldest matching cache files first. An empty folder disables caching.
+pub fn trim_cache(folder: str, ending: str, limit: CacheLimit) needs { std.sys.Fs } {
+    if folder.is_empty() { return }
+    let files: Vec<(i64, u64, str)> = []
+    let total: u64 = 0
+    let max = match limit { .Files(n) => n, .Bytes(n) => n }
+    for e in (try std.sys.Fs.list(folder)).ok() ?? [] {
+        if !e.name.ends_with(ending) { continue }
+        let path = std.path.join(folder, e.name)
+        if (try std.sys.Fs.stat(path)).ok() is .Some(f) {
+            let cost = match limit { .Files(_) => 1u64, .Bytes(_) => f.len }
+            files.push((f.modified.ns, cost, path))
+            total += cost
+        }
+    }
+    if total <= max { return }
+    std.sort.sort_by_key(mut files, { f => f.0 })
+    for f in files {
+        if total <= max { break }
+        let _ = try std.sys.Fs.remove(f.2)
+        total -= f.1
+    }
+}
+
+test "cache limits count only files with the requested suffix" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("cache")?
+        for name in ["a.track", "b.track", "x.motion"] {
+            std.sys.Fs.write_atomic("cache/$name", "abc")?
+        }
+        std.sys.Fs.set_times("cache/a.track", .Omit, .Now)?
+        trim_cache("cache", ".track", .Files(1))
+        assert std.sys.Fs.exists("cache/a.track")? && !std.sys.Fs.exists("cache/b.track")?
+        trim_cache("cache", ".motion", .Bytes(3))
+        assert std.sys.Fs.exists("cache/x.motion")?
+        trim_cache("cache", ".motion", .Bytes(2))
+        assert !std.sys.Fs.exists("cache/x.motion")?
+        assert std.sys.Fs.list("cache")?.len() == 1
+    }
+}

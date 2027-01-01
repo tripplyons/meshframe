@@ -78,7 +78,7 @@ pub fn Tracks.keep(mut t: Tracks, f: Footage, places: Vec<Place>, move tracks: V
         }
         if t.find(f.path, place) is .None { t.known.push(Known { path: f.path.clone(), stamp, place, track }) }
     }
-    t.tidy()
+    mf.core.trim_cache(t.folder, ENDING, .Files(KEPT))
 }
 
 /// The track of a place, worked out now if it must be, together with those of others in the same file.
@@ -112,21 +112,8 @@ priv fn hash_of(s: str, seed: u64) -> u64 {
 /// A file's name is from a hash, and the key inside says whose it is.
 priv fn Tracks.file_of(t: Tracks, key: str) -> str { std.path.join(t.folder, "${hash_of(key, 0)}-${hash_of(key, 77)}$ENDING") }
 
-priv fn Tracks.tidy(t: Tracks) needs { std.sys.Fs } {
-    if t.folder.is_empty() { return }
-    let files: Vec<(i64, str)> = []
-    for e in (try std.sys.Fs.list(t.folder)).ok() ?? [] {
-        if !e.name.ends_with(ENDING) { continue }
-        let path = std.path.join(t.folder, e.name)
-        if (try std.sys.Fs.stat(path)).ok() is .Some(s) { files.push((s.modified.ns, path)) }
-    }
-    if files.len() <= KEPT { return }
-    files.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
-    for i in 0..files.len() - KEPT { let _ = try std.sys.Fs.remove(files[i].1) }
-}
-
 priv fn pack(t: Track, key: str) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let out = Vec.with_capacity<u8>(key.len() + 41 + 80 * t.steps.len())
     out.push_str(key)
     out.push_byte(10)
     out.push_u64_le(std.f64.to_bits(t.fps))
@@ -139,26 +126,25 @@ priv fn pack(t: Track, key: str) -> Vec<u8> {
     out
 }
 
-priv fn unpack(bytes: Vec<u8>, key: str) -> Option<Track> {
-    let n = key.len()
-    if bytes.len() < n + 41 || bytes[n] != 10 { return .None }
-    for i in 0..n { if bytes[i] != key.byte(i) { return .None } }
-    let words: Vec<u64> = []
-    let at = n + 1
-    while at + 8 <= bytes.len() {
-        let v: u64 = 0
-        for k in 0..8u64 { v = v | (bytes[at + k].to_u64() << (8 * k)) }
-        words.push(v)
-        at += 8
-    }
-    let count = words[4]
-    if count > words.len() || words.len() != 5 + count * 10 { return .None }
-    let t = Track { fps: std.f64.from_bits(words[0]), first: words[1].to_i64(), anchor: words[2].to_i64(), corners: words[3].to_i64(), steps: Vec.with_capacity(count) }
+priv fn unpack(bytes: [u8], key: str) -> Option<Track> {
+    if !std.bytes.starts_with(bytes, key) { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    r.skip(key.len())?
+    if r.u8()? != 10 { return .None }
+    let fps = std.f64.from_bits(r.u64_le()?)
+    let first = r.i64_le()?
+    let anchor = r.i64_le()?
+    let corners = r.i64_le()?
+    let count = r.u64_le()?
+    // Each step holds a sight code, eight warp coefficients and the similarity.
+    let words = r.remaining() / 8
+    if words % 10 != 0 || count != words / 10 { return .None }
+    let t = Track { fps, first, anchor, corners, steps: Vec.with_capacity(count) }
     for i in 0..count {
-        let k = 5 + i * 10
+        let sight = sight_of(std.num.min(r.u64_le()?, 255).to_u8())
         let v: [f64; 9] = [0.0; 9]
-        for j in 0..9u64 { v[j] = std.f64.from_bits(words[k + 1 + j]) }
-        t.steps.push(Step { warp: Warp { a: v[0], b: v[1], tx: v[2], c: v[3], d: v[4], ty: v[5], p: v[6], q: v[7] }, sight: sight_of(std.num.min(words[k], 255).to_u8()), alike: v[8].to_f32() })
+        for j in 0..9u64 { v[j] = std.f64.from_bits(r.u64_le()?) }
+        t.steps.push(Step { warp: Warp { a: v[0], b: v[1], tx: v[2], c: v[3], d: v[4], ty: v[5], p: v[6], q: v[7] }, sight, alike: v[8].to_f32() })
     }
     .Some(t)
 }
@@ -229,7 +215,9 @@ test "a track reads back from its file, which another file or place cannot take"
     let back = unpack(bytes, "key") ?? Track { fps: 0.0, first: 0, anchor: 0, corners: 0, steps: [] }
     assert back.steps.len() == 2 && back.steps[0].warp.tx == 1.25 && back.steps[0].warp.p == 0.001 && back.steps[1].sight == .Gone && back.anchor == 1
     assert unpack(bytes, "kex").is_none()
+    for n in 0..bytes.len() { assert unpack(bytes[0..n], "key").is_none() }
     bytes.push_byte(0)
+    assert unpack(bytes, "key").is_some()
     let _ = try bytes.remove(0)
     assert unpack(bytes, "key").is_none()
 }

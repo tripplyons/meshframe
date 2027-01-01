@@ -77,7 +77,7 @@ priv struct Packed { words: Vec<u64>, small: Vec<f32> }
 /// The words come first, then the small numbers, and at the end what they all add up to, for files that are damaged.
 priv fn Store.write(s: Store, k: Key, p: Packed) needs { std.sys.Fs } {
     if s.folder.is_empty() { return }
-    let out = std.bytes.Bytes.with_capacity(32 + p.words.len() * 8 + p.small.len() * 4)
+    let out = std.bytes.Bytes.with_capacity(40 + p.words.len() * 8 + p.small.len() * 4)
     let sum = Key.new()
     for v in [k.a, k.b, p.words.len(), p.small.len()] { out.push_u64_le(v) }
     for v in p.words {
@@ -92,7 +92,7 @@ priv fn Store.write(s: Store, k: Key, p: Packed) needs { std.sys.Fs } {
     out.push_u64_le(sum.a)
     let _ = try std.sys.Fs.make_dir_all(s.folder)
     let _ = try std.sys.Fs.write_atomic(s.path(k), out)
-    s.tidy()
+    mf.core.trim_cache(s.folder, ENDING, .Bytes(s.most))
 }
 
 priv fn Store.read(s: Store, k: Key) -> Option<Packed> needs { std.sys.Fs } {
@@ -100,52 +100,27 @@ priv fn Store.read(s: Store, k: Key) -> Option<Packed> needs { std.sys.Fs } {
     let path = s.path(k)
     let bytes = (try std.sys.Fs.read(path)).ok()?
     let size = bytes.len()
-    if size < 40 || word_at(bytes, 0) != k.a || word_at(bytes, 8) != k.b { return .None }
-    let words = word_at(bytes, 16)
-    let small = word_at(bytes, 24)
+    if size < 40 || std.bytes.load_u64_le(bytes, 0) != k.a || std.bytes.load_u64_le(bytes, 8) != k.b { return .None }
+    let words = std.bytes.load_u64_le(bytes, 16)
+    let small = std.bytes.load_u64_le(bytes, 24)
     if words > size || small > size || size != 40 + words * 8 + small * 4 { return .None }
     let out = Packed { words: Vec.with_capacity<u64>(words), small: Vec.with_capacity<f32>(small) }
     let sum = Key.new()
     for i in 0..words {
-        let v = word_at(bytes, 32 + i * 8)
+        let v = std.bytes.load_u64_le(bytes, 32 + i * 8)
         sum.add(v)
         out.words.push(v)
     }
     let from = 32 + words * 8
     for i in 0..small {
-        let bits = half_at(bytes, from + i * 4)
+        let bits = std.bytes.load_u32_le(bytes, from + i * 4)
         sum.add(bits.to_u64())
         out.small.push(std.f32.from_bits(bits))
     }
-    if word_at(bytes, size - 8) != sum.a { return .None }
+    if std.bytes.load_u64_le(bytes, size - 8) != sum.a { return .None }
     // It was of use, so it stays longer.
     let _ = try std.sys.Fs.set_times(path, .Now, .Now)
     .Some(out)
-}
-
-@inline
-priv fn half_at(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
-@inline
-priv fn word_at(b: [u8], at: u64) -> u64 { half_at(b, at).to_u64() | (half_at(b, at + 4).to_u64() << 32) }
-
-priv fn Store.tidy(s: Store) needs { std.sys.Fs } {
-    let files: Vec<(i64, u64, str)> = []
-    let all: u64 = 0
-    for e in (try std.sys.Fs.list(s.folder)).ok() ?? [] {
-        if !e.name.ends_with(ENDING) { continue }
-        let path = std.path.join(s.folder, e.name)
-        if (try std.sys.Fs.stat(path)).ok() is .Some(f) {
-            files.push((f.modified.ns, f.len, path))
-            all += f.len
-        }
-    }
-    if all <= s.most { return }
-    std.sort.sort_by_key(mut files, { a => a.0 })
-    for f in files {
-        if all <= s.most { break }
-        let _ = try std.sys.Fs.remove(f.2)
-        all -= f.1
-    }
 }
 
 /// Reads whole numbers one after another. Past the end there are zeros, and `short` says so.
