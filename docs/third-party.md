@@ -157,7 +157,7 @@ authorization of the copyright holder.
 ## Blood
 
 meshframe is compiled with [Blood](https://github.com/anomalyco/blood) 0.0.29 and
-has parts of its standard library and its `image` and `xml` packages inside.
+has parts of its standard library and its `abi`, `color`, `image`, `shader`, `xml` and `zip` packages inside.
 They are under the MIT license, copyright (c) 2026 Anomaly.
 
 ## Bloodshot

@@ -6,77 +6,51 @@ priv const ZIP_FILES: u64 = 4096
 priv const ZIP_FILE: u64 = 32 << 20
 priv const ZIP_ALL: u64 = 128 << 20
 
-@derive(Copy)
-priv struct ZipPlace { at: u64, packed: u64, size: u64, method: u64 }
-
 /// An archive whose files are unpacked when they are asked for.
 struct ZipFile {
-    bytes: Vec<u8>
-    names: Vec<str>
-    places: Vec<ZipPlace>
+    archive: zip.Archive
+    scratch: zip.DecodeScratch
     unpacked: u64 = 0
 }
 
-/// A number of `n` bytes, the lowest first. What lies past the end counts as zeros.
-priv fn little(b: [u8], at: u64, n: u64) -> u64 {
-    let v: u64 = 0
-    for i in 0..n { if at + i < b.len() { v |= b[at + i].to_u64() << (i * 8) } }
-    v
+priv fn zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: ZIP_FILES
+        max_entry_bytes: ZIP_FILE
+        max_inflate_bytes: ZIP_FILE
+        max_inflated_bytes: ZIP_ALL
+        validate_paths: true
+    }
 }
 
-fn is_zip(b: [u8]) -> bool { little(b, 0, 4) == 0x04034b50 }
+priv fn zip_error(e: zip.Error, name: str) -> PathError {
+    match e {
+        .Unsupported { feature: .Encrypted } => lottie_error("the archive is locked with a password")
+        .Unsupported { feature: .CompressionMethod { .. } } => lottie_error("$name in the archive is packed in a way that is not supported; pack it with deflate")
+        .Unsupported { .. } => lottie_error("the archive uses a zip feature that is not supported")
+        .TooManyEntries { limit, .. } => lottie_error("the archive has more than $limit files")
+        .EntryTooLarge { limit, .. } | .InflatedTooLarge { limit } => lottie_error("$name in the archive exceeds ${limit >> 20} MiB")
+        .AggregateTooLarge { limit, .. } | .ArchiveTooLarge { limit, .. } => lottie_error("the archive unpacks to more than ${limit >> 20} MiB")
+        .Missing => lottie_error("the archive has no $name")
+        .CrcMismatch | .SizeMismatch => lottie_error("$name in the archive is broken")
+        .InvalidName { .. } | .DuplicateEntry | .Overlap | .Malformed | .Truncated => lottie_error("the archive is cut off or damaged")
+    }
+}
+
+fn is_zip(b: [u8]) -> bool { b.len() >= 4 && b[0] == 0x50 && b[1] == 0x4b && b[2] == 0x03 && b[3] == 0x04 }
 
 fn ZipFile.open(move bytes: Vec<u8>) -> ZipFile fails { PathError } {
-    let names: Vec<str> = []
-    let places: Vec<ZipPlace> = []
-    let n = bytes.len()
-    if n < 22 { fail lottie_error("the archive is cut off") }
-    // The list of files stands at the end, before a comment of up to 64 KiB.
-    let end = n - 22
-    let lowest = if end > 65535 { end - 65535 } else { 0 }
-    while little(bytes, end, 4) != 0x06054b50 {
-        if end == lowest { fail lottie_error("the archive is cut off, or no zip") }
-        end -= 1
-    }
-    let count = little(bytes, end + 10, 2)
-    let at = little(bytes, end + 16, 4)
-    if count > ZIP_FILES { fail lottie_error("the archive has more than $ZIP_FILES files") }
-    for _ in 0..count {
-        if at + 46 > n || little(bytes, at, 4) != 0x02014b50 { fail lottie_error("the archive's list of files is broken") }
-        let long = little(bytes, at + 28, 2)
-        if at + 46 + long > n { fail lottie_error("the archive's list of files is broken") }
-        let name = std.text.from_utf8_lossy(bytes[at + 46..at + 46 + long])
-        if little(bytes, at + 8, 2) & 1 != 0 { fail lottie_error("the archive is locked with a password") }
-        let head = little(bytes, at + 42, 4)
-        let packed = little(bytes, at + 20, 4)
-        let data = head + 30 + little(bytes, head + 26, 2) + little(bytes, head + 28, 2)
-        if little(bytes, head, 4) != 0x04034b50 || data + packed > n { fail lottie_error("the archive is cut off at $name") }
-        names.push(name)
-        places.push(ZipPlace { at: data, packed, size: little(bytes, at + 24, 4), method: little(bytes, at + 10, 2) })
-        at += 46 + long + little(bytes, at + 30, 2) + little(bytes, at + 32, 2)
-    }
-    ZipFile { bytes, names, places }
+    let archive = zip.Archive.from_bytes_with(bytes, zip_options()) catch { e => fail zip_error(e, "the archive") }
+    ZipFile { archive, scratch: zip.DecodeScratch.new() }
 }
 
-fn ZipFile.has(z: ZipFile, name: str) -> bool { z.names.contains(name) }
+fn ZipFile.has(z: ZipFile, name: str) -> bool { z.archive.find(name).is_some() }
 
 /// Unpacks a file of the archive.
 fn ZipFile.read(mut z: ZipFile, name: str) -> Vec<u8> fails { PathError } {
-    let .Some(i) = z.names.find_index { n => n == name } else { fail lottie_error("the archive has no $name") }
-    let p = z.places[i]
-    if p.size > ZIP_FILE { fail lottie_error("$name in the archive exceeds ${ZIP_FILE >> 20} MiB") }
-    let from: [u8] = z.bytes[p.at..p.at + p.packed]
     let out: Vec<u8> = []
-    if p.method == 0 {
-        out = from.to_vec()
-    } else if p.method == 8 {
-        // Whatever size the archive claims, no more than this comes out.
-        out = try { std.compress.deflate.inflate_raw(from, p.size)? } catch { _ => fail lottie_error("$name in the archive is broken") }
-    } else {
-        fail lottie_error("$name in the archive is packed in a way that is not supported; pack it with deflate")
-    }
-    if out.len() != p.size { fail lottie_error("$name in the archive is broken") }
-    z.unpacked += p.size
+    let n = z.archive.bytes_into(name, zip_options(), mut z.scratch, mut out) catch { e => fail zip_error(e, name) }
+    z.unpacked += n
     if z.unpacked > ZIP_ALL { fail lottie_error("the archive unpacks to more than ${ZIP_ALL >> 20} MiB") }
     out
 }
@@ -107,9 +81,9 @@ fn ZipFile.animations(mut z: ZipFile) -> Vec<str> fails { PathError } {
     }
     if out.is_empty() {
         // Without a manifest, the files say what there is.
-        for n in z.names {
+        for e in z.archive.entries() {
             for folder in ["animations/", "a/"] {
-                if n.starts_with(folder) && n.ends_with(".json") { out.push(n[folder.len()..n.len() - 5].clone()) }
+                if e.path.starts_with(folder) && e.path.ends_with(".json") { out.push(e.path[folder.len()..e.path.len() - 5].clone()) }
             }
         }
     }

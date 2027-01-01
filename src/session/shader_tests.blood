@@ -158,3 +158,57 @@ test "a script hears what is wrong with its shaders" {
         s.close()
     }
 }
+
+test "WGSL shaders and pkg/shader library shaders work in scripts on CPU and Metal" {
+    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+        let script = r##"
+mf.project{width = 160, height = 90, fps = 10}
+mf.theme('mono', {accent = '#ff8000'})
+mf.shader('wgsl_grad', {gain = 1, tint = 'accent', at = {0, 0.5}}, [[
+  fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    return vec4f(uv.x * params.gain, params.tint.g, params.at.y, 1.0);
+  }
+]])
+mf.shader('wgsl_struct', [[
+  struct Params {
+    // @color default(#00cc66)
+    col: vec3f,
+  }
+  fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    return vec4f(params.col, 1.0);
+  }
+]])
+mf.shader('plasma', {speed = 1.0})
+mf.shader('northern', {speed = 0.8}, 'aurora')
+mf.shader('cells', {metric = 'manhattan'}, 'voronoi')
+mf.scene({duration = 1, color = '#000', camera = false, background = 'wgsl_grad'}, function(s)
+  s:shader('wgsl_struct', {x = -40, y = 0, w = 40, h = 40})
+  s:draw(function(g) g:shader('wgsl_struct', 100, 20, 40, 40, {col = '#0044ff'}) end)
+end)
+mf.scene({duration = 1, color = '#000', camera = false, background = 'plasma'}, function(s)
+  s:shader('northern', {x = -40, y = 0, w = 48, h = 36})
+  s:shader('cells', {x = 40, y = 0, w = 48, h = 36, metric = 'chebyshev'})
+end)
+"##
+        let s = Session.new()
+        let r = build_text(mut s, script)
+        assert r.text_or("error", "") == ""
+        assert own(own(r.get("result")).get("errors")).dump() == "[]"
+        let a = s.render_frame(0.5, 160, 90)
+        // Background WGSL gradient (scaled 1.1x around center by scene background) at (150, 5): r~230, g=128 (accent), b=128 (at.y=0.5).
+        assert near(a, 150, 5, [230, 128, 128])
+        // Explicit struct Params default color (#00cc66 -> 0, 204, 102) at x=40, y=45.
+        assert near(a, 40, 45, [0, 204, 102])
+        // g:shader override (#0044ff -> 0, 68, 255) at x=120, y=40.
+        assert near(a, 120, 40, [0, 68, 255])
+        if s.evaluator.programs.ready() { assert same_on_gpu(mut s, 0.5, a) }
+        // Scene 1: built-in pkg/shader library shaders (plasma, aurora alias, voronoi with enum choice).
+        let b = s.render_frame(1.5, 160, 90)
+        assert b.px[b.at(80, 45) + 3] == 255
+        if s.evaluator.programs.ready() { assert same_on_gpu(mut s, 1.5, b) }
+        // WGSL syntax errors name the line in the script.
+        let bad = build_text(mut s, "mf.shader('bad_w', {}, [[\n  fn shade(uv: vec2f, px: vec2f) -> vec4f {\n    return vec4f(nope, 0.0, 0.0, 1.0);\n  }\n]])\nmf.scene({duration = 1}, function(s) s:rect{w = 9} end)")
+        assert own(own(bad.get("result")).get("errors")).dump().contains("line 3: shader 'bad_w':")
+        s.close()
+    }
+}

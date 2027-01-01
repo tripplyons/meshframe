@@ -20,6 +20,7 @@ priv struct ReadyShader {
     settings: Vec<(str, mf.render.ShaderKind)>
     map: bool
     program: Option<mf.native.Program> = .None
+    wgsl: Option<mf.render.WgslCompiled> = .None
     moves: bool = false
     transition: bool = false
     /// The script has been told that it stopped.
@@ -95,16 +96,32 @@ pub fn Evaluator.ready_shaders(mut e: Evaluator) needs { mf.native.Machine } {
     e.shader_errors.clear()
     if e.script.shaders.is_empty() { return }
     let can = e.programs.ready()
-    if !can {
-        let first = e.script.shaders[0]
-        e.shader_errors.push(e.script.error_at(first.file, first.line, "shaders need a GPU with Metal, which this machine has not; they leave the picture as it is"))
-    }
+    let warned_no_metal = false
     let chunks = split_script_files(e.last_script)
     let found: Vec<ReadyShader> = []
     let errors: Vec<ScriptError> = []
     for s in e.script.shaders {
         let ready = ReadyShader { name: s.spec.kind.clone(), settings: s.settings.clone(), map: s.map, transition: s.transition }
-        if can {
+        if mf.render.is_wgsl_shader(s.body) {
+            let made = try e.programs.compile_wgsl(s.spec.kind, s.settings, s.body)
+            match made {
+                .Ok(w) => {
+                    ready.moves = w.moves
+                    ready.program = w.program
+                    ready.wgsl = .Some(w)
+                }
+                .Err(why) => {
+                    let line = s.line
+                    let message = "shader '${s.spec.kind}': ${why.message}"
+                    if why.line > 0 {
+                        let start: Option<i64> = .None
+                        for c in chunks { if c.name == s.file { start = body_line(c.text, s.body, s.line) } }
+                        if start is .Some(from) { line = from + why.line - 1 } else { message.push(" (line ${why.line} of the shader)") }
+                    }
+                    errors.push(e.script.error_at(s.file, line, message))
+                }
+            }
+        } else if can {
             let made = try {
                 let text = mf.render.write_shader(mf.render.ShaderSource { settings: s.settings.clone(), body: s.body.clone(), transition: s.transition })?
                 ready.moves = text.moves
@@ -126,6 +143,9 @@ pub fn Evaluator.ready_shaders(mut e: Evaluator) needs { mf.native.Machine } {
                     errors.push(e.script.error_at(s.file, line, message))
                 }
             }
+        } else if !warned_no_metal {
+            warned_no_metal = true
+            errors.push(e.script.error_at(s.file, s.line, "shaders need a GPU with Metal, which this machine has not; they leave the picture as it is"))
         }
         found.push(ready)
     }
@@ -151,7 +171,8 @@ pub fn Evaluator.note_shaders(mut e: Evaluator) needs { mf.native.Machine } {
 fn Evaluator.append_shader(e: Evaluator, kind: str, start: f64, mut key: std.bytes.Bytes) {
     for s in e.shaders {
         if s.name != kind { continue }
-        key.push_u64_le(if s.program is .Some(p) { p.id } else { std.u64.MAX })
+        let id = if s.wgsl is .Some(w) { w.compiled.key() } else if s.program is .Some(p) { p.id } else { std.u64.MAX }
+        key.push_u64_le(id)
         if s.moves { for v in [e.time, start] { key.push_u64_le(std.f64.to_bits(v)) } }
     }
 }
@@ -166,8 +187,10 @@ fn use_shader(shaders: Vec<ReadyShader>, kind: str, mut params: mf.core.Params, 
             params.set("map", .Text(""))
             return
         }
-        let .Some(program) = s.program else { return }
-        if mf.render.fault_of(program) != 0 { return }
+        if s.wgsl.is_none() {
+            let .Some(program) = s.program else { return }
+            if mf.render.fault_of(program) != 0 { return }
+        }
         let values: Vec<f32> = []
         for x in s.settings {
             match x.1 {
@@ -180,8 +203,9 @@ fn use_shader(shaders: Vec<ReadyShader>, kind: str, mut params: mf.core.Params, 
                 }
             }
         }
+        let wgsl_data: Option<mf.core.WgslUse> = if s.wgsl is .Some(w) { .Some(mf.render.wgsl_use(w, values)) } else { .None }
         params.shader = .Some(mf.core.ShaderUse {
-            program, values, margin: std.f64.max(0.0, params.num(MARGIN, 0.0)), u, fps, framed
+            program: s.program, wgsl: wgsl_data, values, margin: std.f64.max(0.0, params.num(MARGIN, 0.0)), u, fps, framed
             time: if s.moves { time } else { 0.0 }, since: if s.moves { std.f64.max(0.0, time - start) } else { 0.0 }
         })
         return

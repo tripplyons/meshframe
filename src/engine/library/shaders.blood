@@ -24,9 +24,10 @@ local function names_of(shader)
   return concat(out, ', ')
 end
 -- A number, color or point as plain numbers, or nothing.
-local function plain(kind, v)
+local function plain(kind, v, choices)
   if kind == 'n' then
     if type(v) == 'boolean' then return v and 1 or 0 end
+    if type(v) == 'string' and choices and choices[v] ~= nil then return choices[v] end
     return type(v) == 'number' and v or nil
   elseif kind == 'c' then
     if type(v) ~= 'table' and type(v) ~= 'string' then return nil end
@@ -40,6 +41,8 @@ end
 local function wrong(shader, name, v)
   local kind = shader.kinds[name]
   local got = type(v) == 'string' and "'" .. v .. "'" or type(v) == 'number' and tostring(v) or v == nil and 'nothing' or 'a ' .. type(v)
+  local choices = shader.choices and shader.choices[name]
+  if choices and choices._list then return 'needs ' .. choices._list .. ' (or a number) for ' .. name .. ', not ' .. got end
   return 'needs ' .. KINDS[kind] .. ' for ' .. name .. ', not ' .. got
 end
 
@@ -53,20 +56,21 @@ local function settle(shader, given)
     local v = given[name]
     if v == nil then v = shader.defaults[name] end
     local kind = shader.kinds[name]
+    local choices = shader.choices and shader.choices[name]
     if type(v) == 'function' then
       moving = true
       out[name] = function(...)
         local w = v(...)
         local old = D.theme
         D.theme = theme or old
-        local x = plain(kind, w)
+        local x = plain(kind, w, choices)
         D.theme = old
         if x == nil then stop(wrong(shader, name, w)) end
         return x
       end
     elseif kind == 'n' and type(v) == 'table' and (v.expr or v.curve) then out[name] = v
     else
-      out[name] = plain(kind, v)
+      out[name] = plain(kind, v, choices)
       if out[name] == nil then return nil, wrong(shader, name, v) end
     end
   end
@@ -243,30 +247,71 @@ local function add_cut(shader)
   end)
 end
 
+-- Uses `pkg/shader` in Blood to reflect `struct Params` defaults and enum choices for a custom WGSL shader.
+local function wgsl_params(body)
+  local clean = body:gsub('/%*.-%*/', ' '):gsub('//[^\n]*', '')
+  if not clean:find('struct%s+Params%s*{') then return nil end
+  return D.wgsl_schema(body)
+end
+
+local function is_wgsl_body(body)
+  local clean = ' ' .. body:gsub('/%*.-%*/', ' '):gsub('//[^\n]*', '')
+  return clean:find('%f[%w_]fn%s+shade%s*%(') ~= nil
+end
+
 -- Declares a shader. The table gives its settings with what they are when a use does not say: numbers,
 -- colors, points {x, y}, and `margin`, how far it draws past the edges of what it changes.
+-- Accepts Metal/GLSL, WGSL (`fn shade(uv: vec2f, px: vec2f) -> vec4f`), or a built-in pkg/shader library id.
 function mf.shader(name, settings, body)
-  if type(settings) == 'string' and body == nil then settings, body = {}, settings end
+  if settings == nil and body == nil and type(name) == 'string' and D.shader_libs[name] then settings, body = {}, name
+  elseif type(settings) == 'table' and body == nil and type(name) == 'string' and D.shader_libs[name] then body = name
+  elseif type(settings) == 'string' and body == nil then settings, body = {}, settings end
   if type(name) ~= 'string' or not name:find('^[%a_][%w_%-]*$') or type(settings) ~= 'table' or type(body) ~= 'string' then fail(USAGE) end
   K.ready()
   local function clash(what) fail("mf.shader: '" .. name .. "' is " .. what .. ' already; choose another name') end
   if D.shaders[name] then clash('a shader') end
   if D.has_effect(name) then clash('an effect') end
-  local calls, names = reader(body)
-  local shader = {name = name, body = body, names = {}, kinds = {}, defaults = {}, margin = 0, cut = {}}
-  shader.transition = calls('from', 'to', 'getFromColor', 'getToColor')
-  shader.map = calls('map') or names('iChannel1')
-  shader.reads = calls('src', 'srcEdge', 'srcSoft') or names('iChannel0')
+  local lib_id = body:match('^%s*(.-)%s*$')
+  local lib_params = D.shader_libs[lib_id]
+  local wgsl = lib_params ~= nil or is_wgsl_body(body)
+  local shader = {name = name, body = body, names = {}, kinds = {}, defaults = {}, choices = {}, margin = 0, cut = {}, wgsl = wgsl}
+  if wgsl then
+    shader.transition, shader.map, shader.reads = false, false, false
+  else
+    local calls, names = reader(body)
+    shader.transition = calls('from', 'to', 'getFromColor', 'getToColor')
+    shader.map = calls('map') or names('iChannel1')
+    shader.reads = calls('src', 'srcEdge', 'srcSoft') or names('iChannel0')
+  end
   local pictured = not (shader.transition or shader.reads or shader.map)
   if shader.transition and K.names.transitions[name] then clash('a transition') end
   if pictured and K.names.backgrounds[name] then clash('a background') end
   if shader.transition and (shader.reads or shader.map) then fail("mf.shader: '" .. name .. "' reads from(p) or to(p), which makes it a transition, so it cannot also read " .. (shader.reads and 'src(p)' or 'map(p)')) end
+  local schema_params = lib_params or (wgsl and wgsl_params(body) or nil)
+  if schema_params then
+    for _, p in ipairs(schema_params) do
+      if not WORDS[p.name] then
+        shader.kinds[p.name], shader.defaults[p.name] = p.kind, p.def
+        shader.names[#shader.names + 1] = p.name
+        if p.choices then
+          local map = {_list = concat(p.choices, ', ')}
+          for idx, label in ipairs(p.choices) do map[label] = idx - 1 end
+          shader.choices[p.name] = map
+        end
+      end
+    end
+  end
   for k, v in pairs(settings) do
     if k == 'margin' then
       if type(v) ~= 'function' and not (type(v) == 'number' and v >= 0) then fail("mf.shader: the margin of '" .. name .. "' must be a number from 0 up, or a function of the settings") end
       shader.margin = v
     elseif shader.transition and CUT[k] then shader.cut[k] = v
     elseif type(k) ~= 'string' or not k:find('^[%a_][%w_]*$') or WORDS[k] then fail("mf.shader: '" .. name .. "' cannot have a setting '" .. tostring(k) .. "'; write settings as {amount = 0.5}, with another name")
+    elseif shader.kinds[k] then
+      if plain(shader.kinds[k], v, shader.choices[k]) == nil then fail("mf.shader: '" .. name .. "' " .. wrong(shader, k, v)) end
+      shader.defaults[k] = v
+    elseif lib_params then
+      fail("mf.shader: '" .. name .. "' has no setting '" .. tostring(k) .. "'; use " .. names_of(shader))
     else
       local kind
       if type(v) == 'number' or type(v) == 'boolean' then kind = 'n'

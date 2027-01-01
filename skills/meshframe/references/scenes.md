@@ -343,6 +343,19 @@ size of export. `size` is the size of that: the element's box, or the frame for 
 **Colors** are multiplied by their alpha, those that come in and the one that goes out: half-clear white is
 `float4(0.5)`. `straight(c)` undoes that and `premul(c)` does it.
 
+**WGSL & built-in library shaders:** For picture shaders (`background`, `s:shader`, `g:shader`) that also run on the CPU without Metal, write WGSL (`fn shade(uv: vec2f, px: vec2f) -> vec4f`, returning straight-alpha sRGB; read `frame.time`, `frame.resolution`, and `params.<name>`), or load one of the twelve built-in `pkg/shader` library shaders (`aurora`, `chromatic_glass`, `dithering`, `god_rays`, `grain_gradient`, `halftone`, `liquid_metal`, `mesh_gradient`, `noise_warp`, `plasma`, `starfield`, `voronoi`):
+
+```lua
+mf.shader('plasma', {speed = 1.0})                     -- built-in WGSL shader
+mf.shader('northern', {speed = 0.8}, 'aurora')         -- alias when the library name clashes with a built-in background/effect
+mf.shader('wave', {speed = 1, tint = 'accent'}, [[     -- custom WGSL (settings become struct Params)
+  fn shade(uv: vec2f, px: vec2f) -> vec4f {
+    let v = 0.5 + 0.5 * sin(uv.x * 12.0 + frame.time * params.speed);
+    return vec4f(params.tint.rgb * v, 1.0);
+  }
+]])
+```
+
 | In the body | |
 | --- | --- |
 | `src(p)` | The picture at any point, smooth between pixels, and clear outside |

@@ -1,0 +1,312 @@
+/// WGSL fragment shaders powered by Blood's `pkg/shader`. They run deterministically on the CPU
+/// (no GPU needed) and compile via `shader.Shader.msl()` into a Metal compute kernel on macOS.
+namespace mf.render
+
+/// A compiled WGSL shader: always ready for CPU rendering, plus a Metal compute pipeline when available.
+pub struct WgslCompiled {
+    pub id: str
+    pub compiled: shader.Shader
+    pub program: Option<mf.native.Program> = .None
+    /// For each `Schema.params()` slot, the matching meshframe setting index and kind, or None to keep the default.
+    pub binding: Vec<Option<(u64, ShaderKind)>>
+    pub defaults: Vec<shader.V>
+    pub moves: bool
+}
+
+priv const WGSL_FS_PM_SIG: str = "fragment float4 shader_fs_pm(float4 pos [[position]], constant Frame &_f [[buffer(0)]], constant Params &_p [[buffer(1)]])"
+priv const WGSL_HELPER_SIG: str = "inline float4 mf_wgsl_sample(float4 pos, constant Frame &_f, constant Params &_p)"
+
+priv const WGSL_COMPUTE_TAIL: str = r#"
+kernel void mf_wgsl_run(device uchar4* dst [[buffer(0)]], constant Frame &_f [[buffer(1)]], constant Params &_p [[buffer(2)]],
+                        constant mf_WgslEnv &e [[buffer(3)]], uint2 at [[thread_position_in_grid]]) {
+    at += e.sizes.zw;
+    float2 local = float2(at) + 0.5f - e.place.xy;
+    float4 c = mf_wgsl_sample(float4(local, 0.0f, 1.0f), _f, _p);
+    c = clamp(select(c, float4(0.0f), isnan(c)), 0.0f, 1.0f);
+    c.rgb = min(c.rgb, c.a);
+    if (e.place.w >= 0.0f) {
+        float2 p = local / e.place.z;
+        float2 size = e.frame.xy / e.place.z;
+        float2 d = min(p + e.place.w, size + e.place.w - p) * e.place.z;
+        c *= saturate(d.x + 0.5f) * saturate(d.y + 0.5f);
+    }
+    dst[at.y * e.sizes.x + at.x] = uchar4(c * 255.0f + 0.5f);
+}
+"#
+
+/// Strips `//` and `/* ... */` comments so syntax checks ignore commented code.
+priv fn strip_comments(body: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = body.len()
+    while i < n {
+        let c = body.byte(i)
+        if c == '/' && i + 1 < n && body.byte(i + 1) == '/' {
+            while i < n && body.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '/' && i + 1 < n && body.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(body.byte(i) == '*' && body.byte(i + 1) == '/') {
+                if body.byte(i) == '\n' { out.push_byte('\n') }
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// True when `body` names a built-in `pkg/shader` library shader or defines a WGSL `fn shade(...)`.
+pub fn is_wgsl_shader(body: str) -> bool {
+    let trimmed = body.trim()
+    if shader.library_source(trimmed).is_some() { return true }
+    let clean = strip_comments(body)
+    let i: u64 = 0
+    let n = clean.len()
+    while i + 8 <= n {
+        if clean[i..].starts_with("fn") && (i == 0 || !is_word(clean.byte(i - 1))) {
+            let j = i + 2
+            let saw_space = false
+            while j < n && (clean.byte(j) == ' ' || clean.byte(j) == '\t' || clean.byte(j) == '\n' || clean.byte(j) == '\r') {
+                saw_space = true
+                j += 1
+            }
+            if saw_space && clean[j..].starts_with("shade") {
+                let k = j + 5
+                while k < n && (clean.byte(k) == ' ' || clean.byte(k) == '\t') { k += 1 }
+                if k < n && clean.byte(k) == '(' { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether the WGSL source already declares `struct Params`.
+priv fn has_wgsl_params(body: str) -> bool {
+    let clean = strip_comments(body)
+    let i: u64 = 0
+    let n = clean.len()
+    while i + 12 <= n {
+        if clean[i..].starts_with("struct") && (i == 0 || !is_word(clean.byte(i - 1))) {
+            let j = i + 6
+            let saw_space = false
+            while j < n && (clean.byte(j) == ' ' || clean.byte(j) == '\t' || clean.byte(j) == '\n' || clean.byte(j) == '\r') {
+                saw_space = true
+                j += 1
+            }
+            if saw_space && clean[j..].starts_with("Params") {
+                let k = j + 6
+                if k == n || !is_word(clean.byte(k)) { return true }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Synthesizes a WGSL `struct Params` from meshframe settings when the shader omits one.
+priv fn prepend_wgsl_params(settings: Vec<(str, ShaderKind)>, body: str) -> (str, i64) {
+    if settings.is_empty() || has_wgsl_params(body) { return (body.clone(), 0) }
+    let head = "struct Params {\n"
+    let added: i64 = 1
+    for s in settings {
+        let ty = match s.1 {
+            .Number => "f32"
+            .Point => "vec2f"
+            .Color => "vec4f"
+        }
+        head.push("  ${s.0}: $ty,\n")
+        added += 1
+    }
+    head.push("}\n")
+    added += 1
+    ("$head$body", added)
+}
+
+/// Wraps `shader.Shader.msl()` into a Metal compute kernel `mf_wgsl_run`.
+priv fn wgsl_compute_msl(sh: shader.Shader) -> str fails { ShaderProblem } {
+    let raw = sh.msl() catch { e => fail trouble(e.line.to_i64(), e.msg) }
+    if !raw.contains(WGSL_FS_PM_SIG) { fail trouble(0, "unexpected MSL output from pkg/shader") }
+    let body = raw.replace(WGSL_FS_PM_SIG, WGSL_HELPER_SIG)
+    let env_decl = abi.Metal.metal_decl(Option<mf.native.mf_WgslEnv>.None)
+    "$body\n$env_decl$WGSL_COMPUTE_TAIL"
+}
+
+/// Compiles a WGSL shader (or built-in `pkg/shader` library shader) for CPU and, when Metal is ready, GPU.
+pub fn Programs.compile_wgsl(mut g: Programs, name: str, settings: Vec<(str, ShaderKind)>, body: str) -> WgslCompiled
+    needs { mf.native.Metal, mf.native.Mem } fails { ShaderProblem } {
+    let trimmed = body.trim()
+    let lib = shader.library_source(trimmed)
+    let (source, prepended) = if lib is .Some(src) { (src.clone(), 0i64) } else { prepend_wgsl_params(settings, body) }
+    let compiled = shader.load_source(name, source) catch {
+        e => {
+            let ln = e.line.to_i64()
+            let adj = if lib.is_some() || ln == 0 { 0i64 } else if ln > prepended { ln - prepended } else { 0i64 }
+            fail trouble(adj, e.msg)
+        }
+    }
+    let schema = compiled.schema()
+    let defaults = shader.default_values(schema)
+    let binding: Vec<Option<(u64, ShaderKind)>> = []
+    for p in schema.params() {
+        let found: Option<(u64, ShaderKind)> = .None
+        for i in 0..settings.len() {
+            if settings[i].0 == p.name { found = .Some((i, settings[i].1)) }
+        }
+        binding.push(found)
+    }
+    let clean = strip_comments(source)
+    let moves = schema.animated() || clean.contains("frame.time")
+    let program: Option<mf.native.Program> = .None
+    if std.os.target() is .MacOs && g.device is .Some(d) {
+        let msl = wgsl_compute_msl(compiled)?
+        let cached: Option<mf.native.Program> = .None
+        for k in g.known { if k.0 == msl { cached = .Some(k.1) } }
+        if cached is .Some(p) {
+            program = .Some(p)
+        } else {
+            let pool = mf.native.Metal.pool_push()
+            let made = try compile_wgsl_metal(d.0, d.1, msl, g.known.len())
+            mf.native.Metal.pool_pop(pool)
+            if made is .Ok(p) {
+                g.known.push((msl, p))
+                program = .Some(p)
+            }
+        }
+    }
+    WgslCompiled { id: name.clone(), compiled, program, binding, defaults, moves }
+}
+
+priv fn compile_wgsl_metal(device: mf.native.Obj, queue: mf.native.Obj, msl: str, id: u64) -> mf.native.Program
+    needs { mf.native.Metal, mf.native.Mem } fails { ShaderProblem } {
+    if !(std.os.target() is .MacOs) { fail trouble(0, "Metal is macOS only") }
+    let error: u64 = 0
+    let strings = mf.native.Metal.string_class()
+    let options = mf.native.Metal.new_object(mf.native.Metal.options_class())
+    if options is .Some(o) { mf.native.Metal.set_fast_math(o, false) }
+    let made = mf.native.Metal.new_library(device, mf.native.Metal.string(strings, mf.native.c_text(msl)), options, mut error)
+    if options is .Some(o) { mf.native.Metal.release(o) }
+    let .Some(library) = made else { fail trouble(0, "Metal could not compile WGSL shader: ${error_text(error)}") }
+    let found: Option<mf.native.Obj> = .None
+    if mf.native.Metal.new_function(library, mf.native.Metal.string_c(strings, c"mf_wgsl_run")) is .Some(function) {
+        found = mf.native.Metal.new_pipeline(device, function, mut error)
+        mf.native.Metal.release(function)
+    }
+    mf.native.Metal.release(library)
+    let .Some(pipeline) = found else { fail trouble(0, "Metal could not build WGSL pipeline: ${error_text(error)}") }
+    let .Some(fault) = mf.native.Metal.new_buffer(device, 16, 0) else { fail trouble(0, "the GPU has no memory left") }
+    let p = mf.native.Program { id, device, queue, pipeline, fault, lanes: mf.native.Metal.lanes(pipeline), threads: mf.native.Metal.max_threads(pipeline) }
+    set_fault(p, 0)
+    p
+}
+
+/// Evaluates `pkg/shader` `V` values and packed uniform bytes from meshframe's evaluated setting floats.
+pub fn wgsl_use(c: WgslCompiled, values: Vec<f32>) -> mf.core.WgslUse {
+    let vals = c.defaults.clone()
+    for i in 0..c.binding.len() {
+        let .Some(b) = c.binding[i] else { continue }
+        let at = b.0 * 4
+        if at + 3 >= values.len() { continue }
+        let def = vals[i]
+        match b.1 {
+            .Number => {
+                let v = values[at]
+                if def.k == shader.K_U {
+                    let u = if v > 0.0f32 { (v + 0.5f32).to_u32() } else { 0u32 }
+                    vals[i] = shader.vint(shader.K_U, 1, u, 0, 0, 0)
+                } else if def.k == shader.K_I {
+                    let iv = v.round().to_i32()
+                    vals[i] = shader.vint(shader.K_I, 1, iv.to_u32(), 0, 0, 0)
+                } else {
+                    vals[i] = shader.vf1(v)
+                }
+            }
+            .Point => vals[i] = shader.vf(2, values[at], values[at + 1], 0.0, 0.0)
+            .Color => {
+                let a = values[at + 3]
+                let r = if a > 0.0f32 { values[at] / a } else { 0.0f32 }
+                let g = if a > 0.0f32 { values[at + 1] / a } else { 0.0f32 }
+                let bl = if a > 0.0f32 { values[at + 2] / a } else { 0.0f32 }
+                let n: u8 = if def.n == 3 { 3 } else { 4 }
+                vals[i] = shader.vf(n, r, g, bl, a)
+            }
+        }
+    }
+    let packed = shader.pack_params(c.compiled.schema(), vals.view_of())
+    mf.core.WgslUse { id: c.id.clone(), compiled: c.compiled.clone(), vals, packed }
+}
+
+/// Box dimensions and integer origin for WGSL rendering.
+priv fn wgsl_box(s: ShaderStep, w: i64, h: i64) -> (i64, i64, u64, u64) {
+    if s.room.is_some() {
+        let bx = s.box.x.round().to_i64()
+        let by = s.box.y.round().to_i64()
+        let bw = std.num.max(1i64, s.box.w.round().to_i64()).to_u64()
+        let bh = std.num.max(1i64, s.box.h.round().to_i64()).to_u64()
+        (bx, by, bw, bh)
+    } else {
+        (0, 0, std.num.max(1i64, w).to_u64(), std.num.max(1i64, h).to_u64())
+    }
+}
+
+/// Runs a WGSL shader on the CPU via `pkg/shader`'s deterministic reference interpreter.
+fn run_wgsl_cpu(mut img: Image, s: ShaderStep, w: mf.core.WgslUse) {
+    if img.is_empty() { return }
+    let (bx, by, bw, bh) = wgsl_box(s, img.w, img.h)
+    let frame = shader.frame_values(bw, bh, s.time.to_f32(), s.unit.to_f32(), 0.5f32, 0.5f32, 0.0f32)
+    let straight: Vec<u8> = []
+    if (try w.compiled.render_frame(w.vals.clone(), frame, mut straight)).is_err() { return }
+    if s.room.is_some() { fill_bytes(mut img, [0, 0, 0, 0]) }
+    for y in 0..bh.to_i64() {
+        let dy = by + y
+        if dy < 0 || dy >= img.h { continue }
+        for x in 0..bw.to_i64() {
+            let dx = bx + x
+            if dx < 0 || dx >= img.w { continue }
+            let si = (y.to_u64() * bw + x.to_u64()) * 4
+            let di = img.at(dx, dy)
+            let a = straight[si + 3].to_u32()
+            if a == 255 {
+                img.px[di] = straight[si]
+                img.px[di + 1] = straight[si + 1]
+                img.px[di + 2] = straight[si + 2]
+                img.px[di + 3] = 255
+            } else if a > 0 {
+                img.px[di] = ((straight[si].to_u32() * a + 127) / 255).to_u8()
+                img.px[di + 1] = ((straight[si + 1].to_u32() * a + 127) / 255).to_u8()
+                img.px[di + 2] = ((straight[si + 2].to_u32() * a + 127) / 255).to_u8()
+                img.px[di + 3] = a.to_u8()
+            } else {
+                img.px[di] = 0
+                img.px[di + 1] = 0
+                img.px[di + 2] = 0
+                img.px[di + 3] = 0
+            }
+        }
+    }
+}
+
+/// Records a WGSL shader pass on Metal via the `mf_wgsl_run` compute kernel.
+fn encode_wgsl(e: mf.native.Obj, p: mf.native.Program, s: ShaderStep, w: mf.core.WgslUse, dst: mf.native.Obj, width: i64, height: i64, area: Bounds)
+    needs { mf.native.Metal } {
+    if !(std.os.target() is .MacOs) { return }
+    let (bx, by, bw, bh) = wgsl_box(s, width, height)
+    let frame = shader.frame_values(bw, bh, s.time.to_f32(), s.unit.to_f32(), 0.5f32, 0.5f32, 0.0f32)
+    let frame_bytes = shader.pack_frame(frame.view_of())
+    let env = mf.native.mf_WgslEnv {
+        sizes: std.simd.u32x4.from_array([word(width), word(height), word(area.x0), word(area.y0)])
+        place: std.simd.f32x4.from_array([bx.to_f32(), by.to_f32(), s.unit.to_f32(), (s.room ?? -1.0).to_f32()])
+        frame: std.simd.f32x4.from_array([bw.to_f32(), bh.to_f32(), 0.0f32, 0.0f32])
+    }
+    mf.native.Metal.set_pipeline(e, p.pipeline)
+    mf.native.Metal.set_buffer(e, dst, 0, 0)
+    mf.native.Metal.set_bytes(e, frame_bytes, frame_bytes.len(), 1)
+    mf.native.Metal.set_bytes(e, w.packed, w.packed.len(), 2)
+    mf.native.Metal.set_wgsl_env(e, env, std.mem.size_of<mf.native.mf_WgslEnv>(), 3)
+    mf.native.Metal.dispatch_threads(e, mf.native.Size3 { w: (area.x1 - area.x0).to_u64(), h: (area.y1 - area.y0).to_u64(), d: 1 }, mf.native.Size3 { w: p.lanes, h: std.num.min(8, p.threads / p.lanes), d: 1 })
+}

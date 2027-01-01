@@ -1,6 +1,6 @@
 namespace mf.render
 
-priv fn numbers(names: [str]) -> Vec<(str, ShaderKind)> { [(n.clone(), ShaderKind.Number) for n in names] }
+priv fn numbers(names: [str]) -> Vec<(str, ShaderKind)> { [(n.clone(), .Number) for n in names] }
 
 /// What a shader gets besides the image.
 priv struct Given {
@@ -16,7 +16,7 @@ priv fn shaded(mut g: Programs, body: str, img: Image, o: Given = Given {}) -> I
     let p = g.compile(write_shader(ShaderSource { settings: o.settings.clone(), body: body.clone(), transition: o.transition })?)?
     let out = img.clone()
     let step = ShaderStep {
-        program: p, box: PixelBox { w: img.w.to_f64(), h: img.h.to_f64() }, unit: o.unit, time: 3.0, since: 1.5, u: 0.25, fps: 30.0, values: o.values.clone(), map: if o.maps.is_empty() { .None } else { .Some(0) }
+        program: .Some(p), box: PixelBox { w: img.w.to_f64(), h: img.h.to_f64() }, unit: o.unit, time: 3.0, since: 1.5, u: 0.25, fps: 30.0, values: o.values.clone(), map: if o.maps.is_empty() { .None } else { .Some(0) }
     }
     run_shader(mut out, step, o.maps)
     out
@@ -64,7 +64,7 @@ test "a shader reads the picture, the time and its settings" {
         // Twice the pixels for each of the project's: the same place holds the same.
         let large = shaded(mut g, "float4 pixel(float2 p) { return float4(p.x / 100, size.x / 100, time / 10, 1); }", ramp(16, 8), Given { unit: 2.0 })?
         assert spot(large, 9, 0) == [12, 20, 77, 255]
-        let all = shaded(mut g, "float4 pixel(float2 p) { return float4(amount, at.y / 10, since / 10, 1) * tint.a; }", img, Given { settings: [("amount", ShaderKind.Number), ("tint", ShaderKind.Color), ("at", ShaderKind.Point)], values: [0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 5.0, 0.0, 0.0] })?
+        let all = shaded(mut g, "float4 pixel(float2 p) { return float4(amount, at.y / 10, since / 10, 1) * tint.a; }", img, Given { settings: [("amount", .Number), ("tint", .Color), ("at", .Point)], values: [0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 5.0, 0.0, 0.0] })?
         assert spot(all, 2, 2) == [128, 128, 38, 255]
         // What is no number is clear, and no color is brighter than its alpha.
         let odd = shaded(mut g, "float4 pixel(float2 p) { return p.x < 8 ? float4(0.0 / (p.y * 0.0)) : float4(9, 0, 0, 0.5); }", img)?
@@ -160,6 +160,44 @@ test "a shader without an end stops, and leaves the picture" {
             let p = g.compile(write_shader(ShaderSource { settings: [], body: c.0.clone() })?)?
             assert fault_of(p) == c.1
         }
+        g.close()
+    }
+}
+
+test "WGSL shaders run on CPU without a GPU and match Metal when available" {
+    provide { std.sys.Host, mf.native.Metal, mf.native.Mem } {
+        // Without calling g.ready(), compile_wgsl still succeeds for deterministic CPU rendering.
+        let cpu_only = Programs.new()
+        let src = "fn shade(uv: vec2f, px: vec2f) -> vec4f { return vec4f(uv.x * params.gain, params.tint.g, params.at.y, 0.5); }"
+        let settings: Vec<(str, ShaderKind)> = [("gain", .Number), ("tint", .Color), ("at", .Point)]
+        let compiled = cpu_only.compile_wgsl("grad", settings, src)?
+        assert compiled.program.is_none()
+        let values: Vec<f32> = [1.0, 0.0, 0.0, 0.0, 0.0, 0.8, 0.0, 1.0, 0.2, 0.6, 0.0, 0.0]
+        let out = Image.new(16, 8)
+        let step = ShaderStep {
+            wgsl: .Some(wgsl_use(compiled, values)), box: PixelBox { w: 16.0, h: 8.0 }, unit: 1.0, time: 0.5, since: 0.5, u: 0.0, fps: 30.0, values, map: .None
+        }
+        run_shader(mut out, step, [])
+        // Straight alpha 0.5 premultiplies RGB by 0.5: x=15 -> uv.x=15.5/16 (~0.969) -> r~123, g~102, b~76, a=128.
+        let px = spot(out, 15, 0)
+        assert (px[0].to_i64() - 123).abs() <= 2 && (px[1].to_i64() - 102).abs() <= 2 && (px[2].to_i64() - 76).abs() <= 2 && (px[3].to_i64() - 128).abs() <= 1
+
+        // All 12 built-in pkg/shader library shaders compile and render cleanly on CPU (and Metal when ready).
+        let g = Programs.new()
+        let has_metal = g.ready()
+        for id in shader.library_ids() {
+            let lib = g.compile_wgsl(id, [], id)?
+            if has_metal { assert lib.program.is_some() }
+            let img = Image.new(16, 12)
+            let st = ShaderStep {
+                program: lib.program, wgsl: .Some(wgsl_use(lib, [])), box: PixelBox { w: 16.0, h: 12.0 }, unit: 1.0, time: 1.0, since: 1.0, u: 0.0, fps: 30.0, values: [], map: .None
+            }
+            run_shader(mut img, st, [])
+            assert img.px[3] == 255
+        }
+        // Line numbers rebase past synthesized Params.
+        let bad = try cpu_only.compile_wgsl("bad", [("gain", .Number)], "fn shade(uv: vec2f, px: vec2f) -> vec4f {\n  return vec4f(missing, 0.0, 0.0, 1.0);\n}")
+        assert bad is .Err(ShaderProblem { line: 2, .. })
         g.close()
     }
 }

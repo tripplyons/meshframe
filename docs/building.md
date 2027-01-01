@@ -184,9 +184,11 @@ on Linux those scripts only get simple breaks.
 An export draws its frames with Metal on macOS, whatever their size: even a
 short export at 160x90 takes no longer that way, and longer or larger ones use
 much less of the CPU. `frame` and `sheet` use the CPU, on all cores, as does any
-frame the GPU could not finish. Scripts' own shaders (`mf.shader`) run on Metal
-in both cases: the CPU hands over that one layer and reads it back. Both give the same pixels within rounding,
-usually 1 level per channel.
+frame the GPU could not finish. Scripts' own Metal and GLSL shaders (`mf.shader`) run on Metal
+in both cases: the CPU hands over that one layer and reads it back. WGSL shaders
+(`fn shade(uv, px) -> vec4f` and the twelve built-in `pkg/shader` library shaders) run
+deterministically on the CPU without a GPU and compile via `pkg/shader` to Metal during GPU exports.
+Both give the same pixels within rounding, usually 1 level per channel.
 
 On the GPU, a frame is one command buffer, with every moment of its motion
 blur, their mean, and the Y, U and V planes that the encoder takes. `threshold`

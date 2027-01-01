@@ -40,18 +40,49 @@ pub enum LuaArg {
     Data(mf.core.Json)
 }
 
+/// Encodes a `pkg/shader` schema and its default values as JSON for Lua's `mf.shader`.
+pub fn wgsl_schema_json(sh: shader.Shader) -> mf.core.Json {
+    let schema = sh.schema()
+    let defs = shader.default_values(schema)
+    let items: Vec<mf.core.Json> = []
+    for i in 0..schema.params().len() {
+        let p = schema.params()[i]
+        let v = defs[i]
+        let entry = mf.core.Json.object()
+        entry.put_text("name", p.name)
+        if v.n == 2 {
+            entry.put_text("kind", "p")
+            entry.set("def", .List([.Num(v.f0.to_f64()), .Num(v.f1.to_f64())]))
+        } else if v.n >= 3 {
+            entry.put_text("kind", "c")
+            let a = if v.n == 4 { v.f3.to_f64() } else { 1.0 }
+            entry.set("def", .List([.Num(v.f0.to_f64()), .Num(v.f1.to_f64()), .Num(v.f2.to_f64()), .Num(a)]))
+        } else {
+            entry.put_text("kind", "n")
+            let num = if v.k == shader.K_U { v.u0.to_f64() } else if v.k == shader.K_I { v.u0.to_i32().to_f64() } else { v.f0.to_f64() }
+            entry.put_num("def", num)
+        }
+        if !p.options.is_empty() {
+            let opts: Vec<mf.core.Json> = [.Text(opt.clone()) for opt in p.options]
+            entry.set("choices", .List(opts))
+        }
+        items.push(entry)
+    }
+    .List(items)
+}
+
 pub fn LuaState.new() -> LuaState needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
     let l = mf.native.Lua.newstate()
     mf.native.Lua.openlibs(l)
     let s = LuaState { l, driver: 0, ctx: 0, fns: 0, threads: [], depth: 0, jit: true }
-    let rc = mf.native.Lua.loadbuffer(l, PRELUDE, mf.native.c_text("=prelude"))
+    let rc = mf.native.Lua.loadbuffer(l, PRELUDE, c"=prelude")
     // The prelude is part of the program, so it always loads.
     assert rc == 0 && mf.native.Lua.pcall(l, 0, 1, 0) == 0
     mf.native.Lua.pushvalue(l, -1)
     s.driver = mf.native.Lua.ref_top(l, REGISTRY)
-    mf.native.Lua.getfield(l, -1, mf.native.c_text("ctx"))
+    mf.native.Lua.getfield(l, -1, c"ctx")
     s.ctx = mf.native.Lua.ref_top(l, REGISTRY)
-    mf.native.Lua.getfield(l, -1, mf.native.c_text("fns"))
+    mf.native.Lua.getfield(l, -1, c"fns")
     s.fns = mf.native.Lua.ref_top(l, REGISTRY)
     mf.native.Lua.settop(l, 0)
     for e in move mf.core.ease_presets() {
@@ -69,6 +100,11 @@ pub fn LuaState.new() -> LuaState needs { mf.native.Lua, mf.native.Mem, mf.nativ
         }
         let _ = try s.call("add_effect", [.Text(spec.kind.clone()), .Text(std.text.join(props, " "))], 0)
     }
+    for id in shader.library_ids() {
+        if (try shader.load(id)) is .Ok(sh) {
+            let _ = try s.call("add_shader_lib", [.Text(id.clone()), .Data(wgsl_schema_json(sh))], 0)
+        }
+    }
     for part in [SCENES, SCENE_PARTS, SPACE, MODELLING, PHYSICS, SOFT, SOUNDS, SHADERS, PARAMS, checks_library()] {
         let loaded = try s.call("load_library", [.Text(part.clone())], 0)
         if loaded is .Err(why) { assert why.message == "" }
@@ -84,16 +120,16 @@ pub fn LuaState.close(mut s: LuaState) needs { mf.native.Lua } {
 
 /// The string at a stack index, or empty.
 pub fn lua_text(l: u64, i: i32) -> str needs { mf.native.Lua, mf.native.Mem, mf.native.Metal } {
-    let len: [u64; 1] = [0]
+    let len: u64 = 0
     let p = mf.native.Lua.tolstring(l, i, mut len)
-    if p == 0 || len[0] == 0 { return "" }
-    let v = Vec.zeroed_u8(len[0])
-    let _ = mf.native.Mem.copy_out(mut v, p, len[0])
+    if p == 0 || len == 0 { return "" }
+    let v = Vec.zeroed_u8(len)
+    let _ = mf.native.Mem.copy_out(mut v, p, len)
     std.text.from_utf8_lossy(v)
 }
 
 /// A color channel from the table at `i`: field `name`, else item `at`.
-priv fn lua_channel(l: u64, i: i32, name: [u8], at: i32) -> Option<f32> needs { mf.native.Lua } {
+priv fn lua_channel(l: u64, i: i32, name: std.ffi.CStr, at: i32) -> Option<f32> needs { mf.native.Lua } {
     mf.native.Lua.getfield(l, i, name)
     if mf.native.Lua.kind(l, -1) == 0 {
         mf.native.Lua.settop(l, -2)
@@ -111,10 +147,10 @@ pub fn lua_value(l: u64, i: i32) -> mf.core.Value needs { mf.native.Lua, mf.nati
     if k == 1 { return .Number(if mf.native.Lua.toboolean(l, i) != 0 { 1.0 } else { 0.0 }) }
     if k == LUA_STRING { return .Text(lua_text(l, i)) }
     if k == LUA_TABLE {
-        let r = lua_channel(l, i, ['r', 0], 1)
-        let g = lua_channel(l, i, ['g', 0], 2)
-        let b = lua_channel(l, i, ['b', 0], 3)
-        let a = lua_channel(l, i, ['a', 0], 4)
+        let r = lua_channel(l, i, c"r", 1)
+        let g = lua_channel(l, i, c"g", 2)
+        let b = lua_channel(l, i, c"b", 3)
+        let a = lua_channel(l, i, c"a", 4)
         if r is .Some(cr) && g is .Some(cg) && b is .Some(cb) { return .Color(mf.core.Color { r: cr, g: cg, b: cb, a: a ?? 1.0 }) }
         return .Text("<table>")
     }
@@ -129,13 +165,13 @@ pub fn lua_push(l: u64, v: mf.core.Value) needs { mf.native.Lua } {
         .Color(c) => {
             mf.native.Lua.createtable(l, 0, 4)
             mf.native.Lua.pushnumber(l, c.r.to_f64())
-            mf.native.Lua.setfield(l, -2, ['r', 0])
+            mf.native.Lua.setfield(l, -2, c"r")
             mf.native.Lua.pushnumber(l, c.g.to_f64())
-            mf.native.Lua.setfield(l, -2, ['g', 0])
+            mf.native.Lua.setfield(l, -2, c"g")
             mf.native.Lua.pushnumber(l, c.b.to_f64())
-            mf.native.Lua.setfield(l, -2, ['b', 0])
+            mf.native.Lua.setfield(l, -2, c"b")
             mf.native.Lua.pushnumber(l, c.a.to_f64())
-            mf.native.Lua.setfield(l, -2, ['a', 0])
+            mf.native.Lua.setfield(l, -2, c"a")
         }
     }
 }
@@ -190,7 +226,7 @@ pub fn LuaState.call(s: LuaState, name: str, args: Vec<LuaArg>, results: i32) ne
     let l = s.l
     mf.native.Lua.settop(l, 0)
     mf.native.Lua.rawgeti(l, REGISTRY, s.driver)
-    mf.native.Lua.getfield(l, 1, mf.native.c_text(name))
+    mf.native.Lua.getfield_bytes(l, 1, mf.native.c_text(name))
     mf.native.Lua.remove(l, 1)
     for a in args { s.push_arg(l, a) }
     if mf.native.Lua.pcall(l, args.len().to_i32(), results, 0) != 0 { fail ScriptFailure { message: lua_text(l, -1) } }
@@ -201,7 +237,7 @@ pub fn LuaState.begin_script(mut s: LuaState) needs { mf.native.Lua, mf.native.M
     let _ = try s.call("begin_script", [], 0)
     mf.native.Lua.unref(s.l, REGISTRY, s.fns)
     mf.native.Lua.rawgeti(s.l, REGISTRY, s.driver)
-    mf.native.Lua.getfield(s.l, -1, mf.native.c_text("fns"))
+    mf.native.Lua.getfield(s.l, -1, c"fns")
     s.fns = mf.native.Lua.ref_top(s.l, REGISTRY)
     mf.native.Lua.settop(s.l, 0)
 }
@@ -252,7 +288,7 @@ pub fn LuaState.push_fn(s: LuaState, co: u64, n: i64) -> bool needs { mf.native.
 
 pub fn LuaState.push_driver(s: LuaState, co: u64, name: str) needs { mf.native.Lua } {
     mf.native.Lua.rawgeti(co, REGISTRY, s.driver)
-    mf.native.Lua.getfield(co, -1, mf.native.c_text(name))
+    mf.native.Lua.getfield_bytes(co, -1, mf.native.c_text(name))
     mf.native.Lua.remove(co, -2)
 }
 
