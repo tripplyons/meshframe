@@ -270,11 +270,11 @@ done
 libs='"dav1d", "vpx", "opus", "png16", "brotlidec", "z", "hvf"'
 frameworks='"AudioToolbox", "CoreFoundation", "CoreMedia", "CoreVideo", "VideoToolbox"'
 awk -v libs="$libs" -v frameworks="$frameworks" '
-  /^ *macos: Link/ { mac = 1 }
+  /^ *target: "macos"/ { mac = 1 }
   mac && /c_flags:/ {
     gsub(/, "-I[^"]*"/, "")
     print
-    print "            include_dirs: [\"deps/include\", \"deps/include/freetype2\", \"deps/include/luajit-2.1\"]"
+    print "                include_dirs: [\"deps/include\", \"deps/include/freetype2\", \"deps/include/luajit-2.1\"]"
     seen++
     next
   }

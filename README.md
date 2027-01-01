@@ -38,7 +38,7 @@ meshframe-cli --project examples/one-ball.mfproj compare 16.5 17.9 crop=728,545,
 ## Set up
 
 These steps are for Macs with Apple silicon, with Homebrew and
-[Blood](https://github.com/anomalyco/blood) 0.0.26. See
+[Blood](https://github.com/anomalyco/blood) 0.0.29. See
 [Building meshframe](docs/building.md) for details.
 
 ```sh
