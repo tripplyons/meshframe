@@ -3,21 +3,10 @@ namespace mf.space
 
 priv const TRACED: i64 = 96
 
-priv fn scene_of(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
-    Space {
-        at: mf.render.Picture { media: 0, x: 48.0, y: 48.0, w: 96.0, h: 96.0 }
-        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
-        sky: .Studio, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .None, screens: []
-    }
-}
-priv fn stand(form: Form, x: f32, y: f32, z: f32, face: u64) -> Item {
-    Item { form: form.clone(), place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face, body: face }
-}
+priv fn scene_of(move items: Vec<Item>, move materials: Vec<Material>) -> Space { test_space(96.0, 96.0, .Studio, move items, move materials) }
+priv fn stand(form: Form, x: f32, y: f32, z: f32, face: u64) -> Item { place_item(form, x, y, z, face) }
 priv fn solid_cube(size: f32) -> Form { .Box { w: size, h: size, d: size, round: 0.0, corner: 0.0 } }
-priv fn dot_at(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
-    let at = ((y * i.w + x) * 4).to_u64()
-    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
-}
+priv fn dot_at(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] { pixel_i64(i, x, y) }
 
 /// What is kept from one picture to the next.
 priv struct Studio { store: SpaceStore, tracer: mf.render.Tracer, fonts: mf.render.Fonts }
@@ -66,41 +55,42 @@ test "tracing packs reflected and transparent batches the same way as the full s
     }
 }
 
+priv fn assert_cropped_matches_full(mut s: Studio, a: Space, how: mf.render.Tracing, w: i64, h: i64, floor: Option<f32>, require_inset: bool) needs { mf.render.FontFiles, std.tasks.Tasks, mf.native.Metal, mf.native.Mem } fails { SpaceError } {
+    let got = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
+    let .Some(g) = std.mem.replace(mut s.tracer.geometry, .None) else { assert false; return }
+    let v = View.new(a.camera, w, h, g.bounds.ball.r)
+    let area = v.trace_area(a, g.bounds, w, h, floor, how.denoise)
+    assert !area.is_empty() && (if require_inset { area.x0 > 0 && area.y0 > 0 } else { area.x1 - area.x0 < w || area.y1 - area.y0 < h })
+    // Enlarge just the projection box through the eye plane to force the full frame without changing rays.
+    g.bounds.box.hi.z = 6.0
+    if require_inset { assert v.trace_area(a, g.bounds, w, h, floor, how.denoise) == mf.render.Bounds { x1: w, y1: h } }
+    s.tracer.geometry = .Some(g)
+    let full = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
+    assert got != mf.render.Image.new(w, h) && got == full
+}
+
 test "cropped traces keep the rays and noise of a full frame at the edge and in the middle" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
         let s = Studio.new()
+        defer { s.close() }
         if !s.tracer.ready() { return }
         let a = scene_of([stand(solid_cube(0.43), 1.2, -0.63, 0.0, 0)], [Material { color: v3(0.3, 0.5, 0.8) }])
         let w: i64 = 311
         let h: i64 = 181
         for x in [1.2f32, 2.59] {
             a.items[0].place.at.x = x
-            let how = mf.render.Tracing { samples: 4, part: 3, moments: 8 }
-            let got = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
-            let .Some(g) = std.mem.replace(mut s.tracer.geometry, .None) else { assert false; return }
-            let v = View.new(a.camera, w, h, g.bounds.ball.r)
-            let area = v.trace_area(a, g.bounds, w, h, .None, how.denoise)
-            assert area.x0 > 0 && area.y0 > 0 && !area.is_empty()
-            assert got != mf.render.Image.new(w, h)
-            // Enlarge just the projection box through the eye plane to
-            // force the full frame. Nothing about the rays has changed.
-            g.bounds.box.hi.z = 6.0
-            assert v.trace_area(a, g.bounds, w, h, .None, how.denoise) == mf.render.Bounds { x1: w, y1: h }
-            s.tracer.geometry = .Some(g)
-            let full = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
-            assert got == full
+            assert_cropped_matches_full(mut s, a, mf.render.Tracing { samples: 4, part: 3, moments: 8 }, w, h, .None, true)?
         }
         a.items[0].place.at.x = -30.0
         assert s.store.trace(mut s.tracer, a, mf.render.Tracing {}, mut s.fonts, [], w, h)? == mf.render.Image.new(w, h)
-        s.close()
     }
 }
 
 test "cropped traces with a wide lens and a floor keep the full shadows and blur" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Mem, mf.native.Metal } {
         let s = Studio.new()
+        defer { s.close() }
         if !s.tracer.ready() { return }
-        defer s.close()
         let w: i64 = 431
         let h: i64 = 267
         let a = scene_of([stand(solid_cube(0.8), 0.4, -0.3, 0.0, 0)], [Material { color: v3(0.9, 0.3, 0.1) }])
@@ -112,16 +102,7 @@ test "cropped traces with a wide lens and a floor keep the full shadows and blur
             let floor: Option<f32> = if roll == 0.0 { .None } else { .Some(-0.7) }
             if floor is .Some(y) { a.floor = .Some(Floor { y: .Some(y), strength: 0.8, color: mf.core.Color { a: 1.0 } }) }
             let how = mf.render.Tracing { samples: 4, part: 3, moments: 8, denoise: roll >= 0.0 }
-            let got = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
-            let .Some(g) = std.mem.replace(mut s.tracer.geometry, .None) else { assert false; return }
-            let v = View.new(a.camera, w, h, g.bounds.ball.r)
-            let area = v.trace_area(a, g.bounds, w, h, floor, how.denoise)
-            assert !area.is_empty() && (area.x1 - area.x0 < w || area.y1 - area.y0 < h)
-            // Force all rows and columns to run, without moving the floor or changing any rays.
-            g.bounds.box.hi.z = 6.0
-            s.tracer.geometry = .Some(g)
-            let full = s.store.trace(mut s.tracer, a, how, mut s.fonts, [], w, h)?
-            assert got != mf.render.Image.new(w, h) && got == full
+            assert_cropped_matches_full(mut s, a, how, w, h, floor, false)?
             s.tracer.geometry = .None
         }
     }

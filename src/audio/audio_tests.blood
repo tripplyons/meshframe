@@ -1,13 +1,7 @@
 namespace mf.audio
 
 priv fn tone(seconds: f64, gain: f64) -> Vec<f32> {
-    let out: Vec<f32> = []
-    for i in 0..(seconds * 48000.0).to_u64() {
-        let v = (gain * (2.0 * std.f64.PI * 997.0 * i.to_f64() / 48000.0).sin()).to_f32()
-        out.push(v)
-        out.push(v)
-    }
-    out
+    stereo_sine((seconds * 48000.0).to_u64(), 997.0 / 48000.0, gain)
 }
 
 test "a full-scale sine in both channels measures 0 LUFS" {
@@ -35,18 +29,18 @@ test "effects change the level as asked" {
     provide { std.sys.Host, mf.native.Av, mf.native.Mem } {
         let p = mf.core.Params.new()
         p.set("gain", .Number(-6.0206))
-        let .Some(g) = AudioFx.new("gain", 48000) else { return }
+        let g = must_fx("gain", 48000)
         let s: Vec<f32> = [1.0, 0.5]
         assert g.run(mut s, p) == "" && (s[0] - 0.5).abs() < 0.001
         let q = mf.core.Params.new()
         q.set("ceiling", .Number(-6.0206))
-        let .Some(l) = AudioFx.new("limiter", 48000) else { return }
+        let l = must_fx("limiter", 48000)
         let t = tone(0.1, 1.0)
         assert l.run(mut t, q) == ""
         for v in t { assert v.abs() <= 0.5001 }
         assert AudioFx.new("nope", 48000).is_none()
         for kind in ["lowpass", "highpass", "eq", "delay", "reverb", "compressor", "pan"] {
-            let .Some(fx) = AudioFx.new(kind, 48000) else { return }
+            let fx = must_fx(kind, 48000)
             let u = tone(0.05, 0.5)
             assert fx.run(mut u, mf.core.Params.new()) == ""
             for v in u { assert v.is_finite() && v.abs() < 1.0 }
@@ -59,26 +53,25 @@ test "the tempo and the first bar of a song are found" {
         std.test.with_temp_dir("mf_tempo") { raw =>
             // Kicks at 117 a minute from 0.4 s on, louder on the first of each four, with ticks between them.
             let rate: u64 = 16000
+            let frames = rate * 20
+            let offset_frames = rate * 2 / 5
             let period = 60.0 / 117.0 * rate.to_f64()
             let text = std.bytes.Bytes.new()
-            push_wav_header(mut text, 1, rate.to_u32(), 640000)
-            for i in 0..320000u64 {
+            push_wav_header(mut text, 1, rate.to_u32(), (frames * 2).to_u32())
+            for i in 0..frames {
                 let v: f64 = 0.0
-                if i >= 6400 {
-                    let at = (i - 6400).to_f64() / period
+                if i >= offset_frames {
+                    let at = (i - offset_frames).to_f64() / period
                     let beat = at.floor()
-                    let ago = (at - beat) * period / 16000.0
-                    v = (ago * 2.0 * std.f64.PI * 60.0).sin() * std.f64.exp(-20.0 * ago) * (if beat.to_u64() % 4 == 0 { 20000.0 } else { 10000.0 })
-                    let half = (at + 0.5 - (at + 0.5).floor()) * period / 16000.0
-                    v += (half * 2.0 * std.f64.PI * 5000.0).sin() * std.f64.exp(-60.0 * half) * 4000.0
+                    let ago = (at - beat) * period / rate.to_f64()
+                    v = (ago * std.f64.TAU * 60.0).sin() * std.f64.exp(-20.0 * ago) * (if beat.to_u64() % 4 == 0 { 20000.0 } else { 10000.0 })
+                    let half = (at + 0.5 - (at + 0.5).floor()) * period / rate.to_f64()
+                    v += (half * std.f64.TAU * 5000.0).sin() * std.f64.exp(-60.0 * half) * 4000.0
                 }
                 text.push_u16_le(((v + 65536.0).to_u32() & 65535).to_u16())
             }
             let path = "$raw/a.wav"
-            let fd = std.sys.Fs.open(path, .Truncate)?
-            let wrote = try std.sys.Fs.write_all(fd, text.view_of())
-            std.sys.Fs.close(move fd)?
-            wrote?
+            std.sys.Fs.write(path, text.into_vec())?
             let t = read_tempo(path, 0.0)?
             assert t.bpm == 117.0 && (t.offset - 0.4).abs() < 0.02 && t.strength > 0.2
             let half = read_tempo(path, 58.5)?
@@ -94,14 +87,14 @@ test "denoise removes noise with the model it brings and is late by what it says
             // Nothing removed: the same sound, later. Block lengths do not matter.
             let dry = mf.core.Params.new()
             dry.set("mix", .Number(0.0))
-            let .Some(same) = AudioFx.new("denoise", rate) else { return }
+            let same = must_fx("denoise", rate)
             let into: Vec<f32> = []
             let out: Vec<f32> = []
             let sizes: [u64; 4] = [256, 100, 256, 31]
             for k in 0..200u64 {
                 let part: Vec<f32> = []
                 for i in 0..sizes[k % 4] {
-                    let v = (((into.len() + part.len()) / 2).to_f64() * 2.0 * std.f64.PI * 440.0 / rate.to_f64()).sin().to_f32() * 0.5f32
+                    let v = (((into.len() + part.len()) / 2).to_f64() * std.f64.TAU * 440.0 / rate.to_f64()).sin().to_f32() * 0.5f32
                     part.push(v)
                     part.push(v)
                 }
@@ -114,7 +107,7 @@ test "denoise removes noise with the model it brings and is late by what it says
             same.reset()
 
             // Two seconds of hiss.
-            let .Some(fx) = AudioFx.new("denoise", rate) else { return }
+            let fx = must_fx("denoise", rate)
             let seed: u64 = 7
             let before: f64 = 0.0
             let after: f64 = 0.0
@@ -135,13 +128,17 @@ test "denoise removes noise with the model it brings and is late by what it says
         }
 
         // A model that is not there leaves the sound as it is, and just as late.
-        let named = mf.core.Params.new()
-        named.set("model", .Text("/nonexistent/a.rnnn"))
-        let .Some(fx) = AudioFx.new("denoise", 48000) else { return }
-        let s = tone(0.1, 0.5)
-        let was = s.clone()
-        assert fx.run(mut s, named) == "no RNNoise model at /nonexistent/a.rnnn"
-        for i in 1440..4800u64 { assert s[i * 2] == was[(i - 1440) * 2] }
-        fx.reset()
+        std.test.with_temp_dir("mf_denoise") { dir =>
+            let missing = "$dir/missing.rnnn"
+            let named = mf.core.Params.new()
+            named.set("model", .Text(missing.clone()))
+            let fx = must_fx("denoise", 48000)
+            let delay = denoise_delay(48000)
+            let s = tone(0.1, 0.5)
+            let was = s.clone()
+            assert fx.run(mut s, named) == "no RNNoise model at $missing"
+            for i in delay..4800u64 { assert s[i * 2] == was[(i - delay) * 2] }
+            fx.reset()
+        }?
     }
 }

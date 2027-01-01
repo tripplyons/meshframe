@@ -1,21 +1,17 @@
 /// `compare` with files and frames of the project on either side.
 namespace mf.session
 
-priv const SQUARE: str = r#"
-mf.project{width = 320, height = 180, fps = 30, background = '#202020'}
-mf.sound(false)
-mf.scene({name = 'one', duration = 2, camera = false, background = false}, function(s)
-  s:rect{name = 'square', w = 40, h = 40, x = function() return t < 1 and -100 or 100 end, fill = '#ff8000', enter = 'none', exit = 'none'}
-end)
-"#
+priv fn square_script(x_expr: str = "t < 1 and -100 or 100", scene_bg: str = "background = false") -> str {
+    "mf.project{width = 320, height = 180, fps = 30, background = '#202020'}\nmf.sound(false)\nmf.scene({name = 'one', duration = 2, camera = false, $scene_bg}, function(s)\n  s:rect{name = 'square', w = 40, h = 40, x = function() return $x_expr end, fill = '#ff8000', enter = 'none', exit = 'none'}\nend)\n"
+}
 
 test "compare takes files and frames of the project" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let dir = std.test.TempDir.new()?
         defer { dir.close_quiet() }
         let d = dir.path().clone()
         let s = Session.new()
-        assert (try s.use_script(SQUARE, "/tmp", mf.core.Json.object())).is_ok()
+        assert (try s.use_script(square_script(), d, mf.core.Json.object())).is_ok()
         assert !done(mut s, "frame $d/early.png 0.5").has("error")
         assert !done(mut s, "frame $d/late.png 1.5").has("error")
         assert !done(mut s, "frame $d/small.png 0.5 width=160").has("error")
@@ -43,13 +39,13 @@ test "compare takes files and frames of the project" {
 }
 
 test "compare says what is wrong with its sides" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let dir = std.test.TempDir.new()?
         defer { dir.close_quiet() }
         let d = dir.path().clone()
         let s = Session.new()
         assert error_of(mut s, "compare 0 1").contains("there is nothing in the project to draw")
-        assert (try s.use_script(SQUARE, "/tmp", mf.core.Json.object())).is_ok()
+        assert (try s.use_script(square_script(), d, mf.core.Json.object())).is_ok()
         assert !done(mut s, "frame $d/a.png 0.5").has("error")
         assert !done(mut s, "frame $d/small.png 0.5 width=160").has("error")
         assert (try write_png("$d/tall.png", mf.render.Image.new(90, 160))).is_ok()
@@ -76,13 +72,17 @@ test "two files are compared without a project" {
     assert reads_files_only(["compare", "a.png", "out/b"]) && reads_files_only(["compare", "b=x.png", "a=y.png", "scale=true"])
     assert !reads_files_only(["compare", "a.png", "1.5"]) && !reads_files_only(["compare", "a.png", "path=b.png"]) && !reads_files_only(["compare", "a.png", "1.5", "c.png"])
     assert !reads_files_only(["compare", "intro.end", "intro.start+2f"]) && !reads_files_only(["params"]) && reads_files_only(["params", "x.lua"]) && !reads_files_only(["frame", "a.png"])
+    assert reads_files_only(["scopes", "a.png", "chart.png"])
+    assert reads_files_only(["scopes", "histogram=true", "source=frame.png"])
+    assert !reads_files_only(["scopes", "0.5", "chart.png"])
 }
 
 test "video scopes agree on a still and its source frame and validate crops" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_scopes") { dir =>
             let s = Session.new()
-            assert (try s.use_script(SQUARE, "/tmp", mf.core.Json.object())).is_ok()
+            defer { s.close() }
+            assert (try s.use_script(square_script(), dir, mf.core.Json.object())).is_ok()
             let _ = done(mut s, "frame $dir/frame.png 0.5")
             let r = done(mut s, "scopes 0.5 $dir/chart.png crop=50,80,20,20 histogram=true")
             let file = done(mut s, "scopes $dir/frame.png crop=50,80,20,20")
@@ -103,36 +103,34 @@ test "video scopes agree on a still and its source frame and validate crops" {
             assert error_of(mut s, "scopes 2").contains("no frame")
             assert error_of(mut s, "scopes $dir/frame.png width=640").contains("width")
             assert error_of(mut s, "scopes $dir/frame.png $dir/frame.png").contains("different path")
-            assert reads_files_only(["scopes", "a.png", "chart.png"])
-            assert reads_files_only(["scopes", "histogram=true", "source=frame.png"])
-            assert !reads_files_only(["scopes", "0.5", "chart.png"])
-            s.close()
         }?
     }
 }
 
 test "picture alignment leaves raw metrics and difference image in original coordinates" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_align") { dir =>
             let s = Session.new()
-            let _ = build_text(mut s, SQUARE.replace("-100 or 100", "-10 or 3"))
-            let raw = done(mut s, "compare 0.5 1.5")
+            defer { s.close() }
+            assert (try s.use_script(square_script("t < 1 and -10 or 3"), dir, mf.core.Json.object())).is_ok()
+            let raw = done(mut s, "compare 0.5 1.5 $dir/raw.png")
             let r = done(mut s, "compare 0.5 1.5 $dir/diff.png align=16")
             let v = own(r.get("alignment"))
             assert v.int_or("dx", 0) == -13 && v.int_or("dy", 1) == 0
             assert v.num_or("improvement", 0.0) > 0.0 && v.num_or("after", 1.0) < 0.01
             assert !raw.has("alignment") && own(raw.get("area")).dump() == own(r.get("area")).dump()
             assert r.num_or("ssim", 0.0) == raw.num_or("ssim", 1.0) && !r.bool_or("identical", true)
+            assert picture("$dir/diff.png") == picture("$dir/raw.png")
             assert error_of(mut s, "compare 0 1 align=257").contains("align")
-            s.close()
         }?
     }
 }
 
 test "comparison details use crop coordinates and include errors after scaling" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
-        let _ = build_text(mut s, SQUARE.replace("background = false", "color = '#202020'"))
+        defer { s.close() }
+        assert (try s.use_script(square_script("t < 1 and -100 or 100", "color = '#202020'"), ".", mf.core.Json.object())).is_ok()
         let r = done(mut s, "compare 0.5 1.5 crop=50,80,20,20 details=true align=2")
         let d = own(r.get("details"))
         assert r.int_or("width", 0) == 20 && r.int_or("height", 0) == 20
@@ -142,14 +140,14 @@ test "comparison details use crop coordinates and include errors after scaling" 
         let blank = done(mut s, "compare 0.5 1.5 width=160 crop=0,0,20,20")
         assert blank.bool_or("identical", false) && !blank.has("details")
         assert error_of(mut s, "compare 0 1 width=160 crop=0,0,161,20").contains("crop")
-        s.close()
     }
 }
 
 test "color probes measure one pixel or a bounded square at any preview scale" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
-        let _ = build_text(mut s, SQUARE.replace("background = false", "color = '#202020'"))
+        defer { s.close() }
+        assert (try s.use_script(square_script("t < 1 and -100 or 100", "color = '#202020'"), ".", mf.core.Json.object())).is_ok()
         for width in [160i64, 320] {
             let r = done(mut s, "scopes 0.5 probe=0.1875,0.5 radius=3 width=$width")
             assert r.int_or("pixels", 0) == 49 && r.text_or("meanColor", "") == "#ff8000"
@@ -163,6 +161,5 @@ test "color probes measure one pixel or a bounded square at any preview scale" {
         for args in ["probe=0.5", "probe=0,1.1", "probe=0,0 crop=1,1,2,2", "radius=2", "probe=0,0 radius=-1"] {
             assert error_of(mut s, "scopes 0.5 $args").contains("probe")
         }
-        s.close()
     }
 }

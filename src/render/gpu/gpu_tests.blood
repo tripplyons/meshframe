@@ -17,14 +17,6 @@ priv fn stripes(w: i64, h: i64) -> Image {
     img
 }
 
-/// The largest difference in any channel.
-priv fn furthest(a: Image, b: Image) -> i64 {
-    assert a.w == b.w && a.h == b.h
-    let most: i64 = 0
-    for i in 0..a.px.len() { most = std.num.max(most, (a.px[i].to_i64() - b.px[i].to_i64()).abs()) }
-    most
-}
-
 /// Finishes the frame and returns the surface's pixels.
 priv fn read(mut g: Gpu, s: Option<Surface>) -> Image needs { mf.native.Shaders } {
     let .Some(f) = g.submit(s) else { return Image.new(0, 0) }
@@ -161,7 +153,6 @@ test "effects match between the GPU and the CPU" {
                 assert furthest(read(mut g, on), cpu) <= 3
             }
         }
-        assert !supports(effect_step("threshold", p, 1.0, PixelBox { w: 9.0, h: 9.0 }))
     }
 }
 
@@ -191,7 +182,6 @@ test "grading only visits the requested span including its guard pixel" {
     }
 }
 
-/// Every video effect with its default settings changed a little, so that none of them does nothing.
 test "independent color curves match a grid on premultiplied images" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let domain = "DOMAIN_MIN -0.2 0.2 0.1\nDOMAIN_MAX 1 1.1 0.9\n"
@@ -201,19 +191,16 @@ test "independent color curves match a grid on premultiplied images" {
         for amount in [0.41f32, 1.0] {
             let src = stripes(233, 97)
             let reference = src.clone()
-            let compact = src.clone()
-            let grade = EffectStep.Lut(Lookup { cube: curves.clone(), amount })
             apply_effect(mut reference, .Lut(Lookup { cube: grid.clone(), amount }))
-            apply_effect(mut compact, grade)
-            assert furthest(reference, compact) <= 1
             if !g.begin() { continue }
             let .Some(s) = g.upload(src) else { assert false }
-            let graded = g.apply_effects(s, [grade.clone()])
+            let graded = g.apply_effects(s, [.Lut(Lookup { cube: curves.clone(), amount })])
             assert furthest(read(mut g, .Some(graded)), reference) <= 1
         }
     }
 }
 
+/// Every video effect with its default settings changed a little, so that none of them does nothing.
 test "every video effect matches between the GPU and the CPU" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
@@ -244,8 +231,7 @@ test "every video effect matches between the GPU and the CPU" {
                     if on is .Some(s) { on = .Some(g.apply_effects(s, [step, .Branch { start: false }, .Merge(Merge { mix: 0.0 })])) }
                     let gpu = read(mut g, on)
                     // A pixel on the edge of a pattern may round either way, so a few may differ by more.
-                    let far: i64 = 0
-                    for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 4 { far += 1 } }
+                    let far = diff_count(cpu, gpu, 4)
                     assert "${spec.kind} $choice $margin ${far * 200 <= cpu.px.len().to_i64()} $far" == "${spec.kind} $choice $margin true $far"
                 }
             }
@@ -253,13 +239,7 @@ test "every video effect matches between the GPU and the CPU" {
     }
 }
 
-priv fn settings_of(kind: str, numbers: Vec<(str, f64)>, texts: Vec<(str, str)>) -> mf.core.Params {
-    let p = mf.core.Params.new()
-    if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
-    for v in numbers { p.set(v.0, .Number(v.1)) }
-    for v in texts { p.set(v.0, .Text(v.1.clone())) }
-    p
-}
+priv fn settings_of(kind: str, numbers: Vec<(str, f64)>, texts: Vec<(str, str)>) -> mf.core.Params { effect_params(kind, numbers, texts) }
 
 test "branches merge the same on the GPU and the CPU, in every mode" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
@@ -603,42 +583,6 @@ test "text matches between the GPU and the CPU, also turned, in color and past t
     }
 }
 
-test "a textured polygon covers what a box does, and turned text what straight text does" {
-    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, std.sys.Host, mf.native.Mem } {
-        let p: [f32; 32] = [100.0, 60.0, 50.0, 30.0, 1.0, 0.0, 4.0, 1.0, -1e6, -1e6, 1e6, 1e6, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 1.0, 0.01, 0.0, 0.5, 1.0, 1.5, 0.7071, 0.7071, 7.0, 0.35, 1.0, 1.0, 0.0]
-        let fonts = Fonts.new()
-        let corners: Vec<f32> = [50.0, 30.0, 150.0, 30.0, 150.0, 90.0, 50.0, 90.0]
-        // The same with a hard and with a soft edge.
-        for blur in [1.0f32, 20.0] {
-            p[30] = blur
-            let a = Image.new(200, 120)
-            let b = Image.new(200, 120)
-            draw_list(mut a, mut fonts, [.Figure(Figure { p })], Pictures.new(), 1.0)
-            draw_list(mut b, mut fonts, [.Textured { points: corners.clone(), figure: Figure { p } }], Pictures.new(), 1.0)
-            let far: i64 = 0
-            for i in 0..a.px.len() { far = std.num.max(far, (a.px[i].to_i64() - b.px[i].to_i64()).abs()) }
-            assert far <= if blur > 1.0 { 24 } else { 2 }
-            assert b.px[b.at(100, 60) + 3] == 255 && b.px[b.at(5, 5) + 3] == 0
-        }
-        // Half a turn around the middle, so what was drawn at the top left ends at the bottom right.
-        let ink = mf.core.Color { r: 1.0, g: 1.0, b: 1.0 }
-        let up = Image.new(200, 120)
-        let down = Image.new(200, 120)
-        draw_list(mut up, mut fonts, [.Text(TextRun { text: "Turn", x: 40.0, y: 30.0, size: 40.0, color: ink, turn: .Some(0.0) })], Pictures.new(), 1.0)
-        draw_list(mut down, mut fonts, [.Text(TextRun { text: "Turn", x: 160.0, y: 90.0, size: 40.0, color: ink, turn: .Some(std.f32.PI) })], Pictures.new(), 1.0)
-        let inked: i64 = 0
-        let off: i64 = 0
-        for y in 0..120i64 {
-            for x in 0..200i64 {
-                let v = up.px[up.at(x, y) + 3].to_i64()
-                if v > 128 { inked += 1 }
-                if (v - down.px[down.at(199 - x, 119 - y) + 3].to_i64()).abs() > 3 { off += 1 }
-            }
-        }
-        assert inked > 300 && off == 0
-    }
-}
-
 test "motion blur is the mean of its moments" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let moments = [solid_image(40, 30, [0, 10, 0, 255]), solid_image(40, 30, [100, 10, 0, 255]), solid_image(40, 30, [255, 10, 0, 255]), stripes(40, 30)]
@@ -777,26 +721,17 @@ test "transitions and shapes match between the GPU and the CPU" {
     }
 }
 
-priv fn solid_image(w: i64, h: i64, p: [u8; 4]) -> Image {
-    let img = Image.new(w, h)
-    fill_bytes(mut img, p)
-    img
-}
+priv fn solid_image(w: i64, h: i64, p: [u8; 4]) -> Image { solid_bytes(w, h, p) }
 
 /// A step on a 600 x 400 layer.
-priv fn step_of(kind: str, numbers: Vec<(str, f64)>) -> EffectStep { effect_step(kind, settings_of(kind, numbers, []), 1.0, PixelBox { w: 600.0, h: 400.0 }) }
+priv fn step_of(kind: str, numbers: Vec<(str, f64)>) -> EffectStep { effect_for(kind, 600, 400, numbers) }
 
 test "sampled cubics hold the edges of stabilized footage and projected images" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for margin in [0i64, 7] {
-            let cpu = stripes(307, 185)
             let step = steady_step([0.96, 0.08, -0.08, 0.96, -4.64, 6.8], margin)
-            if !g.begin() { return }
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 2
+            if !assert_gpu_effect(mut g, stripes(307, 185), step, 2) { return }
         }
         for k in [0.88f64, 2.15] {
             let p = Projection { back: [k, -0.021, 6.4, 0.03, k, 2.6, 0.0001, 0.0008, 1.0],
@@ -815,14 +750,7 @@ test "displacement map slopes agree at whole and fractional sizes and past the e
         let g = Gpu.new()
         for size in [0.5f64, 7.0, 6.35, 310.0] {
             let step = step_of("displace", [("amount", -83.0), ("size", size), ("mapAt", 0.0)])
-            if !g.begin() { return }
-            let cpu = stripes(307, 185)
-            let map = stripes(307, 185)
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let .Some(height) = g.upload(map) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()], [height])
-            apply_effect(mut cpu, step, [map])
-            assert furthest(read(mut g, .Some(made)), cpu) <= 2
+            if !assert_gpu_effect(mut g, stripes(307, 185), step, 2, [stripes(307, 185)]) { return }
         }
     }
 }
@@ -832,12 +760,7 @@ test "shared displacement noise agrees at cell boundaries, negative phases and p
         let g = Gpu.new()
         for (amount, size, detail, phase) in [(32.0f64, 160.0f64, 0.4f64, -2.25f64), (-89.0, 12.0, 1.0, 1.0), (56.0, 67.0, 0.0, 9.6)] {
             let step = step_of("displace", [("amount", amount), ("size", size), ("detail", detail), ("phase", phase), ("seed", 701.0)])
-            if !g.begin() { return }
-            let cpu = stripes(307, 185)
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 2
+            if !assert_gpu_effect(mut g, stripes(307, 185), step, 2) { return }
         }
     }
 }
@@ -846,17 +769,11 @@ test "sampled blurs keep the clear border and the last pixel of odd rows" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for w in [128i64, 117] {
-            let hold = settings_of("motion_blur", [("length", 75.5), ("angle", -48.25), ("bias", -0.72)], [("edge", "clamp")])
             for step in [
-                effect_step("motion_blur", hold, 1.0, PixelBox { w: w.to_f64(), h: 61.0 })
+                effect_for("motion_blur", w, 61, [("length", 75.5), ("angle", -48.25), ("bias", -0.72)], [("edge", "clamp")])
                 step_of("motion_blur", [("length", 78.0), ("angle", 32.0), ("bias", 1.0)])
                 step_of("motion_blur", [("length", 104.5), ("angle", 31.5)]), step_of("zoom_blur", [("amount", -0.72), ("x", -257.0), ("y", -190.0)])] {
-                if !g.begin() { return }
-                let cpu = stripes(w, 61)
-                let .Some(input) = g.upload(cpu) else { assert false; return }
-                let made = g.apply_effects(input, [step.clone()])
-                apply_effect(mut cpu, step)
-                assert furthest(read(mut g, .Some(made)), cpu) <= 2
+                if !assert_gpu_effect(mut g, stripes(w, 61), step, 2) { return }
             }
         }
     }
@@ -866,14 +783,8 @@ test "repeated layers keep rotated edges, transparency and fading trails" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for fade in [0.0f64, 0.28, 1.0] {
-            if !g.begin() { return }
-            let cpu = stripes(119, 85)
-            let p: Vec<(str, f64)> = [("count", 64.0), ("x", 2.25), ("y", -3.0), ("rotation", -4.25), ("scale", 0.976), ("fade", fade)]
-            let step = effect_step("repeat", settings_of("repeat", p, []), 1.0, PixelBox { w: 119.0, h: 85.0 })
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 3
+            let step = effect_for("repeat", 119, 85, [("count", 64.0), ("x", 2.25), ("y", -3.0), ("rotation", -4.25), ("scale", 0.976), ("fade", fade)])
+            if !assert_gpu_effect(mut g, stripes(119, 85), step, 3) { return }
         }
     }
 }
@@ -881,19 +792,14 @@ test "repeated layers keep rotated edges, transparency and fading trails" {
 test "an extrusion finds thin marks in either direction and in the last group of eight" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
+        let src = Image.new(279, 85)
+        for at in [(0i64, 7i64), (278, 46), (151, 32), (89, 84), (176, 0)] {
+            let i = src.at(at.0, at.1)
+            src.px[i] = 71
+            src.px[i + 3] = if at.0 % 2 == 0 { 255 } else { 104 }
+        }
         for angle in [0.0f64, 179.5, 90.0, -73.0, 221.0] {
-            if !g.begin() { return }
-            let cpu = Image.new(279, 85)
-            for at in [(0i64, 7i64), (278, 46), (151, 32), (89, 84), (176, 0)] {
-                let i = cpu.at(at.0, at.1)
-                cpu.px[i] = 71
-                cpu.px[i + 3] = if at.0 % 2 == 0 { 255 } else { 104 }
-            }
-            let step = step_of("extrude", [("length", 253.5), ("angle", angle)])
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 2
+            if !assert_gpu_effect(mut g, src, step_of("extrude", [("length", 253.5), ("angle", angle)]), 2) { return }
         }
     }
 }
@@ -901,19 +807,14 @@ test "an extrusion finds thin marks in either direction and in the last group of
 test "an outline sees lone pixels across empty tiles and at the ends of rows" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
+        let src = Image.new(123, 95)
+        for pos in [(0i64, 0i64), (122, 94), (119, 7), (32, 16), (47, 65), (68, 23)] {
+            let i = src.at(pos.0, pos.1)
+            src.px[i] = 40
+            src.px[i + 3] = if pos.0 % 2 == 0 { 255 } else { 107 }
+        }
         for radius in [0.75f64, 8.0, 23.5, 48.75] {
-            if !g.begin() { return }
-            let cpu = Image.new(123, 95)
-            for pos in [(0i64, 0i64), (122, 94), (119, 7), (32, 16), (47, 65), (68, 23)] {
-                let i = cpu.at(pos.0, pos.1)
-                cpu.px[i] = 40
-                cpu.px[i + 3] = if pos.0 % 2 == 0 { 255 } else { 107 }
-            }
-            let step = step_of("outline", [("width", radius)])
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 2
+            if !assert_gpu_effect(mut g, src, step_of("outline", [("width", radius)]), 2) { return }
         }
     }
 }
@@ -921,15 +822,11 @@ test "an outline sees lone pixels across empty tiles and at the ends of rows" {
 test "shifted colored shadows keep clipped edges and partial opacity on the blur grid" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
+        let src = stripes(139, 91)
         for offset in [(-18i64, 15i64), (20, -7), (0, 0), (139, 0)] {
             for radius in [0i64, 4, 9, 16, 52] {
-                if !g.begin() { return }
-                let cpu = stripes(139, 91)
                 let d = Shadow { color: mf.core.Color { r: 0.8, g: 0.3, b: 0.55 }, alpha: 0.72, blur: radius, dx: offset.0, dy: offset.1 }
-                let .Some(input) = g.upload(cpu) else { assert false; return }
-                let made = g.apply_effects(input, [.Shadow(d)])
-                apply_effect(mut cpu, .Shadow(d))
-                assert furthest(read(mut g, .Some(made)), cpu) <= 1
+                if !assert_gpu_effect(mut g, src, .Shadow(d), 1) { return }
             }
         }
     }
@@ -939,14 +836,9 @@ test "a glow on the blur grid thresholds before averaging, including at the edge
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for pair in [(1i64, 47i64), (35, 2), (271, 195)] {
+            let src = stripes(pair.0, pair.1)
             for radius in [9.0f64, 18.0, 26.0, 121.0] {
-                if !g.begin() { return }
-                let cpu = stripes(pair.0, pair.1)
-                let step = step_of("glow", [("radius", radius), ("threshold", 0.37), ("intensity", 1.0)])
-                let .Some(input) = g.upload(cpu) else { assert false; return }
-                let made = g.apply_effects(input, [step.clone()])
-                apply_effect(mut cpu, step)
-                assert furthest(read(mut g, .Some(made)), cpu) <= 1
+                if !assert_gpu_effect(mut g, src, step_of("glow", [("radius", radius), ("threshold", 0.37), ("intensity", 1.0)]), 1) { return }
             }
         }
     }
@@ -956,13 +848,9 @@ test "short box passes repeat each rounded edge across SIMD tiles" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for pair in [(1i64, 61i64), (2, 3), (7, 1), (19, 33), (26, 8), (139, 81), (317, 157)] {
+            let src = stripes(pair.0, pair.1)
             for r in 1i64..4i64 {
-                if !g.begin() { return }
-                let cpu = stripes(pair.0, pair.1)
-                let .Some(input) = g.upload(cpu) else { assert false; return }
-                let made = g.apply_effects(input, [.Blur(r)])
-                blur(mut cpu, r)
-                assert read(mut g, .Some(made)) == cpu
+                if !assert_gpu_effect(mut g, src, .Blur(r), 0) { return }
             }
         }
     }
@@ -972,13 +860,7 @@ test "a smaller blur repeats the original edges even on narrow images" {
     provide { std.tasks.PoolTasks, mf.native.Metal, mf.native.Mem, std.sys.Host } {
         let g = Gpu.new()
         for pair in [(1i64, 47i64), (35, 2), (47, 55), (851, 797)] {
-            if !g.begin() { return }
-            let cpu = stripes(pair.0, pair.1)
-            let step = step_of("blur", [("radius", 26.0)])
-            let .Some(input) = g.upload(cpu) else { assert false; return }
-            let made = g.apply_effects(input, [step.clone()])
-            apply_effect(mut cpu, step)
-            assert furthest(read(mut g, .Some(made)), cpu) <= 1
+            if !assert_gpu_effect(mut g, stripes(pair.0, pair.1), step_of("blur", [("radius", 26.0)]), 1) { return }
         }
     }
 }

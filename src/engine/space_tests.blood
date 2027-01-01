@@ -37,7 +37,7 @@ end)
 "#
 
 test "spaces look the same on the CPU and the GPU, and in any order of frames" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 640
         p.settings.height = 360
@@ -98,7 +98,14 @@ priv fn unlike(cpu: mf.render.Image, gpu: mf.render.Image, slack: u64 = 1) -> st
 /// Everything that the GPU draws: one space for each second.
 priv const VARIED: str = r#"
 mf.project{width = 480, height = 270}
-local C = {distance = 6, orbit = {-25, 14}}
+local function with_lens(cam, l)
+  if not l then return cam end
+  local out = {}
+  for k, v in pairs(cam) do out[k] = v end
+  for k, v in pairs(l) do out[k] = v end
+  return out
+end
+local C = with_lens({distance = 6, orbit = {-25, 14}}, LENS)
 local function scene(name, options, draw)
   mf.scene({name = name, duration = 1, color = '#e8dcc8', camera = false}, function(s) s:space(options, draw) end)
 end
@@ -138,13 +145,13 @@ local p = mf.physics({seconds = 2, wind = {3, 0, 1}}, function(w)
   w:particles{at = {2, 0, 1}, form = 'soft', rate = 30, life = 3, velocity = {0, 1, 0}, size = {0.3, 1}, opacity = {0, 0.35, 0}, color = '#567'}
   w:box{at = {0, 3, 0}, w = 0.5, h = 0.5, d = 0.5}
 end)
-scene('simulated', {camera = {distance = 7, target = {0, 1, 0}}, floor = {y = 0}}, function(v) v:physics(p, {time = function(u) return u + 0.9 end}) end)
+scene('simulated', {camera = with_lens({distance = 7, target = {0, 1, 0}}, LENS), floor = {y = 0}}, function(v) v:physics(p, {time = function(u) return u + 0.9 end}) end)
 scene('modelled', {camera = C, floor = 0.5}, function(v)
   v:lathe{smooth = true, points = {{0, 0, sharp = true}, {0.45, 0, sharp = true}, {0.7, 0.6}, {0.3, 1.4}, {0.42, 1.8, sharp = true}, {0.36, 1.8, sharp = true}, {0.24, 1.4}, {0.6, 0.6}, {0, 0.1}}, at = {-1.5, -0.8, 0}}
   v:solid{blend = 0.1, parts = {{'box', w = 1.6, h = 0.5}, {'cylinder', r = 0.4, h = 1.2}, {'sphere', r = 0.28, at = {0, 0.6, 0}, op = 'cut'}}, at = {0.4, 0, 0}, material = 'metal'}
   v:tube{smooth = true, r = 0.08, points = {{-2, 0, -1}, {0, 1, -0.5}, {2, 0, -1}}} v:plane{at = {2, 0, 0}, turn = {0, 40, 0}}
 end)
-scene('inside', {camera = {distance = 1.8, orbit = {20, 30}}, light = 'night', floor = 0.7}, function(v)
+scene('inside', {camera = with_lens({distance = 1.8, orbit = {20, 30}}, LENS and {aperture = 0.2, focus = 1.4} or nil), light = 'night', floor = 0.7}, function(v)
   v:box{} v:torus{r = 1.4, thick = 0.1, material = 'chrome'} v:plane{w = 20, h = 20, turn = {-90, 0, 0}, at = {0, -0.6, 0}, color = '#888'}
 end)
 "#
@@ -156,7 +163,9 @@ priv fn compared(script: str, count: u64, slack: u64 = 1) -> str needs { mf.nati
     p.settings.height = 270
     p.script = script.clone()
     let e = Evaluator.new()
+    defer { e.close() }
     let cache = mf.media.MediaCache.new(1 << 24)
+    defer { cache.clear() }
     e.set_project(p)
     let gpu = FrameRenderer.new()
     let cpu = FrameRenderer.new()
@@ -171,25 +180,20 @@ priv fn compared(script: str, count: u64, slack: u64 = 1) -> str needs { mf.nati
     for m in e.runtime_messages { wrong.push("$m; ") }
     // Where there is a GPU, it was that.
     if gpu.gpu.finds() && gpu.gpu.spaces.clock != count { wrong.push("drawn on the CPU; ") }
-    cache.clear()
-    e.close()
     wrong
 }
 
 @tag("slow")
 test "the GPU draws all kinds of things in a space as the CPU does" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        assert compared(VARIED, 11) == ""
-    }
+    provide { std.sys.Host, mf.native.Live } { assert compared(VARIED, 11) == "" }
 }
 
 @tag("slow")
 test "the GPU blurs what a lens has out of focus as the CPU does" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         // Near things in focus, and far ones.
         for lens in ["aperture = 0.5, focus = 5", "aperture = 0.8, focus = 7.5"] {
-            let script = VARIED.replace("distance = 6,", "distance = 6, $lens,").replace("distance = 7,", "distance = 7, $lens,").replace("distance = 1.8,", "distance = 1.8, aperture = 0.2, focus = 1.4,")
-            assert compared(script, 11) == ""
+            assert compared("LENS = {$lens}\n$VARIED", 11) == ""
         }
     }
 }
@@ -215,20 +219,22 @@ scene('split', {camera = C, floor = 0.4}, function(v) back(v) v:sphere{at = {0, 
 
 @tag("slow")
 test "the GPU bends light in glass as the CPU does" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         // At narrow edges, light turns several times inside, and the smallest rounding sends it another way.
         assert compared(GLASS, 8, 5) == ""
     }
 }
 
 test "a space that does not change is drawn once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 160
         p.settings.height = 90
         p.script = "mf.scene({duration = 2}, function(s) s:space({x = function() return 9 * t end}, function(v) v:box{} end) end)"
         let e = Evaluator.new()
+        defer { e.close() }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         e.set_project(p)
         let r = FrameRenderer.new()
         let first = r.render(mut e, mut cache, 0.2, 160, 90)
@@ -236,20 +242,20 @@ test "a space that does not change is drawn once" {
         // Its element moves, and what it shows stays.
         assert r.render(mut e, mut cache, 1.2, 160, 90) != first
         assert drawn > 0 && cache.space.clock == drawn
-        cache.clear()
-        e.close()
     }
 }
 
 test "traced spaces look the same for a frame and an export, and moments share their samples" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 160
         p.settings.height = 90
         // It moves in its first second, and then stands still.
         p.script = "mf.scene({duration = 2, camera = false, color = '#e8d8c0'}, function(s) s:space({traced = {samples = 32, bounces = 2}, floor = 0.5}, function(v) v:box{at = {function(u) return 2 * math.max(0, 1 - u) end, 0, 0}} v:sphere{at = {-1, 0, 0}, material = 'glass'} end) end)"
         let e = Evaluator.new()
+        defer { e.close() }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         e.set_project(p)
         assert e.script.error.is_none()
         if !e.tracer.ready() { return }
@@ -260,7 +266,7 @@ test "traced spaces look the same for a frame and an export, and moments share t
             let a = frames.average(mut e, mut cache, moments, 160, 90)
             let begun = gpu.begin(mut e, mut cache, moments.clone(), 160, 90)
             let b = gpu.finish(mut e, mut cache, begun)
-            for i in 0..a.px.len() { assert (a.px[i].to_i64() - b.px[i].to_i64()).abs() <= 2 }
+            assert_pixels_near(a, b, 2)
             let fresh = FrameRenderer.new()
             assert fresh.average(mut e, mut cache, moments, 160, 90) == a
             // What stands still has all samples in each moment, so blur changes nothing.
@@ -270,13 +276,11 @@ test "traced spaces look the same for a frame and an export, and moments share t
         let drawn = cache.space.clock
         let _ = frames.average(mut e, mut cache, [1.6, 1.61], 160, 90)
         assert cache.space.clock == drawn + 2 && e.runtime_messages.is_empty()
-        cache.clear()
-        e.close()
     }
 }
 
 test "moving labels reuse a still space but never hide movement between shutter endpoints" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 160
         p.settings.height = 90
@@ -291,12 +295,16 @@ mf.scene({duration=1, camera=false, color='#ccddee'}, function(s)
 end)
 "#
         let e = Evaluator.new()
+        defer { e.close() }
         e.set_project(p)
         assert e.script.error.is_none()
         if !e.tracer.ready() { return }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         let frames = FrameRenderer.new()
+        defer { frames.clear() }
         let gpu = FrameRenderer.new()
+        defer { gpu.clear() }
         for pass in 0..5u64 {
             if pass == 3 { frames.clear(); gpu.clear() }
             let times: Vec<f64> = if pass == 4 { [0.87, 0.89, 0.92, 0.94] } else { [0.2, if pass == 1 { 0.55 } else { 0.4 }, 0.7, 0.8] }
@@ -312,12 +320,8 @@ end)
             let b = gpu.finish(mut e, mut cache, pending)
             assert cache.space.clock == after + draws
             assert e.still_spaces.is_empty() && e.moving.is_empty()
-            for i in 0..a.px.len() { assert (a.px[i].to_i64() - b.px[i].to_i64()).abs() <= 2 }
+            assert_pixels_near(a, b, 2)
         }
         assert e.runtime_messages.is_empty()
-        frames.clear()
-        gpu.clear()
-        cache.clear()
-        e.close()
     }
 }

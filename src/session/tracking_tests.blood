@@ -86,6 +86,25 @@ priv fn own_session(dir: str) -> Session needs { mf.native.Machine } {
     s
 }
 
+/// A session with the generated footage sequence imported on V1, returning the session and video clip id.
+priv fn footage_session(dir: str) -> (Session, u64) needs { mf.native.Machine } {
+    let s = own_session(dir)
+    let _ = done(mut s, "settings width=320 height=180 fps=30")
+    let _ = done(mut s, "media.import '$dir/%02d.png'")
+    let _ = done(mut s, "clip.media %02d.png 0")
+    let video = s.project.clips[0].id
+    (s, video)
+}
+
+/// Saves `s` to `dir/x.mfproj`, reopens in a fresh session, and asserts frame `t` matches `want`.
+priv fn assert_reopens_same(dir: str, mut s: Session, t: f64, want: mf.render.Image) needs { mf.native.Machine } {
+    let _ = done(mut s, "save '$dir/x.mfproj'")
+    let again = own_session(dir)
+    defer { again.close() }
+    let _ = done(mut again, "open '$dir/x.mfproj'")
+    assert again.render_frame(t, 320, 180) == want
+}
+
 /// How far the red dot is from a place in the footage's frame `i` that is shown by a video with this pose.
 priv fn miss(img: mf.render.Image, i: i64, point: (f64, f64), pose: [f64; 4]) -> f64 {
     let now = camera_at(i)
@@ -104,13 +123,13 @@ priv const FOOTAGE: str = "mf.project{width = 320, height = 180, fps = 10}\nmf.s
 priv const DOT: str = "kind = 'path', shape = 'ellipse', width = 8, height = 8, fill = '#ff0000', duration = 2, follow = {v, p"
 
 test "a clip follows a point through trims, ramps, freezes, reverse and loops, on the CPU and the GPU" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_follow") { dir =>
             write_footage(dir)?
             let s = own_session(dir)
+            defer { s.close() }
             let still = [0.0f64, 0.0, 1.0, 0.0]
             let placed = [12.0f64, -8.0, 0.8, 20.0]
-            let gpu = mf.engine.FrameRenderer.new()
             for x in [
                 ("", still, [0i64, 5, 13, 19])
                 ("x = 12, y = -8, scale = 0.8, rotation = 20", placed, [0, 5, 13, 19])
@@ -130,23 +149,22 @@ test "a clip follows a point through trims, ramps, freezes, reverse and loops, o
                     let img = s.render_frame(t, 320, 180)
                     let far = miss(img, x.2[n], (140.0, 80.0), x.1)
                     assert "${x.0} at $t: ${if far < 0.35 { "right" } else { mf.core.fixed(far, 2) }}" == "${x.0} at $t: right"
-                    let frame = gpu.begin(mut s.evaluator, mut s.cache, [t], 320, 180)
-                    let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
+                    let frame = s.frames.begin(mut s.evaluator, mut s.cache, [t], 320, 180)
+                    let drawn = s.frames.finish(mut s.evaluator, mut s.cache, frame)
                     assert miss(drawn, x.2[n], (140.0, 80.0), x.1) < 0.35
                 }
                 // Asked in another order, and with the track from its file, a fresh start draws the same.
                 let fresh = own_session(dir)
+                defer { fresh.close() }
                 let _ = done(mut fresh, "script.set file=$dir/a.lua")
                 assert fresh.render_frame(1.3, 320, 180) == s.render_frame(1.3, 320, 180)
-                fresh.close()
             }
-            s.close()
         }?
     }
 }
 
 test "an element in a scene follows a video in it, through the camera and groups, and turns and grows with it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_follow_scene") { dir =>
             write_footage(dir)?
             let s = own_session(dir)
@@ -184,7 +202,7 @@ test "an element in a scene follows a video in it, through the camera and groups
 }
 
 test "a lost point hides what follows it or holds it, and check says when and why" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_follow_lost") { dir =>
             write_footage(dir, 12)?
             let s = own_session(dir)
@@ -212,15 +230,12 @@ test "a lost point hides what follows it or holds it, and check says when and wh
 }
 
 test "commands attach a clip to a point, which holds through split, trim, undo and saving" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_follow_edit") { dir =>
             write_footage(dir)?
-            let s = own_session(dir)
+            let (s, video) = footage_session(dir)
+            defer { s.close() }
             let still = [0.0f64, 0.0, 1.0, 0.0]
-            let _ = done(mut s, "settings width=320 height=180 fps=30")
-            let _ = done(mut s, "media.import $dir/%02d.png")
-            let _ = done(mut s, "clip.media %02d.png 0")
-            let video = s.project.clips[0].id
             let _ = done(mut s, "clip.add path V2 0 0.666 mark")
             for x in ["shape ellipse", "width 8", "height 8", "fill #ff0000", "followPlace '140,80 at 0.267'", "follow #$video"] { let _ = done(mut s, "prop.set mark ${x}") }
             assert "${s.evaluator.errors().len()}" == "0"
@@ -234,18 +249,14 @@ test "commands attach a clip to a point, which holds through split, trim, undo a
             let _ = done(mut s, "clip.split mark 0.33333333")
             let _ = done(mut s, "clip.trim $video 0.1666 0.5")
             for i in [5i64, 12, 19] { assert miss(s.render_frame(i.to_f64() / 30.0, 320, 180), i, (140.0, 80.0), still) < 0.35 }
-            let _ = done(mut s, "save $dir/x.mfproj")
-            let again = own_session(dir)
-            let _ = done(mut again, "open $dir/x.mfproj")
-            assert again.render_frame(0.4, 320, 180) == s.render_frame(0.4, 320, 180)
-            again.close()
-            s.close()
+            let want = s.render_frame(0.4, 320, 180)
+            assert_reopens_same(dir, mut s, 0.4, want)
         }?
     }
 }
 
 test "what is wrong with a track or what follows it is told with the line" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_follow_errors") { dir =>
             write_footage(dir)?
             let s = own_session(dir)
@@ -264,9 +275,7 @@ test "what is wrong with a track or what follows it is told with the line" {
                 ("mf.clip{media = m, follow = {v, p, lost = 'stop'}}", "lost must be 'hide' or 'hold'")
                 ("mf.clip{media = m, follow = {v, mf.track(m, {points = {ear = {90, 90}}})}}", "follow takes one track; choose one of the points: ear")
                 ("local a = mf.clip{kind = 'solid', duration = 1} mf.clip{kind = 'solid', duration = 1, follow = {a, p}}", "which shows no footage")
-                ("local g = mf.clip{kind = 'group', duration = 1, follow = {v, p}} v.parent = g", "")
             ] {
-                if x.1.is_empty() { continue }
                 put_follow(dir, "${FOOTAGE}local v = mf.clip{media = m}\n${x.0}")
                 let _ = ask(mut s, "script.set file=$dir/a.lua")
                 let errors = [e.message.clone() for e in s.evaluator.errors()]
@@ -299,7 +308,7 @@ test "what is wrong with a track or what follows it is told with the line" {
 }
 
 test "media.track reports positions and losses, draws them, and names what is wrong" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_track_command") { dir =>
             write_footage(dir, 12)?
             let s = own_session(dir)
@@ -340,7 +349,7 @@ priv fn wobble(mut s: Session, count: i64) -> f64 needs { mf.native.Machine } {
 }
 
 test "stabilize takes out shake, what follows the footage goes with it, and splits and trims change nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_steady") { dir =>
             write_footage(dir, 99, 1.0)?
             let s = own_session(dir)
@@ -355,11 +364,8 @@ test "stabilize takes out shake, what follows the footage goes with it, and spli
             // The dot is on the same spot of the picture as before, so the picture itself is steady too, and nothing is empty.
             let whole: Vec<mf.render.Image> = [s.render_frame(i.to_f64() / 10.0, 320, 180) for i in 0..20i64]
             for img in whole { for i in 0..80u64 { for k in [img.at(i.to_i64() * 4, 0), img.at(i.to_i64() * 4, 179), img.at(0, i.to_i64() * 2), img.at(319, i.to_i64() * 2)] { assert img.px[k + 1] > 15 && img.px[k + 3] == 255 } } }
-            let gpu = mf.engine.FrameRenderer.new()
             for i in [0u64, 7, 19] {
-                let frame = gpu.begin(mut s.evaluator, mut s.cache, [i.to_f64() / 10.0], 320, 180)
-                let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
-                for k in 0..drawn.px.len() { assert (drawn.px[k].to_i64() - whole[i].px[k].to_i64()).abs() <= 3 }
+                assert same_on_gpu(mut s, i.to_f64() / 10.0, whole[i], 3, 0)
             }
             // The same pictures from two pieces, in another order, and from a fresh start.
             put_follow(dir, "${FOOTAGE}mf.clip{media = m, duration = 0.7, stabilize = {0.5, zoom = 1.5}}\nlocal v = mf.clip{media = m, start = 0.7, ['in'] = 0.7, duration = 1.3, stabilize = {0.5, zoom = 1.5}}\nmf.clip{$DOT}}")
@@ -398,35 +404,26 @@ test "stabilize takes out shake, what follows the footage goes with it, and spli
 }
 
 test "stabilize on a timeline clip holds through split, undo and saving" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_steady_edit") { dir =>
             write_footage(dir, 99, 1.0)?
-            let s = own_session(dir)
-            let _ = done(mut s, "settings width=320 height=180 fps=30")
-            let _ = done(mut s, "media.import $dir/%02d.png")
-            let _ = done(mut s, "clip.media %02d.png 0")
-            let video = s.project.clips[0].id
+            let (s, video) = footage_session(dir)
+            defer { s.close() }
             let plain = s.render_frame(0.4, 320, 180)
             let _ = done(mut s, "prop.set $video stabilize 0.3")
             let steady = s.render_frame(0.4, 320, 180)
             assert steady != plain
             let _ = done(mut s, "clip.split $video 0.3")
             assert s.render_frame(0.4, 320, 180) == steady
-            let _ = done(mut s, "save $dir/x.mfproj")
-            let again = own_session(dir)
-            let _ = done(mut again, "open $dir/x.mfproj")
-            assert again.render_frame(0.4, 320, 180) == steady
-            again.close()
+            assert_reopens_same(dir, mut s, 0.4, steady)
             let _ = done(mut s, "undo")
             let _ = done(mut s, "undo")
             assert s.render_frame(0.4, 320, 180) == plain
-            s.close()
         }?
     }
 }
 
-/// The corners of a surface in frame 8 of the leaning footage, and where they are in frame `i` of a video with this pose.
-priv const SURFACE: str = "{{90, 50}, {200, 46}, {206, 120}, {94, 126}}"
+/// Where the corners of the surface in frame 8 of the leaning footage lie in frame `i` of a video with this pose.
 priv fn surface_at(i: i64, pose: [f64; 4]) -> Vec<mf.track.Point> {
     let moved = leaning_at(i, 1.0).after(camera_at(i)).after(leaning_at(8, 1.0).after(camera_at(8)).inverse() ?? mf.track.Warp {})
     let c = (pose[3] * std.f64.PI / 180.0).cos() * pose[2]
@@ -463,14 +460,14 @@ priv fn wrong_pixels(img: mf.render.Image, o: Vec<mf.track.Point>) -> Vec<str> {
 priv const WALL: str = "local w = mf.track(m, {surface = {{90, 50}, {200, 46}, {206, 120}, {94, 126}}, at = 0.8})\n"
 
 test "a color, a picture and a group lie on a surface in perspective, on the CPU and the GPU" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_pin") { dir =>
             write_footage(dir, 99, 0.0, 1.0)?
             let red = mf.render.Image.new(40, 30)
             mf.render.fill(mut red, mf.core.Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 })
             std.sys.Fs.write("$dir/red.png", mf.render.encode_png(red)?)?
             let s = own_session(dir)
-            let gpu = mf.engine.FrameRenderer.new()
+            defer { s.close() }
             let still = [0.0f64, 0.0, 1.0, 0.0]
             let placed = [12.0f64, -8.0, 0.8, 20.0]
             let pose = "x = 12, y = -8, scale = 0.8, rotation = 20"
@@ -488,24 +485,19 @@ test "a color, a picture and a group lie on a surface in perspective, on the CPU
                     let img = s.render_frame(i.to_f64() / 10.0, 320, 180)
                     let o = surface_at(if x.2 { 19 - i } else { i }, x.1)
                     assert "${x.0} at $i: ${wrong_pixels(img, o)}" == "${x.0} at $i: []"
-                    let frame = gpu.begin(mut s.evaluator, mut s.cache, [i.to_f64() / 10.0], 320, 180)
-                    let drawn = gpu.finish(mut s.evaluator, mut s.cache, frame)
-                    let most: i64 = 0
-                    for k in 0..img.px.len() { most = std.num.max(most, (img.px[k].to_i64() - drawn.px[k].to_i64()).abs()) }
-                    assert "${x.0} at $i on the GPU: ${most <= 4}" == "${x.0} at $i on the GPU: true"
+                    assert "${x.0} at $i on the GPU: ${same_on_gpu(mut s, i.to_f64() / 10.0, img, 4, 0)}" == "${x.0} at $i on the GPU: true"
                 }
                 let fresh = own_session(dir)
+                defer { fresh.close() }
                 let _ = done(mut fresh, "script.set file=$dir/a.lua")
                 assert fresh.render_frame(1.2, 320, 180) == s.render_frame(1.2, 320, 180)
-                fresh.close()
             }
-            s.close()
         }?
     }
 }
 
 test "what lies on a surface keeps its corners, its parent's opacity and its matte, and things follow points in it" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_pin_inside") { dir =>
             write_footage(dir, 99, 0.0, 1.0)?
             let s = own_session(dir)
@@ -556,15 +548,12 @@ test "what lies on a surface keeps its corners, its parent's opacity and its mat
 }
 
 test "a clip on a surface holds through split, undo and saving, and hides while the surface is lost" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_pin_edit") { dir =>
             write_footage(dir, 16, 0.0, 1.0)?
-            let s = own_session(dir)
+            let (s, video) = footage_session(dir)
+            defer { s.close() }
             let still = [0.0f64, 0.0, 1.0, 0.0]
-            let _ = done(mut s, "settings width=320 height=180 fps=30")
-            let _ = done(mut s, "media.import $dir/%02d.png")
-            let _ = done(mut s, "clip.media %02d.png 0")
-            let video = s.project.clips[0].id
             let _ = done(mut s, "clip.add solid V2 0 0.666 mark")
             for x in ["color #ff0000", "followPlace '90,50 200,46 206,120 94,126 at 0.267'", "follow #$video"] { let _ = done(mut s, "prop.set mark ${x}") }
             let before = mf.model.project_to_json(s.project).dump()
@@ -573,26 +562,21 @@ test "a clip on a surface holds through split, undo and saving, and hides while 
             let _ = done(mut s, "clip.split $video 0.3333")
             let _ = done(mut s, "clip.split mark 0.2")
             assert s.render_frame(0.4, 320, 180) == whole && wrong_pixels(s.render_frame(0.1, 320, 180), surface_at(3, still)).is_empty()
-            let _ = done(mut s, "save $dir/x.mfproj")
-            let again = own_session(dir)
-            let _ = done(mut again, "open $dir/x.mfproj")
-            assert again.render_frame(0.4, 320, 180) == whole
-            again.close()
+            assert_reopens_same(dir, mut s, 0.4, whole)
             let _ = done(mut s, "undo")
             let _ = done(mut s, "undo")
             assert mf.model.project_to_json(s.project).dump() == before
             let _ = done(mut s, "prop.set mark followSize 4by3")
             s.sync()
             assert s.evaluator.errors()[0].message.contains("followSize must be a width and height such as 540x960, not '4by3'")
-            s.close()
             // Covered from frame 12 on.
             write_footage(dir, 12, 0.0, 1.0)?
             let t = own_session(dir)
+            defer { t.close() }
             put_follow(dir, "$FOOTAGE${WALL}local v = mf.clip{media = m, duration = 2} mf.clip{kind = 'solid', color = '#ff0000', duration = 2, follow = {v, w}}")
             let _ = done(mut t, "script.set file=$dir/a.lua")
             assert red_at(t.render_frame(1.1, 320, 180)).is_some() && red_at(t.render_frame(1.3, 320, 180)).is_none()
             assert done(mut t, "check").dump().contains("lost-track")
-            t.close()
         }?
     }
 }

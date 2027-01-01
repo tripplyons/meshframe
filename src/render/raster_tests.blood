@@ -173,9 +173,12 @@ test "text measures, wraps and draws" {
         let sans = f.faces[f.first(face)].path.clone()
         f.set_folder(std.path.parent(sans) ?? "")
         assert (try f.find(std.path.file_name(sans) ?? "", 0, false)).ok() == .Some(face)
-        f.set_folder("/etc")
-        assert (try f.find("none.ttf", 0, false)) is .Err(e) && e.message == "no font file at none.ttf (paths start from /etc)"
-        assert (try f.find("./hosts", 0, false)) is .Err(e) && e.message == "cannot read /etc/hosts as a font"
+        std.test.with_temp_dir("mf_font_err") { dir =>
+            std.sys.write_text("$dir/not_a_font.txt", "not a font")?
+            f.set_folder(dir.clone())
+            assert (try f.find("none.ttf", 0, false)) is .Err(e) && e.message == "no font file at none.ttf (paths start from $dir)"
+            assert (try f.find("./not_a_font.txt", 0, false)) is .Err(e) && e.message == "cannot read $dir/not_a_font.txt as a font"
+        }?
     }
 }
 
@@ -184,10 +187,7 @@ test "what bends a full frame leaves no holes at its edges, and a branch's room 
         let ink = mf.core.Color { r: 0.2, g: 0.6, b: 0.4 }
         let fonts = Fonts.new()
         for kind in ["displace", "glass", "ripple", "twist", "mirror", "blur"] {
-            let p = mf.core.Params.new()
-            if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
-            p.set("amount", .Number(60.0))
-            p.set("shine", .Number(0.0))
+            let p = effect_params(kind, [("amount", 60.0), ("shine", 0.0)])
             let img = Image.new(320, 180)
             draw_list(mut img, mut fonts, [.Treated(Treatment { cmds: [.Rect { x: 0.0, y: 0.0, w: 320.0, h: 180.0, color: ink }], effects: [EffectUse { kind: kind.clone(), params: p }], x: 160.0, y: 90.0 })], Pictures.new(), 1.0)
             let least: u8 = 255
@@ -290,5 +290,72 @@ test "outlined lettering agrees with a whole layer across strip boundaries" {
             draw_layer(mut want, img, Placement { cx: 48.5, cy: 108.5 }, 1.0, .Normal)
             assert outlined_text(img, width, c) == want
         }
+    }
+}
+
+test "a checkerboard shows through what is clear and leaves the rest" {
+    let img = Image.new(16, 8)
+    for x in 0i64..16 {
+        let i = img.at(x, 0)
+        if x < 4 { for c in 0..4u64 { img.px[i + c] = 255 } }
+        // Half of white, premultiplied.
+        if x >= 8 && x < 12 { for c in 0..4u64 { img.px[i + c] = 128 } }
+    }
+    over_checkerboard(mut img)
+    assert pixel(img, 1, 0) == [255, 255, 255, 255] && pixel(img, 5, 0) == [204, 204, 204, 255]
+    assert (pixel(img, 9, 0)[0].to_i64() - 204).abs() <= 1 && pixel(img, 9, 0)[3] == 255
+    assert pixel(img, 13, 0) == [153, 153, 153, 255]
+}
+
+test "a picture drawn pixel for pixel is the same as one that is resampled" {
+    provide { std.tasks.PoolTasks } {
+        let img = Image.new(4, 3)
+        for i in 0..12u64 { for c in 0..4u64 { img.px[i * 4 + c] = if c == 3 { if i == 5 { 0 } else { 255 } } else if i == 5 { 0 } else { (i * 20 + c).to_u8() } } }
+        // Partly outside on the left.
+        for x in [3.0f32, 0.0f32] {
+            let a = Image.new(8, 6)
+            let b = Image.new(8, 6)
+            fill(mut a, mf.core.Color.gray(1.0))
+            fill(mut b, mf.core.Color.gray(1.0))
+            let p = Picture { media: 0, x, y: 2.5, w: 4.0, h: 3.0 }
+            draw_picture(mut a, img, p, 1.0)
+            p.turn = 0.000001
+            draw_picture(mut b, img, p, 1.0)
+            assert furthest(a, b) <= 1 && pixel(a, 1, 1)[0] < 255
+        }
+    }
+}
+
+test "a textured polygon covers what a box does, and turned text what straight text does" {
+    provide { std.tasks.PoolTasks, mf.native.Ft, mf.native.Metal, std.sys.Host, mf.native.Mem } {
+        let p: [f32; 32] = [100.0, 60.0, 50.0, 30.0, 1.0, 0.0, 4.0, 1.0, -1e6, -1e6, 1e6, 1e6, 1.0, 0.3, 0.1, 1.0, 0.0, 0.2, 0.2, 1.0, 0.01, 0.0, 0.5, 1.0, 1.5, 0.7071, 0.7071, 7.0, 0.35, 1.0, 1.0, 0.0]
+        let fonts = Fonts.new()
+        let corners: Vec<f32> = [50.0, 30.0, 150.0, 30.0, 150.0, 90.0, 50.0, 90.0]
+        // The same with a hard and with a soft edge.
+        for blur in [1.0f32, 20.0] {
+            p[30] = blur
+            let a = Image.new(200, 120)
+            let b = Image.new(200, 120)
+            draw_list(mut a, mut fonts, [.Figure(Figure { p })], Pictures.new(), 1.0)
+            draw_list(mut b, mut fonts, [.Textured { points: corners.clone(), figure: Figure { p } }], Pictures.new(), 1.0)
+            assert furthest(a, b) <= if blur > 1.0 { 24 } else { 2 }
+            assert b.px[b.at(100, 60) + 3] == 255 && b.px[b.at(5, 5) + 3] == 0
+        }
+        // Half a turn around the middle, so what was drawn at the top left ends at the bottom right.
+        let ink = mf.core.Color { r: 1.0, g: 1.0, b: 1.0 }
+        let up = Image.new(200, 120)
+        let down = Image.new(200, 120)
+        draw_list(mut up, mut fonts, [.Text(TextRun { text: "Turn", x: 40.0, y: 30.0, size: 40.0, color: ink, turn: .Some(0.0) })], Pictures.new(), 1.0)
+        draw_list(mut down, mut fonts, [.Text(TextRun { text: "Turn", x: 160.0, y: 90.0, size: 40.0, color: ink, turn: .Some(std.f32.PI) })], Pictures.new(), 1.0)
+        let inked: i64 = 0
+        let off: i64 = 0
+        for y in 0..120i64 {
+            for x in 0..200i64 {
+                let v = up.px[up.at(x, y) + 3].to_i64()
+                if v > 128 { inked += 1 }
+                if (v - down.px[down.at(199 - x, 119 - y) + 3].to_i64()).abs() > 3 { off += 1 }
+            }
+        }
+        assert inked > 300 && off == 0
     }
 }

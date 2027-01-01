@@ -1,16 +1,5 @@
 namespace mf.model
 
-priv fn track_of(p: Project, name: str) -> u64 { p.tracks[p.track_named(name) ?? 99].id }
-priv fn clip_at(p: Project, id: u64) -> view Clip { p.clips[p.clip_index(id) ?? 99] }
-
-/// The message that a change fails with, or `ok`.
-priv fn answer<T>(r: Result<T, EditError>) -> str {
-    match r {
-        .Ok(_) => "ok"
-        .Err(e) => e.message.clone()
-    }
-}
-
 priv fn ramp(keys: str) -> SpeedCurve fails { EditError, mf.core.BadJson } { ramp_from_json(mf.core.Json.parse(keys)?)? }
 
 /// A clip of ten seconds at 5 s on the timeline, from 2 s in its source.
@@ -77,50 +66,48 @@ test "both halves of a split go on along the same curve" {
     for keys in many() {
         // Among these are places inside of ramps, inside of holds, and at keys.
         for at in [5.3f64, 6.0, 7.0, 8.7, 9.2, 11.0, 14.9] {
-            let p = Project.make_default()
-            let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, has_audio: true, duration: 90.0, width: 16, height: 16, fps: 30.0 })?
+            let (p, media) = with_media("a.mp4", 90.0, true, true)?
             let ids = p.add_media_clips(media, 5.0)?
             p.trim_clip(ids[0], 5.0, 10.0)?
             p.clips[0].source_in = 40.0
             p.clips[1].source_in = 40.0
             p.set_clip_ramp(ids[0], ramp(keys)?)?
-            let whole = clip_at(p, ids[0]).to_owned()
+            let whole = clip_of(p, ids[0]).to_owned()
             let parts = p.split_clip(ids[0], at)?
             assert parts.len() == 2
             for i in 0..100i64 {
                 let t = 5.0 + i.to_f64() * 0.1
                 for k in 0..2u64 {
-                    let part = clip_at(p, if t < at { ids[k] } else { parts[k] })
+                    let part = clip_of(p, if t < at { ids[k] } else { parts[k] })
                     assert near(part.source_at(t), whole.source_at(t), 1e-10) && near(part.source_map().speed_at(t), whole.source_map().speed_at(t), 1e-6)
                 }
             }
             // The keys stay as they were written, and a part that gets its start back is as it was.
-            assert clip_at(p, parts[0]).ramp is .Some(r) && whole.ramp is .Some(w) && r.curve == w.curve && r.from == at - 5.0
+            assert clip_of(p, parts[0]).ramp is .Some(r) && whole.ramp is .Some(w) && r.curve == w.curve && r.from == at - 5.0
             p.trim_clip(parts[0], 5.0, 10.0)?
-            assert near(clip_at(p, parts[0]).source_in, 40.0, 1e-10) && near(clip_at(p, parts[1]).source_at(12.0), whole.source_at(12.0), 1e-10)
+            assert near(clip_of(p, parts[0]).source_in, 40.0, 1e-10) && near(clip_of(p, parts[1]).source_at(12.0), whole.source_at(12.0), 1e-10)
         }
     }
 }
 
 test "trimming either edge leaves the rest of a ramp where it was" {
-    let p = Project.make_default()
-    let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, duration: 60.0, width: 16, height: 16, fps: 30.0 })?
+    let (p, media) = with_media("a.mp4", 60.0)?
     let id = p.add_media_clips(media, 5.0)?[0]
     p.set_clip_ramp(id, ramp("[[0,1],[2,3],[3,0,\"hold\"],[4,1]]")?)?
-    let whole = clip_at(p, id).to_owned()
+    let whole = clip_of(p, id).to_owned()
     for x in [(6.5f64, 4.0f64), (8.4, 2.0), (5.5, 20.0), (5.0, 60.0)] {
         p.trim_clip(id, x.0, x.1)?
         for i in 0..20i64 {
             let t = x.0 + x.1 * i.to_f64() / 20.0
-            assert near(clip_at(p, id).source_at(t), whole.source_at(t), 1e-10)
+            assert near(clip_of(p, id).source_at(t), whole.source_at(t), 1e-10)
         }
     }
     let before = p.clone()
-    assert answer(try p.trim_clip(id, 4.0, 60.0)) == "cannot trim before the start of the source" && p == before
+    assert edit_err(try p.trim_clip(id, 4.0, 60.0)) == "cannot trim before the start of the source" && p == before
     // Backwards, an earlier start is later in the source, and there is room.
     p.reverse_clip(id)?
     p.trim_clip(id, 4.0, 61.0)?
-    assert near(clip_at(p, id).source_at(4.0), whole.source_at(65.0) + 1.0, 1e-9)
+    assert near(clip_of(p, id).source_at(4.0), whole.source_at(65.0) + 1.0, 1e-9)
 }
 
 test "a clip plays the same part backwards, and forwards again" {
@@ -135,37 +122,35 @@ test "a clip plays the same part backwards, and forwards again" {
         b.reverse(b.both_ends())
         assert b.ramp == c.ramp && near(b.source_in, c.source_in, 1e-12)
     }
-    let p = Project.make_default()
-    let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, has_audio: true, duration: 8.0, width: 16, height: 16, fps: 10.0 })?
+    let (p, media) = with_media("a.mp4", 8.0, true, true, 16, 16, 10.0)?
     let ids = p.add_media_clips(media, 1.0)?
     let before = p.clone()
     p.reverse_clip(ids[1])?
-    for id in ids { assert clip_at(p, id).source_in == 8.0 && clip_at(p, id).speed == -1.0 && clip_at(p, id).source_at(9.0) == 0.0 }
+    for id in ids { assert clip_of(p, id).source_in == 8.0 && clip_of(p, id).speed == -1.0 && clip_of(p, id).source_at(9.0) == 0.0 }
     // The pictures are those of the clip played forwards, from the last to the first.
-    let m = clip_at(p, ids[0]).source_map()
+    let m = clip_of(p, ids[0]).source_map()
     for i in 0..80i64 { assert (m.picture_at(1.0 + i.to_f64() / 10.0, false, 8.0, 10.0) * 10.0 + 1e-4).floor().to_i64() == 79 - i }
     p.reverse_clip(ids[0])?
     assert p == before
 }
 
 test "linked sound stays in sync through a change of speed, also when it starts earlier" {
-    let p = Project.make_default()
-    let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, has_audio: true, duration: 60.0, width: 16, height: 16, fps: 30.0 })?
+    let (p, media) = with_media("a.mp4", 60.0, true, true)?
     let ids = p.add_media_clips(media, 0.0)?
     p.trim_clip(ids[0], 10.0, 20.0)?
     p.trim_clip(ids[1], 9.0, 24.0, false)?
     p.set_clip_ramp(ids[0], ramp("[[0,1],[1,0,\"hold\"],[2,4,\"ease-out\"],[5,0.5]]")?)?
     let check = [9.0f64, 10.0, 10.4, 11.5, 12.7, 15.0, 29.0]
-    for t in check { assert near(clip_at(p, ids[0]).source_at(t), clip_at(p, ids[1]).source_at(t), 1e-10) }
-    assert clip_at(p, ids[0]).source_in == 10.0 && clip_at(p, ids[1]).source_in == 9.0
+    for t in check { assert near(clip_of(p, ids[0]).source_at(t), clip_of(p, ids[1]).source_at(t), 1e-10) }
+    assert clip_of(p, ids[0]).source_in == 10.0 && clip_of(p, ids[1]).source_in == 9.0
     p.reverse_clip(ids[0])?
-    for t in check { assert near(clip_at(p, ids[0]).source_at(t), clip_at(p, ids[1]).source_at(t), 1e-10) }
+    for t in check { assert near(clip_of(p, ids[0]).source_at(t), clip_of(p, ids[1]).source_at(t), 1e-10) }
     // One side alone, and one that was not in sync before.
-    let sound = clip_at(p, ids[1]).to_owned()
+    let sound = clip_of(p, ids[1]).to_owned()
     p.set_clip_ramp(ids[0], ramp("[[0,1],[2,2]]")?, false)?
-    assert clip_at(p, ids[1]).to_owned() == sound
+    assert clip_of(p, ids[1]).to_owned() == sound
     p.set_clip_speed(ids[0], 2.0)?
-    assert clip_at(p, ids[1]).ramp.is_none() && clip_at(p, ids[1]).speed == 2.0 && clip_at(p, ids[1]).source_in == sound.source_in
+    assert clip_of(p, ids[1]).ramp.is_none() && clip_of(p, ids[1]).speed == 2.0 && clip_of(p, ids[1]).source_in == sound.source_in
 }
 
 test "a clip knows when it plays a piece of its source" {
@@ -249,31 +234,29 @@ test "speeds that make no sense are refused" {
         ("4", "a speed that changes is a list of keys")
         (many_keys, "a speed may have 1000 keys, and this one has 1001")
     ] {
-        let said = answer(try ramp_from_json(mf.core.Json.parse(x.0)?))
+        let said = edit_err(try ramp_from_json(mf.core.Json.parse(x.0)?))
         assert "${said.starts_with(x.1)} $said" == "true $said"
     }
-    let p = Project.make_default()
-    let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, duration: 60.0, width: 16, height: 16, fps: 30.0 })?
+    let (p, media) = with_media("a.mp4", 60.0)?
     let id = p.add_media_clips(media, 0.0)?[0]
-    let words = p.add_clip(Clip { kind: .Text, track: track_of(p, "V1") })?
+    let words = p.add_clip(Clip { kind: .Text, track: track_id(p, "V1") })?
     let before = p.clone()
-    let nan = std.f64.INFINITY - std.f64.INFINITY
+    let nan = std.f64.NAN
     for k in [(nan, 1.0f64), (0.0, nan), (std.f64.INFINITY, 1.0), (0.0, std.f64.INFINITY)] {
         let bad = SpeedCurve { curve: mf.core.Curve { keys: [mf.core.Keyframe { t: k.0, v: k.1 }] } }
-        assert answer(try p.set_clip_ramp(id, bad)).starts_with("speed key 1: the ")
-        assert answer(try p.add_clip(Clip { media, track: track_of(p, "V1"), ramp: .Some(bad.clone()) })).starts_with("speed key 1: the ")
+        assert edit_err(try p.set_clip_ramp(id, bad)).starts_with("speed key 1: the ")
+        assert edit_err(try p.add_clip(Clip { media, track: track_id(p, "V1"), ramp: .Some(bad.clone()) })).starts_with("speed key 1: the ")
     }
-    for speed in [nan, 0.001, -0.001, 101.0, -101.0] { assert answer(try p.set_clip_speed(id, speed)).starts_with("speed must be from 0.01 to 100") }
-    assert answer(try p.set_clip_ramp(words, ramp("[[0,1]]")?)) == "only a clip that plays a file has a speed that changes"
-    assert answer(try p.reverse_clip(words)) == "only a clip that plays a file can play backwards"
+    for speed in [nan, 0.001, -0.001, 101.0, -101.0] { assert edit_err(try p.set_clip_speed(id, speed)).starts_with("speed must be from 0.01 to 100") }
+    assert edit_err(try p.set_clip_ramp(words, ramp("[[0,1]]")?)) == "only a clip that plays a file has a speed that changes"
+    assert edit_err(try p.reverse_clip(words)) == "only a clip that plays a file can play backwards"
     assert p == before
 }
 
 test "a changing speed saves and loads as it is" {
     provide { std.sys.Host } {
         std.test.with_temp_dir("mf_ramp") { dir =>
-            let p = Project.make_default()
-            let media = p.add_media(MediaSource { path: "/tmp/a.mp4", kind: .Video, has_video: true, duration: 60.0, width: 16, height: 16, fps: 30.0 })?
+            let (p, media) = with_media("$dir/a.mp4", 60.0)?
             for keys in many() {
                 let id = p.add_media_clips(media, 0.0)?[0]
                 p.set_clip_ramp(id, ramp(keys)?)?
@@ -284,7 +267,7 @@ test "a changing speed saves and loads as it is" {
             save_project(p, "$dir/p.mfproj")?
             let q = load_project("$dir/p.mfproj")?
             assert q.clips == p.clips
-            assert clip_to_json(clip_at(p, plain)).dump().contains("\"speed\":-1.5,")
+            assert clip_to_json(clip_of(p, plain)).dump().contains("\"speed\":-1.5,")
             // What it writes can be given to another clip.
             let .Some(copy) = clip_to_json(p.clips[1]).get("speed") else { fail EditError { message: "no speed" } }
             assert p.clips[1].ramp is .Some(own) && ramp_from_json(copy)? == own
@@ -295,8 +278,7 @@ test "a changing speed saves and loads as it is" {
 priv fn heard(p: Project) -> str { std.text.join(["${w.text} ${mf.core.fixed(w.start, 2)} ${mf.core.fixed(w.end, 2)}" for w in heard_words(p, [])], ", ") }
 
 test "captions follow words through ramps, freezes, repeats and loops" {
-    let p = Project.make_default()
-    let media = p.add_media(MediaSource { path: "/tmp/a.wav", kind: .Audio, has_audio: true, duration: 4.0 })?
+    let (p, media) = with_media("a.wav", 4.0, false, true)?
     let words: Vec<Span> = [Span { text: "One.", start: 0.5, end: 1.0 }, Span { text: "Two.", start: 1.0, end: 2.0 }, Span { text: "Three.", start: 3.0, end: 3.5 }]
     p.media[0].transcript = .Some(Transcript { model: "", segments: [], words })
     let id = p.add_media_clips(media, 10.0)?[0]

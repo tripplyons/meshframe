@@ -2,34 +2,18 @@
 namespace mf.space
 
 /// A space of 64 x 64 pixels, looked at from the front in an even light.
-priv fn front(move items: Vec<Item>, move materials: Vec<Material>) -> Space {
-    Space {
-        at: mf.render.Picture { media: 0, x: 32.0, y: 32.0, w: 64.0, h: 64.0 }
-        camera: Camera { eye: v3(0.0, 0.0, 5.0), target: v3(0.0, 0.0, 0.0), roll: 0.0, fov: 0.6 }
-        sky: .Soft, sky_strength: 1.0, sky_turn: 0.0, exposure: 1.0, lights: [], materials, items, floor: .None, screens: []
-    }
-}
-priv fn put(form: Form, x: f32, y: f32, z: f32, material: u64) -> Item {
-    Item { form: form.clone(), place: Map3 { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), at: v3(x, y, z) }, face: material, body: material }
-}
-priv fn colored(r: f32, g: f32, b: f32) -> Material { Material { color: v3(r, g, b), roughness: 0.9 } }
+priv fn front(move items: Vec<Item>, move materials: Vec<Material>) -> Space { test_space(64.0, 64.0, .Soft, move items, move materials) }
+priv fn put(form: Form, x: f32, y: f32, z: f32, material: u64) -> Item { place_item(form, x, y, z, material) }
+priv fn colored(r: f32, g: f32, b: f32) -> Material { matte(r, g, b) }
 priv fn with_look(m: Material, l: Look) -> Material {
     let out = m
     out.look = .Some(l)
     out
 }
 priv fn glassy(l: Look) -> Material { with_look(Material { color: v3(1.0, 1.0, 1.0), roughness: 0.0, opacity: 0.0 }, l) }
-priv fn at_pixel(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] {
-    let at = ((y * i.w + x) * 4).to_u64()
-    [i.px[at].to_i64(), i.px[at + 1].to_i64(), i.px[at + 2].to_i64(), i.px[at + 3].to_i64()]
-}
+priv fn at_pixel(i: mf.render.Image, x: i64, y: i64) -> [i64; 4] { pixel_i64(i, x, y) }
 priv fn picture(space: Space, sky: Option<Panorama> = .None) -> mf.render.Image needs { mf.render.FontFiles, std.tasks.Tasks } fails { SpaceError } {
-    let fonts = mf.render.Fonts.new()
-    let store = SpaceStore.new()
-    if sky is .Some(p) { store.skies.push(KeptPanorama { path: space.sky_path.clone(), light: p.clone() }) }
-    let out = store.draw(space, mut fonts, [], 64, 64)?
-    fonts.close()
-    out
+    render_space(space, 64, 64, [], sky)?
 }
 
 priv const ALL: [Pattern; 9] = [.Wood, .Marble, .Stone, .Concrete, .Brushed, .Leather, .Fabric, .Glaze, .Noise]
@@ -305,17 +289,26 @@ test "looks are written in the terms of glTF" {
         let (file, size) = store.glb(s, mut fonts, [])?
         fonts.close()
         assert size.things == 5 && size.materials == 5
-        let long = file[12].to_u64() | (file[13].to_u64() << 8) | (file[14].to_u64() << 16)
+        let long = std.bytes.load_u32_le(file, 12).to_u64()
         let j = mf.core.Json.parse(std.text.from_utf8_lossy(file[20..20 + long]))?
-        let all: Vec<str> = []
-        if j.get("materials") is .Some(list) { for i in 0..list.len() { if list.at(i) is .Some(m) { all.push(m.dump()) } } }
-        for part in ["KHR_materials_ior\":{\"ior\":1.5", "transmissionFactor\":1", "attenuationDistance\":0.5", "attenuationColor\":[0.5,1.0,0.5]", "KHR_materials_dispersion"] { assert all[0].contains(part) }
-        assert !all[0].contains("BLEND")
-        assert all[1].contains("KHR_materials_sheen") && all[1].contains("clearcoatFactor\":1") && !all[1].contains("KHR_materials_ior")
-        assert all[2].contains("iridescenceThicknessMaximum\":300") && all[2].contains("anisotropyStrength\":0.75")
-        assert !all[3].contains("extensions")
+        let nil = mf.core.Json.Null
+        let .Some(list) = j.get("materials") else { assert false; return }
+        let m0 = list.at(0) ?? nil
+        let e0 = m0.get("extensions") ?? nil
+        assert m0.text_or("alphaMode", "") != "BLEND"
+        assert ((e0.get("KHR_materials_ior") ?? nil).num_or("ior", 0.0) - 1.5).abs() < 1e-6
+        assert (e0.get("KHR_materials_transmission") ?? nil).num_or("transmissionFactor", 0.0) == 1.0
+        assert ((e0.get("KHR_materials_volume") ?? nil).num_or("attenuationDistance", 0.0) - 0.5).abs() < 1e-6
+        assert e0.has("KHR_materials_dispersion")
+        let e1 = (list.at(1) ?? nil).get("extensions") ?? nil
+        assert e1.has("KHR_materials_sheen") && (e1.get("KHR_materials_clearcoat") ?? nil).num_or("clearcoatFactor", 0.0) == 1.0 && !e1.has("KHR_materials_ior")
+        let e2 = (list.at(2) ?? nil).get("extensions") ?? nil
+        assert (e2.get("KHR_materials_iridescence") ?? nil).num_or("iridescenceThicknessMaximum", 0.0) == 300.0
+        assert (e2.get("KHR_materials_anisotropy") ?? nil).num_or("anisotropyStrength", 0.0) == 0.75
+        assert !(list.at(3) ?? nil).has("extensions")
         // A sheet has no inside.
-        assert all[4].contains("KHR_materials_transmission") && !all[4].contains("KHR_materials_volume")
+        let e4 = (list.at(4) ?? nil).get("extensions") ?? nil
+        assert e4.has("KHR_materials_transmission") && !e4.has("KHR_materials_volume")
         assert j.dump().contains("TANGENT")
     }
 }

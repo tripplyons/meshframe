@@ -1,0 +1,64 @@
+namespace mf.render
+
+priv fn solid(w: i64, h: i64, hex: str) -> Image {
+    let img = Image.new(w, h)
+    fill(mut img, mf.core.parse_color(hex) ?? mf.core.Color.gray(0.0))
+    img
+}
+
+priv fn solid_bytes(w: i64, h: i64, p: [u8; 4]) -> Image {
+    let img = Image.new(w, h)
+    fill_bytes(mut img, p)
+    img
+}
+
+priv fn pixel(img: Image, x: i64, y: i64) -> [u8; 4] {
+    let i = img.at(x, y)
+    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
+}
+
+/// The largest difference in any channel.
+priv fn furthest(a: Image, b: Image) -> i64 {
+    assert a.w == b.w && a.h == b.h
+    let most: i64 = 0
+    for i in 0..a.px.len() { most = std.num.max(most, (a.px[i].to_i64() - b.px[i].to_i64()).abs()) }
+    most
+}
+
+/// Number of channel values differing by more than `tol`.
+priv fn diff_count(a: Image, b: Image, tol: i64) -> i64 {
+    assert a.w == b.w && a.h == b.h
+    let count: i64 = 0
+    for i in 0..a.px.len() { if (a.px[i].to_i64() - b.px[i].to_i64()).abs() > tol { count += 1 } }
+    count
+}
+
+priv fn effect_params(kind: str, numbers: Vec<(str, f64)> = [], texts: Vec<(str, str)> = [], color: str = "") -> mf.core.Params {
+    let p = mf.core.Params.new()
+    if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
+    for v in numbers { p.set(v.0, .Number(v.1)) }
+    for v in texts { p.set(v.0, .Text(v.1.clone())) }
+    if mf.core.parse_color(color) is .Some(c) { p.set("color", .Color(c)) }
+    p
+}
+
+priv fn effect_for(kind: str, w: i64, h: i64, numbers: Vec<(str, f64)> = [], texts: Vec<(str, str)> = [], color: str = "") -> EffectStep {
+    effect_step(kind, effect_params(kind, numbers, texts, color), 1.0, PixelBox { w: w.to_f64(), h: h.to_f64() })
+}
+
+/// Runs a single effect on both GPU and CPU and asserts max channel difference <= `tol`.
+/// Returns false when no GPU is available so callers can exit early.
+priv fn assert_gpu_effect(mut g: Gpu, src: Image, step: EffectStep, tol: i64, maps: Vec<Image> = []) -> bool needs { std.tasks.Tasks, mf.native.Shaders } {
+    if !g.begin() { return false }
+    let cpu = src.clone()
+    let .Some(input) = g.upload(cpu) else { assert false; return false }
+    let gpu_maps: Vec<Surface> = []
+    for m in maps {
+        let .Some(s) = g.upload(m) else { assert false; return false }
+        gpu_maps.push(s)
+    }
+    let made = g.apply_effects(input, [step.clone()], gpu_maps)
+    apply_effect(mut cpu, step, maps)
+    assert furthest(read(mut g, .Some(made)), cpu) <= tol
+    true
+}

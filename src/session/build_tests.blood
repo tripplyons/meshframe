@@ -52,17 +52,8 @@ mf.scene({name = 'two', bars = 1, color = '#fff', transition = {'torn', duration
 end)
 "#
 
-fn build_text(mut s: Session, script: str) -> mf.core.Json needs { mf.native.Machine } {
-    let base = "/tmp/meshframe-blood-build-${std.sys.Clock.now()}"
-    // If this fails, so does the build.
-    let _ = try std.sys.write_text("$base.lua", script)
-    let r = ask(mut s, "build $base.lua width=64 frames=1")
-    for end in [".lua", ".mfproj", "-sheet.png"] { let _ = try std.sys.Fs.remove("$base$end") }
-    r
-}
-
 test "build runs a script of scenes, draws a sheet and reports no errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, SCRIPT)
         assert r.text_or("error", "") == ""
@@ -111,7 +102,7 @@ mf.scene({name = 'last', duration = 1, camera = false}, function(s) end)
 "#
 
 test "a chain of the script's own follows the time and keeps its scene's colors" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, MOVING)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -132,7 +123,7 @@ test "a chain of the script's own follows the time and keeps its scene's colors"
 }
 
 test "a scene, a shape and a later call each override the shared settings, and only there" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, OVERRIDES)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -194,52 +185,51 @@ end)
 "#
 
 test "canvas text, clips, fades and images draw where they should" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        // Red on the left and blue on the right.
-        let half = mf.render.Image.new(40, 20)
-        for y in 0..20i64 {
-            for x in 0..40i64 {
-                half.px[half.at(x, y) + (if x < 20 { 0 } else { 2 })] = 255
-                half.px[half.at(x, y) + 3] = 255
+    provide { std.sys.Host, mf.native.Live } {
+        std.test.with_temp_dir("mf_drawn") { dir =>
+            // Red on the left and blue on the right.
+            let half = mf.render.Image.new(40, 20)
+            for y in 0..20i64 {
+                for x in 0..40i64 {
+                    half.px[half.at(x, y) + (if x < 20 { 0 } else { 2 })] = 255
+                    half.px[half.at(x, y) + 3] = 255
+                }
             }
-        }
-        let path = "/tmp/meshframe-blood-picture-${std.sys.Process.pid()}.png"
-        std.sys.Fs.write(path, mf.render.encode_png(half)?)?
-        let name = path[5..path.len()].clone()
-        let s = Session.new()
-        let r = build_text(mut s, DRAWN.replace("PICTURE", name))
-        assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
-        // The columns with ink at a height, as a range.
-        let img = s.render_frame(0.5, 320, 180)
-        let seen = columns(img, 45)
-        assert seen.0 < 30 && seen.1 > 125 && seen.1 < 150
-        let cap = s.render_frame(1.5, 320, 180)
-        for x in [100i64, 220] {
-            let span = rows(cap, x, x + 90)
-            assert "$x ${span.0 + span.1}" == if (span.0 + span.1 - 179).abs() <= 2 { "$x ${span.0 + span.1}" } else { "$x 179" }
-            assert span.1 - span.0 > 60 && span.1 - span.0 < 80
-        }
-        let cut = s.render_frame(2.5, 320, 180)
-        assert rows(cut, 0, 290) == (20, 79) && columns(cut, 50).0 >= 40 && columns(cut, 70) == (40, 239)
-        assert cut.px[cut.at(304, 174)] == 255
-        let fade = s.render_frame(3.5, 320, 180)
-        for at in [(130i64, 90i64), (160, 90), (190, 90), (20, 20)] { assert (fade.px[fade.at(at.0, at.1)].to_i64() - 128).abs() <= 1 }
-        let pic = s.render_frame(4.5, 320, 180)
-        // Color at each place: red, blue or none.
-        let found = ""
-        for at in [(5i64, 20i64), (75, 20), (100, 20), (179, 20), (101, 1), (195, 20), (205, 20), (239, 39), (241, 20), (5, 102), (5, 120), (35, 120)] {
-            let i = pic.at(at.0, at.1)
-            found = "$found${if pic.px[i] > 200 { "r" } else if pic.px[i + 2] > 200 { "b" } else { "-" }}"
-        }
-        assert found == "rbbb--bb--rb"
-        let _ = s.render_frame(5.5, 320, 180)
-        assert s.evaluator.errors().is_empty()
-        for c in s.evaluator.project.clips {
-            let want = if c.name == "synced" { 0.6 } else { 1.0 }
-            if c.kind is .Media { assert "${c.name} ${(c.source_in - want).abs() < 1e-6}" == "${c.name} true" }
-        }
-        s.close()
-        std.sys.Fs.remove(path)?
+            std.sys.Fs.write("$dir/picture.png", mf.render.encode_png(half)?)?
+            let s = Session.new()
+            defer { s.close() }
+            let r = build_in(mut s, dir, DRAWN.replace("PICTURE", "picture.png"))
+            assert build_errors(r) == ""
+            // The columns with ink at a height, as a range.
+            let img = s.render_frame(0.5, 320, 180)
+            let seen = columns(img, 45)
+            assert seen.0 < 30 && seen.1 > 125 && seen.1 < 150
+            let cap = s.render_frame(1.5, 320, 180)
+            for x in [100i64, 220] {
+                let span = rows(cap, x, x + 90)
+                assert "$x ${span.0 + span.1}" == if (span.0 + span.1 - 179).abs() <= 2 { "$x ${span.0 + span.1}" } else { "$x 179" }
+                assert span.1 - span.0 > 60 && span.1 - span.0 < 80
+            }
+            let cut = s.render_frame(2.5, 320, 180)
+            assert rows(cut, 0, 290) == (20, 79) && columns(cut, 50).0 >= 40 && columns(cut, 70) == (40, 239)
+            assert cut.px[cut.at(304, 174)] == 255
+            let fade = s.render_frame(3.5, 320, 180)
+            for at in [(130i64, 90i64), (160, 90), (190, 90), (20, 20)] { assert (fade.px[fade.at(at.0, at.1)].to_i64() - 128).abs() <= 1 }
+            let pic = s.render_frame(4.5, 320, 180)
+            // Color at each place: red, blue or none.
+            let found = ""
+            for at in [(5i64, 20i64), (75, 20), (100, 20), (179, 20), (101, 1), (195, 20), (205, 20), (239, 39), (241, 20), (5, 102), (5, 120), (35, 120)] {
+                let i = pic.at(at.0, at.1)
+                found = "$found${if pic.px[i] > 200 { "r" } else if pic.px[i + 2] > 200 { "b" } else { "-" }}"
+            }
+            assert found == "rbbb--bb--rb"
+            let _ = s.render_frame(5.5, 320, 180)
+            assert s.evaluator.errors().is_empty()
+            for c in s.evaluator.project.clips {
+                let want = if c.name == "synced" { 0.6 } else { 1.0 }
+                if c.kind is .Media { assert "${c.name} ${(c.source_in - want).abs() < 1e-6}" == "${c.name} true" }
+            }
+        }?
     }
 }
 
@@ -279,7 +269,7 @@ end)
 "#
 
 test "mattes cut elements and groups, the same on the GPU and the CPU" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, MATTES)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -315,7 +305,7 @@ scene({}, function(s) s:image(bars, {w = 300, layers = {b = {x = 60}}}) end)
 "#
 
 test "elements turn around a pivot, last through a transition and have layers" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_layers") { dir =>
             std.sys.write_text("$dir/bars.svg", "<svg viewBox=\"0 0 30 10\"><rect width=\"10\" height=\"10\" fill=\"#f00\"/><g id=\"b\"><rect x=\"10\" width=\"10\" height=\"10\" fill=\"#0f0\"/></g><rect x=\"20\" width=\"10\" height=\"10\" fill=\"#f00\"/></svg>")?
             let s = Session.new()
@@ -340,7 +330,7 @@ test "elements turn around a pivot, last through a transition and have layers" {
 }
 
 test "a stroke for parts of an SVG shows where the file has none" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_lines") { dir =>
             // A shape, one that is much reduced, a group, and a group in which only the second has a line.
             let four = "<rect id=\"a\" x=\"2\" y=\"2\" width=\"6\" height=\"6\"/><g transform=\"scale(0.01)\"><rect id=\"b\" x=\"1200\" y=\"200\" width=\"600\" height=\"600\"/></g><g id=\"c\"><rect x=\"22\" y=\"2\" width=\"6\" height=\"6\" stroke-width=\"0\"/></g><g id=\"d\"><rect x=\"32\" y=\"2\" width=\"6\" height=\"6\"/><rect x=\"42\" y=\"2\" width=\"6\" height=\"6\" stroke=\"#00f\"/></g>"
@@ -378,7 +368,7 @@ scene({transition = {'push', duration = 1, ease = 'linear'}}, function(s) field(
 
 @tag("slow")
 test "adjustments change what is below them, where and when they say" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, ADJUSTED)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -420,7 +410,7 @@ mf.scene({duration = 2, color = '#000', camera = false, transition = {'shut', hi
 
 @tag("slow")
 test "a scene opens through what its matte draws" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, OPENED)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -459,7 +449,7 @@ scene({}, function(s) s:rect{w = 1100, h = 600, fill = '#808080', enter = 'none'
 
 @tag("slow")
 test "an effect takes its slopes from the elements of its map" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, MAPPED)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -506,7 +496,7 @@ scene({camera = {from = {x = -300, zoom = 1}, to = {x = 300, zoom = 1}, ease = '
 "#
 
 test "a trail shows where an element was" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, TRAILED)
         assert r.text_or("error", "") == "" && own(own(r.get("result")).get("errors")).dump() == "[]"
@@ -568,16 +558,16 @@ end)
 
 @tag("slow")
 test "an adjustment of a part draws there what it would draw anywhere, for half of the effects" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } { check_regions(0) }
+    provide { std.sys.Host, mf.native.Live } { check_regions(0) }
 }
 
 @tag("slow")
 test "an adjustment of a part draws there what it would draw anywhere, for the other half" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } { check_regions(1) }
+    provide { std.sys.Host, mf.native.Live } { check_regions(1) }
 }
 
 /// Every second effect, so that the two halves run at once.
-priv fn check_regions(half: u64) needs { mf.native.Machine } {
+priv fn check_regions(half: u64) needs { mf.native.Machine, std.sys.Env } {
     let s = Session.new()
     let kinds: Vec<str> = []
     let seen: u64 = 0
@@ -597,28 +587,22 @@ priv fn check_regions(half: u64) needs { mf.native.Machine } {
         // Threshold is for the CPU alone, and noise may round the other way.
         if kinds[i] != "threshold" { assert "${kinds[i]} ${same_on_gpu(mut s, i.to_f64() * 2.0 + 0.5, part)}" == "${kinds[i]} true" }
     }
-    let after = kinds.len().to_f64() * 2.0
-    let even = s.render_frame(after + 0.5, 768, 352)
-    for i in 0..even.px.len() { assert (even.px[i].to_i64() - even.px[i % 4].to_i64()).abs() <= 2 }
-    assert even.px[2] == 136 && same_on_gpu(mut s, after + 0.5, even)
-    let bent = s.render_frame(after + 1.5, 768, 352)
-    assert bent.px[bent.at(184, 176)] == 0 && bent.px[bent.at(484, 176)] == 204
-    assert same_on_gpu(mut s, after + 1.5, bent)
+    if half == 0 {
+        let after = kinds.len().to_f64() * 2.0
+        let even = s.render_frame(after + 0.5, 768, 352)
+        for i in 0..even.px.len() { assert (even.px[i].to_i64() - even.px[i % 4].to_i64()).abs() <= 2 }
+        assert even.px[2] == 136 && same_on_gpu(mut s, after + 0.5, even)
+        let bent = s.render_frame(after + 1.5, 768, 352)
+        assert bent.px[bent.at(184, 176)] == 0 && bent.px[bent.at(484, 176)] == 204
+        assert same_on_gpu(mut s, after + 1.5, bent)
+    }
     s.close()
 }
 
-/// Whether the GPU, if there is one, draws a frame like the CPU did.
-fn same_on_gpu(mut s: Session, t: f64, cpu: mf.render.Image) -> bool needs { mf.native.Machine } {
-    let frame = s.frames.begin(mut s.evaluator, mut s.cache, [t], cpu.w, cpu.h)
-    let gpu = s.frames.finish(mut s.evaluator, mut s.cache, frame)
-    let far: i64 = 0
-    for i in 0..cpu.px.len() { if (cpu.px[i].to_i64() - gpu.px[i].to_i64()).abs() > 3 { far += 1 } }
-    far * 1000 <= cpu.px.len().to_i64()
-}
-
 test "build names the line of a mistake and what would have been right" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
+        defer { s.close() }
         let wrong: Vec<(str, str)> = [
             ("mf.scene({name = 'a', duration = 1, transition = 'blind'}, function(s) end)", "blinds")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {colour = 'ink'}) end)", "color")
@@ -665,7 +649,7 @@ test "build names the line of a mistake and what would have been right" {
             ("local a = mf.clip{kind = 'group', duration = 1} mf.clip{kind = 'solid', duration = 1, matte = a} mf.clip{kind = 'solid', duration = 1, parent = a, matte = a}", "the matte holds the clip that it cuts")
             ("mf.effect('blur', {}, function() return {} end)", "effect 'blur' is built in")
             ("mf.transition('push', {}, function() end)", "transition 'push' is built in")
-            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {font = 'none.otf'}) end)", "line 2: measure: no font file at none.otf (paths start from /tmp)")
+            ("mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {font = 'none.otf'}) end)", "line 2: measure: no font file at none.otf (paths start from ")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:text('x', 0, 0, 20, '#fff', {font = 'none.otf'}) end) end)", "no font file at none.otf")
             ("mf.scene({name = 'a', duration = 1}, function(s)\ns:draw(function(g) g:circle(0, 0, lerp(1, nil, 0)) end) end)", "script:2: lerp needs")
         ]
@@ -673,12 +657,15 @@ test "build names the line of a mistake and what would have been right" {
             let r = build_text(mut s, w.0).dump()
             assert if r.contains(w.1) { w.1 } else { r } == w.1
         }
-        s.close()
+        std.test.with_temp_dir("mf_missing_font") { dir =>
+            let r = build_in(mut s, dir, "mf.scene({name = 'a', duration = 1}, function(s)\ns:hero('x', {font = 'none.otf'}) end)").dump()
+            assert r.contains("(paths start from $dir)")
+        }?
     }
 }
 
 test "the schema is short text for people and the same names as JSON" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let all = done(mut s, "schema")
         let short = schema_text(all)
@@ -703,7 +690,7 @@ for i, cut in ipairs(CUTS) do scene(i, cut) end
 
 @tag("slow")
 test "scenes without a background stay clear, change places as others do, and draw the same on the GPU" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let cuts: Vec<str> = ["'fade'", "'iris'", "'blinds'", "'flash'", "'dip'", "'liquid'", "{'liquid', color = '#ffee00'}", "'glass'", "'twist'", "'dissolve'"]
         let s = Session.new()
         let r = build_text(mut s, CLEAR.replace("CUTS", "{${std.text.join(cuts, ", ")}}"))
@@ -724,7 +711,7 @@ test "scenes without a background stay clear, change places as others do, and dr
 }
 
 test "inline curves accept Lua points in a look or drawing and work on Metal" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, r#"
 mf.project{width=320, height=180, fps=30}
@@ -748,7 +735,7 @@ end)
 }
 
 test "film stocks give independent Lua chains and scene overrides preserve explicit settings" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, r#"
 mf.project{width=320, height=180, fps=30}
@@ -780,7 +767,7 @@ end
 }
 
 test "Lua fractal samples track the rendered noise field through a loop" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let s = Session.new()
         let r = build_text(mut s, r#"
 mf.project{width=320, height=180, fps=30}

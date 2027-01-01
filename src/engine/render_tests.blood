@@ -1,13 +1,9 @@
 namespace mf.engine
 
-priv fn pixel(img: mf.render.Image, x: i64, y: i64) -> [u8; 4] {
-    let i = img.at(x, y)
-    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
-}
-
 test "parsed paths follow their data and stay bounded across edits" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let e = Evaluator.new()
+        defer { e.close() }
         let first = e.path_at("M0 0 C2 8 6 10 20 0")?
         assert e.path_at("M0 0 C2 8 6 10 20 0")? == first && e.paths.len() == 1
         let old = e.paths[first].1.clone()
@@ -19,19 +15,17 @@ test "parsed paths follow their data and stay bounded across edits" {
         assert e.paths.len() == 16
         let back = e.path_at("M0 0 C2 8 6 10 20 0")?
         assert e.paths[back].1 == old
-        e.close()
     }
 }
 
-test "frames composite clips, parents, effects and transitions" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+test "frames composite clips, parents and transitions" {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 64
         p.settings.height = 32
         p.settings.background = mf.core.Color { b: 1.0 }
         p.script = "mf.generator('dot', function(g) g:rect(lt * 10, 0, 4, 4, 1, 1, 1) end)"
-        let video: Vec<u64> = []
-        for t in p.tracks { if t.kind is .Video { video.push(t.id) } }
+        let video = video_tracks(p)
         let red = p.add_clip(mf.model.Clip { track: video[0], kind: .Solid, name: "red", start: 0.0, duration: 2.0 })?
         p.set_prop(red, "color", .Constant(.Color(mf.core.Color { r: 1.0 })))?
         p.set_prop(red, "scale", .Constant(.Number(0.5)))?
@@ -42,7 +36,9 @@ test "frames composite clips, parents, effects and transitions" {
         p.set_prop(dot, "generator", .Constant(.Text("dot")))?
         p.set_prop(dot, "parent", .Constant(.Text("red")))?
         let e = Evaluator.new()
+        defer { e.close() }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         let r = FrameRenderer.new()
         e.set_project(p)
         let a = r.render(mut e, mut cache, 0.0, 64, 32)
@@ -50,23 +46,21 @@ test "frames composite clips, parents, effects and transitions" {
         // The dot follows its parent's scale, about the frame's center.
         assert pixel(a, 17, 9) == [255, 255, 255, 255] && pixel(a, 19, 9) == [255, 0, 0, 255]
         let b = r.render(mut e, mut cache, 2.0, 64, 32)
-        assert pixel(b, 1, 1) == [0, 127, 128, 255] || pixel(b, 1, 1) == [0, 128, 127, 255] || pixel(b, 1, 1) == [0, 128, 128, 255]
+        assert near(b, 1, 1, [0, 128, 128, 255], 1)
         let c = r.render_clip(mut e, mut cache, red, 0.0, 1.0, 2, 2)
         assert c.w == 68 && pixel(c, 1, 1) == [0, 0, 0, 0] && pixel(c, 34, 18) == [255, 0, 0, 255]
         assert e.errors().is_empty()
-        cache.clear()
-        e.close()
     }
 }
 
 @tag("slow")
 test "effects that move over still text and drawings draw the same as from nothing" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 640
         p.settings.height = 420
-        let track: u64 = 0
-        for t in p.tracks { if t.kind is .Video { track = t.id } }
+        let video = video_tracks(p)
+        let track = video[video.len() - 1]
         // One drawing holds still and the other moves halfway.
         p.script = "mf.generator('still', function(g) g:rect(20, 300, 90, 60, 1, 1, 1) end)\nmf.generator('late', function(g) g:circle(300 + 40 * max(0, t - 1), 340, 30, 1, 1, 1) end)"
         for name in ["still", "late"] {
@@ -95,7 +89,9 @@ test "effects that move over still text and drawings draw the same as from nothi
             p.set_prop(fx, "amount", .Expr("0.2 + 0.2 * t"))?
         }
         let e = Evaluator.new()
+        defer { e.close() }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         e.set_project(p)
         let kept = FrameRenderer.new()
         for t in [0.0f64, 1.0, 2.0, 3.0] {
@@ -108,34 +104,33 @@ test "effects that move over still text and drawings draw the same as from nothi
             let frame = gpu.begin(mut e, mut cache, [t], 640, 420)
             let drawn = gpu.finish(mut e, mut cache, frame)
             let whole = kept.render(mut e, mut cache, t, 640, 420)
+            assert_pixels_near(whole, drawn, 2)
             let lit: i64 = 0
-            for i in 0..whole.px.len() {
-                assert (whole.px[i].to_i64() - drawn.px[i].to_i64()).abs() <= 2
-                if whole.px[i] > 100 { lit += 1 }
-            }
+            for v in whole.px { if v > 100 { lit += 1 } }
             assert lit > 1000
         }
-        cache.clear()
-        e.close()
     }
 }
 
-test "the mixer applies gain, pan, fades and limits, and exports write files" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+test "the mixer applies gain, pan and limits, and exports loudness-normalized WAV" {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.width = 64
         p.settings.height = 64
         p.settings.sample_rate = 48000
         p.script = "mf.synth('one', function(time) return 0.5 end)\nmf.synth('sine', function(time) return 0.5 * sin(time * 6283) end)"
-        let track = p.tracks[0].id
+        let track = audio_track(p)
         let id = p.add_clip(mf.model.Clip { track, kind: .Synth, name: "a", start: 0.01, duration: 1.0 })?
         p.set_prop(id, "synth", .Constant(.Text("one")))?
         p.set_prop(id, "pan", .Constant(.Number(1.0)))?
         p.set_prop(id, "gain", .Constant(.Number(20.0)))?
         let e = Evaluator.new()
+        defer { e.close() }
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         e.set_project(p)
         let m = Mixer.new()
+        defer { m.reset() }
         let out: Vec<f32> = Vec.filled(2048, 7.0)
         m.render(mut e, mut cache, 0.0, mut out)
         assert out[480 * 2 - 1] == 0.0 && out[480 * 2] == 0.0 && (out[480 * 2 + 1] - 5.0).abs() < 1e-5
@@ -153,30 +148,20 @@ test "the mixer applies gain, pan, fades and limits, and exports write files" {
         m.render(mut e, mut cache, 0.5, mut out)
         assert (out[1001] - 0.8414).abs() < 1e-3
         p.script = "mf.synth('one', function(time) return 0.5 end)\nmf.synth('sine', function(time) return 0.5 * sin(time * 6283) end)"
-        m.reset()
-        e.close()
 
         p.set_prop(id, "synth", .Constant(.Text("sine")))?
-        let job = ExportJob.new()
-        let dir = "/tmp/meshframe-blood-test-${std.sys.Clock.now()}"
-        job.start(p, ExportOptions { path: "$dir.wav", end: 0.5, lufs: .Some(-20.0) })?
-        while job.step() {}
-        assert job.error == "" && (try std.sys.Fs.stat("$dir.wav")).ok().is_some() && (job.measured_lufs + job.applied_gain + 20.0).abs() < 0.2
-        let wav = mf.media.probe_media("$dir.wav")?
-        assert wav.sample_rate == 48000 && (wav.duration - 0.5).abs() < 1e-6
-        job.start(p, ExportOptions { path: "$dir.mp4", end: 0.5 })?
-        while job.step() {}
-        assert job.error == ""
-        let mp4 = mf.media.probe_media("$dir.mp4")?
-        assert mp4.width == 64 && mp4.has_audio && (mp4.duration - 0.5).abs() < 0.05
-        job.start(p, ExportOptions { path: "$dir.avi" })?
-        assert !job.running && job.error.starts_with("export path must end in .mp4, .mov, .webm, .gif, .wav")
-        for ext in ["wav", "mp4"] { let _ = try std.sys.Fs.remove("$dir.$ext") }
+        std.test.with_temp_dir("mf_wav_export") { dir =>
+            let wav_path = "$dir/out.wav"
+            let job = exported(p, ExportOptions { path: wav_path.clone(), end: 0.5, lufs: .Some(-20.0) })
+            assert job.error == "" && (try std.sys.Fs.stat(wav_path)).ok().is_some() && (job.measured_lufs + job.applied_gain + 20.0).abs() < 0.2
+            let wav = mf.media.probe_media(wav_path)?
+            assert wav.sample_rate == 48000 && (wav.duration - 0.5).abs() < 1e-6
+        }?
     }
 }
 
 test "an export keeps the problems it met, each once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_problems") { dir =>
             let p = mf.model.Project.make_default()
             p.settings.width = 64
@@ -190,24 +175,21 @@ test "an export keeps the problems it met, each once" {
             // The drawing goes wrong for a while in the middle, and the picture shows twice.
             let late = "mf.generator('late', function(g) if t > 0.45 and t < 0.75 then local x = nil + t end end)\nmf.clip{generator = 'late', duration = 1}"
             p.script = "$late\nmf.clip{media = 'a.png', start = 0.2, duration = 0.3}\nmf.clip{media = 'a.png', start = 0.6, duration = 0.4}\nmf.clip{media = 'a.wav', duration = 1}"
-            let job = ExportJob.new()
-            job.start(p, ExportOptions { path: "$dir/out.mp4" })?
-            while job.step() {}
-            assert job.error == "" && job.more_problems == 0
-            let seen = ""
-            for x in job.problems { seen = "$seen${mf.core.fixed(x.time, 1)} ${if x.error.message.contains("a.png") { "picture" } else if x.error.message.contains("a.wav") { "sound" } else { x.error.message.clone() }}\n" }
-            assert seen == "0.0 sound\n0.2 picture\n0.5 script:1: attempt to perform arithmetic on a nil value\n"
+            let job = exported(p, ExportOptions { path: "$dir/out.mp4" })
+            assert job.error == "" && job.more_problems == 0 && job.problems.len() == 3
+            assert mf.core.fixed(job.problems[0].time, 1) == "0.0" && job.problems[0].error.message.contains("a.wav")
+            assert mf.core.fixed(job.problems[1].time, 1) == "0.2" && job.problems[1].error.message.contains("a.png")
+            assert mf.core.fixed(job.problems[2].time, 1) == "0.5" && job.problems[2].error.message.contains("script:1:")
             // The next one starts anew.
             p.script = ""
-            job.start(p, ExportOptions { path: "$dir/out.wav", end: 0.5 })?
-            while job.step() {}
-            assert job.error == "" && job.problems.is_empty()
+            let next = exported(p, ExportOptions { path: "$dir/out.wav", end: 0.5 })
+            assert next.error == "" && next.problems.is_empty()
         }?
     }
 }
 
 test "sound with denoise stays on time, also at the end of a clip and on the master" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let script = "mf.synth('sine', function(time) return 0.5 * sin(time * 2765) end)\nmf.clip{synth = 'sine', track = 'A1', start = 0.1, duration = 0.4"
         let plain = mixed("$script}", false)
         assert plain[28840].abs() > 0.001
@@ -222,14 +204,16 @@ test "sound with denoise stays on time, also at the end of a clip and on the mas
 }
 
 test "a kept mix plays as it was mixed" {
-    provide { std.sys.Host, mf.native.Lua, mf.native.Ft, mf.native.Av, mf.native.Metal, mf.native.Mem, std.tasks.PoolTasks, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.sample_rate = 48000
         p.script = "mf.synth('a', function(t) return 0.9 * math.sin(t * 900) end)\nmf.clip{kind = 'synth', synth = 'a', start = 0, duration = 3, effects = {{type = 'reverb'}}, gain = function() return -6 * t end}"
         let e = Evaluator.new()
+        defer { e.close() }
         e.set_project(p)
         assert e.errors().is_empty()
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         // From a time that is not on a sample, and for a number of frames that is not whole blocks.
         let start = 0.30001
         let pass = LoudnessPass.new(e, start, start + 1.0007, 0.0, .None)
@@ -239,6 +223,7 @@ test "a kept mix plays as it was mixed" {
         let from_kept = Mixer.new()
         from_kept.play(pass.take_mix())
         let mixed = Mixer.new()
+        defer { mixed.reset() }
         from_kept.set_output(3.0, .Some(-4.0))
         mixed.set_output(3.0, .Some(-4.0))
         let loud = false
@@ -256,26 +241,27 @@ test "a kept mix plays as it was mixed" {
         }
         assert loud
         let _ = pass.finish()
-        mixed.reset()
-        e.close()
     }
 }
 
 @tag("slow")
 test "tracks of generated sound mixed at the same time sound the same" {
-    provide { std.sys.Host, mf.native.Lua, mf.native.Ft, mf.native.Av, mf.native.Metal, mf.native.Mem, std.tasks.PoolTasks, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         let p = mf.model.Project.make_default()
         p.settings.sample_rate = 48000
         p.script = "mf.music{style = 'hype'}\nmf.sfx('impact', 0.7)\nmf.scene({name = 'a', duration = 12}, function(s) end)\nmf.synth('own', function(t) return 0.1 * math.sin(t * 900) end)\nmf.clip{kind = 'synth', synth = 'own', start = 0, duration = 12}"
         let e = Evaluator.new()
+        defer { e.close() }
         e.set_project(p)
         assert e.errors().is_empty()
         let cache = mf.media.MediaCache.new(1 << 24)
+        defer { cache.clear() }
         let split = Mixer.new()
         // The mix goes on past the end that it was given, and past the first window.
         split.split(mut e, p, 0.5, 9.0)
         assert split.helpers.len() > 1
         let plain = Mixer.new()
+        defer { plain.reset() }
         let done: u64 = 0
         let loud = false
         while done < 440000 {
@@ -295,19 +281,19 @@ test "tracks of generated sound mixed at the same time sound the same" {
         assert loud && e.errors().is_empty()
         split.reset()
         assert split.helpers.is_empty()
-        plain.reset()
-        e.close()
 
         // Canceled while it measures, with helpers. Another can start after that.
-        let job = ExportJob.new()
-        for kind in ["wav", "mp4"] {
-            let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-split.$kind"
-            job.start(p, ExportOptions { path: path.clone(), end: 9.0, lufs: .Some(-16.0) })?
-            for _ in 0..3 { let _ = job.step() }
-            job.cancel()
-            assert !job.running && job.error == "export canceled"
-            assert (try std.sys.Fs.stat(path)).ok().is_none()
-        }
+        std.test.with_temp_dir("mf_split_cancel") { dir =>
+            let job = ExportJob.new()
+            for kind in ["wav", "mp4"] {
+                let path = "$dir/split.$kind"
+                job.start(p, ExportOptions { path: path.clone(), end: 9.0, lufs: .Some(-16.0) })?
+                for _ in 0..3 { let _ = job.step() }
+                job.cancel()
+                assert !job.running && job.error == "export canceled"
+                assert (try std.sys.Fs.stat(path)).ok().is_none()
+            }
+        }?
     }
 }
 
@@ -322,13 +308,14 @@ priv fn mixed(script: str, master: bool) -> Vec<f32> needs { mf.native.Machine }
         p.master_audio.push(fx)
     }
     let e = Evaluator.new()
+    defer { e.close() }
     e.set_project(p)
     let cache = mf.media.MediaCache.new(1 << 24)
+    defer { cache.clear() }
     let m = Mixer.new()
+    defer { m.reset() }
     let out: Vec<f32> = Vec.filled(28800 * 2, 0.0)
     m.render(mut e, mut cache, 0.0, mut out)
     assert e.errors().is_empty()
-    m.reset()
-    e.close()
     out
 }

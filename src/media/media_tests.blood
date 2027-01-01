@@ -14,7 +14,7 @@ priv fn write_clip(path: str) needs { mf.native.Av, mf.h264.Cores } fails { Medi
         let n = std.num.min(size, 48000 - done)
         let s: Vec<f32> = []
         for i in 0..n {
-            let v = (0.5 * (2.0 * std.f64.PI * 440.0 * (done + i).to_f64() / 48000.0).sin()).to_f32()
+            let v = (0.5 * (std.f64.TAU * 440.0 * (done + i).to_f64() / 48000.0).sin()).to_f32()
             s.push(v)
             s.push(v)
         }
@@ -25,123 +25,130 @@ priv fn write_clip(path: str) needs { mf.native.Av, mf.h264.Cores } fails { Medi
     m.close()
 }
 
+priv fn must_frame(mut c: MediaCache, m: mf.model.MediaSource, t: f64, w: i64, h: i64) -> u64 needs { mf.native.Av, mf.native.Mem, mf.native.Metal, mf.render.FontFiles, std.sys.Clock, std.tasks.Tasks } fails { MediaError } {
+    let .Some(i) = c.frame(m, t, w, h) else { fail MediaError { message: c.error(m.path) } }
+    i
+}
+
 test "encoded media probes, decodes and has a cut" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}.mp4"
-        write_clip(path)?
-        let m = probe_media(path)?
-        assert m.kind is .Video && m.width == 64 && m.height == 36 && m.fps == 10.0 && m.has_audio
-        assert (m.duration - 1.0).abs() < 0.05
-        let c = MediaCache.new(1000000)
-        let .Some(a) = c.frame(m, 0.72, 64, 64) else { fail MediaError { message: c.error(path) } }
-        assert c.image(a).px[2] > 200 && c.image(a).px[0] < 60
-        let .Some(b) = c.frame(m, 0.1, 64, 64) else { fail MediaError { message: c.error(path) } }
-        assert c.image(b).px[0] > 200 && c.image(b).px[2] < 60
-        assert c.frame(m, 5.0, 64, 64).is_none()
-        let cuts = detect_cuts(path, m.duration, 0.1)?
-        assert cuts.len() == 1 && (cuts[0].time - 0.5).abs() < 0.01
-        let .Some(i) = c.audio(m, 48000) else { fail MediaError { message: c.error(path) } }
-        let audio = c.buffer(i)
-        assert audio.frames() > 47000
-        let an = mf.audio.Analyzer.new(48000, 0.0, audio.frames(), mf.audio.AnalysisOptions { columns: 100 })
-        an.push(audio.samples)
-        let r = an.finish()
-        assert (r.sample_peak - 0.5).abs() < 0.03 && r.columns.len() == 100
-        assert ((r.integrated ?? 0.0) + 6.7).abs() < 0.5
-        c.clear()
-        std.sys.Fs.remove(path)?
+        std.test.with_temp_dir("mf_media") { dir =>
+            let path = "$dir/clip.mp4"
+            write_clip(path)?
+            let m = probe_media(path)?
+            assert m.kind is .Video && m.width == 64 && m.height == 36 && m.fps == 10.0 && m.has_audio
+            assert (m.duration - 1.0).abs() < 0.05
+            let c = MediaCache.new(1000000)
+            defer { c.clear() }
+            let a = must_frame(mut c, m, 0.72, 64, 64)?
+            assert c.image(a).px[2] > 200 && c.image(a).px[0] < 60
+            let b = must_frame(mut c, m, 0.1, 64, 64)?
+            assert c.image(b).px[0] > 200 && c.image(b).px[2] < 60
+            assert c.frame(m, 5.0, 64, 64).is_none()
+            let cuts = detect_cuts(path, m.duration, 0.1)?
+            assert cuts.len() == 1 && (cuts[0].time - 0.5).abs() < 0.01
+            let .Some(i) = c.audio(m, 48000) else { fail MediaError { message: c.error(path) } }
+            let audio = c.buffer(i)
+            assert audio.frames() > 47000
+            let an = mf.audio.Analyzer.new(48000, 0.0, audio.frames(), mf.audio.AnalysisOptions { columns: 100 })
+            an.push(audio.samples)
+            let r = an.finish()
+            assert (r.sample_peak - 0.5).abs() < 0.03 && r.columns.len() == 100
+            assert ((r.integrated ?? 0.0) + 6.7).abs() < 0.5
+        }?
     }
 }
 
 test "a video that plays backwards gives the frames that single seeks give" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let path = "/tmp/meshframe-blood-back-${std.sys.Process.pid()}.mp4"
-        write_clip(path)?
-        let m = probe_media(path)?
-        // Room for all frames, and for fewer than it would like to read at once.
-        for budget in [4000000u64, 60000] {
-            for step in [1i64, 2, 3] {
-                let c = MediaCache.new(budget)
-                let i: i64 = 9
-                while i >= 0 {
-                    let t = (i.to_f64() + 0.5) / 10.0
-                    let alone = MediaCache.new(4000000)
-                    let .Some(a) = c.frame(m, t, 64, 64) else { fail MediaError { message: "no frame" } }
-                    let .Some(b) = alone.frame(m, t, 64, 64) else { fail MediaError { message: "no frame" } }
-                    assert c.image(a) == alone.image(b)
-                    alone.clear()
-                    i -= step
+        std.test.with_temp_dir("mf_media_back") { dir =>
+            let path = "$dir/clip.mp4"
+            write_clip(path)?
+            let m = probe_media(path)?
+            // Room for all frames, and for fewer than it would like to read at once.
+            for budget in [4000000u64, 60000] {
+                for step in [1i64, 2, 3] {
+                    let c = MediaCache.new(budget)
+                    defer { c.clear() }
+                    let i: i64 = 9
+                    while i >= 0 {
+                        let t = (i.to_f64() + 0.5) / 10.0
+                        let alone = MediaCache.new(4000000)
+                        defer { alone.clear() }
+                        let a = must_frame(mut c, m, t, 64, 64)?
+                        let b = must_frame(mut alone, m, t, 64, 64)?
+                        assert c.image(a) == alone.image(b)
+                        i -= step
+                    }
                 }
-                c.clear()
             }
-        }
-        std.sys.Fs.remove(path)?
+        }?
     }
 }
 
 test "frames that are asked for again get more room, and decoders without use are closed" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let path = "/tmp/meshframe-blood-room-${std.sys.Process.pid()}.mp4"
-        write_clip(path)?
-        let m = probe_media(path)?
-        // Two frames at first, and eight at most.
-        let c = MediaCache.new(64 * 36 * 4 * 8)
-        for i in 0..4i64 { assert c.frame(m, (i.to_f64() + 0.5) / 10.0, 64, 64).is_some() }
-        assert c.frames.len() == 2 && c.gone.len() == 2
-        for _ in 0..3 { for i in 0..4i64 { assert c.frame(m, (i.to_f64() + 0.5) / 10.0, 64, 64).is_some() } }
-        assert c.frames.len() == 4
-        assert !c.decoders.is_empty()
-        for _ in 0..DECODER_FRAMES + 1 { c.next_turn() }
-        assert c.decoders.is_empty()
-        let .Some(b) = c.frame(m, 0.72, 64, 64) else { fail MediaError { message: c.error(path) } }
-        assert c.image(b).px[2] > 200
-        c.clear()
-        std.sys.Fs.remove(path)?
+        std.test.with_temp_dir("mf_media_room") { dir =>
+            let path = "$dir/clip.mp4"
+            write_clip(path)?
+            let m = probe_media(path)?
+            // Two frames at first, and eight at most.
+            let c = MediaCache.new(64 * 36 * 4 * 8)
+            defer { c.clear() }
+            for i in 0..4i64 { assert c.frame(m, (i.to_f64() + 0.5) / 10.0, 64, 64).is_some() }
+            assert c.frames.len() == 2 && c.gone.len() == 2
+            for _ in 0..3 { for i in 0..4i64 { assert c.frame(m, (i.to_f64() + 0.5) / 10.0, 64, 64).is_some() } }
+            assert c.frames.len() == 4
+            assert !c.decoders.is_empty()
+            for _ in 0..DECODER_FRAMES + 1 { c.next_turn() }
+            assert c.decoders.is_empty()
+            let b = must_frame(mut c, m, 0.72, 64, 64)?
+            assert c.image(b).px[2] > 200
+        }?
     }
 }
 
 test "numbered images are a video with alpha, and a gap is an error" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let base = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-"
-        for i in [8i64, 9, 10, 12] {
-            let img = mf.render.Image.new(8, 8)
-            mf.render.fill(mut img, mf.core.Color { r: i.to_f32() / 20.0, a: 0.5 })
-            std.sys.Fs.write("$base$i.png", mf.render.encode_png(img)?)?
-        }
-        let path = "$base%d.png"
-        let gap = try probe_media(path, 4.0)
-        assert gap is .Err(e) && e.message == "$path: there is no image with number 11, but one with 12"
-        std.sys.Fs.remove("${base}12.png")?
-        let m = probe_media(path, 4.0)?
-        assert m.kind is .Video && m.fps == 4.0 && m.width == 8 && (m.duration - 0.75).abs() < 1e-6
-        let c = MediaCache.new(1000000)
-        let moments: Vec<(f64, i64)> = [(0.6, 10), (0.1, 8), (0.3, 9)]
-        for at in moments {
-            let .Some(f) = c.frame(m, at.0, 8, 8) else { fail MediaError { message: c.error(path) } }
-            let px = c.image(f).px
-            assert (px[3].to_i64() - 128).abs() <= 1 && (px[0].to_i64() - at.1 * 255 / 40).abs() <= 1
-        }
-        c.clear()
-        for i in [8i64, 9, 10] { std.sys.Fs.remove("$base$i.png")? }
-        assert mf.model.source_time(2.5, true, 1.0) == 0.5 && mf.model.source_time(-0.25, true, 1.0) == 0.75 && mf.model.source_time(2.5, false, 1.0) == 2.5
+        std.test.with_temp_dir("mf_media_seq") { dir =>
+            for i in [8i64, 9, 10, 12] {
+                let img = mf.render.Image.new(8, 8)
+                mf.render.fill(mut img, mf.core.Color { r: i.to_f32() / 20.0, a: 0.5 })
+                std.sys.Fs.write("$dir/f$i.png", mf.render.encode_png(img)?)?
+            }
+            let path = "$dir/f%d.png"
+            let gap = try probe_media(path, 4.0)
+            assert gap is .Err(e) && e.message == "$path: there is no image with number 11, but one with 12"
+            std.sys.Fs.remove("$dir/f12.png")?
+            let m = probe_media(path, 4.0)?
+            assert m.kind is .Video && m.fps == 4.0 && m.width == 8 && (m.duration - 0.75).abs() < 1e-6
+            let c = MediaCache.new(1000000)
+            defer { c.clear() }
+            for (t, num) in [(0.6f64, 10i64), (0.1, 8), (0.3, 9)] {
+                let f = must_frame(mut c, m, t, 8, 8)?
+                let px = c.image(f).px
+                assert (px[3].to_i64() - 128).abs() <= 1 && (px[0].to_i64() - num * 255 / 40).abs() <= 1
+            }
+        }?
     }
 }
 
 test "a still picture in a format without a signature draws" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}.tga"
-        // An 8 x 8 image of blue, green, and red bytes.
-        let file: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 24, 0]
-        for _ in 0..64 { for v in [10u8, 20, 200] { file.push(v) } }
-        std.sys.Fs.write(path, file)?
-        let m = probe_media(path)?
-        assert m.kind is .Image && m.width == 8
-        let c = MediaCache.new(1000000)
-        let .Some(f) = c.frame(m, 0.0, 8, 8) else { fail MediaError { message: c.error(path) } }
-        let px = c.image(f).px
-        assert px[0] == 200 && px[1] == 20 && px[2] == 10 && px[3] == 255
-        c.clear()
-        std.sys.Fs.remove(path)?
+        std.test.with_temp_dir("mf_media_tga") { dir =>
+            let path = "$dir/still.tga"
+            // An 8 x 8 image of blue, green, and red bytes.
+            let file: Vec<u8> = [0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 8, 0, 24, 0]
+            for _ in 0..64 { for v in [10u8, 20, 200] { file.push(v) } }
+            std.sys.Fs.write(path, file)?
+            let m = probe_media(path)?
+            assert m.kind is .Image && m.width == 8
+            let c = MediaCache.new(1000000)
+            defer { c.clear() }
+            let f = must_frame(mut c, m, 0.0, 8, 8)?
+            let px = c.image(f).px
+            assert px[0] == 200 && px[1] == 20 && px[2] == 10 && px[3] == 255
+        }?
     }
 }
 
@@ -151,20 +158,20 @@ test "a still picture in a format without a signature draws" {
 priv fn check_frames(path: str, times: Vec<f64>) needs { std.sys.Host, mf.native.Ft, mf.native.Av, mf.native.Mem, std.tasks.Tasks } fails { MediaError } {
     let m = probe_media(path)?
     let one = VideoDecoder.open(path, 64, 64, m.fps)?
+    defer { one.close() }
     for t in times {
         let own = VideoDecoder.open(path, 64, 64, m.fps)?
+        defer { own.close() }
         let want = 20 + 4 * (t * 24.0).floor().to_i64()
         for img in [own.frame_at(t), one.frame_at(t)] {
             let .Some(shown) = img else { fail MediaError { message: "$path has no frame at $t" } }
             if (shown.px[0].to_i64() - want).abs() > 2 { fail MediaError { message: "$path shows ${shown.px[0]} at $t, not $want" } }
         }
-        own.close()
     }
-    one.close()
 }
 
 test "frames without timestamps follow each other from the first" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem } {
         check_frames("src/media/testdata/bare.h264", [0.02, 1.27, 0.52, 1.98, 0.98])?
         let cuts = detect_cuts("src/media/testdata/bare.h264", 2.0, 0.01, 24.0)?
         assert cuts.len() == 47
@@ -172,54 +179,63 @@ test "frames without timestamps follow each other from the first" {
 }
 
 test "a seek in a file without an index finds the frame it is for" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem } {
         // Between the keyframes at 0 and 1 s, and at a frame before the second that comes after it in the file.
         check_frames("src/media/testdata/late.ts", [0.52, 0.98, 0.94, 0.1, 1.02, 0.6, 1.9, 0.02])?
         let d = VideoDecoder.open("src/media/testdata/late.ts", 64, 64)?
+        defer { d.close() }
         assert d.frame_at(2.5).is_none() && d.frame_at(1.5).is_some()
-        d.close()
     }
-}
-
-priv fn place_of(bytes: [u8], name: str) -> u64 {
-    for i in 0..bytes.len() - name.len() { if bytes[i..i + name.len()] == std.bytes.of_str(name) { return i } }
-    0
 }
 
 test "after a damaged part there are no frames, whatever was shown before" {
     provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
-        let path = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-damaged.mp4"
-        write_clip(path)?
-        // The file with the contents of its first quarter alone. Frames are not stored in the order that they show in,
-        // so one from much later can come before those around it.
-        let bytes = std.sys.Fs.read(path)?
-        let from = place_of(bytes, "mdat") + 4
-        let to = place_of(bytes, "moov") - 4
-        for i in from + (to - from) / 4..to { bytes[i] = 0 }
-        std.sys.Fs.write(path, bytes)?
-        let d = VideoDecoder.open(path, 64, 64)?
-        assert d.frame_at(0.05).is_some() && d.frame_at(0.95).is_none()
-        assert d.frame_at(0.05).is_some() && d.frame_at(0.85).is_none()
-        d.close()
-        std.sys.Fs.remove(path)?
+        std.test.with_temp_dir("mf_media_damaged") { dir =>
+            let path = "$dir/damaged.mp4"
+            write_clip(path)?
+            // The file with the contents of its first quarter alone. Frames are not stored in the order that they show in,
+            // so one from much later can come before those around it.
+            let bytes = std.sys.Fs.read(path)?
+            let mdat = std.bytes.find(bytes, 0, bytes.len(), "mdat")
+            let moov = std.bytes.find(bytes, 0, bytes.len(), "moov")
+            assert mdat < bytes.len() && moov < bytes.len() && moov > mdat + 8
+            let from = mdat + 4
+            let to = moov - 4
+            for i in from + (to - from) / 4..to { bytes[i] = 0 }
+            std.sys.Fs.write(path, bytes)?
+            let d = VideoDecoder.open(path, 64, 64)?
+            defer { d.close() }
+            assert d.frame_at(0.05).is_some() && d.frame_at(0.95).is_none()
+            assert d.frame_at(0.05).is_some() && d.frame_at(0.85).is_none()
+        }?
     }
 }
 
 test "files that do not say how long they are get measured" {
-    provide { std.sys.Host, mf.native.Ft, mf.native.Av, mf.h264.Cores, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
+    provide { std.sys.Host, mf.native.Ft, mf.native.Av, std.tasks.PoolTasks, mf.native.Mem, mf.native.Metal } {
         let bare = probe_media("src/media/testdata/bare.h264")?
         assert bare.kind is .Video && (bare.duration - 2.0).abs() < 1e-6 && (bare.fps - 24.0).abs() < 1e-6
         let still = probe_media("src/media/testdata/still.avif")?
         assert still.kind is .Image && still.width == 64 && still.duration == 0.0
         let c = MediaCache.new(1000000)
-        let .Some(f) = c.frame(still, 0.7, 64, 64) else { fail MediaError { message: c.error(still.path) } }
+        defer { c.clear() }
+        let f = must_frame(mut c, still, 0.7, 64, 64)?
         assert c.image(f).px[2] > 180 && c.image(f).px[0] < 60
-        c.clear()
     }
 }
 
 test "whisper tokens join into words" {
-    let j = mf.core.Json.parse("{\"transcription\":[{\"text\":\" Hello world\",\"offsets\":{\"from\":0,\"to\":1000},\"tokens\":[{\"text\":\"[_BEG_]\",\"offsets\":{\"from\":0,\"to\":0}},{\"text\":\" Hel\",\"offsets\":{\"from\":0,\"to\":200}},{\"text\":\"lo\",\"offsets\":{\"from\":200,\"to\":400}},{\"text\":\" world\",\"offsets\":{\"from\":400,\"to\":900}}]},{\"text\":\" [MUSIC]\",\"offsets\":{\"from\":1000,\"to\":2000}}]}")?
+    let j = mf.core.Json.parse("""
+{"transcription":[
+  {"text":" Hello world","offsets":{"from":0,"to":1000},"tokens":[
+    {"text":"[_BEG_]","offsets":{"from":0,"to":0}},
+    {"text":" Hel","offsets":{"from":0,"to":200}},
+    {"text":"lo","offsets":{"from":200,"to":400}},
+    {"text":" world","offsets":{"from":400,"to":900}}
+  ]},
+  {"text":" [MUSIC]","offsets":{"from":1000,"to":2000}}
+]}
+""")?
     let t = parse_whisper_json(j, "m")
     assert t.segments.len() == 1 && t.words.len() == 2 && t.words[0].text == "Hello" && t.words[0].end == 0.4
 }

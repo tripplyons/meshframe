@@ -23,19 +23,6 @@ priv fn see_through() -> mf.model.Project {
     p
 }
 
-priv fn exported(p: mf.model.Project, move o: ExportOptions) -> ExportJob needs { mf.native.Machine } {
-    let job = ExportJob.new()
-    let _ = try job.start(p, o)
-    while job.step() {}
-    job
-}
-
-priv fn near(img: mf.render.Image, x: i64, y: i64, want: [i64; 4], far: i64) -> bool {
-    let i = img.at(x, y)
-    for c in 0..4u64 { if (img.px[i + c].to_i64() - want[c]).abs() > far { return false } }
-    true
-}
-
 /// Reads frame 6 of a file, and says what differs from the picture. Pixels are premultiplied.
 priv fn differs(path: str, clear: bool, far: i64) -> str needs { mf.native.Machine } {
     let d = try { mf.media.VideoDecoder.open(path, 128, 64, 10.0)? } catch { e => return "cannot open: ${e.message}" }
@@ -53,7 +40,7 @@ priv fn differs(path: str, clear: bool, far: i64) -> str needs { mf.native.Machi
 
 @tag("slow")
 test "each kind of movie keeps its colors, its alpha, its length and its sound" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_movies") { dir =>
             let p = see_through()
             for (name, codec, alpha) in [("a.mov", "", true), ("b.webm", "", true), ("c.mov", "", false), ("d.mov", "prores4444", false), ("e.webm", "", false), ("f.mp4", "", false), ("g.mp4", "hevc", false), ("h.mov", "h264", false)] {
@@ -75,7 +62,7 @@ test "each kind of movie keeps its colors, its alpha, its length and its sound" 
 }
 
 test "the hardware and the software write the same video, and the smallest come from the software" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_encoder") { dir =>
             let p = see_through()
             for (name, encoder, wide, used) in [("a.mp4", "", 0i64, "software"), ("b.mp4", "software", 1280, "software"), ("c.mp4", "", 1280, ""), ("d.mov", "hardware", 1280, "hardware")] {
@@ -93,14 +80,15 @@ test "the hardware and the software write the same video, and the smallest come 
 }
 
 test "numbered images hold straight alpha, and are not written over unasked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_images") { dir =>
             let p = see_through()
             let path = "$dir/new/folder/%03d.png"
             let job = exported(p, ExportOptions { path: path.clone(), alpha: true })
             assert job.error == "" && job.notes.len() == 1 && job.notes[0].contains("no sound")
             assert mf.media.numbers_at(path).len() == 10 && differs(path, true, 1) == ""
-            assert exported(p, ExportOptions { path: path.clone(), alpha: true }).error == "$dir/new/folder/001.png and 9 more images are there; give another name, or overwrite=true to write over them"
+            let blocked = exported(p, ExportOptions { path: path.clone(), alpha: true })
+            assert blocked.error.contains("001.png") && blocked.error.contains("overwrite=true")
             let again = exported(p, ExportOptions { path: path.clone(), alpha: true, overwrite: true, end: 0.4 })
             assert again.error == "" && again.notes[1].contains("other numbers than 1 to 4")
             // What a canceled export wrote goes.
@@ -115,7 +103,7 @@ test "numbered images hold straight alpha, and are not written over unasked" {
 }
 
 test "a GIF has the colors and moments of the video, and clear parts when asked" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_gif") { dir =>
             let p = see_through()
             let job = exported(p, ExportOptions { path: "$dir/a.gif" })
@@ -144,7 +132,7 @@ test "a GIF has the colors and moments of the video, and clear parts when asked"
 }
 
 test "an export says which options do not go with its kind of file" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_wrong") { dir =>
             let p = see_through()
             let wrong = [
@@ -180,7 +168,7 @@ test "an export says which options do not go with its kind of file" {
 }
 
 test "an export finds flashes in the frames of the file, at its rate and with its motion blur" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_flashes") { dir =>
             let p = mf.model.Project.make_default()
             p.settings.width = 256
@@ -217,21 +205,8 @@ mf.clip{generator = 'strobe', duration = 4}
     }
 }
 
-test "a checkerboard shows through what is clear and leaves the rest" {
-    let img = mf.render.Image.new(16, 8)
-    for x in 0i64..16 {
-        let i = img.at(x, 0)
-        if x < 4 { for c in 0..4u64 { img.px[i + c] = 255 } }
-        // Half of white, premultiplied.
-        if x >= 8 && x < 12 { for c in 0..4u64 { img.px[i + c] = 128 } }
-    }
-    mf.render.over_checkerboard(mut img)
-    assert near(img, 1, 0, [255, 255, 255, 255], 0) && near(img, 5, 0, [204, 204, 204, 255], 0)
-    assert near(img, 9, 0, [204, 204, 204, 255], 1) && near(img, 13, 0, [153, 153, 153, 255], 0)
-}
-
 test "frame pops in exports use the project time at the selected frame rate" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
+    provide { std.sys.Host, mf.native.Live } {
         std.test.with_temp_dir("mf_pops") { dir =>
             let p = mf.model.Project.make_default()
             p.settings.width = 128

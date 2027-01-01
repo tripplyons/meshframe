@@ -660,56 +660,61 @@ test "poured liquid comes out for as long as it should, and honey flows slower t
 
 test "what is soft goes on from a file as if it had never stopped, and old files make room for new ones" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Mem } {
-        let store = Store.new()
-        store.folder = "/tmp/meshframe-blood-test-${std.sys.Process.pid()}-soft"
-        let w = world([], 1.005)
-        let still = simulate(w)
-        let jet = LiquidSpec { step: 0.05, size: p3(0.2, 0.2, 0.2), at: p3(0.0, 1.0, 0.0), velocity: p3(0.0, -2.0, 0.0), pour: 0.6, start: 0.1, thick: 0.0, tank: .None }
-        let c = sheet(1.0, 14, 2.0)
-        for i in 0..15u64 { c.pins.push(i) }
-        c.release = 0.4
-        let keys: Vec<Key> = []
-        let (held, ball) = silk()
-        ball.step = 0.1
-        let high = ball.clone()
-        high.at = p3(0.0, 2.8, 0.0)
-        for spec in [SoftSpec.Liquid(jet.clone()), .Cloth(c.clone()), .Soak(held, ball), .Liquid(high)] {
-            let key = Key.new().part(keys.len())
-            keys.push(key)
-            let whole = reached(.None, w, still, Wind.none(), spec, 9.0)
-            assert store.soft(key, w, spec).is_none()
-            let last: Option<Soft> = .None
-            for time in [0.05f64, 0.3, 0.31, 0.9, 5.0] {
-                let now = reached(last, w, still, Wind.none(), spec, time)
-                store.keep_soft(key, w, now)
-                last = store.soft(key, w, spec)
-                assert last.is_some()
-            }
-            // One that got less far does not take its place.
-            store.keep_soft(key, w, reached(.None, w, still, Wind.none(), spec, 0.1))
-            let .Some(end) = store.soft(key, w, spec) else { return }
-            assert end.steps(w) == 121 && whole.steps(w) == 121
-            match (end, whole) {
-                (.Liquid(a), .Liquid(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.counts == b.motion.counts }
-                (.Cloth(a), .Cloth(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.kept == b.motion.kept }
-                (.Soak(a), .Soak(b)) => {
-                    assert !a.liquid.motion.points.is_empty() && a.liquid.motion.points == b.liquid.motion.points
-                    assert a.cloth.motion.points == b.cloth.motion.points && a.cloth.motion.wet == b.cloth.motion.wet
+        std.test.with_temp_dir("mf_soft_store") { dir =>
+            let store = Store.new()
+            store.folder = dir.clone()
+            let w = world([], 1.005)
+            let still = simulate(w)
+            let jet = LiquidSpec { step: 0.05, size: p3(0.2, 0.2, 0.2), at: p3(0.0, 1.0, 0.0), velocity: p3(0.0, -2.0, 0.0), pour: 0.6, start: 0.1, thick: 0.0, tank: .None }
+            let c = sheet(1.0, 14, 2.0)
+            for i in 0..15u64 { c.pins.push(i) }
+            c.release = 0.4
+            let keys: Vec<Key> = []
+            let (held, ball) = silk()
+            ball.step = 0.1
+            let high = ball.clone()
+            high.at = p3(0.0, 2.8, 0.0)
+            let want_steps = steps_of(w.seconds)
+            for spec in [SoftSpec.Liquid(jet.clone()), .Cloth(c.clone()), .Soak(held, ball), .Liquid(high)] {
+                let key = Key.new().part(keys.len())
+                keys.push(key)
+                let whole = reached(.None, w, still, Wind.none(), spec, 9.0)
+                assert store.soft(key, w, spec).is_none()
+                let last: Option<Soft> = .None
+                for time in [0.05f64, 0.3, 0.31, 0.9, 5.0] {
+                    let now = reached(last, w, still, Wind.none(), spec, time)
+                    store.keep_soft(key, w, now)
+                    last = store.soft(key, w, spec)
+                    assert last.is_some()
                 }
-                _ => { assert false }
+                // One that got less far does not take its place.
+                store.keep_soft(key, w, reached(.None, w, still, Wind.none(), spec, 0.1))
+                let .Some(end) = store.soft(key, w, spec) else { assert false; return }
+                assert end.steps(w) == want_steps && whole.steps(w) == want_steps
+                match (end, whole) {
+                    (.Liquid(a), .Liquid(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.counts == b.motion.counts }
+                    (.Cloth(a), .Cloth(b)) => { assert !a.motion.points.is_empty() && a.motion.points == b.motion.points && a.motion.kept == b.motion.kept }
+                    (.Soak(a), .Soak(b)) => {
+                        assert !a.liquid.motion.points.is_empty() && a.liquid.motion.points == b.liquid.motion.points
+                        assert a.cloth.motion.points == b.cloth.motion.points && a.cloth.motion.wet == b.cloth.motion.wet
+                    }
+                    _ => { assert false }
+                }
             }
-        }
-        // Without room for any, all go.
-        store.most = 1
-        store.keep_motion(Key.new(), still)
-        assert store.soft(keys[1], w, .Cloth(c)).is_none() && store.soft(keys[0], w, .Liquid(jet)).is_none()
-        let _ = try std.sys.Fs.remove_tree(store.folder)
+            // Without room for any, all go.
+            store.most = 1
+            store.keep_motion(Key.new(), still)
+            assert store.soft(keys[1], w, .Cloth(c)).is_none() && store.soft(keys[0], w, .Liquid(jet)).is_none()
+        }?
     }
 }
 
 /// Silk held at its corners, and a ball of water above it.
 priv fn silk() -> (ClothSpec, LiquidSpec) {
-    let c = ClothSpec { w: 2.0, h: 2.0, cols: 24, rows: 24, at: p3(0.0, 1.5, 0.0), turn: M3 { x: p3(1.0, 0.0, 0.0), y: p3(0.0, 0.0, -1.0), z: p3(0.0, 1.0, 0.0) }, pins: [0, 24, 24 * 25, 25 * 25 - 1], release: std.f64.INFINITY, stiff: 0.3, weight: 1.0, friction: 0.6 }
+    let c = sheet(2.0, 24, 1.5)
+    c.turn = M3 { x: p3(1.0, 0.0, 0.0), y: p3(0.0, 0.0, -1.0), z: p3(0.0, 1.0, 0.0) }
+    c.pins = [0, 24, 24 * 25, 25 * 25 - 1]
+    c.stiff = 0.3
     (c, LiquidSpec { step: 0.06, size: p3(0.6, 0.6, 0.6), at: p3(0.0, 1.9, 0.0), velocity: ZERO, pour: 0.0, start: 0.0, thick: 0.1, tank: .None, round: true })
 }
 

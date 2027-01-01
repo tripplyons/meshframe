@@ -2,10 +2,9 @@
 namespace mf.session
 
 /// A script with one scene, and what `build` says about it.
-priv fn problems(mut s: Session, line: str) -> str needs { mf.native.Machine } {
-    let r = build_text(mut s, "mf.project{width = 160, height = 90, fps = 10}\nlocal toy = mf.import('meshframe-toy.gltf')\nmf.scene({duration = 1}, function(s)\n$line\nend)")
-    if r.text_or("error", "") != "" { return r.text_or("error", "") }
-    own(own(r.get("result")).get("errors")).dump()
+priv fn problems(mut s: Session, dir: str, line: str) -> str needs { mf.native.Machine } {
+    let r = build_in(mut s, dir, "mf.project{width = 160, height = 90, fps = 10}\nlocal toy = mf.import('meshframe-toy.gltf')\nmf.scene({duration = 1}, function(s)\n$line\nend)")
+    build_errors(r)
 }
 
 /// A square with places for a texture on one half, and an animation.
@@ -17,110 +16,114 @@ priv const TOY: str = r#"{"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"
 "bufferViews": [{"buffer": 0, "byteLength": 36}], "buffers": [{"byteLength": 36, "uri": "data:;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"}]}"#
 
 test "scripts put models and shapes in a space, and are told what is wrong" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        std.sys.write_text("/tmp/meshframe-toy.gltf", TOY)?
-        // A sky of one gray, in rows as they are.
-        let sky = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n")
-        for _ in 0..32u64 { for v in [128u8, 128, 128, 128] { sky.push(v) } }
-        std.sys.Fs.write("/tmp/meshframe-sky.hdr", sky)?
-        let s = Session.new()
-        for good in [
-            "s:model(toy, {turn = {0, function() return 40 * t end, 0}, camera = {distance = 4, fov = 25, orbit = 10}, light = {'soft', strength = 0.5}, floor = 0.3, materials = {Glass = {color = 'accent'}}})"
-            "s:model(toy, {materials = {Glass = {screen = {w = 100, h = 100, draw = function(g) g:clear('#fff') end}}}, material = 'gold', size = 'own', enter = 'up', shadow = true})"
-            "s:space({camera = {distance = 6, aperture = 0.3, focus = function(u) return 4 + u end}}, function(v) v:box{} end)"
-            "s:space({camera = {at = {0, 1, 6}, aperture = function(u) return 0.2 * u end, focus = {0, 0, function(u) return -u end}}}, function(v) v:box{} end)"
-            "s:space({w = 80, h = 60, exposure = 1.2, light = false, lights = {{from = {1, 1, 1}}, {at = {0, 2, 0}, to = {0, 0, 0}, angle = 30}}}, function(v) v:model(toy, {at = {0, 1, 0}}) v:plane{} v:capsule{} v:cylinder{top = 0.2} v:light{at = {1, 1, 1}} v:floor() end)"
-            "s:space({traced = {samples = 4, bounces = function() return 2 end, denoise = false}}, function(v) v:box{} end)"
-            "s:model(toy, {traced = true})"
-            "s:space(function(v) v:phone{screen = function(g, u) g:text('Hi', 20, 60, 40, '#fff') end} v:laptop{open = function(u) return 90 * u end} end)"
-            "local p = mf.physics({seconds = 1}, function(w) w:model(toy, {at = {0, 2, 0}, name = 'toy'}) end) s:space(function(v) v:physics(p, {time = 0.5}) end)"
-            "s:draw(function(g) g:space({w = 50, h = 50}, function(v) v:box{texture = nil, emission = {color = 'accent', strength = 2}, side = 'ink'} end) end)"
-            "s:space(function(v) for i, n in ipairs{'wood', 'marble', 'stone', 'concrete', 'brushed', 'leather', 'fabric', 'velvet', 'ceramic', 'wax', 'skin', 'pearl', 'crystal', 'frosted'} do v:sphere{material = n, at = {i, 0, 0}} end end)"
-            "s:space(function(v) v:box{pattern = 'wood'} v:box{pattern = {'marble', scale = function(u) return 1 + u end, colors = {'#fff', 'accent'}, bump = 0, seed = 4, along = 'round'}, side = {pattern = 'noise'}} end)"
-            "s:space(function(v) v:sphere{ior = 1.33, tint = 2, dispersion = 0.5, opacity = 0.2} v:box{subsurface = {strength = 0.5, color = 'accent', depth = 0.1}, sheen = {strength = 1, color = '#fff'}, anisotropy = {strength = 0.5, along = 'y'}, film = {thickness = 300}, wet = 0.5} end)"
-            "s:space({fog = 0.1}, function(v) v:box{} end) s:space({fog = {color = 'accent', density = function(u) return u end, from = 2, y = 0, fall = 0.5, behind = 20}}, function(v) v:box{} end)"
-            "s:model(toy, {pattern = 'stone', materials = {Glass = {ior = 1.5}}, fog = 0.2, light = {mf.import('meshframe-sky.hdr'), strength = 0.8, turn = 90}})"
-        ] { assert problems(mut s, good) == "[]" }
-        for bad in [
-            ("s:model(toy, {light = 'moon'})", "use night, soft, studio, sunset"), ("s:model(toy, {materials = {Glas = {}}})", "it has 'Glass', 'Back'"), ("s:model(toy, {materials = {Back = {screen = {w = 9, h = 9, draw = function() end}}}})", "UVs")
-            ("s:model(toy, {animation = 'Jump'})", "use 'Turn'"), ("s:model(toy, {camera = {distance = 5, at = {0, 0, 5}}})", "not both"), ("s:model(toy, {turn = {0, 'x', 0}})", "turn must be a number"), ("s:image(toy)", "s:model")
-            ("s:space({traced = {rays = 4}}, function(v) v:box{} end)", "use bounces, denoise, samples"), ("s:space({traced = {samples = 0}}, function(v) v:box{} end)", "samples must be 1 to 4096"), ("s:space({traced = 64}, function(v) v:box{} end)", "write traced = true")
-            ("s:space({floor = {hue = 1}}, function(v) v:box{} end)", "use color, shadow, y"), ("s:space(function(v) v:cube{} end)", "use box, capsule"), ("s:space(function(v) v:box{wide = 2} end)", "no option 'wide'"), ("s:space(function(v) v:box{w = 0} end)", "above 0")
-            ("s:space(function(v) v:box{material = 'wodo'} end)", "gold, leather"), ("s:space(function(v) v:sphere{color = 'acent'} end)", "'acent' is not a color"), ("s:space(function(v) v:text('A', {screen = function() end}) end)", "needs its size")
-            ("s:space(function(v) v:sphere{r = function() return 'x' end} end)", "r must be a number"), ("s:space(function(v) for i = 1, 9 do v:light{at = {0, 1, 0}} end end)", "8 lights"), ("s:space(function(v) v:text(('a'):rep(500)) end)", "400 letters"), ("s:space({})", "write s:space")
-            ("s:space({camera = {aperture = -1}}, function(v) v:box{} end)", "aperture is how wide"), ("s:space({camera = {aperture = 0.2, focus = 0}}, function(v) v:box{} end)", "above 0"), ("s:space({camera = {aperture = 0.2, focus = {0, 0, 9}}}, function(v) v:box{} end)", "behind the camera")
-            ("s:space({camera = {aperture = 0.2, focus = 'box'}}, function(v) v:box{} end)", "focus (how far away"), ("s:space({camera = {blur = 1}}, function(v) v:box{} end)", "use aperture, at, distance, focus")
-            ("s:space(function(v) v:box{pattern = 'woood'} end)", "no pattern 'woood'"), ("s:space(function(v) v:box{pattern = {'wood', size = 2}} end)", "size"), ("s:space(function(v) v:box{pattern = {'wood', along = 'w'}} end)", "'round'"), ("s:space(function(v) v:box{pattern = {'wood', scale = 0}} end)", "above 0")
-            ("s:space(function(v) v:box{ior = 9} end)", "1.5 for glass"), ("s:space(function(v) v:box{wet = 2} end)", "wet must be 0 to 1"), ("s:space(function(v) v:box{sheen = {amount = 1}} end)", "amount"), ("s:space(function(v) v:box{film = {thickness = 0}} end)", "above 0")
-            ("s:space({fog = 'thick'}, function(v) v:box{} end)", "fog is how dense"), ("s:space({fog = {far = 2}}, function(v) v:box{} end)", "far"), ("s:space({light = toy}, function(v) v:box{} end)", ".hdr file")
-        ] {
-            let said = problems(mut s, bad.0)
-            assert said.contains(bad.1)
-        }
-        let _ = done(mut s, "media.import /tmp/meshframe-toy.gltf")
-        let info = own(done(mut s, "media.inspect meshframe-toy.gltf").get("model"))
-        assert info.int_or("triangles", 0) == 2 && own(info.get("materials")).len() == 2 && own(info.get("animations")).len() == 1
-        assert ask(mut s, "clip.media meshframe-toy.gltf").text_or("error", "").contains("s:model")
-        s.close()
+    provide { std.sys.Host, mf.native.Live } {
+        std.test.with_temp_dir("mf_space_script") { dir =>
+            std.sys.write_text("$dir/meshframe-toy.gltf", TOY)?
+            // A sky of one gray, in rows as they are.
+            let sky = std.bytes.of_str("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 8\n")
+            for _ in 0..32u64 { for v in [128u8, 128, 128, 128] { sky.push(v) } }
+            std.sys.Fs.write("$dir/meshframe-sky.hdr", sky)?
+            let s = Session.new()
+            defer { s.close() }
+            for good in [
+                "s:model(toy, {turn = {0, function() return 40 * t end, 0}, camera = {distance = 4, fov = 25, orbit = 10}, light = {'soft', strength = 0.5}, floor = 0.3, materials = {Glass = {color = 'accent'}}})"
+                "s:model(toy, {materials = {Glass = {screen = {w = 100, h = 100, draw = function(g) g:clear('#fff') end}}}, material = 'gold', size = 'own', enter = 'up', shadow = true})"
+                "s:space({camera = {distance = 6, aperture = 0.3, focus = function(u) return 4 + u end}}, function(v) v:box{} end)"
+                "s:space({camera = {at = {0, 1, 6}, aperture = function(u) return 0.2 * u end, focus = {0, 0, function(u) return -u end}}}, function(v) v:box{} end)"
+                "s:space({w = 80, h = 60, exposure = 1.2, light = false, lights = {{from = {1, 1, 1}}, {at = {0, 2, 0}, to = {0, 0, 0}, angle = 30}}}, function(v) v:model(toy, {at = {0, 1, 0}}) v:plane{} v:capsule{} v:cylinder{top = 0.2} v:light{at = {1, 1, 1}} v:floor() end)"
+                "s:space({traced = {samples = 4, bounces = function() return 2 end, denoise = false}}, function(v) v:box{} end)"
+                "s:model(toy, {traced = true})"
+                "s:space(function(v) v:phone{screen = function(g, u) g:text('Hi', 20, 60, 40, '#fff') end} v:laptop{open = function(u) return 90 * u end} end)"
+                "local p = mf.physics({seconds = 1}, function(w) w:model(toy, {at = {0, 2, 0}, name = 'toy'}) end) s:space(function(v) v:physics(p, {time = 0.5}) end)"
+                "s:draw(function(g) g:space({w = 50, h = 50}, function(v) v:box{texture = nil, emission = {color = 'accent', strength = 2}, side = 'ink'} end) end)"
+                "s:space(function(v) for i, n in ipairs{'wood', 'marble', 'stone', 'concrete', 'brushed', 'leather', 'fabric', 'velvet', 'ceramic', 'wax', 'skin', 'pearl', 'crystal', 'frosted'} do v:sphere{material = n, at = {i, 0, 0}} end end)"
+                "s:space(function(v) v:box{pattern = 'wood'} v:box{pattern = {'marble', scale = function(u) return 1 + u end, colors = {'#fff', 'accent'}, bump = 0, seed = 4, along = 'round'}, side = {pattern = 'noise'}} end)"
+                "s:space(function(v) v:sphere{ior = 1.33, tint = 2, dispersion = 0.5, opacity = 0.2} v:box{subsurface = {strength = 0.5, color = 'accent', depth = 0.1}, sheen = {strength = 1, color = '#fff'}, anisotropy = {strength = 0.5, along = 'y'}, film = {thickness = 300}, wet = 0.5} end)"
+                "s:space({fog = 0.1}, function(v) v:box{} end) s:space({fog = {color = 'accent', density = function(u) return u end, from = 2, y = 0, fall = 0.5, behind = 20}}, function(v) v:box{} end)"
+                "s:model(toy, {pattern = 'stone', materials = {Glass = {ior = 1.5}}, fog = 0.2, light = {mf.import('meshframe-sky.hdr'), strength = 0.8, turn = 90}})"
+            ] { assert problems(mut s, dir, good) == "" }
+            for bad in [
+                ("s:model(toy, {light = 'moon'})", "use night, soft, studio, sunset"), ("s:model(toy, {materials = {Glas = {}}})", "it has 'Glass', 'Back'"), ("s:model(toy, {materials = {Back = {screen = {w = 9, h = 9, draw = function() end}}}})", "UVs")
+                ("s:model(toy, {animation = 'Jump'})", "use 'Turn'"), ("s:model(toy, {camera = {distance = 5, at = {0, 0, 5}}})", "not both"), ("s:model(toy, {turn = {0, 'x', 0}})", "turn must be a number"), ("s:image(toy)", "s:model")
+                ("s:space({traced = {rays = 4}}, function(v) v:box{} end)", "use bounces, denoise, samples"), ("s:space({traced = {samples = 0}}, function(v) v:box{} end)", "samples must be 1 to 4096"), ("s:space({traced = 64}, function(v) v:box{} end)", "write traced = true")
+                ("s:space({floor = {hue = 1}}, function(v) v:box{} end)", "use color, shadow, y"), ("s:space(function(v) v:cube{} end)", "use box, capsule"), ("s:space(function(v) v:box{wide = 2} end)", "no option 'wide'"), ("s:space(function(v) v:box{w = 0} end)", "above 0")
+                ("s:space(function(v) v:box{material = 'wodo'} end)", "gold, leather"), ("s:space(function(v) v:sphere{color = 'acent'} end)", "'acent' is not a color"), ("s:space(function(v) v:text('A', {screen = function() end}) end)", "needs its size")
+                ("s:space(function(v) v:sphere{r = function() return 'x' end} end)", "r must be a number"), ("s:space(function(v) for i = 1, 9 do v:light{at = {0, 1, 0}} end end)", "8 lights"), ("s:space(function(v) v:text(('a'):rep(500)) end)", "400 letters"), ("s:space({})", "write s:space")
+                ("s:space({camera = {aperture = -1}}, function(v) v:box{} end)", "aperture is how wide"), ("s:space({camera = {aperture = 0.2, focus = 0}}, function(v) v:box{} end)", "above 0"), ("s:space({camera = {aperture = 0.2, focus = {0, 0, 9}}}, function(v) v:box{} end)", "behind the camera")
+                ("s:space({camera = {aperture = 0.2, focus = 'box'}}, function(v) v:box{} end)", "focus (how far away"), ("s:space({camera = {blur = 1}}, function(v) v:box{} end)", "use aperture, at, distance, focus")
+                ("s:space(function(v) v:box{pattern = 'woood'} end)", "no pattern 'woood'"), ("s:space(function(v) v:box{pattern = {'wood', size = 2}} end)", "size"), ("s:space(function(v) v:box{pattern = {'wood', along = 'w'}} end)", "'round'"), ("s:space(function(v) v:box{pattern = {'wood', scale = 0}} end)", "above 0")
+                ("s:space(function(v) v:box{ior = 9} end)", "1.5 for glass"), ("s:space(function(v) v:box{wet = 2} end)", "wet must be 0 to 1"), ("s:space(function(v) v:box{sheen = {amount = 1}} end)", "amount"), ("s:space(function(v) v:box{film = {thickness = 0}} end)", "above 0")
+                ("s:space({fog = 'thick'}, function(v) v:box{} end)", "fog is how dense"), ("s:space({fog = {far = 2}}, function(v) v:box{} end)", "far"), ("s:space({light = toy}, function(v) v:box{} end)", ".hdr file")
+            ] {
+                let said = problems(mut s, dir, bad.0)
+                assert said.contains(bad.1)
+            }
+            let _ = done(mut s, "media.import '$dir/meshframe-toy.gltf'")
+            let info = own(done(mut s, "media.inspect meshframe-toy.gltf").get("model"))
+            assert info.int_or("triangles", 0) == 2 && own(info.get("materials")).len() == 2 && own(info.get("animations")).len() == 1
+            assert ask(mut s, "clip.media meshframe-toy.gltf").text_or("error", "").contains("s:model")
+        }?
     }
 }
 
 test "scripts model shapes, and are told what is wrong" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        std.sys.write_text("/tmp/meshframe-toy.gltf", TOY)?
-        let s = Session.new()
-        let start = "s:space({w = 80, h = 60}, function(v) "
-        for good in [
-            "v:lathe{points = {{0.5, 0}, {0.2, function(u) return 1 + u end}}, smooth = true, angle = function(u) return 360 * u end, side = 'ink', subdivide = 1}"
-            "v:tube{points = function(u) return {{0, 0, 0}, {1, u, 0}, {2, 0, 0, sharp = true}} end, smooth = true, r = {0.1, 0.2}, twist = {0, 90}, stop = function(u) return u end, caps = 'round'}"
-            "v:tube{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, closed = true, outline = {w = 0.1, h = 0.1}, twist = 90, crease = 10}"
-            "v:loft{outlines = {{r = 0.5}, {{-1, -1}, {1, -1}, {0, 1}}, {w = 1, h = 1, radius = 0.1, at = {0, 0, function(u) return 1 + u end}}, {points = {{-1, -1}, {1, -1}, {0, 1}}, smooth = true, at = {0, 0, 3}}}, smooth = true}"
-            "v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, faces = {{1, 3, 2}, {1, 2, 4}, {1, 4, 3}, {2, 3, 4}}, subdivide = 2, material = 'gold'}"
-            "v:solid{detail = 16, blend = function(u) return u end, parts = {{'sphere'}, {'cone', at = {0, 1, 0}, blend = 0}, {parts = {{'box', w = 0.2, bevel = 0.05}, {'capsule'}, {'torus'}}, op = 'cut', turn = 20}, {'cylinder', scale = function(u) return 3 * u end, op = 'intersect'}}}"
-        ] { assert problems(mut s, "$start $good end)") == "[]" }
-        assert problems(mut s, "local p = mf.physics({seconds = 1}, function(w) w:lathe{points = {{0.5, 0}, {0.2, 1}}, at = {0, 2, 0}} w:tube{points = {{0, 0, 0}, {1, 0, 0}}, at = {3, 2, 0}} w:solid{parts = {{'box'}}, detail = 8, at = {-3, 2, 0}} end) s:space({w = 80, h = 60}, function(v) v:physics(p) end)") == "[]"
-        for bad in [
-            ("v:lathe{}", "points must be a list"), ("v:lathe{points = {{1, 0}}}", "at least 2"), ("v:lathe{points = {{1, 0}, {-1, 1}}}", "number 2 is below 0"), ("v:lathe{points = {{1, 0}, {1, 1}}, sides = 2}", "sides must be 3 to 512")
-            ("v:tube{points = {{0, 0, 0}, {1, 0, 0}}, outline = {r = 1, w = 1}}", "points, or r, or w and h"), ("v:tube{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, closed = true, outline = {w = 1, h = 1}, twist = 50}", "whole turns"), ("v:tube{points = {{0, 0, 0}, {1, 0, 0}}, caps = 'flat'}", "'round'")
-            ("v:loft{outlines = {{r = 1}}}", "at least two"), ("v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, faces = {{1, 2, 4}}}", "names point 4, and there are 3"), ("v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, faces = {{1, 2, 3}}, subdivide = 9}", "0 to 6")
-            ("v:solid{parts = {{'cube'}}}", "use box, capsule, cone"), ("v:solid{parts = {{'box', op = 'cut'}}}", "first part"), ("v:solid{parts = {{'box'}, {'box', op = 'minus'}}}", "use cut, intersect, join"), ("v:solid{parts = {{'box', r = 1}}}", "no option 'r'"), ("v:solid{parts = {{'box', scale = {1, 2, 1}}}}", "one number")
-        ] {
-            let said = problems(mut s, "$start ${bad.0} end)")
-            assert said.contains(bad.1)
-        }
-        s.close()
+    provide { std.sys.Host, mf.native.Live } {
+        std.test.with_temp_dir("mf_space_shapes") { dir =>
+            std.sys.write_text("$dir/meshframe-toy.gltf", TOY)?
+            let s = Session.new()
+            defer { s.close() }
+            let start = "s:space({w = 80, h = 60}, function(v) "
+            for good in [
+                "v:lathe{points = {{0.5, 0}, {0.2, function(u) return 1 + u end}}, smooth = true, angle = function(u) return 360 * u end, side = 'ink', subdivide = 1}"
+                "v:tube{points = function(u) return {{0, 0, 0}, {1, u, 0}, {2, 0, 0, sharp = true}} end, smooth = true, r = {0.1, 0.2}, twist = {0, 90}, stop = function(u) return u end, caps = 'round'}"
+                "v:tube{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, closed = true, outline = {w = 0.1, h = 0.1}, twist = 90, crease = 10}"
+                "v:loft{outlines = {{r = 0.5}, {{-1, -1}, {1, -1}, {0, 1}}, {w = 1, h = 1, radius = 0.1, at = {0, 0, function(u) return 1 + u end}}, {points = {{-1, -1}, {1, -1}, {0, 1}}, smooth = true, at = {0, 0, 3}}}, smooth = true}"
+                "v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, faces = {{1, 3, 2}, {1, 2, 4}, {1, 4, 3}, {2, 3, 4}}, subdivide = 2, material = 'gold'}"
+                "v:solid{detail = 16, blend = function(u) return u end, parts = {{'sphere'}, {'cone', at = {0, 1, 0}, blend = 0}, {parts = {{'box', w = 0.2, bevel = 0.05}, {'capsule'}, {'torus'}}, op = 'cut', turn = 20}, {'cylinder', scale = function(u) return 3 * u end, op = 'intersect'}}}"
+            ] { assert problems(mut s, dir, "$start $good end)") == "" }
+            assert problems(mut s, dir, "local p = mf.physics({seconds = 1}, function(w) w:lathe{points = {{0.5, 0}, {0.2, 1}}, at = {0, 2, 0}} w:tube{points = {{0, 0, 0}, {1, 0, 0}}, at = {3, 2, 0}} w:solid{parts = {{'box'}}, detail = 8, at = {-3, 2, 0}} end) s:space({w = 80, h = 60}, function(v) v:physics(p) end)") == ""
+            for bad in [
+                ("v:lathe{}", "points must be a list"), ("v:lathe{points = {{1, 0}}}", "at least 2"), ("v:lathe{points = {{1, 0}, {-1, 1}}}", "number 2 is below 0"), ("v:lathe{points = {{1, 0}, {1, 1}}, sides = 2}", "sides must be 3 to 512")
+                ("v:tube{points = {{0, 0, 0}, {1, 0, 0}}, outline = {r = 1, w = 1}}", "points, or r, or w and h"), ("v:tube{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, closed = true, outline = {w = 1, h = 1}, twist = 50}", "whole turns"), ("v:tube{points = {{0, 0, 0}, {1, 0, 0}}, caps = 'flat'}", "'round'")
+                ("v:loft{outlines = {{r = 1}}}", "at least two"), ("v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, faces = {{1, 2, 4}}}", "names point 4, and there are 3"), ("v:mesh{points = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}}, faces = {{1, 2, 3}}, subdivide = 9}", "0 to 6")
+                ("v:solid{parts = {{'cube'}}}", "use box, capsule, cone"), ("v:solid{parts = {{'box', op = 'cut'}}}", "first part"), ("v:solid{parts = {{'box'}, {'box', op = 'minus'}}}", "use cut, intersect, join"), ("v:solid{parts = {{'box', r = 1}}}", "no option 'r'"), ("v:solid{parts = {{'box', scale = {1, 2, 1}}}}", "one number")
+            ] {
+                let said = problems(mut s, dir, "$start ${bad.0} end)")
+                assert said.contains(bad.1)
+            }
+        }?
     }
 }
 
 test "a space is written as a model that reads the same" {
-    provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Ft, mf.native.Av, mf.native.Lua, mf.native.Mem, mf.native.Metal, mf.h264.Cores } {
-        std.sys.write_text("/tmp/meshframe-toy.gltf", TOY)?
-        let s = Session.new()
-        let path = "/tmp/meshframe-space.glb"
-        assert problems(mut s, "s:space({w = 80, h = 60}, function(v) v:box{at = {2, 1, 0}, color = '#ff0000', material = 'gloss', emission = 3, side = {metal = 1, roughness = 0.25}} v:solid{parts = {{'sphere'}}, detail = 12, opacity = 0.5} v:plane{screen = {w = 64, h = 32, draw = function(g) g:clear('#00ff00') end}} v:model(toy) end)") == "[]"
-        let r = done(mut s, "glb $path 0.5")
-        assert r.int_or("things", 0) == 4 && r.int_or("materials", 0) == 5
-        let .Ok(m) = try mf.gltf.load_model(path) else {
-            s.close()
-            assert false
-            return
-        }
-        assert m.triangles().to_i64() == r.int_or("triangles", 0) && m.nodes.len() == 4
-        // Things stand where they did.
-        let b = m.bounds
-        assert (b.hi.x - 2.5).abs() < 0.001 && (b.hi.y - 1.5).abs() < 0.001
-        let red = m.materials[0]
-        assert red.color.x == 1.0 && red.color.y == 0.0 && red.coat == 1.0 && red.emission.x == 3.0
-        assert m.materials[1].metal == 1.0 && m.materials[1].roughness == 0.25
-        assert m.materials[2].blend && m.materials[2].opacity == 0.5
-        assert m.materials[3].two_sided && m.materials[3].emission_map.is_some() && m.textures.len() == 2
-        assert ask(mut s, "glb /tmp/meshframe-space.obj").text_or("error", "").contains(".glb") && ask(mut s, "glb $path 0.5 space=2").text_or("error", "").contains("no space 2")
-        // What a simulation makes is written as it is at that time.
-        assert problems(mut s, "local fall = mf.physics({seconds = 1}, function(w) w:cloth{w = 1, h = 1, detail = 6} end) s:space({}, function(v) v:physics(fall) end)") == "[]"
-        assert done(mut s, "glb $path 0.5").int_or("triangles", 0) > 70
-        assert problems(mut s, "s:text('flat')") == "[]"
-        assert ask(mut s, "glb $path 0.5").text_or("error", "").contains("no space")
-        s.close()
-        std.sys.Fs.remove(path)?
+    provide { std.sys.Host, mf.native.Live } {
+        std.test.with_temp_dir("mf_space_glb") { dir =>
+            std.sys.write_text("$dir/meshframe-toy.gltf", TOY)?
+            let s = Session.new()
+            defer { s.close() }
+            let path = "$dir/space.glb"
+            assert problems(mut s, dir, "s:space({w = 80, h = 60}, function(v) v:box{at = {2, 1, 0}, color = '#ff0000', material = 'gloss', emission = 3, side = {metal = 1, roughness = 0.25}} v:solid{parts = {{'sphere'}}, detail = 12, opacity = 0.5} v:plane{screen = {w = 64, h = 32, draw = function(g) g:clear('#00ff00') end}} v:model(toy) end)") == ""
+            let r = done(mut s, "glb '$path' 0.5")
+            assert r.int_or("things", 0) == 4 && r.int_or("materials", 0) == 5
+            let .Ok(m) = try mf.gltf.load_model(path) else {
+                assert false
+                return
+            }
+            assert m.triangles().to_i64() == r.int_or("triangles", 0) && m.nodes.len() == 4
+            // Things stand where they did.
+            let b = m.bounds
+            assert (b.hi.x - 2.5).abs() < 0.001 && (b.hi.y - 1.5).abs() < 0.001
+            let red = m.materials[0]
+            assert red.color.x == 1.0 && red.color.y == 0.0 && red.coat == 1.0 && red.emission.x == 3.0
+            assert m.materials[1].metal == 1.0 && m.materials[1].roughness == 0.25
+            assert m.materials[2].blend && m.materials[2].opacity == 0.5
+            assert m.materials[3].two_sided && m.materials[3].emission_map.is_some() && m.textures.len() == 2
+            assert ask(mut s, "glb '$dir/space.obj'").text_or("error", "").contains(".glb") && ask(mut s, "glb '$path' 0.5 space=2").text_or("error", "").contains("no space 2")
+            // What a simulation makes is written as it is at that time.
+            assert problems(mut s, dir, "local fall = mf.physics({seconds = 1}, function(w) w:cloth{w = 1, h = 1, detail = 6} end) s:space({}, function(v) v:physics(fall) end)") == ""
+            assert done(mut s, "glb '$path' 0.5").int_or("triangles", 0) > 70
+            assert problems(mut s, dir, "s:text('flat')") == ""
+            assert ask(mut s, "glb '$path' 0.5").text_or("error", "").contains("no space")
+        }?
     }
 }

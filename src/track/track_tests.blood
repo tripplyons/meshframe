@@ -174,7 +174,11 @@ priv fn camera(i: i64, w: f64, h: f64) -> Warp {
     Warp { a, b: -c, c, d: a, tx: x - a * x + c * y - 1.3 * t + 3.0 * (t * 1.7).sin(), ty: y - c * x - a * y + 0.4 * t + 2.0 * (t * 2.3).cos() - 2.0 }
 }
 
-priv fn run_job(mut j: Job) needs { mf.native.Av, std.tasks.Tasks } { while j.go_on() { } }
+priv fn track_frames(move frames: Vec<GrayImage>, move places: Vec<Place>) -> Vec<Track> needs { mf.native.Av, std.tasks.Tasks } fails { TrackError } {
+    let j = Job.of(move frames, 25.0, move places)?
+    while j.go_on() {}
+    j.finish()
+}
 
 test "a point stays on its spot through a pan, turn, zoom and shake with noise, from any frame" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
@@ -185,26 +189,16 @@ test "a point stays on its spot through a pan, turn, zoom and shake with noise, 
             let start = camera(anchor, 384.0, 256.0).project(p) ?? p
             // Points of a file are counted from the corner of its first pixel.
             let place = Place { outline: [Point { x: start.x + 0.5, y: start.y + 0.5 }], at: (anchor.to_f64() + 0.5) / 25.0, size: 70.0 }
-            let j = Job.of(frames.clone(), 25.0, [place.clone()])?
-            run_job(mut j)
-            let t = j.finish()[0].clone_of()
+            let t = track_frames(frames.clone(), [place.clone()])?[0].clone_of()
             assert t.steps.len() == 50 && t.first == 0 && t.anchor == anchor
-            let worst: f64 = 0.0
-            for i in 0..50i64 {
-                let truth = camera(i, 384.0, 256.0).project(p) ?? p
-                let s = t.step(i) ?? Step { warp: Warp {}, sight: .Unread, alike: 0.0 }
-                assert s.sight == .Seen
-                let at = s.warp.project(place.outline[0]) ?? p
-                worst = std.f64.max(worst, test_distance(Point { x: at.x - 0.5, y: at.y - 0.5 }, truth))
-            }
-            assert worst < 0.155
+            let e = worst_error(t, place, p, 384.0, 256.0)
+            assert e.1 == 50 && e.0 < 0.155
         }
     }
 }
 
 /// Lays a textured board of w x h pixels over a frame, with its left edge at x.
-priv fn cover(mut g: GrayImage, x: i64, y: i64, w: i64, h: i64) {
-    let board = test_frame(256, 256, Warp {}, 0.0, 5)
+priv fn cover(mut g: GrayImage, board: GrayImage, x: i64, y: i64, w: i64, h: i64) {
     for j in std.num.max(0, y)..std.num.min(y + h, g.height.to_i64()) {
         for i in std.num.max(0, x)..std.num.min(x + w, g.width.to_i64()) {
             // Another part of the same kind of texture, darker.
@@ -229,24 +223,22 @@ priv fn worst_error(t: Track, place: Place, p: Point, w: f64, h: f64) -> (f64, i
 
 test "a point behind something is lost until it shows again, with no position in between" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let board = test_frame(256, 256, Warp {}, 0.0, 5)
         let frames: Vec<GrayImage> = []
         let p = Point { x: 180.0, y: 110.0 }
         let hidden: Vec<bool> = []
         for i in 0..70i64 {
             let g = test_frame(384, 256, camera(i, 384.0, 256.0), 4.0, i.to_u64() + 1)
             let x = -120 + i * 8
-            cover(mut g, x, 20, 110, 170)
+            cover(mut g, board, x, 20, 110, 170)
             let at = camera(i, 384.0, 256.0).project(p) ?? p
             // All of the region that is followed is covered.
             hidden.push(at.x - 25.0 >= x.to_f64() && at.x + 25.0 <= x.to_f64() + 110.0)
             frames.push(g)
         }
-        let place = Place { outline: [Point { x: 180.5, y: 108.5 }], size: 50.0 }
         let start = camera(0, 384.0, 256.0).project(p) ?? p
-        place.outline[0] = Point { x: start.x + 0.5, y: start.y + 0.5 }
-        let j = Job.of(frames, 25.0, [place.clone()])?
-        run_job(mut j)
-        let t = j.finish()[0].clone_of()
+        let place = Place { outline: [Point { x: start.x + 0.5, y: start.y + 0.5 }], size: 50.0 }
+        let t = track_frames(move frames, [place.clone()])?[0].clone_of()
         let e = worst_error(t, place, p, 384.0, 256.0)
         for i in 0..70u64 { if hidden[i] { assert t.steps[i].sight == .Hidden } }
         assert e.0 < 0.5 && e.1 > 50
@@ -256,17 +248,16 @@ test "a point behind something is lost until it shows again, with no position in
 
 test "a point that leaves the picture, and one after a cut, are lost with the reason" {
     provide { std.sys.Host, std.tasks.PoolTasks, mf.native.Av } {
+        let board = test_frame(256, 256, Warp {}, 0.0, 5)
         let frames: Vec<GrayImage> = []
         for i in 0..30i64 { frames.push(test_frame(384, 256, Warp { tx: -7.0 * i.to_f64() }, 3.0, i.to_u64() + 1)) }
         // Another shot: a dark picture with little in it.
         for i in 30..36i64 {
             let g = GrayImage { width: 384, height: 256, pixels: Vec.filled(384 * 256, 12u8) }
-            cover(mut g, 100, 60, 80, 80)
+            cover(mut g, board, 100, 60, 80, 80)
             frames.push(g)
         }
-        let j = Job.of(frames, 25.0, [Place { outline: [Point { x: 130.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0, to: .Some(0.41) }])?
-        run_job(mut j)
-        let t = j.finish()
+        let t = track_frames(move frames, [Place { outline: [Point { x: 130.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0 }, Place { outline: [Point { x: 330.0, y: 120.0 }], size: 50.0, to: .Some(0.41) }])?
         let away = t[0].gaps()
         assert away.len() == 2 && away[0].why == .Gone && away[0].start > 14.0 / 25.0 && away[0].start < 20.0 / 25.0
         assert away[1].end == 36.0 / 25.0
@@ -288,9 +279,7 @@ test "the corners of a surface follow a change of perspective" {
         }
         let quad = [Point { x: 90.0, y: 60.0 }, Point { x: 280.0, y: 70.0 }, Point { x: 270.0, y: 190.0 }, Point { x: 100.0, y: 180.0 }]
         let place = Place { outline: [quad[0], quad[1], quad[2], quad[3]] }
-        let j = Job.of(frames, 25.0, [place.clone()])?
-        run_job(mut j)
-        let t = j.finish()[0].clone_of()
+        let t = track_frames(move frames, [place.clone()])?[0].clone_of()
         let worst: f64 = 0.0
         for i in 0..40u64 {
             assert t.steps[i].sight == .Seen

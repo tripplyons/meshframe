@@ -1,29 +1,17 @@
 /// Keys, cleanups and light from behind, on the CPU and against the GPU.
 namespace mf.render
 
-priv fn one_color(w: i64, h: i64, p: [u8; 4]) -> Image {
-    let img = Image.new(w, h)
-    fill_bytes(mut img, p)
-    img
-}
+priv fn one_color(w: i64, h: i64, p: [u8; 4]) -> Image { solid_bytes(w, h, p) }
 
 priv fn patch(mut img: Image, x0: i64, y0: i64, x1: i64, y1: i64, p: [u8; 4]) {
     for y in y0..y1 { for x in x0..x1 { for c in 0..4u64 { img.px[img.at(x, y) + c] = p[c] } } }
 }
 
-priv fn pixel_at(img: Image, x: i64, y: i64) -> [u8; 4] {
-    let i = img.at(x, y)
-    [img.px[i], img.px[i + 1], img.px[i + 2], img.px[i + 3]]
-}
+priv fn pixel_at(img: Image, x: i64, y: i64) -> [u8; 4] { pixel(img, x, y) }
 
 /// A step on a picture of this size, with settings as text and number.
 priv fn key_step(kind: str, w: i64, h: i64, numbers: Vec<(str, f64)>, texts: Vec<(str, str)> = [], color: str = "") -> EffectStep {
-    let p = mf.core.Params.new()
-    if mf.model.find_effect(.Video, kind) is .Some(spec) { for v in spec.props { p.set(v.name, v.def.clone()) } }
-    for v in numbers { p.set(v.0, .Number(v.1)) }
-    for v in texts { p.set(v.0, .Text(v.1.clone())) }
-    if mf.core.parse_color(color) is .Some(c) { p.set("color", .Color(c)) }
-    effect_step(kind, p, 1.0, PixelBox { w: w.to_f64(), h: h.to_f64() })
+    effect_for(kind, w, h, numbers, texts, color)
 }
 
 priv const SCREEN: [u8; 4] = [0, 177, 64, 255]
@@ -285,7 +273,11 @@ test "keys take settings out of range as the nearest, and no gray" {
             for name in ["black", "white", "shrink", "feather", "specks", "holes"] {
                 let out = img.clone()
                 apply_effect(mut out, key_step("matte_cleanup", 20, 10, [(name.clone(), v)]))
-                assert out.px.len() == img.px.len()
+                // Every pixel stays valid premultiplied RGBA.
+                for i in 0..out.px.len() / 4 {
+                    let a = out.px[i * 4 + 3]
+                    assert out.px[i * 4] <= a && out.px[i * 4 + 1] <= a && out.px[i * 4 + 2] <= a
+                }
             }
         }
         assert key_step("matte_cleanup", 8, 8, []) is .Nothing && key_step("light_wrap", 8, 8, [("strength", -1.0)]) is .Nothing
@@ -562,17 +554,11 @@ test "keys, cleanups and light from behind match between the GPU and the CPU" {
                 let maps: Vec<Surface> = []
                 if g.upload(below) is .Some(m) { maps.push(m) }
                 if on is .Some(s) { on = .Some(g.apply_effects(s, chains[i], maps)) }
-                let .Some(f) = g.submit(on) else { return }
-                let gpu = Image.new(w, h)
-                assert g.finish(f, mut gpu.px)
+                let gpu = read(mut g, on)
                 let cpu = src.clone()
                 apply_chain(mut cpu, chains[i], [below.clone()])
-                let most: i64 = 0
-                let changed: i64 = 0
-                for k in 0..cpu.px.len() {
-                    most = std.num.max(most, (cpu.px[k].to_i64() - gpu.px[k].to_i64()).abs())
-                    if cpu.px[k] != src.px[k] { changed += 1 }
-                }
+                let most = furthest(cpu, gpu)
+                let changed = diff_count(cpu, src, 0)
                 assert "$i ${most <= 4} $most ${changed > 500}" == "$i true $most true"
             }
         }
