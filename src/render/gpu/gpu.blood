@@ -261,11 +261,13 @@ priv fn Gpu.send(mut g: Gpu, commands: mf.native.Obj) needs { mf.native.Metal } 
 /// so this goes in order.
 priv fn Gpu.land(mut g: Gpu) needs { mf.native.Metal } {
     if !(std.os.target() is .MacOs) { return }
-    while !g.flights.is_empty() && mf.native.Metal.status(g.flights[0].commands) >= 4 {
-        let .Ok(f) = try g.flights.remove(0) else { return }
-        mf.native.Metal.release(f.commands)
-        for s in f.retired { g.free.push(Surface { used: g.done, ..s }) }
+    let done: u64 = 0
+    while done < g.flights.len() && mf.native.Metal.status(g.flights[done].commands) >= 4 {
+        mf.native.Metal.release(g.flights[done].commands)
+        for s in g.flights[done].retired { g.free.push(Surface { used: g.done, ..s }) }
+        done += 1
     }
+    if done > 0 { g.flights.drop_front(done) }
 }
 
 fn Gpu.pipeline(mut g: Gpu, kernel: u64) -> Option<Pipeline> needs { mf.native.Metal } {
@@ -454,11 +456,13 @@ pub fn Gpu.finish(mut g: Gpu, move f: GpuFrame, mut out: [u8]) -> bool needs { m
     g.free.push(Surface { used: g.done, ..f.canvas })
     let bytes: u64 = 0
     for s in g.free { bytes += s.cap }
-    while bytes > FREE_BYTES || !g.free.is_empty() && g.free[0].used + FREE_FRAMES < g.done {
-        let .Ok(s) = try g.free.remove(0) else { break }
-        bytes -= s.cap
-        mf.native.Metal.release(s.buffer)
+    let drop: u64 = 0
+    while drop < g.free.len() && (bytes > FREE_BYTES || g.free[drop].used + FREE_FRAMES < g.done) {
+        bytes -= g.free[drop].cap
+        mf.native.Metal.release(g.free[drop].buffer)
+        drop += 1
     }
+    if drop > 0 { g.free.drop_front(drop) }
     ok
 }
 
@@ -491,7 +495,7 @@ priv fn channel(p: [u8; 4], i: u64) -> u32 { std.f32.to_bits(p[i].to_f32() / 255
 
 /// Sets every pixel.
 pub fn Gpu.fill(mut g: Gpu, dst: Surface, p: [u8; 4]) needs { mf.native.Metal } {
-    let color = p[0].to_u32() | p[1].to_u32() << 8 | p[2].to_u32() << 16 | p[3].to_u32() << 24
+    let color = std.bytes.load_u32_le(p, 0)
     g.run(FILL, [dst], [[word(dst.w), word(dst.h), 0, 0], [color]], (dst.w, dst.h), .None)
 }
 
