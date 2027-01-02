@@ -19,6 +19,9 @@ struct Sheet {
     touch: Vec<Rests>
     /// How hard each drop was pushed away in this part of a step.
     pushed: Vec<f32>
+    /// Scratch for `answer`, reused from part to part.
+    push: Vec<P3> = []
+    load: Vec<f64> = []
 }
 
 /// Where a drop is close to a sheet: at which corners of a triangle, with which shares, and on which side.
@@ -34,6 +37,10 @@ pub struct SoakRun {
     pub cloth: ClothRun
     pub liquid: LiquidRun
     wet: Vec<f32>
+    /// Reused from one call to the next, as the liquid asks for one step at a time.
+    sheet: Sheet = Sheet { x: [], v: [], line: 1, friction: 0.0, touch: [], pushed: [] }
+    gained: Vec<P3> = []
+    next: Vec<f32> = []
 }
 
 fn SoakRun.new(world: WorldSpec, motion: Motion, c: ClothSpec, s: LiquidSpec) -> SoakRun needs { std.tasks.Tasks } {
@@ -163,8 +170,18 @@ fn Sheet.answer(mut t: Sheet, step: f64, heavy: f64, h: f64, free: Vec<bool>, mu
         return
     }
     let weight = step * step * step
-    let push: Vec<P3> = Vec.filled(t.x.len(), ZERO)
-    let load: Vec<f64> = Vec.filled(t.x.len(), 0.0)
+    let n = t.x.len()
+    let push = std.mem.replace(mut t.push, [])
+    let load = std.mem.replace(mut t.load, [])
+    if push.len() != n || load.len() != n {
+        push = Vec.filled(n, ZERO)
+        load = Vec.filled(n, 0.0)
+    } else {
+        for i in 0..n {
+            push[i] = ZERO
+            load[i] = 0.0
+        }
+    }
     for i in 0..t.touch.len() {
         let q = t.touch[i]
         if !q.there || t.pushed[i] <= 0.0 { continue }
@@ -183,6 +200,8 @@ fn Sheet.answer(mut t: Sheet, step: f64, heavy: f64, h: f64, free: Vec<bool>, mu
         }
         t.x[i] = t.x[i] + times(t.v[i], h.to_f32())
     }
+    t.push = push
+    t.load = load
 }
 
 /// Moves drops out of the way of where the sheet really went, on the side they were on.
@@ -238,9 +257,20 @@ fn SoakRun.go_on(mut r: SoakRun, world: WorldSpec, motion: Motion, wind: Wind, c
     let count = line * (c.rows + 1)
     let heavy = c.w / c.cols.to_f64() * (c.h / c.rows.to_f64()) * (LAYER * c.weight + s.step * 0.1)
     if until <= r.cloth.step { return }
-    let sheet = Sheet { x: [f4(p) for p in r.cloth.s.x], v: Vec.filled(count, f4(ZERO)), line, friction: (c.friction * 0.3).sqrt(), touch: [], pushed: [] }
-    let gained: Vec<P3> = Vec.filled(count, ZERO)
-    let next: Vec<f32> = Vec.filled(count, 0.0f32)
+    let sheet = std.mem.replace(mut r.sheet, Sheet { x: [], v: [], line: 1, friction: 0.0, touch: [], pushed: [] })
+    if sheet.x.len() != count || sheet.v.len() != count {
+        sheet = Sheet { x: Vec.filled(count, f4(ZERO)), v: Vec.filled(count, f4(ZERO)), line: 1, friction: 0.0, touch: [], pushed: [] }
+    }
+    sheet.line = line
+    sheet.friction = (c.friction * 0.3).sqrt()
+    for i in 0..count { sheet.x[i] = f4(r.cloth.s.x[i]) }
+    let gained = std.mem.replace(mut r.gained, [])
+    if gained.len() != count { gained = Vec.filled(count, ZERO) }
+    let next = std.mem.replace(mut r.next, [])
+    if next.len() != count { next = Vec.filled(count, 0.0f32) }
+    let soak = (1.0 / RATE / SOAKS).to_f32()
+    let close = s.step * 0.8
+    let gap = s.step * 0.5
     let dry = for value in r.wet { if value > 0.0 { break false } } else { true }
     for k in r.cloth.step..until {
         // settle left the sheet at the cloth's new positions. Only its speeds need refreshing.
@@ -256,15 +286,18 @@ fn SoakRun.go_on(mut r: SoakRun, world: WorldSpec, motion: Motion, wind: Wind, c
         }
         for i in 0..sheet.touch.len() {
             let q = sheet.touch[i]
-            if !q.there || q.surface.gap > s.step * 0.8 { continue }
+            if !q.there || q.surface.gap > close { continue }
             dry = false
-            for (at, share) in [(q.a, q.u), (q.b, q.v), (q.c, q.w)] { r.wet[at.to_u64()] = std.f32.min(1.0, r.wet[at.to_u64()] + share * (1.0 / RATE / SOAKS).to_f32()) }
+            for (at, share) in [(q.a, q.u), (q.b, q.v), (q.c, q.w)] { r.wet[at.to_u64()] = std.f32.min(1.0, r.wet[at.to_u64()] + share * soak) }
         }
         for i in 0..count { if r.cloth.s.free[i] { r.cloth.s.v[i] = r.cloth.s.v[i].add(gained[i]) } }
         r.cloth.go_on(world, motion, wind, c, k + 1)
         if (k + 1) % KEEP == 0 || k + 1 == steps { r.cloth.motion.wet.append_copy(r.wet) }
         for i in 0..count { sheet.x[i] = f4(r.cloth.s.x[i]) }
-        sheet.settle(mut r.liquid.d.x, s.step * 0.5)
+        sheet.settle(mut r.liquid.d.x, gap)
         r.liquid.finish(k, steps)
     }
+    r.sheet = sheet
+    r.gained = gained
+    r.next = next
 }
