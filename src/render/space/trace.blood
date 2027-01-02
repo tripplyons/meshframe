@@ -342,8 +342,12 @@ struct TraceMesh {
     index: Vec<u32>
     marks: Vec<u32>
     solid: u64
-    batches: Vec<Batch>
+    glowing: Vec<Glowing>
 }
+
+/// A triangle that shines: its number, its corners and how strongly.
+@derive(Copy)
+priv struct Glowing { number: u32, corners: [u32; 3], shine: f32 }
 
 @inline
 fn TraceMesh.point(m: TraceMesh, i: u64) -> V3 {
@@ -351,22 +355,29 @@ fn TraceMesh.point(m: TraceMesh, i: u64) -> V3 {
 }
 
 /// Only referenced points that cast shadows set the radius. Unused points still count for the floor.
-priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>) -> Option<(Ball, Box3)> {
+/// `base` has the first point of each thing, and `loose` a box that it is in.
+priv fn TraceMesh.around(m: TraceMesh, casts: Vec<bool>, base: Vec<u64>, loose: Vec<Box3>) -> Option<(Ball, Box3)> {
     let all = Box3.none()
     let b = Box3.none()
-    for i in 0..casts.len() {
-        let p = m.point(i)
-        all = all.with(p)
-        if casts[i] { b = b.with(p) }
+    for k in outer_first(loose) {
+        if all.holds(loose[k]) && b.holds(loose[k]) { continue }
+        for i in base[k]..base[k + 1] {
+            let p = m.point(i)
+            all = all.with(p)
+            if casts[i] { b = b.with(p) }
+        }
     }
     if b.is_none() { b = all }
     if !b.lo.is_finite() || !b.hi.is_finite() || !all.lo.is_finite() || !all.hi.is_finite() { return .None }
     let mid = b.middle()
     let far: f32 = 0.0
-    for i in 0..casts.len() {
-        if !casts[i] { continue }
-        let d = m.point(i).sub(mid)
-        far = std.f32.max(far, d.dot(d))
+    for k in furthest_first(loose, mid) {
+        if loose[k].furthest(mid) <= far { continue }
+        for i in base[k]..base[k + 1] {
+            if !casts[i] { continue }
+            let d = m.point(i).sub(mid)
+            far = std.f32.max(far, d.dot(d))
+        }
     }
     .Some((Ball { at: mid, r: std.f32.max(far.sqrt() * 1.01, 1e-4) }, all))
 }
@@ -381,7 +392,7 @@ priv fn Placed.normal(p: Placed, m: Mesh, i: u64) -> V3 {
     if p.shape is .Bent { normals, .. } { normals[i] } else { m.normals[i] }
 }
 
-fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<TraceGeometry> = .None, translated: bool = false) -> Option<(TraceMesh, Ball, Box3)> needs { std.tasks.Tasks } {
+fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, shines: Vec<f32>, move kept: Option<TraceGeometry> = .None, translated: bool = false) -> Option<(TraceMesh, Ball, Box3)> needs { std.tasks.Tasks } {
     if stage.triangles == 0 { return .None }
     let base: Vec<u64> = [0]
     let first: Vec<u64> = []
@@ -392,11 +403,12 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
         while first.len() * 4096 < count { first.push(i) }
     }
     let out = TraceMesh {
-        places: Vec.filled(count * 3, 0), corners: [], casts: [], index: [], marks: [], solid: 0, batches: []
+        places: Vec.filled(count * 3, 0), corners: [], casts: [], index: [], marks: [], solid: 0, glowing: []
     }
     if kept is .Some(g) {
         out.casts = g.casts
         out.solid = g.bounds.solid
+        out.glowing = g.glowing
     } else {
         out.casts = Vec.filled(count, false)
         out.index = Vec.filled(stage.triangles * 3, 0)
@@ -411,7 +423,7 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
                 let f = stage.finishes[batch.finish]
                 if (!batch.casts || f.clear || f.cutoff.is_some()) != last { continue }
                 if !last { out.solid += batch.count }
-                out.batches.push(Batch { first: start, ..batch })
+                let shine = shines[batch.finish]
                 let mark = batch.finish.to_u32() | (if batch.casts { CASTS } else { 0 })
                 for j in 0..batch.count {
                     let t = (k.first + j) * 3
@@ -422,6 +434,7 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
                     out.index[start * 3 + 1] = if p.turned { c } else { b }
                     out.index[start * 3 + 2] = if p.turned { b } else { c }
                     out.marks[start] = mark
+                    if shine > 0.0 { out.glowing.push(Glowing { number: start.to_u32(), corners: [out.index[start * 3], out.index[start * 3 + 1], out.index[start * 3 + 2]], shine }) }
                     if k.casts { out.casts[a.to_u64()] = true; out.casts[b.to_u64()] = true; out.casts[c.to_u64()] = true }
                     start += 1
                 }
@@ -446,7 +459,7 @@ fn SpaceStore.trace_mesh(store: SpaceStore, stage: Stage, move kept: Option<Trac
             i += 1
         }
     })
-    let .Some((ball, box)) = out.around(out.casts) else { return .None }
+    let .Some((ball, box)) = out.around(out.casts, base, [store.loose_box(p) for p in stage.placed]) else { return .None }
     if translated { return .Some((out, ball, box)) }
     out.corners = Vec.filled(count * CORNER_WORDS, 0)
     std.tasks.par_for_chunks_mut(mut out.corners, 4096 * CORNER_WORDS, { ci, mut part =>
@@ -511,12 +524,12 @@ priv fn SpaceStore.trace_key(store: SpaceStore, stage: Stage, shines: Vec<f32>) 
 priv struct TraceBounds { ball: Ball, box: Box3, solid: u64, glow: (Ball, f32), count: u64, sum: f64 }
 
 /// A rigid pose can share the triangle order and material assignments.
-/// Translation also preserves packed normals and tangents. Emitting faces
-/// need their areas and light bounds measured again from their vertices.
+/// Translation also preserves packed normals and tangents. With emitting faces
+/// it counts as a turn: their areas and light bounds are measured again, and go to the GPU with the normals.
 priv fn TraceKey.motion(a: TraceKey, b: TraceKey) -> Option<bool> {
     if a.read != b.read || a.parts.len() != b.parts.len() || a.batches != b.batches || a.shines != b.shines { return .None }
-    for v in a.shines { if v > 0.0 { return .None } }
     let translated = true
+    for v in a.shines { if v > 0.0 { translated = false } }
     for i in 0..a.parts.len() {
         let x: view TracePart = a.parts[i]
         let y: view TracePart = b.parts[i]
@@ -526,27 +539,39 @@ priv fn TraceKey.motion(a: TraceKey, b: TraceKey) -> Option<bool> {
     .Some(translated)
 }
 
-/// Only the mask for measuring the shadow bounds is kept per vertex.
-pub struct TraceGeometry { key: TraceKey, bounds: TraceBounds, casts: Vec<bool> }
+/// Only the mask for measuring the shadow bounds is kept per vertex, and the corners of triangles that shine.
+pub struct TraceGeometry { key: TraceKey, bounds: TraceBounds, casts: Vec<bool>, glowing: Vec<Glowing> }
 
-priv fn TraceMesh.lights(mesh: TraceMesh, shines: Vec<f32>, ball: Ball, box: Box3) -> (TraceBounds, Vec<u32>) {
-    // Triangles that shine, each with the sum of the light up to it.
-    let glows: Vec<(u32, f64)> = []
-    let sum: f64 = 0.0
-    let around = Box3.none()
-    for batch in mesh.batches {
-        let shine = shines[batch.finish].to_f64()
-        if !(shine > 0.0) { continue }
-        for i in batch.first..batch.first + batch.count {
-            let a = mesh.point(mesh.index[i * 3].to_u64())
-            let c = mesh.point(mesh.index[i * 3 + 1].to_u64())
-            let e = mesh.point(mesh.index[i * 3 + 2].to_u64())
-            let area = c.sub(a).cross(e.sub(a)).length().to_f64() / 2.0
-            if !(area > 0.0) { continue }
-            sum += area * shine
-            glows.push((i.to_u32(), sum))
-            around = around.with(a).with(c).with(e)
+/// How many shining triangles a task measures.
+priv const GLOWS_EACH: u64 = 4096
+
+priv fn TraceMesh.lights(mesh: TraceMesh, ball: Ball, box: Box3) -> (TraceBounds, Vec<u32>) needs { std.tasks.Tasks } {
+    // Triangles that shine, each with the sum of the light up to it. Only the sum has to go in order.
+    let areas: Vec<f64> = Vec.filled(mesh.glowing.len(), 0.0)
+    std.tasks.par_for_chunks_mut(mut areas, GLOWS_EACH, { ci, mut part =>
+        for i in 0..part.len() {
+            let at = mesh.glowing[ci * GLOWS_EACH + i].corners
+            let a = mesh.point(at[0].to_u64())
+            part[i] = mesh.point(at[1].to_u64()).sub(a).cross(mesh.point(at[2].to_u64()).sub(a)).length().to_f64() / 2.0
         }
+    })
+    let boxes: Vec<Box3> = Vec.filled((areas.len() + GLOWS_EACH - 1) / GLOWS_EACH, Box3.none())
+    std.tasks.par_for_chunks_mut(mut boxes, 1, { ci, mut part =>
+        let b = Box3.none()
+        for i in ci * GLOWS_EACH..std.num.min((ci + 1) * GLOWS_EACH, areas.len()) {
+            if !(areas[i] > 0.0) { continue }
+            for k in mesh.glowing[i].corners { b = b.with(mesh.point(k.to_u64())) }
+        }
+        part[0] = b
+    })
+    let around = Box3.none()
+    for b in boxes { if !b.is_none() { around = around.with(b.lo).with(b.hi) } }
+    let glows: Vec<(u32, f64)> = Vec.with_capacity<(u32, f64)>(areas.len())
+    let sum: f64 = 0.0
+    for i in 0..areas.len() {
+        if !(areas[i] > 0.0) { continue }
+        sum += areas[i] * mesh.glowing[i].shine.to_f64()
+        glows.push((mesh.glowing[i].number, sum))
     }
     let lights: Vec<u32> = []
     for g in glows {
@@ -644,8 +669,8 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     let bounds = if same is .Some(saved) { saved } else {
         let kept: Option<TraceGeometry> = if motion.is_some() { std.mem.replace(mut t.geometry, .None) } else { .None }
         let translated = motion ?? false
-        let .Some((mesh, ball, box)) = store.trace_mesh(stage, kept, translated) else { return .None }
-        let (made, lights) = mesh.lights(shines, ball, box)
+        let .Some((mesh, ball, box)) = store.trace_mesh(stage, shines, kept, translated) else { return .None }
+        let (made, lights) = mesh.lights(ball, box)
         if !translated && !t.shade(mesh.corners, lights) { fail full }
         fresh = .Some(mesh)
         made
@@ -687,7 +712,7 @@ priv fn SpaceStore.write_down(mut store: SpaceStore, mut t: mf.render.Tracer, sp
     if !t.fill(mf.render.TRACE_EXTRAS, looks) { fail full }
     if fresh is .Some(mesh) {
         if !t.lay(mesh.places, mesh.index, mesh.marks, solid, motion.is_some()) { fail full }
-        if key is .Some(k) { t.geometry = .Some(TraceGeometry { key: k, bounds, casts: mesh.casts }) }
+        if key is .Some(k) { t.geometry = .Some(TraceGeometry { key: k, bounds, casts: mesh.casts, glowing: mesh.glowing }) }
     }
     .Some((frame, has, area))
 }

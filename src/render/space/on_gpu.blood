@@ -14,7 +14,8 @@ pub struct OnGpu {
     shelf: Option<mf.render.Surface>
     used: u64
     held: Vec<Held>
-    /// Where the next search among them starts, as most pictures ask for the same ones in the same order.
+    /// Where each of them is in that list, and where to look first, as most pictures ask for the same ones in the same order.
+    named: Map<Name, u64>
     next: u64
     /// Counts pictures.
     clock: u64
@@ -40,7 +41,7 @@ priv struct Before {
 }
 
 /// What something on the shelf is: its kind, and its numbers in the store.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 priv struct Name { kind: u64, a: u64, b: u64 = 0 }
 priv const SHAPE: u64 = 0
 priv const MODEL: u64 = 1
@@ -101,7 +102,7 @@ priv const FLOOR_WORDS: u64 = (NEAR_SIDE * NEAR_SIDE + FAR_SIDE * FAR_SIDE).to_u
 priv const PATIENCE: u64 = 64
 priv const SHELF_WORDS: u64 = 1 << 18
 
-pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], next: 0, clock: 0, lights: [], grown: .None, sky: .None, before: [] } }
+pub fn OnGpu.new() -> OnGpu { OnGpu { mark: 0, read: 0, shelf: .None, used: 0, held: [], named: Map.new(), next: 0, clock: 0, lights: [], grown: .None, sky: .None, before: [] } }
 
 /// Forgets the lights and the tree, which may never have been drawn, and gives back what held them.
 pub fn OnGpu.unlight(mut o: OnGpu) -> Vec<mf.render.Surface> {
@@ -125,15 +126,10 @@ pub fn Space.fits_gpu(s: Space, finds: bool) -> bool {
 }
 
 fn OnGpu.find(mut o: OnGpu, name: Name) -> Option<u64> {
-    for i in 0..o.held.len() {
-        let k = (o.next + i) % o.held.len()
-        if o.held[k].name == name {
-            o.next = k + 1
-            o.held[k].used = o.clock
-            return .Some(k)
-        }
-    }
-    .None
+    let k = if o.next < o.held.len() && o.held[o.next].name == name { o.next } else { (try o.named.get(name)).ok()? }
+    o.next = k + 1
+    o.held[k].used = o.clock
+    .Some(k)
 }
 
 priv fn mesh_words(m: Mesh) -> u64 {
@@ -194,9 +190,13 @@ priv fn make_room(mut g: mf.render.Gpu, words: u64) -> bool needs { mf.native.Me
         let now = g.spaces.clock
         g.spaces.held.retain { h => h.used + PATIENCE >= now }
         g.spaces.next = 0
+        g.spaces.named = Map.new()
+        for i in 0..g.spaces.held.len() { g.spaces.named.insert(g.spaces.held[i].name, i) }
         let sum = words
         for h in g.spaces.held { sum += h.words }
-        let .Some(bigger) = g.room(std.num.max(sum + sum / 16, SHELF_WORDS)) else { return false }
+        // A shelf that fills again and again, as shapes change, would otherwise move all it has every few pictures.
+        let spare = if cap > 0 { sum / 2 } else { sum / 16 }
+        let .Some(bigger) = g.room(std.num.max(sum + spare, SHELF_WORDS)) else { return false }
         let to: u64 = 0
         if g.spaces.shelf is .Some(old) {
             for i in 0..g.spaces.held.len() {
@@ -218,6 +218,7 @@ priv fn make_room(mut g: mf.render.Gpu, words: u64) -> bool needs { mf.native.Me
 priv fn OnGpu.place(mut o: OnGpu, name: Name, words: u64) -> u64 {
     let first = o.used
     o.used += words
+    o.named.insert(name, o.held.len())
     o.held.push(Held { name, at: Streams { places: 0, normals: 0, uv: 0, uv2: 0, tangents: 0, colors: 0, index: 0 }, first, words, used: o.clock, box: Box3.none() })
     first
 }
@@ -230,13 +231,7 @@ priv fn hold_mesh(mut g: mf.render.Gpu, name: Name, m: Mesh) needs { mf.native.M
     let at = write_mesh(shelf_at(g), first, m, m.places, m.normals, 0)
     let last = g.spaces.held.len() - 1
     g.spaces.held[last].at = at
-    g.spaces.held[last].box = box_around(m.places)
-}
-
-priv fn box_around(places: Vec<V3>) -> Box3 {
-    let b = Box3.none()
-    for q in places { b = b.with(q) }
-    b
+    g.spaces.held[last].box = Box3.around(m.places)
 }
 
 /// The least and the most nearness in a box that `map` puts in its place. None when it is behind the camera.
@@ -405,14 +400,23 @@ priv fn HeldLight.follows(l: HeldLight, s: Space, poses: Vec<Map3>) -> bool {
     true
 }
 
+/// A box that has all of a thing, found without a look at its points when the store keeps its shape.
+fn SpaceStore.loose_box(s: SpaceStore, p: Placed) -> Box3 {
+    match p.shape {
+        .Kept(i) => s.meshes[i].box.mapped(p.map)
+        .Bent { places, .. } => p.map.box_of(places)
+        _ => p.map.box_of(s.mesh_of(p.shape).places)
+    }
+}
+
 /// The ball around what throws shadows, or around everything when nothing does, and the lowest place. None when a place is
-/// not finite.
-priv fn SpaceStore.around(s: SpaceStore, stage: Stage) -> Option<(Ball, f32)> {
+/// not finite. Most things lie well inside the rest, and then their points need no look.
+fn SpaceStore.around(s: SpaceStore, stage: Stage) -> Option<(Ball, f32)> {
     let all = Box3.none()
     let b = Box3.none()
     let casts: Vec<u8> = []
+    let loose: Vec<Box3> = []
     for p in stage.placed {
-        let m = s.mesh_of(p.shape)
         let some = false
         let every = true
         for k in p.batches {
@@ -420,21 +424,26 @@ priv fn SpaceStore.around(s: SpaceStore, stage: Stage) -> Option<(Ball, f32)> {
             every = every && k.casts
         }
         casts.push(if !some { 0 } else if every { 2 } else { 1 })
-        let own = Box3.none()
+        loose.push(s.loose_box(p))
+    }
+    for j in outer_first(loose) {
+        if all.holds(loose[j]) && (casts[j] == 0 || b.holds(loose[j])) { continue }
+        let p = stage.placed[j]
+        let m = s.mesh_of(p.shape)
         let places: view Vec<V3> = if p.shape is .Bent { places: q, .. } { q } else { m.places }
-        for q in places { own = own.with(p.map.map(q)) }
+        let own = p.map.box_of(places)
         if own.is_none() { continue }
         all = all.with(own.lo).with(own.hi)
-        if some && every { b = b.with(own.lo).with(own.hi) }
-        if some && !every { for k in 0..p.batches.len() { if p.batches[k].casts { for i in m.parts[k].first * 3..(m.parts[k].first + m.parts[k].count) * 3 { b = b.with(p.map.map(places[m.index[i].to_u64()])) } } } }
+        if casts[j] == 2 { b = b.with(own.lo).with(own.hi) }
+        if casts[j] == 1 { for k in 0..p.batches.len() { if p.batches[k].casts { for i in m.parts[k].first * 3..(m.parts[k].first + m.parts[k].count) * 3 { b = b.with(p.map.map(places[m.index[i].to_u64()])) } } } }
     }
     let none = b.is_none()
     if none { b = all }
     if b.is_none() || !b.lo.is_finite() || !b.hi.is_finite() { return .None }
     let mid = b.middle()
     let far: f32 = 0.0
-    for j in 0..stage.placed.len() {
-        if casts[j] == 0 { continue }
+    for j in furthest_first(loose, mid) {
+        if casts[j] == 0 || loose[j].furthest(mid) <= far { continue }
         let p = stage.placed[j]
         let m = s.mesh_of(p.shape)
         let places: view Vec<V3> = if p.shape is .Bent { places: q, .. } { q } else { m.places }
@@ -614,7 +623,7 @@ pub fn draw_on_gpu(mut g: mf.render.Gpu, mut store: SpaceStore, space: Space, mu
         let m = store.mesh_of(p.shape)
         let kept: Option<u64> = if store.name_of(p.shape) is .Some(name) { .Some(g.spaces.find(name)?) } else { .None }
         if lens.is_some() {
-            let box = if kept is .Some(i) { g.spaces.held[i].box } else if p.shape is .Bent { places, .. } { box_around(places) } else { box_around(m.places) }
+            let box = if kept is .Some(i) { g.spaces.held[i].box } else if p.shape is .Bent { places, .. } { Box3.around(places) } else { Box3.around(m.places) }
             if !box.is_none() { if view.depths(box, p.map) is .Some(d) {
                 least = std.f32.min(least, d.0)
                 most = std.f32.max(most, d.1)

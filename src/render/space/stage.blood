@@ -118,7 +118,7 @@ pub struct SpaceStore {
 }
 
 /// No two meshes ever have the same `id`.
-struct KeptMesh { key: str, mesh: Mesh, colors: Vec<mf.core.Color>, used: u64, id: u64 }
+struct KeptMesh { key: str, mesh: Mesh, colors: Vec<mf.core.Color>, used: u64, id: u64, box: Box3 }
 pub struct KeptModel { pub path: str, pub model: Model }
 
 pub fn SpaceStore.new() -> SpaceStore { SpaceStore { meshes: [], models: [], made: [], skies: [], clock: 0, lit: Lit.none() } }
@@ -187,18 +187,24 @@ fn Item.sides(item: Item, view: Option<View>, face: Material, body: Material) ->
     let yz = m.y.dot(m.z).abs()
     let stretch = v3(m.x.dot(m.x) + xy + xz, m.y.dot(m.y) + xy + yz, m.z.dot(m.z) + xz + yz).top().sqrt()
     let from = v.eye.sub(m.at)
-    let depth = from.dot(v.back) - stretch * bound
+    let out = stretch * bound
+    let ahead = from.dot(v.back)
+    // What is wholly behind the camera is seen only in a mirror, as from its distance.
+    let behind = ahead + out < 0.0
+    let depth = if behind { from.length() - out } else { ahead - out }
     if !(depth > v.near) { return AROUND }
-    let pixels = (v.k * (radius * stretch / depth).to_f64()) * ((from.length() + bound * stretch) / depth).to_f64()
+    let pixels = (v.k * (radius * stretch / depth).to_f64()) * ((from.length() + out) / depth).to_f64()
+    // With 48 sides the area of a light is within 0.4% of a true sphere, and with 24 only within 1.5%.
+    let least: u64 = if behind || face.emission.top() > 0.0 || body.emission.top() > 0.0 { 48 } else { 24 }
     for n in [24u64, 32, 48, 64, 80] {
-        if pixels < 0.018 * (n * n).to_f64() { return n }
+        if n >= least && pixels < 0.018 * (n * n).to_f64() { return n }
     }
     AROUND
 }
 
-/// A change in a refracted ray, a texture seam or the area of a light can be seen far away.
+/// A change in a refracted ray or a texture seam can be seen far away.
 priv fn Material.smooth_arcs(m: Material) -> bool {
-    if m.screen != 0 || m.opacity < 0.999 || m.emission.top() > 0.0 { return false }
+    if m.screen != 0 || m.opacity < 0.999 { return false }
     if m.look is .Some(l) { if l.bends() { return false } }
     true
 }
@@ -240,7 +246,8 @@ fn SpaceStore.shape(mut s: SpaceStore, form: Form, plain: bool, mut fonts: mf.re
         .Simulated => Mesh.new()
     }
     let id = s.new_id()
-    s.meshes.push(KeptMesh { key, mesh, colors, used: s.clock, id })
+    let box = Box3.around(mesh.places)
+    s.meshes.push(KeptMesh { key, mesh, colors, used: s.clock, id, box })
     .Some(s.meshes.len() - 1)
 }
 
