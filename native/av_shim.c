@@ -237,7 +237,7 @@ typedef struct {
     AVFormatContext *fmt;
     AVCodecContext *codec;
     AVPacket *pkt;
-    AVFrame *cur, *next;
+    AVFrame *cur, *next, *out;
     struct SwsContext *sws;
     int stream;
     double fps;
@@ -251,6 +251,7 @@ void mf_vdec_close(VideoDec *d) {
     sws_freeContext(d->sws);
     av_frame_free(&d->cur);
     av_frame_free(&d->next);
+    av_frame_free(&d->out);
     av_packet_free(&d->pkt);
     avcodec_free_context(&d->codec);
     if (d->fmt) avformat_close_input(&d->fmt);
@@ -302,6 +303,7 @@ VideoDec *mf_vdec_open(const char *path, double fps, int32_t threads, double *ou
     d->pkt = av_packet_alloc();
     d->cur = av_frame_alloc();
     d->next = av_frame_alloc();
+    d->out = av_frame_alloc();
     return d;
 fail:
     mf_vdec_close(d);
@@ -383,9 +385,9 @@ int32_t mf_vdec_convert(VideoDec *d, uint8_t *dst, size_t size, int32_t w, int32
         d->sws->flags = SWS_BILINEAR;
         d->sws->threads = 0;
     }
-    AVFrame *src = av_frame_clone(d->cur), *out = av_frame_alloc();
-    int rc = -1;
-    if (!src || !out) goto done;
+    AVFrame *src = d->cur, *out = d->out;
+    if (!src || !out) return 0;
+    av_frame_unref(out);
     const AVPixFmtDescriptor *fd = av_pix_fmt_desc_get(src->format);
     if (!fd || !(fd->flags & AV_PIX_FMT_FLAG_RGB)) {
         // Honor the frame's matrix and range; untagged HD is almost always BT.709.
@@ -408,13 +410,16 @@ int32_t mf_vdec_convert(VideoDec *d, uint8_t *dst, size_t size, int32_t w, int32
     out->color_trc = src->color_trc;
     out->data[0] = dst;
     out->linesize[0] = w * 4;
-    rc = sws_scale_frame(d->sws, out, src);
-    if (rc >= 0 && fd && (fd->flags & AV_PIX_FMT_FLAG_ALPHA))
-        for (size_t i = 0; i < (size_t)w * h * 4; i += 4)
-            for (int c = 0; c < 3; ++c) dst[i + c] = (uint8_t)((dst[i + c] * dst[i + 3] + 127) / 255);
-done:
-    av_frame_free(&src);
-    av_frame_free(&out);
+    int rc = sws_scale_frame(d->sws, out, src);
+    if (rc >= 0 && fd && (fd->flags & AV_PIX_FMT_FLAG_ALPHA)) {
+        for (size_t i = 0; i < (size_t)w * h * 4; i += 4) {
+            uint32_t a = dst[i + 3];
+            for (int c = 0; c < 3; ++c) {
+                uint32_t t = dst[i + c] * a + 128;
+                dst[i + c] = (uint8_t)((t + (t >> 8)) >> 8);
+            }
+        }
+    }
     return rc >= 0;
 }
 
