@@ -195,7 +195,11 @@ fn Fonts.glyph_key(mut f: Fonts, face: u64, index: u32, size: i64) -> u64 needs 
         let bytes: Vec<u8> = Vec.zeroed_u8((m[0] * m[1]).to_u64() * if kind == 2 { 4 } else { 1 })
         mf.native.Ft.bitmap(f.faces[face].handle, mut bytes)
         f.glyph_bytes += bytes.len()
-        g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], alpha: if kind == 2 { [] } else { bytes.clone() }, rgba: if kind == 2 { bytes } else { [] } }
+        if kind == 2 {
+            g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], alpha: [], rgba: bytes }
+        } else {
+            g = Glyph { w: m[0], h: m[1], left: m[2], top: m[3], alpha: bytes, rgba: [] }
+        }
     }
     f.faces[face].glyphs.insert(key, g)
     key
@@ -240,10 +244,12 @@ fn cover_picture(mut d: [u8], i: u64, p: [f32; 4], k: f32) {
 @overflow(wrap)
 priv fn stamp_mask(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alpha: f32, b: Bounds) {
     let flat_ink = paint.kind is .Flat
+    let ink = paint.from
     let none = std.simd.u8x16.splat(0)
     let solid = std.simd.u8x16.splat(255)
     for y in b.y0..b.y1 {
         let row = (y - gy) * g.w - gx
+        let base = dst.at(0, y)
         let x = b.x0
         while x < b.x1 {
             let i = (row + x).to_u64()
@@ -254,7 +260,7 @@ priv fn stamp_mask(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alp
                     let end = x + 16
                     while end + 16 <= b.x1 && !std.simd.boolx16.any(std.simd.u8x16.load_slice(g.alpha, (row + end).to_u64()) != solid) { end += 16 }
                     let at = dst.at(x, y)
-                    cover_run(mut dst.px[at..at + (end - x).to_u64() * 4], paint.from, alpha)
+                    cover_run(mut dst.px[at..at + (end - x).to_u64() * 4], ink, alpha)
                     x = end
                     continue
                 }
@@ -264,8 +270,8 @@ priv fn stamp_mask(mut dst: Image, g: Glyph, gx: i64, gy: i64, paint: Paint, alp
             while x < end {
                 let a = g.alpha[(row + x).to_u64()]
                 if a != 0 {
-                    let c = paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5)
-                    let at = dst.at(x, y)
+                    let c = if flat_ink { ink } else { paint.color(x.to_f32() + 0.5, y.to_f32() + 0.5) }
+                    let at = base + (x * 4).to_u64()
                     cover_pixel(mut dst.px, at, c, a.to_f32() / 255.0 * alpha)
                 }
                 x += 1
