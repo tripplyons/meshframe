@@ -209,6 +209,26 @@ priv fn GltfFile.items(f: GltfFile, view_at: u64, at: u64, kind: u64, width: u64
     out
 }
 
+/// Reads `count` items of `width` components that start at `at` in a buffer view, as f32.
+priv fn GltfFile.items32(f: GltfFile, view_at: u64, at: u64, kind: u64, width: u64, count: u64, share: bool, matrix: bool, what: str) -> Vec<f32> fails { GltfError } {
+    let r = f.range(view_at)?
+    let one = component_size(kind)
+    // Columns of a matrix start at every fourth byte.
+    let rows = if matrix { if width == 16 { 4 } else if width == 9 { 3 } else { 2 } } else { width }
+    let column = if matrix { (rows * one + 3) / 4 * 4 } else { rows * one }
+    let size = column * (width / rows)
+    let step = if r.step > 0 { r.step } else { size }
+    if count == 0 { return [] }
+    if at > r.len || size > r.len - at || (count - 1) > (r.len - at - size) / step { fail bad("$what goes past the end of its bufferView") }
+    let b: [u8] = f.buffers[r.buffer]
+    let out: Vec<f32> = Vec.with_capacity<f32>(count * width)
+    for i in 0..count {
+        let from = r.at + at + i * step
+        for k in 0..width { out.push(component(b, from + k / rows * column + k % rows * one, kind, share).to_f32()) }
+    }
+    out
+}
+
 /// Reads an accessor of a type such as "VEC3". `what` names it in errors.
 fn GltfFile.numbers(f: GltfFile, i: u64, types: Vec<str>, what: str) -> Numbers fails { GltfError } {
     let a = f.entry("accessors", i)?
@@ -228,11 +248,11 @@ fn GltfFile.numbers(f: GltfFile, i: u64, types: Vec<str>, what: str) -> Numbers 
     let count = number(a, "count", 0)?
     if count > MAX_NUMBERS / width { fail bad("$what has $count items, which is too many") }
     let share = a.bool_or("normalized", false)
-    let out: Vec<f32> = Vec.filled(count * width, 0.0)
     let matrix = shape.starts_with("MAT")
-    if f.link(a, "bufferView", "bufferViews")? is .Some(v) {
-        let all = f.items(v, number(a, "byteOffset", 0)?, kind, width, count, share, matrix, what)?
-        for n in 0..all.len() { out[n] = all[n].to_f32() }
+    let out: Vec<f32> = if f.link(a, "bufferView", "bufferViews")? is .Some(v) {
+        f.items32(v, number(a, "byteOffset", 0)?, kind, width, count, share, matrix, what)?
+    } else {
+        Vec.filled(count * width, 0.0)
     }
     if a.get("sparse") is .Some(s) {
         // Some items in place of those above.
@@ -246,8 +266,8 @@ fn GltfFile.numbers(f: GltfFile, i: u64, types: Vec<str>, what: str) -> Numbers 
         if wk != 5121 && wk != 5123 && wk != 5125 { fail bad("$what has numbers of an unknown kind ($wk)") }
         let which = f.items(wv, number(where, "byteOffset", 0)?, wk, 1, some, false, false, what)?
         for w in which { if w >= count.to_f64() { fail bad("$what replaces item $w of $count") } }
-        let all = f.items(vv, number(values, "byteOffset", 0)?, kind, width, some, share, matrix, what)?
-        for n in 0..all.len() { out[which[n / width].to_u64() * width + n % width] = all[n].to_f32() }
+        let all = f.items32(vv, number(values, "byteOffset", 0)?, kind, width, some, share, matrix, what)?
+        for n in 0..all.len() { out[which[n / width].to_u64() * width + n % width] = all[n] }
     }
     for v in out { if !v.is_finite() { fail bad("$what has a value that is not a number") } }
     Numbers { values: out, width }
