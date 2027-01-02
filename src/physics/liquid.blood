@@ -116,6 +116,9 @@ priv struct Drops {
     flying: bool = false
     /// The drops of a jet that nothing has touched yet: which, when it left, and where in the jet.
     free: Vec<(u64, f64, P3)>
+    /// Reused each time the pressure evens out: the pressed positions, and where they moved.
+    pressed: Vec<simd<f32, 4>> = []
+    shift: Vec<simd<f32, 4>> = []
 }
 
 /// The surfaces that a drop touches, of which the first `cloth` are a sheet.
@@ -324,14 +327,22 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
     let whole = full(s.step, reach)
     let per = (1.0 / (reach * reach)).to_f32()
     let steep = (-6.0 / (reach * reach) / whole).to_f32()
+    let whole32 = whole.to_f32()
+    let damp = (0.02 / (s.step * s.step)).to_f32()
     let place = std.simd.f32x4.from_array([1.0, 1.0, 1.0, 0.0])
+    let press_lane = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0])
+    let pressed = std.mem.replace(mut d.pressed, [])
+    let shift = std.mem.replace(mut d.shift, [])
+    pressed.truncate(n)
+    while pressed.len() < n { pressed.push(f4(ZERO)) }
+    shift.truncate(n)
+    while shift.len() < n { shift.push(f4(ZERO)) }
     for _ in 0..EVENS {
         // How much too dense it is around each drop, for how much it could change that, as its fourth number.
         let x: view Vec<simd<f32, 4>> = d.x
         let near: view Vec<u32> = d.near
         let walls: view Vec<Walls> = d.walls
         let was: view Vec<simd<f32, 4>> = d.was
-        let pressed: Vec<simd<f32, 4>> = Vec.filled(n, f4(ZERO))
         std.tasks.par_for_chunks_mut(mut pressed, SHARE, { ci, mut out =>
             for j in 0..out.len() {
                 let i = ci * SHARE + j
@@ -350,19 +361,22 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
                     all += slope * slope * far
                 }
                 let near_it: view Walls = walls[i]
-                for m in 0..near_it.count {
-                    let t = near_it.all[m]
-                    let gone = missing(t.after(wide(was[i]), wide(own)) / reach)
-                    sum += (gone.0 * whole).to_f32()
-                    way = way + f4(t.n.mul(-gone.1 / reach))
+                if near_it.count > 0 {
+                    let start = wide(was[i])
+                    let at = wide(own)
+                    for m in 0..near_it.count {
+                        let t = near_it.all[m]
+                        let gone = missing(t.after(start, at) / reach)
+                        sum += (gone.0 * whole).to_f32()
+                        way = way + f4(t.n.mul(-gone.1 / reach))
+                    }
                 }
-                let over = sum / whole.to_f32() - 1.0
-                let press: f32 = if over > 0.0 { -over / (all + square_of(way) + (0.02 / (s.step * s.step)).to_f32()) } else { 0.0 }
-                out[j] = own + times(std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0]), press)
+                let over = sum / whole32 - 1.0
+                let press: f32 = if over > 0.0 { -over / (all + square_of(way) + damp) } else { 0.0 }
+                out[j] = own + times(press_lane, press)
             }
         })
         let from: view Vec<simd<f32, 4>> = pressed
-        let shift: Vec<simd<f32, 4>> = Vec.filled(n, f4(ZERO))
         std.tasks.par_for_chunks_mut(mut shift, SHARE, { ci, mut out =>
             for j in 0..out.len() {
                 let i = ci * SHARE + j
@@ -380,18 +394,19 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
                 if near_it.count > 0 {
                     let start = wide(was[i])
                     let at = wide(to)
+                    let own_wide = wide(own)
                     let pushed: f64 = 0.0
                     for m in 0..near_it.count {
                         let before = at
                         let t = near_it.all[m]
-                        let gone = missing(t.after(start, wide(own)) / reach)
+                        let gone = missing(t.after(start, own_wide) / reach)
                         at = at.plus(t.n, -gone.1 / reach * press.to_f64())
                         // Half a drop stays between its middle and the wall.
                         let gap = t.after(start, at) - t.v.dot(t.n) * h
                         if gap < s.step * 0.5 { at = at.plus(t.n, std.f64.min(s.step * 0.5 - gap, s.step)) }
                         if m < near_it.cloth { pushed += at.sub(before).dot(t.n) }
                     }
-                    to = f4(at) + times(std.simd.f32x4.from_array([0.0, 0.0, 0.0, 1.0]), pushed.to_f32())
+                    to = f4(at) + times(press_lane, pushed.to_f32())
                 }
                 out[j] = to
             }
@@ -406,8 +421,10 @@ priv fn Drops.move_on(mut d: Drops, world: WorldSpec, motion: Motion, k: u64, s:
                 }
             }
         }
-        d.x = shift
+        std.mem.swap(mut d.x, mut shift)
     }
+    d.pressed = pressed
+    d.shift = shift
     // A block settles from rest on every pass. Only the positions carry
     // over, and fill assigns the starting velocity after the last pass.
     if settling { return }
