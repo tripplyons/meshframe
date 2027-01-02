@@ -122,6 +122,11 @@ pub struct Evaluator {
     /// The id of each clip in `script.clips`, or 0 for one that failed.
     pub script_ids: Vec<u64>
     lua: LuaState
+    /// Compiled expressions, by source, and declared functions, by name. They last until the script runs again.
+    expr_fns: std.Map<str, i64> = std.Map.new()
+    signal_fns: std.Map<str, i64> = std.Map.new()
+    generator_fns: std.Map<str, i64> = std.Map.new()
+    synth_fns: std.Map<str, i64> = std.Map.new()
     computes: Vec<Compute>
     time_node: u64
     out_video: u64
@@ -282,6 +287,10 @@ priv fn Evaluator.run_script(mut e: Evaluator, source: str, values: mf.core.Json
     e.data_files.clear()
     e.forget_simulations()
     e.lua.begin_script()
+    e.expr_fns.clear()
+    e.signal_fns.clear()
+    e.generator_fns.clear()
+    e.synth_fns.clear()
     if source.is_empty() {
         if values is .Object(o) { e.script.unknown_values = o.keys.clone() }
         return
@@ -561,7 +570,7 @@ priv fn Evaluator.compute(mut e: Evaluator, c: Compute) -> mf.core.Value needs {
             }
         }
         .ScriptSignal(name) => {
-            let .Some(f) = e.lua.find("signals", name) else {
+            let .Some(f) = e.script_fn("signals", name) else {
                 e.graph.report_error("no signal $name")
                 return .None
             }
@@ -592,8 +601,38 @@ priv fn Evaluator.compute(mut e: Evaluator, c: Compute) -> mf.core.Value needs {
     }
 }
 
+/// A declared function's number, kept for later frames.
+fn Evaluator.script_fn(mut e: Evaluator, list: str, name: str) -> Option<i64> needs { mf.native.Machine } {
+    if list == "signals" {
+        if e.signal_fns.get_cloned_str(name) is .Some(f) { return .Some(f) }
+        let .Some(f) = e.lua.find(list, name) else { return .None }
+        e.signal_fns.insert(name.clone(), f)
+        return .Some(f)
+    }
+    if list == "generators" {
+        if e.generator_fns.get_cloned_str(name) is .Some(f) { return .Some(f) }
+        let .Some(f) = e.lua.find(list, name) else { return .None }
+        e.generator_fns.insert(name.clone(), f)
+        return .Some(f)
+    }
+    if list == "synths" {
+        if e.synth_fns.get_cloned_str(name) is .Some(f) { return .Some(f) }
+        let .Some(f) = e.lua.find(list, name) else { return .None }
+        e.synth_fns.insert(name.clone(), f)
+        return .Some(f)
+    }
+    .None
+}
+
 priv fn Evaluator.run_expr(mut e: Evaluator, code: str, ctx: Context) -> mf.core.Value needs { mf.native.Machine } fails { ScriptFailure } {
-    let f = e.lua.load("compile", [.Text(code.clone())])?
+    let f = match e.expr_fns.get_cloned_str(code) {
+        .Some(f) => f
+        .None => {
+            let f = e.lua.load("compile", [.Text(code.clone())])?
+            e.expr_fns.insert(code.clone(), f)
+            f
+        }
+    }
     e.call_fn(f, ctx)?
 }
 
@@ -709,7 +748,7 @@ pub fn Evaluator.render_synth(mut e: Evaluator, clip: u64, t0: f64, mut out: [f3
         for i in 0..out.len() { out[i] = 0.0 }
         return
     }
-    let .Some(f) = e.lua.find("synths", name) else { fail ScriptFailure { message: "no synth '$name'" } }
+    let .Some(f) = e.script_fn("synths", name) else { fail ScriptFailure { message: "no synth '$name'" } }
     let ctx = Context { set: true, start: e.project.clips[at].start, duration: e.project.clips[at].duration }
     let co = e.lua.acquire()
     e.lua.push_driver(co, "synthesize")
