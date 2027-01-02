@@ -3,12 +3,15 @@ namespace mf.render
 
 priv const W: i64 = 256
 priv const H: i64 = 144
+/// Full-frame rate, luminance, red and loop tests scale to the same 10-degree fraction at 32x18.
+priv const SW: i64 = 32
+priv const SH: i64 = 18
 
-/// A color over a box of a black frame, or of a frame of another color.
-priv fn flash_frame(back: [u8; 3], color: [u8; 3], b: Bounds) -> Vec<u8> {
-    let px: Vec<u8> = Vec.with_capacity((W * H * 4).to_u64())
-    for y in 0..H {
-        for x in 0..W {
+/// A color over a box of a frame of `w x h`.
+priv fn flash_frame_of(w: i64, h: i64, back: [u8; 3], color: [u8; 3], b: Bounds) -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
             let c = if x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1 { color } else { back }
             for v in c { px.push(v) }
             px.push(255)
@@ -17,22 +20,33 @@ priv fn flash_frame(back: [u8; 3], color: [u8; 3], b: Bounds) -> Vec<u8> {
     px
 }
 
+priv fn flash_frame(back: [u8; 3], color: [u8; 3], b: Bounds) -> Vec<u8> { flash_frame_of(W, H, back, color, b) }
+
 priv fn everywhere() -> Bounds { Bounds { x1: W, y1: H } }
+priv fn small_all() -> Bounds { Bounds { x1: SW, y1: SH } }
 
 /// Shows a color `times` in each second, for half of each time.
-priv fn blinking(back: [u8; 3], color: [u8; 3], b: Bounds, fps: f64, times: f64, seconds: f64) -> Flashes {
-    let s = FlashScan.new(W, H, fps)
-    let on = flash_frame(back, color, b)
-    let off = flash_frame(back, back, b)
+priv fn blinking_of(w: i64, h: i64, back: [u8; 3], color: [u8; 3], b: Bounds, fps: f64, times: f64, seconds: f64) -> Flashes {
+    let s = FlashScan.new(w, h, fps)
+    let on = flash_frame_of(w, h, back, color, b)
+    let off = flash_frame_of(w, h, back, back, b)
     for i in 0..(seconds * fps).round().to_i64() { if (i.to_f64() / fps * times + 1e-9).fract() >= 0.5 { s.add(on) } else { s.add(off) } }
     s.finish()
 }
 
+priv fn blinking(back: [u8; 3], color: [u8; 3], b: Bounds, fps: f64, times: f64, seconds: f64) -> Flashes {
+    blinking_of(W, H, back, color, b, fps, times, seconds)
+}
+
+priv fn small_blinking(back: [u8; 3], color: [u8; 3], fps: f64, times: f64, seconds: f64) -> Flashes {
+    blinking_of(SW, SH, back, color, small_all(), fps, times, seconds)
+}
+
 test "four flashes in a second are too many, and three are not" {
     for fps in [24.0f64, 25.0, 29.97, 30.0, 50.0, 59.94, 60.0, 120.0] {
-        let three = blinking([0, 0, 0], [255, 255, 255], everywhere(), fps, 3.0, 3.0)
+        let three = small_blinking([0, 0, 0], [255, 255, 255], fps, 3.0, 3.0)
         assert "$fps ${three.found.len()} ${three.general}" == "$fps 0 3"
-        let four = blinking([0, 0, 0], [255, 255, 255], everywhere(), fps, 4.0, 3.0)
+        let four = small_blinking([0, 0, 0], [255, 255, 255], fps, 4.0, 3.0)
         assert "$fps ${four.found.len()} ${four.general} ${four.red}" == "$fps 1 4 0"
         let f = four.found[0]
         assert f.kind is .General && f.rate == 4 && f.area == 1.0 && f.place == [0.0, 0.0, 1.0, 1.0]
@@ -40,9 +54,9 @@ test "four flashes in a second are too many, and three are not" {
         assert (f.start.to_f64() / fps - 0.125).abs() < 1.5 / fps && (f.end.to_f64() / fps - 2.875).abs() < 2.5 / fps
     }
     // Only a second of a longer video.
-    let s = FlashScan.new(W, H, 30.0)
-    let on = flash_frame([0, 0, 0], [255, 255, 255], everywhere())
-    let off = flash_frame([0, 0, 0], [0, 0, 0], everywhere())
+    let s = FlashScan.new(SW, SH, 30.0)
+    let on = flash_frame_of(SW, SH, [0, 0, 0], [255, 255, 255], small_all())
+    let off = flash_frame_of(SW, SH, [0, 0, 0], [0, 0, 0], small_all())
     for i in 0..300 { if i >= 150 && i < 180 && i % 6 < 3 { s.add(on) } else { s.add(off) } }
     let r = s.finish()
     assert r.frames == 300 && r.found.len() == 1 && r.found[0].start == 150 && r.found[0].end == 178 && r.found[0].rate == 5
@@ -50,9 +64,9 @@ test "four flashes in a second are too many, and three are not" {
 
 test "flashes at every frame count at any rate of the video" {
     for fps in [10.0f64, 12.5, 23.976, 60.0] {
-        let s = FlashScan.new(W, H, fps)
-        let on = flash_frame([0, 0, 0], [255, 255, 255], everywhere())
-        let off = flash_frame([0, 0, 0], [0, 0, 0], everywhere())
+        let s = FlashScan.new(SW, SH, fps)
+        let on = flash_frame_of(SW, SH, [0, 0, 0], [255, 255, 255], small_all())
+        let off = flash_frame_of(SW, SH, [0, 0, 0], [0, 0, 0], small_all())
         for i in 0..130 { if i % 2 == 0 { s.add(on) } else { s.add(off) } }
         let r = s.finish()
         assert r.found.len() == 1 && r.found[0].rate == fps.ceil().to_i64() / 2
@@ -94,41 +108,43 @@ test "small flashes are fine, wherever they are, and many near each other are no
 
 test "red flashes count without a change in light" {
     // Both have a relative luminance of 0.2126.
-    let r = blinking([127, 127, 127], [255, 0, 0], everywhere(), 30.0, 5.0, 2.0)
+    let r = small_blinking([127, 127, 127], [255, 0, 0], 30.0, 5.0, 2.0)
     assert r.general == 0 && r.red == 5 && r.found.len() == 1 && r.found[0].kind is .Red
-    let slow = blinking([127, 127, 127], [255, 0, 0], everywhere(), 30.0, 3.0, 2.0)
+    let slow = small_blinking([127, 127, 127], [255, 0, 0], 30.0, 3.0, 2.0)
     assert slow.found.is_empty() && slow.red == 3
     // Blue and a green of the same light have no red.
-    let cool = blinking([0, 0, 255], [0, 87, 0], everywhere(), 30.0, 5.0, 2.0)
+    let cool = small_blinking([0, 0, 255], [0, 87, 0], 30.0, 5.0, 2.0)
     assert cool.found.is_empty() && cool.red == 0
     // Red on black is both.
-    let both = blinking([0, 0, 0], [255, 0, 0], everywhere(), 30.0, 5.0, 2.0)
+    let both = small_blinking([0, 0, 0], [255, 0, 0], 30.0, 5.0, 2.0)
     assert both.found.len() == 2 && both.general == 5 && both.red == 5
 }
 
 test "what changes little, between bright colors, or slowly is no flash" {
     // 0.05 and 0.14 of full light, then 0.05 and 0.16.
-    assert blinking([63, 63, 63], [105, 105, 105], everywhere(), 30.0, 10.0, 2.0).general == 0
-    assert blinking([63, 63, 63], [112, 112, 112], everywhere(), 30.0, 10.0, 2.0).general == 10
+    assert small_blinking([63, 63, 63], [105, 105, 105], 30.0, 10.0, 2.0).general == 0
+    assert small_blinking([63, 63, 63], [112, 112, 112], 30.0, 10.0, 2.0).general == 10
     // 0.82 and 1.
-    assert blinking([233, 233, 233], [255, 255, 255], everywhere(), 30.0, 10.0, 2.0).general == 0
+    assert small_blinking([233, 233, 233], [255, 255, 255], 30.0, 10.0, 2.0).general == 0
     // Fades up and down in two seconds, and a cut.
-    let s = FlashScan.new(W, H, 30.0)
+    let s = FlashScan.new(SW, SH, 30.0)
     for i in 0..240 {
         let v = (127.5 - 127.5 * std.f64.cos(i.to_f64() / 60.0 * std.f64.TAU)).round().to_u8()
-        s.add(flash_frame([v, v, v], [v, v, v], everywhere()))
+        s.add(flash_frame_of(SW, SH, [v, v, v], [v, v, v], small_all()))
     }
     let fades = s.finish()
     assert fades.found.is_empty() && fades.general == 1
-    let cut = FlashScan.new(W, H, 30.0)
-    for i in 0..60 { cut.add(if i < 30 { flash_frame([0, 0, 0], [0, 0, 0], everywhere()) } else { flash_frame([255, 255, 255], [0, 0, 0], Bounds {}) }) }
+    let cut = FlashScan.new(SW, SH, 30.0)
+    let black = flash_frame_of(SW, SH, [0, 0, 0], [0, 0, 0], small_all())
+    let white = flash_frame_of(SW, SH, [255, 255, 255], [0, 0, 0], Bounds {})
+    for i in 0..60 { cut.add(if i < 30 { black } else { white }) }
     let one = cut.finish()
     assert one.found.is_empty() && one.general == 0
     // The same waves four times a second are flashes, though no frame jumps.
-    let fast = FlashScan.new(W, H, 60.0)
+    let fast = FlashScan.new(SW, SH, 60.0)
     for i in 0..120 {
         let v = (127.5 - 127.5 * std.f64.cos(i.to_f64() / 15.0 * std.f64.TAU)).round().to_u8()
-        fast.add(flash_frame([v, v, v], [v, v, v], everywhere()))
+        fast.add(flash_frame_of(SW, SH, [v, v, v], [v, v, v], small_all()))
     }
     assert fast.finish().found.len() == 1
 }
@@ -145,18 +161,18 @@ test "bars that move past are no flashes" {
 }
 
 test "a loop counts flashes across its join" {
-    let on = flash_frame([0, 0, 0], [255, 255, 255], everywhere())
-    let off = flash_frame([0, 0, 0], [0, 0, 0], everywhere())
+    let on = flash_frame_of(SW, SH, [0, 0, 0], [255, 255, 255], small_all())
+    let off = flash_frame_of(SW, SH, [0, 0, 0], [0, 0, 0], small_all())
     // Two flashes in 0.4 s, again and again.
     for loops in [false, true] {
-        let s = FlashScan.new(W, H, 10.0, loops)
+        let s = FlashScan.new(SW, SH, 10.0, loops)
         for i in 0..4 { if i % 2 == 0 { s.add(off) } else { s.add(on) } }
         let r = s.finish()
         assert r.frames == 4 && r.found.len() == if loops { 1 } else { 0 }
         if loops { assert r.found[0].end == 4 && r.found[0].rate == 5 }
     }
     // Flashes at the start of a long loop are told once.
-    let s = FlashScan.new(W, H, 10.0, true)
+    let s = FlashScan.new(SW, SH, 10.0, true)
     for i in 0..40 { if i < 10 && i % 2 == 1 { s.add(on) } else { s.add(off) } }
     let r = s.finish()
     assert r.found.len() == 1 && r.found[0].start == 1 && r.found[0].end == 11
@@ -164,10 +180,10 @@ test "a loop counts flashes across its join" {
 
 test "frames of any size are scanned, and those without pixels are not" {
     for (w, h) in [(1i64, 1i64), (2, 2), (16, 300), (300, 16), (1080, 1920)] {
-        let s = FlashScan.new(w, h, 30.0)
+        let s = FlashScan.new(w, h, 10.0)
         let on: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 255)
         let off: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0)
-        for i in 0..30 { if i % 2 == 0 { s.add(on) } else { s.add(off) } }
+        for i in 0..10 { if i % 2 == 0 { s.add(on) } else { s.add(off) } }
         // A strip is never a quarter of 10 degrees.
         assert "$w ${s.finish().found.len()}" == "$w ${if w == 16 || w == 300 { 0i64 } else { 1 }}"
     }
