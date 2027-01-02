@@ -76,6 +76,16 @@ pub struct ClothRun {
     s: Cloth
     /// Where its points are when it lies at 0 and faces z.
     flat: Vec<P3>
+    /// Reused from one call to the next, as a soak goes on one step at a time.
+    whirl: Whirl = Whirl { waves: [] }
+    whirl_seed: u64 = 0
+    whirl_size: f64 = 0.0
+    threads: Threads = Threads { x: [], y: [], z: [], free: [] }
+    push: Vec<P3> = []
+    normals: Vec<P3> = []
+    touches: Vec<(u64, Surface, P3)> = []
+    found: Vec<Surface> = []
+    pairs: Vec<(u64, u64)> = []
 }
 
 priv struct Cloth {
@@ -148,17 +158,33 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
     let line = c.cols + 1
     let count = line * (c.rows + 1)
     let cell = std.f64.min(c.w / c.cols.to_f64(), c.h / c.rows.to_f64())
-    let whirl = Whirl.new(c.seed + wind.seed * 7919, std.f64.max(c.w, c.h) * 1.2)
+    let whirl_seed = c.seed + wind.seed * 7919
+    let whirl_size = std.f64.max(c.w, c.h) * 1.2
+    let whirl = std.mem.replace(mut r.whirl, Whirl { waves: [] })
+    if whirl.waves.is_empty() || r.whirl_seed != whirl_seed || r.whirl_size != whirl_size {
+        r.whirl_seed = whirl_seed
+        r.whirl_size = whirl_size
+        whirl = Whirl.new(whirl_seed, whirl_size)
+    }
     let thick = cell * 0.35
     let h = 1.0 / RATE / SMALL.to_f64()
     let ties = c.ties(h)
     let spare = count + 4 * line + 8
-    let threads = Threads { x: Vec.filled(spare, 0.0f32), y: Vec.filled(spare, 0.0f32), z: Vec.filled(spare, 0.0f32), free: Vec.filled(spare, 0.0f32) }
-    let push: Vec<P3> = Vec.filled(count, ZERO)
-    let normals: Vec<P3> = Vec.filled(count, ZERO)
-    let touches: Vec<(u64, Surface, P3)> = []
-    let found: Vec<Surface> = []
-    let pairs: Vec<(u64, u64)> = []
+    let threads = std.mem.replace(mut r.threads, Threads { x: [], y: [], z: [], free: [] })
+    if threads.x.len() != spare {
+        threads = Threads { x: Vec.filled(spare, 0.0f32), y: Vec.filled(spare, 0.0f32), z: Vec.filled(spare, 0.0f32), free: Vec.filled(spare, 0.0f32) }
+    }
+    let push = std.mem.replace(mut r.push, [])
+    if push.len() != count { push = Vec.filled(count, ZERO) }
+    let normals = std.mem.replace(mut r.normals, [])
+    if normals.len() != count { normals = Vec.filled(count, ZERO) }
+    let touches = std.mem.replace(mut r.touches, [])
+    let found = std.mem.replace(mut r.found, [])
+    let pairs = std.mem.replace(mut r.pairs, [])
+    let apart = cell * 0.8
+    let most = cell * RATE * 2.0
+    let back = 1.0 / h
+    let damp = 1.0 - 0.25 * h
     let s = std.mem.replace(mut r.s, Cloth { x: [], v: [], was: [], free: [] })
     for k in r.step..until {
         let now = k.to_f64() / RATE
@@ -201,7 +227,7 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
                 touches.push((i, q, s.x[i].plus(t.n, -gap)))
             }
         }
-        s.near_itself(cell * 0.8 + fast / RATE * 0.5, line, mut pairs)
+        s.near_itself(apart + fast / RATE * 0.5, line, mut pairs)
         for part in 0..SMALL {
             let share = (part + 1).to_f64() / SMALL.to_f64()
             for i in 0..count {
@@ -209,7 +235,7 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
                 let v = s.v[i].plus(world.gravity, h)
                 let n = normals[i]
                 let blow = push[i].sub(v).dot(n)
-                v = v.plus(n, blow * std.f64.min(1.0, (1.5 + 0.5 * blow.abs()) / c.weight * h)).mul(1.0 - 0.25 * h)
+                v = v.plus(n, blow * std.f64.min(1.0, (1.5 + 0.5 * blow.abs()) / c.weight * h)).mul(damp)
                 s.was[i] = s.x[i]
                 s.x[i] = s.x[i].plus(v, h)
             }
@@ -221,9 +247,9 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
                 for i in c.pins { if !s.free[i] { s.x[i] = turn.map(r.flat[i]).add(at) } }
             }
             s.hold(mut threads, ties, line)
-            for (a, b) in pairs { s.part(a, b, cell * 0.8) }
+            for (a, b) in pairs { s.part(a, b, apart) }
+            let passed = share / RATE
             for (i, t, at) in touches {
-                let passed = share / RATE
                 let d = s.x[i].sub(at.plus(t.v, passed)).dot(t.n) - t.gap
                 if d >= 0.0 { continue }
                 s.x[i] = s.x[i].plus(t.n, -d)
@@ -234,8 +260,7 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
             }
             for i in 0..count {
                 if !s.free[i] { continue }
-                let v = s.x[i].sub(s.was[i]).mul(1.0 / h)
-                let most = cell * RATE * 2.0
+                let v = s.x[i].sub(s.was[i]).mul(back)
                 if v.dot(v) > most * most { v = v.mul(most / v.length()) }
                 s.v[i] = v
             }
@@ -243,6 +268,13 @@ fn ClothRun.go_on(mut r: ClothRun, world: WorldSpec, motion: Motion, wind: Wind,
         if (k + 1) % KEEP == 0 || k + 1 == steps { s.keep(mut r.motion) }
     }
     r.s = s
+    r.whirl = whirl
+    r.threads = threads
+    r.push = push
+    r.normals = normals
+    r.touches = touches
+    r.found = found
+    r.pairs = pairs
     r.step = until
 }
 
